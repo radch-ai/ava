@@ -91,7 +91,7 @@ test.describe('agent tools panel', () => {
 				exact: true
 			})
 			await expect(link).toBeVisible()
-			await expect(link).toHaveAttribute('href', '/plugins')
+			await expect(link).toHaveAttribute('href', /\/plugins\/builtin\//)
 			await closeSheet(sheet)
 
 			// Re-enabling globally restores the switch in its saved
@@ -139,10 +139,10 @@ test('labels a globally off MCP tool and links to the tools page', async ({
 	await sheet.getByRole('button', { name: 'Notes MCP' }).click()
 
 	const link = sheet.getByRole('link', {
-		name: 'Disabled globally — Manage in Plugins'
+		name: 'Tools disabled globally — Manage in Plugins'
 	})
 	await expect(link.first()).toBeVisible()
 	expect(catalogFetches).toEqual([])
 	await link.first().click()
-	await expect(page).toHaveURL(/\/plugins$/)
+	await expect(page).toHaveURL(/\/plugins\/mcp\//)
 })

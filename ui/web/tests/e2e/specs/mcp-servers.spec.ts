@@ -191,8 +191,6 @@ test('the server switch persists its off state', async ({ page }) => {
 })
 
 test('a rejected refresh pauses the catalog until a healthy one', () => {
-	// Deferred with the catalog port: the paused-catalog status (and the
-	// edit-dialog sentinel URLs that drove it) returns with that phase.
 	test.skip(
 		true,
 		'deferred: paused-catalog status returns with the catalog port'
@@ -288,15 +286,13 @@ test('a global blocker names itself and links to the page that owns it', async (
 	})
 	await expect(link).toBeVisible()
 	await link.click()
-	await expect(page).toHaveURL(/\/plugins$/)
+	await expect(page).toHaveURL(/\/plugins\/mcp\//)
 
 	// Restore for the remaining tests.
 	await setServerEnabled(page, true)
 })
 
 test('the detail page inspects a stored definition', () => {
-	// Deferred with the definition-inspection port: the viewer returns
-	// with that phase.
 	test.skip(true, 'deferred: definition inspection returns with its port')
 })
 

@@ -7,22 +7,13 @@ import {
 	toggleAgentMcp,
 	toggleAgentTool
 } from '#lib/services/agent/config'
-import { getMcpToolDefinition } from '#lib/services/mcp'
 import type { AgentMcpPreference, AgentTool } from '#lib/types/tool'
 
-// Mock the agent config + MCP services — the panel never hits the
-// network. The MCP service stays in the mock on purpose: the editor must
-// never call it (server facts ride the tool listing; definition
-// inspection lives on the settings page).
+// Mock the agent config service — the panel never hits the network.
 vi.mock('#lib/services/agent/config', () => ({
 	getAgentTools: vi.fn(),
 	toggleAgentTool: vi.fn(),
 	toggleAgentMcp: vi.fn()
-}))
-
-vi.mock('#lib/services/mcp', () => ({
-	getMcpServers: vi.fn(),
-	getMcpToolDefinition: vi.fn()
 }))
 
 const available: AgentTool = {
@@ -210,7 +201,7 @@ describe('ToolsEditor', () => {
 		}
 	})
 
-	it('renders a server gate with nested tools and no manage buttons', async () => {
+	it('renders a server gate with nested tools', async () => {
 		renderEditor([available, notesTool], 'research', [
 			{ ...notesServer, agentEnabled: true }
 		])
@@ -222,19 +213,22 @@ describe('ToolsEditor', () => {
 			name: 'Enable Notes MCP for this agent'
 		})
 		await expect.element(gate).toHaveAttribute('aria-checked', 'true')
-		await expect
-			.element(page.getByRole('button', { name: 'Refresh tools' }))
-			.not.toBeInTheDocument()
-		await expect
-			.element(page.getByRole('button', { name: 'Delete server' }))
-			.not.toBeInTheDocument()
 	})
 
-	it("hides a gate-off server's nested rows but keeps its trigger", async () => {
+	it('renders the empty-state copy for an empty listing', async () => {
+		renderEditor([], 'research', [])
+
+		await expect.element(page.getByText('No tools available.')).toBeVisible()
+	})
+
+	it("hides a gate-off server's nested rows and drops its trigger", async () => {
 		renderEditor([available, notesTool], 'research', [notesServer])
 
 		await expect
 			.element(page.getByRole('button', { name: 'Notes MCP' }))
+			.not.toBeInTheDocument()
+		await expect
+			.element(page.getByRole('heading', { name: 'Notes MCP' }))
 			.toBeVisible()
 		await expect
 			.element(
@@ -281,17 +275,19 @@ describe('ToolsEditor', () => {
 		await expect
 			.element(page.getByText('Disabled globally', { exact: true }))
 			.toBeVisible()
-		// Nothing to expand while the server is dead globally; the
-		// trigger itself stays mounted.
+		// Nothing to expand while the server is dead globally: the
+		// name is plain text, not a hidden toggle.
 		await expect
 			.element(page.getByRole('button', { name: 'Notes MCP' }))
+			.not.toBeInTheDocument()
+		await expect
+			.element(page.getByRole('heading', { name: 'Notes MCP' }))
 			.toBeVisible()
 	})
 })
 
 // A global switch the agent cannot influence renders as a blocker label
-// with a link to the page that owns it — and the editor never fetches a
-// definition to explain it.
+// with a link to the page that owns it.
 describe('ToolsEditor global blockers', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
@@ -301,7 +297,7 @@ describe('ToolsEditor global blockers', () => {
 		cleanup()
 	})
 
-	it('labels a globally disabled builtin and links to the settings page', async () => {
+	it('labels a globally disabled builtin and links to its plugins page', async () => {
 		renderEditor([blocked])
 
 		const sw = page.getByRole('switch', {
@@ -317,8 +313,9 @@ describe('ToolsEditor global blockers', () => {
 			name: 'Disabled globally — Manage in Plugins'
 		})
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/plugins')
-		expect(getMcpToolDefinition).not.toHaveBeenCalled()
+		await expect
+			.element(link)
+			.toHaveAttribute('href', '/plugins/builtin/ghost_tool')
 	})
 
 	it('labels a server disabled globally', async () => {
@@ -330,7 +327,7 @@ describe('ToolsEditor global blockers', () => {
 			name: 'Server disabled globally — Manage in Plugins'
 		})
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/plugins')
+		await expect.element(link).toHaveAttribute('href', '/plugins/mcp/notes-mcp')
 	})
 
 	it('labels a paused catalog as unavailable globally', async () => {
@@ -359,23 +356,6 @@ describe('ToolsEditor global blockers', () => {
 			.element(page.getByText('Disabled globally', { exact: true }))
 			.not.toBeInTheDocument()
 	})
-
-	it('never fetches a definition from the agent editor', async () => {
-		renderEditor([available, notesTool], 'research', [
-			{ ...notesServer, agentEnabled: true }
-		])
-
-		await page.getByRole('button', { name: 'Notes MCP' }).click()
-		await expect
-			.element(
-				page.getByRole('switch', { name: 'Enable search for this agent' })
-			)
-			.toBeVisible()
-		await expect
-			.element(page.getByRole('button', { name: /definition of search/ }))
-			.not.toBeInTheDocument()
-		expect(getMcpToolDefinition).not.toHaveBeenCalled()
-	})
 })
 
 // The listing carries every server fact the panel renders: one fetch
@@ -389,12 +369,17 @@ describe('ToolsEditor listing-derived server facts', () => {
 		cleanup()
 	})
 
-	it('labels a globally off MCP tool under a healthy server', async () => {
+	it('shows the blocked-tools helper on the server row only while open', async () => {
 		renderEditor(
 			[available, { ...notesTool, globalEnabled: false }],
 			'research',
 			[{ ...notesServer, agentEnabled: true }]
 		)
+
+		const helper = page.getByRole('link', {
+			name: 'Tools disabled globally — Manage in Plugins'
+		})
+		await expect.element(helper).not.toBeInTheDocument()
 
 		await page.getByRole('button', { name: 'Notes MCP' }).click()
 		const sw = page.getByRole('switch', {
@@ -402,10 +387,49 @@ describe('ToolsEditor listing-derived server facts', () => {
 		})
 		await expect.element(sw).toBeDisabled()
 		await expect.element(sw).toHaveAttribute('aria-checked', 'false')
-		const link = page.getByRole('link', {
-			name: 'Disabled globally — Manage in Plugins'
+		await expect.element(helper).toBeVisible()
+		await expect
+			.element(helper)
+			.toHaveAttribute('href', '/plugins/mcp/notes-mcp')
+		await expect
+			.element(page.getByText('Disabled globally', { exact: true }))
+			.toBeVisible()
+	})
+
+	it('re-enabling a gate-off server starts its section collapsed', async () => {
+		const gateOn = {
+			tools: [available, notesTool],
+			servers: [{ ...notesServer, agentEnabled: true }]
+		}
+		vi.mocked(toggleAgentMcp)
+			.mockResolvedValueOnce({
+				tools: [available, notesTool],
+				servers: [notesServer]
+			})
+			.mockResolvedValueOnce(gateOn)
+		renderEditor([available, notesTool], 'research', [
+			{ ...notesServer, agentEnabled: true }
+		])
+
+		const gate = page.getByRole('switch', {
+			name: 'Enable Notes MCP for this agent'
 		})
-		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/plugins')
+		const trigger = page.getByRole('button', { name: 'Notes MCP' })
+		const nested = page.getByRole('switch', {
+			name: 'Enable search for this agent'
+		})
+
+		await trigger.click()
+		await expect.element(nested).toBeVisible()
+
+		await gate.click()
+		await expect.element(nested).not.toBeInTheDocument()
+
+		await gate.click()
+		await expect.element(trigger).toBeVisible()
+		// The section forgot its open state: re-enable starts collapsed.
+		await expect.element(nested).not.toBeInTheDocument()
+		await trigger.click()
+		await expect.element(nested).toBeVisible()
 	})
 })
