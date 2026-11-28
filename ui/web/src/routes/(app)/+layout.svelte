@@ -44,7 +44,7 @@
 				></button>
 			{/if}
 
-			<main class="flex-1">
+			<main class="min-w-0 flex-1">
 				{#if data.agentsError}
 					<div class="mx-auto max-w-[var(--content-max-width)] px-6 pt-4">
 						<p

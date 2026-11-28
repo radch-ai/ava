@@ -98,21 +98,13 @@ type UpdateMcpServerRequest struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
 
-// McpSkippedTool is one listed tool a discovery pass left out for a
-// cosmetic reason — a name the provider wire contract cannot carry.
-// It is reported, never renamed or silently dropped.
-type McpSkippedTool struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-}
-
 // McpServerWithToolsResponse is the body of every write that answers a
-// server plus its listing: create, patch, and refresh. SkippedTools names
-// the entries a discovery pass could not represent.
+// server plus its listing: create, patch, and refresh. Every tool a
+// discovery pass reports is published — the provider-safe model alias
+// carries names the wire cannot.
 type McpServerWithToolsResponse struct {
-	Server       McpServer           `json:"server"`
-	Tools        []McpDiscoveredTool `json:"tools"`
-	SkippedTools []McpSkippedTool    `json:"skippedTools,omitempty"`
+	Server McpServer           `json:"server"`
+	Tools  []McpDiscoveredTool `json:"tools"`
 }
 
 // GetMcpServersResponse is GET /api/mcp/servers' body.

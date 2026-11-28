@@ -18,6 +18,7 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcptest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
@@ -49,22 +50,7 @@ func newAdmissionSetup(t *testing.T, limits backend.ToolLimits, opts ...mcptest.
 	}
 	t.Cleanup(svc.CloseTools)
 
-	// Switch every discovered tool on globally and open the parent gate:
-	// the agent inherits them with no per-tool rows.
-	rows, err := queries.ListTools(t.Context())
-	if err != nil {
-		t.Fatalf("list tools: %v", err)
-	}
-	for _, row := range rows {
-		if !row.ServerID.Valid || row.ServerID.String != "helper" {
-			continue
-		}
-		if _, err := queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{
-			Enabled: 1, ID: row.ID,
-		}); err != nil {
-			t.Fatalf("enable %q: %v", row.ID, err)
-		}
-	}
+	// Selecting the server inherits its already-enabled tools.
 	if _, err := queries.SetAgentMcpEnabled(t.Context(), db.SetAgentMcpEnabledParams{
 		AgentID: "research", ServerID: "helper", Enabled: 1,
 	}); err != nil {
@@ -73,13 +59,14 @@ func newAdmissionSetup(t *testing.T, limits backend.ToolLimits, opts ...mcptest.
 	return &admissionSetup{sqlDB: sqlDB, svc: svc, srv: srv}
 }
 
-// toolNamed returns the wrapped invokable the turn would attach.
-func (s *admissionSetup) toolNamed(t *testing.T, modelName string) tool.InvokableTool {
+// toolNamed returns the wrapped invokable for one remote fixture tool.
+func (s *admissionSetup) toolNamed(t *testing.T, remote string) tool.InvokableTool {
 	t.Helper()
 	resolved, err := s.svc.AgentTools(t.Context(), "research")
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
+	modelName := mcp.ModelName("helper", remote)
 	for i, impl := range resolved.Impls {
 		if resolved.Infos[i].Name == modelName {
 			return impl
@@ -96,7 +83,7 @@ func TestAgentToolsConcurrencyWaits(t *testing.T) {
 	limits := backend.DefaultToolLimits()
 	limits.ConcurrencyPerServer = 1
 	setup := newAdmissionSetup(t, limits, mcptest.WithDelay(50*time.Millisecond))
-	echo := setup.toolNamed(t, "helper_echo")
+	echo := setup.toolNamed(t, "echo")
 
 	// Two simultaneous callers, one slot: both complete.
 	start := make(chan struct{})
@@ -153,7 +140,7 @@ func TestAgentToolsConcurrencyWaits(t *testing.T) {
 // and never claims the remote action was rolled back.
 func TestRevocationCancelsInFlight(t *testing.T) {
 	setup := newAdmissionSetup(t, backend.DefaultToolLimits(), mcptest.WithDelay(1500*time.Millisecond))
-	echo := setup.toolNamed(t, "helper_echo")
+	echo := setup.toolNamed(t, "echo")
 
 	type outcome struct {
 		result string

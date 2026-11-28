@@ -41,7 +41,7 @@ func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, querie
 		// vanished have their in-flight calls canceled.
 		before := toolIDs(r.Context(), queries, id)
 		discoverCtx, cancel := requestContext(r.Context())
-		listed, skipped, err := mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, row)
+		listed, err := mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, row)
 		cancel()
 		if err != nil {
 			return api.WriteError(w, http.StatusBadGateway,
@@ -50,6 +50,6 @@ func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, querie
 
 		cancelRemovedTools(canceler, id, before, keptFromListing(id, listed))
 
-		return respondServer(r.Context(), w, http.StatusOK, queries, id, listed, skipped)
+		return respondServer(r.Context(), w, http.StatusOK, queries, id, listed)
 	}
 }

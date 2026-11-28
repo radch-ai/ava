@@ -1,7 +1,7 @@
 package mcpservers
 
 // Endpoint tests over a live streamable-HTTP fixture: verify-before-save,
-// globally-off catalog rows, write-only secrets (canary never in any
+// globally-on catalog rows, write-only secrets (canary never in any
 // response), wholesale replace semantics for stored secrets, delete
 // cascade, non-disruptive refresh with diagnostics, and destination
 // policy.
@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -280,27 +281,51 @@ func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
 	}
 }
 
-// A tool whose model name the provider cannot carry is skipped with a
-// safe reason — reported, never renamed or silently dropped. The rest of
-// the catalog installs.
-func TestCreateSkipsUnrepresentableToolName(t *testing.T) {
+// safeModelName is the provider wire contract for model tool names: at
+// most 64 characters over [a-zA-Z0-9_-].
+var safeModelName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// Every listed tool publishes — including one whose model name needs the
+// provider-safe alias: the catalog row keeps the exact remote name, the
+// tool lands globally enabled, and dispatch stays by remote name.
+func TestCreatePublishesEveryToolName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
 	long := strings.Repeat("x", 60)
 	srv := mcptest.Start(t, mcptest.WithToolNames(long))
 
-	out := createServer(t, sqlDB, "Long Helper", srv, "")
-	if len(out.SkippedTools) != 1 || out.SkippedTools[0].Name != long {
-		t.Fatalf("skipped = %+v, want the over-long name reported", out.SkippedTools)
+	out := createServerWith(t, sqlDB, manager, "Long Helper", srv)
+	if len(out.Tools) != 2 {
+		t.Fatalf("tools = %+v, want every listed tool published", out.Tools)
 	}
-	if !strings.Contains(out.SkippedTools[0].Reason, "exceeds") {
-		t.Fatalf("skip reason %q does not explain the cap", out.SkippedTools[0].Reason)
+	aliases := map[string]bool{}
+	for _, tool := range out.Tools {
+		alias := mcp.ModelName("long-helper", tool.Name)
+		if !safeModelName.MatchString(alias) {
+			t.Fatalf("model name %q for remote %q is not provider-safe", alias, tool.Name)
+		}
+		if aliases[alias] {
+			t.Fatalf("model name %q collides between tools", alias)
+		}
+		aliases[alias] = true
+		row, err := queries.GetTool(t.Context(), tool.ID)
+		if err != nil {
+			t.Fatalf("tool %q missing from the catalog: %v", tool.Name, err)
+		}
+		if row.Enabled != 1 {
+			t.Fatalf("%q enabled = %d, want 1 (discovered tools are on)", tool.ID, row.Enabled)
+		}
 	}
-	if _, err := queries.GetTool(t.Context(), "long-helper:echo"); err != nil {
-		t.Fatalf("representable tool missing: %v", err)
+	// The over-long name survives end to end: stored under its remote
+	// name and dispatchable by it on the live connection.
+	client, ok := manager.Get("long-helper")
+	if !ok {
+		t.Fatal("create installed no live client")
 	}
-	if _, err := queries.GetTool(t.Context(), mcp.CatalogID("long-helper", long)); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("skipped tool landed in the catalog: %v", err)
+	if _, ok := client.InvokableByRemote(long); !ok {
+		t.Fatal("the over-long remote name cannot dispatch")
 	}
 }
 
@@ -1616,9 +1641,9 @@ func (c *recordingCanceler) CancelAgentServerTools(string, string) int { return 
 
 func (c *recordingCanceler) CancelAgentToolCalls(_, _, toolID string) int { return c.record(toolID) }
 
-// A newly discovered tool is globally off: discovery publishes the
-// definition, the operator keeps the switch.
-func TestNewServerToolsGloballyOff(t *testing.T) {
+// A newly discovered tool is globally on: discovery publishes the
+// definition ready to call, and the operator's switch still gates it.
+func TestNewServerToolsGloballyOn(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	out := createServer(t, sqlDB, "Fresh", mcptest.Start(t), "")
@@ -1630,8 +1655,8 @@ func TestNewServerToolsGloballyOff(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %q: %v", tool.ID, err)
 		}
-		if row.Enabled != 0 {
-			t.Fatalf("%q enabled = %d, want 0 (opt in, never assume)", tool.ID, row.Enabled)
+		if row.Enabled != 1 {
+			t.Fatalf("%q enabled = %d, want 1 (on by default)", tool.ID, row.Enabled)
 		}
 		if row.DefinitionJson == "" {
 			t.Fatalf("%q carries no definition", tool.ID)

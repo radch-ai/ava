@@ -186,15 +186,15 @@ describe('ToolViewer status lines', () => {
 		if (entry.kind !== 'server') throw new Error('server entry expected')
 		entry.entry.tools[0].status = {
 			kind: 'globally-disabled',
-			text: 'Disabled globally — Manage in MCP & Tools',
-			manageUrl: '/settings/tools'
+			text: 'Disabled globally — Manage in Plugins',
+			manageUrl: '/plugins'
 		}
 		render(ToolViewer, { entries: [entry] })
 
 		// The nested rows live behind the collapse trigger.
 		await page.getByRole('heading', { name: 'Notes MCP' }).click()
 		await expect
-			.element(page.getByText(/Disabled globally — Manage in MCP & Tools/))
+			.element(page.getByText(/Disabled globally — Manage in Plugins/))
 			.toBeVisible()
 		await expect
 			.element(page.getByRole('switch', { name: 'Enable search globally' }))
@@ -206,15 +206,15 @@ describe('ToolViewer status lines', () => {
 		if (entry.kind !== 'server') throw new Error('server entry expected')
 		entry.entry.status = {
 			kind: 'server-disabled',
-			text: 'Server disabled globally — Manage in MCP & Tools',
-			manageUrl: '/settings/tools'
+			text: 'Server disabled globally — Manage in Plugins',
+			manageUrl: '/plugins'
 		}
 		render(ToolViewer, { entries: [entry] })
 
 		const link = page.getByRole('link', {
-			name: 'Server disabled globally — Manage in MCP & Tools'
+			name: 'Server disabled globally — Manage in Plugins'
 		})
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/settings/tools')
+		await expect.element(link).toHaveAttribute('href', '/plugins')
 	})
 })

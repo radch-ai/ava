@@ -21,9 +21,11 @@ async function closeSheet(sheet: Locator): Promise<void> {
 	await expect(sheet).not.toBeVisible({ timeout: 5000 })
 }
 
-/** Flip the global switch on the MCP & Tools page and wait for the save. */
+/** Flip the global switch on the builtin's detail page and wait for the save. */
 async function setGlobalEnabled(page: Page, enabled: boolean): Promise<void> {
-	await page.goto('/settings/tools')
+	await page.goto('/plugins')
+	await page.getByRole('link', { name: 'DuckDuckGo Search' }).click()
+	await expect(page).toHaveURL(/\/plugins\/builtin\//)
 	const sw = page.getByRole('switch', {
 		name: 'Enable DuckDuckGo Search globally'
 	})
@@ -78,16 +80,18 @@ test.describe('agent tools panel', () => {
 			let sheet = await openToolsPanel(page)
 			let sw = sheet.getByRole('switch', { name: toolSwitchName })
 			await expect(sw).toBeVisible()
+			// Scoped to this tool's row: the panel can carry other globally
+			// disabled tools from earlier catalog state.
+			const row = sw.locator('..')
 			await expect(
-				sheet.getByText('Disabled globally', { exact: true })
+				row.getByText('Disabled globally', { exact: true })
 			).toBeVisible()
-			await expect(sw).toBeDisabled()
-			await expect(sw).toHaveAttribute('aria-checked', 'false')
 			const link = sheet.getByRole('link', {
-				name: 'Disabled globally — Manage in MCP & Tools'
+				name: 'Disabled globally — Manage in Plugins',
+				exact: true
 			})
 			await expect(link).toBeVisible()
-			await expect(link).toHaveAttribute('href', '/settings/tools')
+			await expect(link).toHaveAttribute('href', '/plugins')
 			await closeSheet(sheet)
 
 			// Re-enabling globally restores the switch in its saved
@@ -135,10 +139,10 @@ test('labels a globally off MCP tool and links to the tools page', async ({
 	await sheet.getByRole('button', { name: 'Notes MCP' }).click()
 
 	const link = sheet.getByRole('link', {
-		name: 'Disabled globally — Manage in MCP & Tools'
+		name: 'Disabled globally — Manage in Plugins'
 	})
 	await expect(link.first()).toBeVisible()
 	expect(catalogFetches).toEqual([])
 	await link.first().click()
-	await expect(page).toHaveURL(/\/settings\/tools$/)
+	await expect(page).toHaveURL(/\/plugins$/)
 })

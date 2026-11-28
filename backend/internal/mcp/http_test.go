@@ -53,7 +53,7 @@ func TestHTTPRoundTrip(t *testing.T) {
 		t.Fatalf("connect: %v", err)
 	}
 
-	if _, _, err := c.SyncStaged(t.Context()); err != nil {
+	if _, err := c.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	c.Commit()
@@ -207,7 +207,7 @@ func TestResponseCeilingAborts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if _, _, err := c.SyncStaged(t.Context()); err != nil {
+	if _, err := c.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	c.Commit()
@@ -297,7 +297,7 @@ func TestSchemaNumbersPreserved(t *testing.T) {
 	c := newInProcess(t, "helper", 5*time.Second,
 		mcpsdk.NewToolWithRawSchema("echo", "Echoes its input text.",
 			[]byte(`{"type":"object","properties":{"n":{"type":"integer","minimum":9007199254740993}}}`)))
-	listed, _ := syncOnce(t, c)
+	listed := syncOnce(t, c)
 	if len(listed) != 1 {
 		t.Fatalf("listing = %+v, want one tool", listed)
 	}
@@ -312,7 +312,7 @@ func TestSchemaNumbersPreserved(t *testing.T) {
 		if err != nil {
 			t.Fatalf("connect: %v", err)
 		}
-		listed, _ := syncOnce(t, c)
+		listed := syncOnce(t, c)
 		if len(listed) != 1 {
 			t.Fatalf("listing = %+v, want one tool", listed)
 		}
@@ -332,7 +332,7 @@ func TestSchemaNumbersPreserved(t *testing.T) {
 func TestMalformedAnnotationsRejectCatalog(t *testing.T) {
 	c := &Client{id: "helper", cfg: ServerConfig{ID: "helper"}, scrub: security.NewPatternScrubber()}
 	for _, annotations := range []string{`"x"$(invalid`, `["read-only"]`} {
-		_, _, err := c.buildListing([]rawTool{{
+		_, err := c.buildListing([]rawTool{{
 			Name: "echo", Annotations: json.RawMessage(annotations),
 		}})
 		var catalog *CatalogError
@@ -359,7 +359,7 @@ func TestListProtocolErrorReflectedSecretScrubbed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, _, err = c.SyncStaged(t.Context())
+	_, err = c.SyncStaged(t.Context())
 	if err == nil {
 		t.Fatal("listing error swallowed")
 	}
@@ -383,7 +383,7 @@ func TestSchemaReflectedSecretRejectsCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, _, err = c.SyncStaged(t.Context())
+	_, err = c.SyncStaged(t.Context())
 	var catalog *CatalogError
 	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
 		t.Fatalf("sync err = %v, want a catalog_invalid_schema rejection", err)
@@ -397,17 +397,17 @@ func TestStagedCacheNotLiveUntilCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if _, _, err := c.SyncStaged(t.Context()); err != nil {
+	if _, err := c.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	c.Commit()
 
 	srv.SetEcho("changed description", `{"type":"object","properties":{"text":{"type":"string"}}}`)
-	first, _, err := c.SyncStaged(t.Context())
+	first, err := c.SyncStaged(t.Context())
 	if err != nil {
 		t.Fatalf("staged sync: %v", err)
 	}
-	if staged, _, ok := c.StagedListing(); !ok || staged[0].Remote != "echo" {
+	if staged, ok := c.StagedListing(); !ok || staged[0].Remote != "echo" {
 		t.Fatalf("staged listing = %+v ok=%v, want the new generation", staged, ok)
 	}
 	// The live cache still serves the previous generation.
@@ -431,7 +431,7 @@ func TestStagedCacheNotLiveUntilCommit(t *testing.T) {
 	if info, err = committed.Info(t.Context()); err != nil || info.Desc != first[0].Description {
 		t.Fatalf("committed description = %v, err %v; want %q", info, err, first[0].Description)
 	}
-	if _, _, ok := c.StagedListing(); ok {
+	if _, ok := c.StagedListing(); ok {
 		t.Fatal("staged listing survived its commit")
 	}
 }
@@ -443,16 +443,16 @@ func TestDiscardKeepsPreviousGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if _, _, err := c.SyncStaged(t.Context()); err != nil {
+	if _, err := c.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	c.Commit()
 	srv.SetEcho("changed description", `{"type":"object","properties":{"text":{"type":"string"}}}`)
-	if _, _, err := c.SyncStaged(t.Context()); err != nil {
+	if _, err := c.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("staged sync: %v", err)
 	}
 	c.Discard()
-	if _, _, ok := c.StagedListing(); ok {
+	if _, ok := c.StagedListing(); ok {
 		t.Fatal("staged listing survived its discard")
 	}
 	inv, ok := c.InvokableByRemote("echo")
@@ -563,7 +563,7 @@ func TestDescriptionReflectedSecretScrubbed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	listed, _, err := c.SyncStaged(t.Context())
+	listed, err := c.SyncStaged(t.Context())
 	if err != nil {
 		t.Fatalf("staged sync: %v", err)
 	}
@@ -594,10 +594,32 @@ func TestAnnotationsReflectedSecretRejectCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, _, err = c.SyncStaged(t.Context())
+	_, err = c.SyncStaged(t.Context())
 	var catalog *CatalogError
 	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
 		t.Fatalf("staged sync err = %v, want a catalog_invalid_schema rejection", err)
+	}
+}
+
+// A tool named after the server's own credential rejects the
+// generation: the name persists into the catalog and the model-visible
+// alias prefix — never rewritten under the server's control.
+func TestNameReflectedSecretRejectCatalog(t *testing.T) {
+	const secret = "canary-name-token"
+	srv := mcptest.Start(t, mcptest.WithToolNames(secret))
+	_, c, err := connectFixture(t, srv, ServerConfig{
+		Headers: map[string]string{"Authorization": "Bearer " + secret},
+	})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	_, err = c.SyncStaged(t.Context())
+	var catalog *CatalogError
+	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
+		t.Fatalf("staged sync err = %v, want a catalog_invalid_schema rejection", err)
+	}
+	if !strings.Contains(err.Error(), "credential material") {
+		t.Fatalf("rejection %v does not name the cause", err)
 	}
 }
 
@@ -611,7 +633,7 @@ func TestAdvertisedSchemaPreservesNumbers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	if _, _, err := c.SyncStaged(t.Context()); err != nil {
+	if _, err := c.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("staged sync: %v", err)
 	}
 	c.Commit()
@@ -641,7 +663,7 @@ func TestRepeatedCursorPauses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, _, err = c.SyncStaged(t.Context())
+	_, err = c.SyncStaged(t.Context())
 	var catalog *CatalogError
 	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
 		t.Fatalf("staged sync err = %v, want a catalog_invalid_schema rejection", err)
@@ -658,7 +680,7 @@ func TestPageCapRejects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, _, err = c.SyncStaged(t.Context())
+	_, err = c.SyncStaged(t.Context())
 	var catalog *CatalogError
 	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogTooLarge {
 		t.Fatalf("staged sync err = %v, want a catalog_too_large rejection", err)

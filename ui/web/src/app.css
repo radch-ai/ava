@@ -115,12 +115,17 @@
 	 * standard properties for engines without them (Firefox). Setting
 	 * scrollbar-color/-width would disable the pseudos in Chromium. */
 	::-webkit-scrollbar {
-		width: 6px;
-		height: 6px;
+		width: 7px;
+		height: 7px;
 	}
 
 	::-webkit-scrollbar-thumb {
 		background: color-mix(in oklab, var(--muted-foreground) 35%, transparent);
+	/* Track 7px, thumb paint 5px: the transparent 1px border
+	 * (background-clip: padding-box) insets the paint on every side,
+	 * so the thumb keeps its width but never touches the edge. */
+		border: 1px solid transparent;
+		background-clip: padding-box;
 		border-radius: 9999px;
 	}
 

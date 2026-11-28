@@ -4,8 +4,8 @@
 		ArrowRightFromLine,
 		LogOut,
 		Plus,
-		Server,
-		Wrench
+		Puzzle,
+		Server
 	} from '@lucide/svelte'
 	import { onMount } from 'svelte'
 	import AgentIcon from '#components/agent-icons/index.svelte'
@@ -167,13 +167,13 @@
 		<Sidebar.Menu>
 			<Sidebar.MenuItem>
 				<Sidebar.MenuButton
-					isActive={page.route.id === '/(app)/settings/tools'}
+					isActive={(page.route.id ?? '').startsWith('/(app)/plugins')}
 				>
 					{#snippet child({ props })}
-						<a href={resolve('/(app)/settings/tools')} {...props}>
-							<Wrench class="size-4" />
+						<a href={resolve('/(app)/plugins')} {...props}>
+							<Puzzle class="size-4" />
 							<span class="font-medium group-data-[collapsible=icon]:hidden"
-								>MCP &amp; Tools</span
+								>Plugins</span
 							>
 						</a>
 					{/snippet}

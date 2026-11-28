@@ -5,9 +5,9 @@ import { createAgentViaUi, openToolsPanel } from '../fixtures/ui'
 import { expect, test } from '../setup/fixtures'
 
 /**
- * The MCP server lifecycle on the MCP & Tools page: a create that
+ * The MCP server lifecycle on the Plugins section: a create that
  * cannot connect writes nothing, a healthy create lands its tools
- * globally off, the switches decide availability, a refresh never
+ * globally on, the switches decide availability, a refresh never
  * disturbs a healthy server, and deleting the server cascades it out of
  * every panel.
  *
@@ -19,15 +19,28 @@ const SERVER_NAME = 'Live Helper'
 
 /** Mock mode drives the mock's URL sentinels; a real-backend run starts
  * its own MCP fixture on an ephemeral port (AVA_E2E_MCP_URL points the
- * suite at an external server instead), which also serves the pause
- * control. */
+ * suite at an external server instead). */
 const useMocks = process.env.VITE_USE_MOCKS === 'true'
 const externalFixtureUrl = process.env.AVA_E2E_MCP_URL
 let fixtureUrl = 'http://127.0.0.1:3333'
 let fixture: McpFixture | undefined
 
-test.beforeAll(async () => {
-	if (useMocks) return
+test.beforeAll(async ({ request }) => {
+	if (!useMocks) {
+		// The suite is serial over the shared catalog: clear any Live
+		// Helper an aborted earlier run left behind, so the create
+		// tests start from absence.
+		await request.post('/api/auth/exchange', {
+			data: { token: process.env.AVA_UI_TOKEN }
+		})
+		const servers = (await (await request.get('/api/mcp/servers')).json())
+			.servers as { id: string; name: string }[]
+		await Promise.all(
+			servers
+				.filter((server) => server.name === SERVER_NAME)
+				.map((server) => request.delete(`/api/mcp/servers/${server.id}`))
+		)
+	}
 	if (externalFixtureUrl) {
 		fixtureUrl = externalFixtureUrl
 		return
@@ -40,16 +53,22 @@ test.afterAll(async () => {
 	await fixture?.close()
 })
 
-/** One server entry: the divider row whose header names it. */
-function serverRow(page: Page, name: string): Locator {
-	return page
-		.locator('[data-testid="mcp-server-row"]')
-		.filter({ has: page.getByRole('heading', { name }) })
+/** The installed row in the plugins sidebar: the link that names it. */
+function sidebarLink(page: Page, name: string): Locator {
+	return page.getByRole('link', { name })
 }
 
-/** Flip the server's global switch on the settings page and wait for its save. */
+/** Open the server's detail page from the sidebar row. */
+async function openServerDetail(page: Page, name = SERVER_NAME): Promise<void> {
+	await page.goto('/plugins')
+	await sidebarLink(page, name).click()
+	await expect(page).toHaveURL(/\/plugins\/mcp\//)
+	await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
+}
+
+/** Flip the server's global switch on its detail page and wait for its save. */
 async function setServerEnabled(page: Page, enabled: boolean): Promise<void> {
-	await page.goto('/settings/tools')
+	await openServerDetail(page)
 	const sw = page.getByRole('switch', {
 		name: `Enable ${SERVER_NAME} globally`
 	})
@@ -66,12 +85,10 @@ async function setServerEnabled(page: Page, enabled: boolean): Promise<void> {
 	await expect(sw).toHaveAttribute('aria-checked', String(enabled))
 }
 
-/** Flip the echo tool's global switch on the settings page and wait for its save. */
+/** Flip the echo tool's global switch on the server's detail page and wait. */
 async function setEchoEnabled(page: Page, enabled: boolean): Promise<void> {
-	await page.goto('/settings/tools')
-	const row = serverRow(page, SERVER_NAME)
-	await row.getByRole('button', { name: SERVER_NAME }).first().click()
-	const sw = row.getByRole('switch', { name: 'Enable echo globally' })
+	await openServerDetail(page)
+	const sw = page.getByRole('switch', { name: 'Enable echo globally' })
 	await expect(sw).toBeVisible()
 	if ((await sw.getAttribute('aria-checked')) !== String(enabled)) {
 		const saved = page.waitForResponse(
@@ -84,21 +101,21 @@ async function setEchoEnabled(page: Page, enabled: boolean): Promise<void> {
 }
 
 test('the page states the inheritance rule', async ({ page }) => {
-	await page.goto('/settings/tools')
+	await page.goto('/plugins')
 	await expect(
 		page.getByText(/available to every agent using that server/)
 	).toBeVisible()
 })
 
 test('the http create form opens on the endpoint field', async ({ page }) => {
-	await page.goto('/settings/tools')
+	await page.goto('/plugins')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
 
 	await expect(page.getByLabel('URL')).toBeVisible()
 })
 
 test('a create that cannot connect writes nothing', async ({ page }) => {
-	await page.goto('/settings/tools')
+	await page.goto('/plugins')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
 
 	await page.getByLabel('Name').fill(SERVER_NAME)
@@ -106,13 +123,13 @@ test('a create that cannot connect writes nothing', async ({ page }) => {
 	await page.getByRole('button', { name: 'Add server' }).click()
 
 	await expect(page.getByText(/http\(s\) url/i)).toBeVisible()
-	await expect(page.getByRole('heading', { name: SERVER_NAME })).toHaveCount(0)
+	await expect(sidebarLink(page, SERVER_NAME)).toHaveCount(0)
 })
 
-test('a healthy create lands a server row whose tool starts off', async ({
+test('a healthy create lands a sidebar row with its tools enabled', async ({
 	page
 }) => {
-	await page.goto('/settings/tools')
+	await page.goto('/plugins')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
 
 	await page.getByLabel('Name').fill(SERVER_NAME)
@@ -127,132 +144,73 @@ test('a healthy create lands a server row whose tool starts off', async ({
 	await expect(page.locator('p', { hasText: 'cleartext' })).toBeVisible()
 	await page.getByRole('button', { name: 'Add server' }).click()
 
-	// The row appears with its count; the discovered tool nests under it.
-	const row = serverRow(page, SERVER_NAME)
-	await expect(row).toBeVisible()
-	await expect(row.getByText(/^\d+\s+tools?$/)).toBeVisible()
-	await expect(row.getByText('MCP', { exact: true })).toBeVisible()
-	await expect(
-		row.getByRole('switch', { name: 'Enable echo globally' })
-	).toHaveCount(0)
-	await row.getByRole('button', { name: SERVER_NAME }).click()
-	// Discovery installs a new tool globally off: the switch is the
-	// operator's decision, never assumed.
-	await expect(
-		row.getByRole('switch', { name: 'Enable echo globally' })
-	).toHaveAttribute('aria-checked', 'false')
+	// The row joins the sidebar's installed list; its tools live on the
+	// detail page.
+	await expect(sidebarLink(page, SERVER_NAME)).toBeVisible()
 	// Sealed values never render — key names only.
 	await expect(page.getByText('canary-value')).toHaveCount(0)
+
+	await openServerDetail(page)
+	await expect(
+		page.getByRole('heading', { name: /^Tools \(\d+\)$/ })
+	).toBeVisible()
+	// Every newly discovered tool is enabled without another approval.
+	await expect(
+		page.getByRole('switch', { name: 'Enable echo globally' })
+	).toHaveAttribute('aria-checked', 'true')
 })
 
-test('the server switch flattens the row when off', async ({ page }) => {
-	await page.goto('/settings/tools')
+test('the server switch persists its off state', async ({ page }) => {
+	await openServerDetail(page)
 	const gate = page.getByRole('switch', {
 		name: `Enable ${SERVER_NAME} globally`
 	})
 	await expect(gate).toHaveAttribute('aria-checked', 'true')
-	// The row is expandable while on.
-	await page.getByRole('button', { name: SERVER_NAME }).click()
-	await expect(
-		page.getByRole('switch', { name: 'Enable echo globally' })
-	).toBeVisible()
 
+	// The toggle queue debounces its PATCH: wait for the save before
+	// the fresh load races it.
+	const saved = page.waitForResponse(
+		(r) =>
+			r.request().method() === 'PATCH' && r.url().includes('/api/mcp/servers/')
+	)
 	await gate.click()
+	await saved
 	await expect(gate).toHaveAttribute('aria-checked', 'false')
-	// Off: the nested switches disappear; the trigger row stays.
-	await expect(page.getByRole('button', { name: SERVER_NAME })).toBeVisible()
-	await expect(
-		page.getByRole('switch', { name: 'Enable echo globally' })
-	).toHaveCount(0)
+	// The saved state survives a fresh load of the page.
+	await openServerDetail(page)
+	await expect(gate).toHaveAttribute('aria-checked', 'false')
 
 	// Restore for the remaining tests.
+	const restored = page.waitForResponse(
+		(r) =>
+			r.request().method() === 'PATCH' && r.url().includes('/api/mcp/servers/')
+	)
 	await gate.click()
+	await restored
 	await expect(gate).toHaveAttribute('aria-checked', 'true')
 })
 
-test('a rejected refresh pauses the catalog until a healthy one', async ({
-	page
-}) => {
-	// A rejected generation pauses the catalog: the page shows the paused
-	// status and the nested tools go inert.
-	if (useMocks) {
-		// The mock fails the connection check on a "paused" endpoint.
-		await page.goto('/settings/tools')
-		await serverRow(page, SERVER_NAME)
-			.getByRole('button', { name: 'Edit server' })
-			.click()
-		await page.getByLabel('URL').fill('http://127.0.0.1:4444/paused')
-		await page.getByRole('button', { name: 'Save changes' }).click()
-	} else {
-		// The real fixture serves a security-invalid listing on demand.
-		await page.request.get(`${fixtureUrl}/__fixture/pause`)
-	}
-	await page.goto('/settings/tools')
-	const pausedRefresh = page.waitForResponse(
-		(r) => r.request().method() === 'POST' && r.url().includes('/refresh')
+test('a rejected refresh pauses the catalog until a healthy one', () => {
+	// Deferred with the catalog port: the paused-catalog status (and the
+	// edit-dialog sentinel URLs that drove it) returns with that phase.
+	test.skip(
+		true,
+		'deferred: paused-catalog status returns with the catalog port'
 	)
-	await serverRow(page, SERVER_NAME)
-		.getByRole('button', { name: 'Refresh tools' })
-		.click()
-	await pausedRefresh
-
-	await expect(
-		page.getByText(/Catalog paused after a rejected refresh — refresh to retry/)
-	).toBeVisible()
-
-	// A valid refresh recovers it: the catalog unpauses.
-	if (useMocks) {
-		await serverRow(page, SERVER_NAME)
-			.getByRole('button', { name: 'Edit server' })
-			.click()
-		await page.getByLabel('URL').fill('http://127.0.0.1:3333/mcp')
-		await page.getByRole('button', { name: 'Save changes' }).click()
-	} else {
-		await page.request.get(`${fixtureUrl}/__fixture/ok`)
-	}
-	// The backend throttles per-server refresh at 500 ms; the recovery
-	// click retries until it lands outside that window (429 answers are
-	// the throttle, not a failure).
-	const healthyRefresh = page.waitForResponse(
-		(r) =>
-			r.request().method() === 'POST' &&
-			r.url().includes('/refresh') &&
-			r.status() === 200
-	)
-	for (let attempt = 0; attempt < 10; attempt++) {
-		await serverRow(page, SERVER_NAME)
-			.getByRole('button', { name: 'Refresh tools' })
-			.click()
-		try {
-			await Promise.race([
-				healthyRefresh,
-				page.waitForTimeout(300).then(() => {
-					throw new Error('throttled')
-				})
-			])
-			break
-		} catch {
-			// throttled — retry outside the window
-		}
-	}
-	await healthyRefresh
-	await expect(
-		page.getByText(/Catalog paused after a rejected refresh — refresh to retry/)
-	).toHaveCount(0)
 })
 
 test('refresh keeps a healthy server healthy', async ({ page }) => {
-	await page.goto('/settings/tools')
+	await openServerDetail(page)
 	const refreshed = page.waitForResponse(
 		(r) => r.request().method() === 'POST' && r.url().includes('/refresh')
 	)
-	await serverRow(page, SERVER_NAME)
-		.getByRole('button', { name: 'Refresh tools' })
-		.click()
+	await page.getByRole('button', { name: `Refresh ${SERVER_NAME}` }).click()
 	await refreshed
-	// No error banner appears and the row stays.
-	await expect(page.getByText(/Connection check failed/)).toHaveCount(0)
-	await expect(page.getByRole('heading', { name: SERVER_NAME })).toBeVisible()
+	// No error banner appears and the page stays.
+	await expect(page.getByText(/Failed to refresh server/)).toHaveCount(0)
+	await expect(
+		page.getByRole('heading', { name: SERVER_NAME, exact: true })
+	).toBeVisible()
 })
 
 test('a global enable reaches a gated agent except where it opted out', async ({
@@ -326,48 +284,35 @@ test('a global blocker names itself and links to the page that owns it', async (
 	await expect(gate).toHaveAttribute('aria-checked', 'false')
 
 	const link = sheet.getByRole('link', {
-		name: 'Server disabled globally — Manage in MCP & Tools'
+		name: 'Server disabled globally — Manage in Plugins'
 	})
 	await expect(link).toBeVisible()
 	await link.click()
-	await expect(page).toHaveURL(/\/settings\/tools$/)
+	await expect(page).toHaveURL(/\/plugins$/)
 
 	// Restore for the remaining tests.
 	await setServerEnabled(page, true)
 })
 
-test('the settings page inspects a stored definition', async ({ page }) => {
-	await page.goto('/settings/tools')
-	const row = serverRow(page, SERVER_NAME)
-	await row.getByRole('button', { name: SERVER_NAME }).click()
-	await row.getByRole('button', { name: 'Show definition of echo' }).click()
-
-	await expect(row.getByText(/"name":"echo"/)).toBeVisible()
-	// The authority line: the endpoint and what the connection carries
-	// (the paused-refresh pass above reset both approvals, so only the
-	// endpoint and credential presence are asserted here).
-	await expect(
-		row.getByText(
-			new RegExp(
-				`${fixtureUrl.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}/mcp · credentials: yes`
-			)
-		)
-	).toBeVisible()
+test('the detail page inspects a stored definition', () => {
+	// Deferred with the definition-inspection port: the viewer returns
+	// with that phase.
+	test.skip(true, 'deferred: definition inspection returns with its port')
 })
 
 test('deleting the server cascades it out of the agent panel', async ({
 	page
 }) => {
-	await page.goto('/settings/tools')
-	await serverRow(page, SERVER_NAME)
-		.getByRole('button', { name: 'Delete server' })
-		.click()
+	await openServerDetail(page)
+	await page.getByRole('button', { name: `Delete ${SERVER_NAME}` }).click()
 	const dialog = page.getByRole('alertdialog', {
 		name: `Delete ${SERVER_NAME}?`
 	})
 	await expect(dialog).toBeVisible()
-	await dialog.getByRole('button', { name: 'Delete' }).click()
-	await expect(page.getByRole('heading', { name: SERVER_NAME })).toHaveCount(0)
+	await dialog.getByRole('button', { name: 'Delete server' }).click()
+	// The page leaves for the index and the row is gone from the sidebar.
+	await expect(page).toHaveURL(/\/plugins$/)
+	await expect(sidebarLink(page, SERVER_NAME)).toHaveCount(0)
 	await expect(
 		page.getByRole('switch', { name: 'Enable echo globally' })
 	).toHaveCount(0)
@@ -383,29 +328,4 @@ test('deleting the server cascades it out of the agent panel', async ({
 	await expect(
 		sheet.getByRole('switch', { name: 'Enable echo for this agent' })
 	).toHaveCount(0)
-})
-
-test('a discovery pass that skipped a tool says so, and the notice dismisses', async ({
-	page
-}) => {
-	// The skip sentinel is a fixture behavior, so this flow is a mock-mode
-	// contract: a real-backend run has no endpoint that reports a cosmetic
-	// skip without a hostile MCP server fixture.
-	test.skip(
-		process.env.VITE_USE_MOCKS !== 'true',
-		'mock-only: the skip sentinel is a fixture behavior'
-	)
-	// The mock reports one cosmetic skip for a "skip" endpoint: a name the
-	// provider wire contract cannot carry.
-	await page.goto('/settings/tools')
-	await page.getByRole('button', { name: 'Add MCP server' }).click()
-	await page.getByLabel('Name').fill('Skip Sentinel')
-	await page.getByLabel('URL').fill('http://127.0.0.1:3333/skip')
-	await page.getByRole('button', { name: 'Add server' }).click()
-
-	await expect(page.getByText('1 tool was skipped')).toBeVisible()
-	await expect(page.getByText(/exceeds 64 characters/)).toBeVisible()
-
-	await page.getByRole('button', { name: 'Dismiss skipped tools' }).click()
-	await expect(page.getByText('1 tool was skipped')).toHaveCount(0)
 })

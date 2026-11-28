@@ -1,8 +1,8 @@
 package mcpserver_test
 
-// Catalog admission: bounded listings, cosmetic skips versus security
-// rejections, the publish fence, pause/unpause semantics, and discovery
-// recovery from a dead session.
+// Catalog admission: bounded listings versus security rejections, the
+// publish fence, pause/unpause semantics, and discovery recovery from
+// a dead session.
 
 import (
 	"database/sql"
@@ -54,7 +54,7 @@ func seedServer(t *testing.T, sqlDB *sql.DB, id, url string) db.McpServer {
 }
 
 // discover runs one discovery pass for the row's current state.
-func discover(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, store *vault.Store, id string) ([]mcp.ListedTool, []mcp.Skipped, error) {
+func discover(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, store *vault.Store, id string) ([]mcp.ListedTool, error) {
 	t.Helper()
 	queries := db.New(sqlDB)
 	row, err := queries.GetMcpServer(t.Context(), id)
@@ -74,8 +74,8 @@ func catalogState(t *testing.T, queries *db.Queries, id string) string {
 	return row.CatalogState
 }
 
-// A healthy pass publishes every tool with its definition, globally off,
-// and records no diagnostics.
+// A healthy pass publishes every tool with its definition, on by
+// default, and records no diagnostics.
 func TestDiscoverPublishesDefinitions(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
@@ -83,19 +83,19 @@ func TestDiscoverPublishesDefinitions(t *testing.T) {
 	t.Cleanup(manager.CloseAll)
 	seedServer(t, sqlDB, "helper", mcptest.Start(t).URL)
 
-	listed, skipped, err := discover(t, sqlDB, manager, store, "helper")
+	listed, err := discover(t, sqlDB, manager, store, "helper")
 	if err != nil {
 		t.Fatalf("discover: %v", err)
 	}
-	if len(skipped) != 0 || len(listed) != 1 {
-		t.Fatalf("listed=%d skipped=%v, want one tool and no skips", len(listed), skipped)
+	if len(listed) != 1 {
+		t.Fatalf("listed=%d, want one tool", len(listed))
 	}
 	tool, err := queries.GetTool(t.Context(), "helper:echo")
 	if err != nil {
 		t.Fatalf("read tool: %v", err)
 	}
-	if tool.Enabled != 0 {
-		t.Fatalf("discovered tool enabled = %d, want 0 (the switch is opted in)", tool.Enabled)
+	if tool.Enabled != 1 {
+		t.Fatalf("discovered tool enabled = %d, want 1 (on by default)", tool.Enabled)
 	}
 	if !strings.Contains(tool.DefinitionJson, `"inputSchema"`) {
 		t.Fatalf("stored definition = %s", tool.DefinitionJson)
@@ -106,6 +106,58 @@ func TestDiscoverPublishesDefinitions(t *testing.T) {
 	}
 	if server.CatalogState != mcpserver.CatalogActive {
 		t.Fatalf("catalog state = %q, want active", server.CatalogState)
+	}
+}
+
+// A refresh that reports a new tool lands it enabled while a stored
+// opt-out survives: the insert default is on, and the conflict update
+// never touches the switch.
+func TestRefreshEnablesNewToolsPreservesOptOut(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	store, manager := newStore(t, sqlDB), mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	small := mcptest.Start(t)
+	grown := mcptest.Start(t, mcptest.WithToolNames("fresh"))
+	seedServer(t, sqlDB, "helper", small.URL)
+
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+		t.Fatalf("first discover: %v", err)
+	}
+	if n, err := queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{
+		Enabled: 0, ID: "helper:echo",
+	}); err != nil || n != 1 {
+		t.Fatalf("opt out: rows=%d err=%v", n, err)
+	}
+
+	// The next listing reports one more tool.
+	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
+		Transport: "http", Args: "[]", EnvKeys: "[]",
+		Name:                "helper",
+		Url:                 sql.NullString{String: grown.URL, Valid: true},
+		HeaderKeys:          "[]",
+		TimeoutMs:           sql.NullInt64{Int64: 5000, Valid: true},
+		AllowPrivateNetwork: 1, AllowPlaintext: 1, ID: "helper",
+	}); err != nil {
+		t.Fatalf("repoint row: %v", err)
+	}
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+		t.Fatalf("refresh discover: %v", err)
+	}
+
+	echo, err := queries.GetTool(t.Context(), "helper:echo")
+	if err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	if echo.Enabled != 0 {
+		t.Fatalf("opted-out tool enabled = %d, want the stored 0", echo.Enabled)
+	}
+	fresh, err := queries.GetTool(t.Context(), "helper:fresh")
+	if err != nil {
+		t.Fatalf("read fresh: %v", err)
+	}
+	if fresh.Enabled != 1 {
+		t.Fatalf("newly reported tool enabled = %d, want 1", fresh.Enabled)
 	}
 }
 
@@ -120,12 +172,12 @@ func TestUpsertListingChunksLargeCatalog(t *testing.T) {
 	// 150 fixture tools plus the baseline echo: two upsert chunks.
 	seedServer(t, sqlDB, "big", mcptest.Start(t, mcptest.WithToolCount(150)).URL)
 
-	listed, skipped, err := discover(t, sqlDB, manager, store, "big")
+	listed, err := discover(t, sqlDB, manager, store, "big")
 	if err != nil {
 		t.Fatalf("discover: %v", err)
 	}
-	if len(skipped) != 0 || len(listed) != 151 {
-		t.Fatalf("listed=%d skipped=%v, want 151 tools and no skips", len(listed), skipped)
+	if len(listed) != 151 {
+		t.Fatalf("listed=%d, want 151 tools", len(listed))
 	}
 	count, err := queries.CountMcpServerTools(t.Context(), sql.NullString{String: "big", Valid: true})
 	if err != nil {
@@ -139,8 +191,8 @@ func TestUpsertListingChunksLargeCatalog(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", id, err)
 		}
-		if tool.Kind != "mcp" || tool.Enabled != 0 {
-			t.Fatalf("%s = kind %q enabled %d, want mcp and off", id, tool.Kind, tool.Enabled)
+		if tool.Kind != "mcp" || tool.Enabled != 1 {
+			t.Fatalf("%s = kind %q enabled %d, want mcp and on", id, tool.Kind, tool.Enabled)
 		}
 	}
 }
@@ -156,7 +208,7 @@ func TestConcurrentDiscoverStaysCoherent(t *testing.T) {
 	srv := mcptest.Start(t)
 	seedServer(t, sqlDB, "helper", srv.URL)
 
-	if _, _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
 		t.Fatalf("seed discover: %v", err)
 	}
 	const n = 8
@@ -171,7 +223,7 @@ func TestConcurrentDiscoverStaysCoherent(t *testing.T) {
 				errs <- err
 				return
 			}
-			if _, _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
+			if _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
 				errs <- err
 			}
 		}()
@@ -214,7 +266,7 @@ func TestOversizedCatalogPausesAndKeepsPriorRows(t *testing.T) {
 	good := mcptest.Start(t)
 	seedServer(t, sqlDB, "helper", good.URL)
 
-	if _, _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
 		t.Fatalf("first discover: %v", err)
 	}
 
@@ -231,7 +283,7 @@ func TestOversizedCatalogPausesAndKeepsPriorRows(t *testing.T) {
 		t.Fatalf("repoint row: %v", err)
 	}
 
-	_, _, err := discover(t, sqlDB, manager, store, "helper")
+	_, err := discover(t, sqlDB, manager, store, "helper")
 	var catalogErr *mcp.CatalogError
 	if !errors.As(err, &catalogErr) || catalogErr.Code != mcp.CodeCatalogTooLarge {
 		t.Fatalf("oversized discover err = %v, want catalog_too_large", err)
@@ -264,7 +316,7 @@ func TestOversizedCatalogPausesAndKeepsPriorRows(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("restore row: %v", err)
 	}
-	if _, _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
 		t.Fatalf("recover discover: %v", err)
 	}
 	if state := catalogState(t, queries, "helper"); state != mcpserver.CatalogActive {
@@ -282,7 +334,7 @@ func TestDeepSchemaRejectsGeneration(t *testing.T) {
 	srv := mcptest.Start(t, mcptest.WithSchemaDepth(64))
 	seedServer(t, sqlDB, "bomb", srv.URL)
 
-	_, _, err := discover(t, sqlDB, manager, store, "bomb")
+	_, err := discover(t, sqlDB, manager, store, "bomb")
 	var catalogErr *mcp.CatalogError
 	if !errors.As(err, &catalogErr) || catalogErr.Code != mcp.CodeCatalogInvalidSchema {
 		t.Fatalf("deep-schema discover err = %v, want catalog_invalid_schema", err)
@@ -295,9 +347,11 @@ func TestDeepSchemaRejectsGeneration(t *testing.T) {
 	}
 }
 
-// Two servers whose composite model names collide cannot both publish:
-// the second generation is rejected, never silently renamed.
-func TestModelNameCollisionRejectsGeneration(t *testing.T) {
+// Two servers whose composite names collide ("a" reporting "b_c",
+// "a_b" reporting "c") both publish and both tools dispatch under their
+// own remote names: the alias digest keeps equal composites distinct
+// tools, so neither generation is rejected or renamed.
+func TestCollidingCompositeNamesBothPublish(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	store, manager := newStore(t, sqlDB), mcp.NewManager()
@@ -305,19 +359,44 @@ func TestModelNameCollisionRejectsGeneration(t *testing.T) {
 	seedServer(t, sqlDB, "a", mcptest.Start(t, mcptest.WithToolNames("b_c")).URL)
 	seedServer(t, sqlDB, "a_b", mcptest.Start(t, mcptest.WithToolNames("c")).URL)
 
-	if _, _, err := discover(t, sqlDB, manager, store, "a"); err != nil {
+	if _, err := discover(t, sqlDB, manager, store, "a"); err != nil {
 		t.Fatalf("discover first server: %v", err)
 	}
-	_, _, err := discover(t, sqlDB, manager, store, "a_b")
-	var catalogErr *mcp.CatalogError
-	if !errors.As(err, &catalogErr) {
-		t.Fatalf("colliding discover err = %v, want a catalog rejection", err)
+	if _, err := discover(t, sqlDB, manager, store, "a_b"); err != nil {
+		t.Fatalf("discover colliding-composite server: %v", err)
 	}
-	if state := catalogState(t, queries, "a_b"); state != mcpserver.CatalogPaused {
-		t.Fatalf("catalog state = %q, want paused", state)
+	for _, id := range []string{"a", "a_b"} {
+		if state := catalogState(t, queries, id); state != mcpserver.CatalogActive {
+			t.Fatalf("catalog state for %q = %q, want active", id, state)
+		}
 	}
-	if _, err := queries.GetTool(t.Context(), "a_b:c"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("colliding tool published: %v", err)
+	for _, id := range []string{"a:b_c", "a_b:c"} {
+		tool, err := queries.GetTool(t.Context(), id)
+		if err != nil {
+			t.Fatalf("read %s: %v", id, err)
+		}
+		if tool.Enabled != 1 {
+			t.Fatalf("%s enabled = %d, want 1", id, tool.Enabled)
+		}
+	}
+	for _, own := range []struct{ server, remote string }{
+		{"a", "b_c"}, {"a_b", "c"},
+	} {
+		client, ok := manager.Get(own.server)
+		if !ok {
+			t.Fatalf("no live client for %q", own.server)
+		}
+		live, ok := client.InvokableByRemote(own.remote)
+		if !ok {
+			t.Fatalf("remote %q not live on %q", own.remote, own.server)
+		}
+		out, err := live.InvokableRun(t.Context(), `{"text":"ping"}`)
+		if err != nil {
+			t.Fatalf("call %s/%s: %v", own.server, own.remote, err)
+		}
+		if !strings.Contains(out, "ping") {
+			t.Fatalf("call %s/%s = %q, want the echoed text", own.server, own.remote, out)
+		}
 	}
 }
 
@@ -457,7 +536,7 @@ func TestDiscoveryReplacesDeadSession(t *testing.T) {
 	srv := mcptest.Start(t)
 	seedServer(t, sqlDB, "helper", srv.URL)
 
-	if _, _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
 		t.Fatalf("first discover: %v", err)
 	}
 	if got := srv.Initializes(); got != 1 {
@@ -466,7 +545,7 @@ func TestDiscoveryReplacesDeadSession(t *testing.T) {
 
 	// The server forgot the session: the cached connection is refused.
 	srv.ExpireSession()
-	if _, _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
 		t.Fatalf("recovering discover: %v", err)
 	}
 	if got := srv.Initializes(); got != 2 {
@@ -476,8 +555,8 @@ func TestDiscoveryReplacesDeadSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("catalog lost its tool: %v", err)
 	}
-	if tool.Enabled != 0 {
-		t.Fatalf("recovered tool enabled = %d, want the saved switch untouched (0)", tool.Enabled)
+	if tool.Enabled != 1 {
+		t.Fatalf("recovered tool enabled = %d, want the stored switch untouched (1)", tool.Enabled)
 	}
 	if state := catalogState(t, queries, "helper"); state != mcpserver.CatalogActive {
 		t.Fatalf("catalog state = %q, want active", state)
@@ -495,7 +574,7 @@ func TestReconnectFailureKeepsServingClient(t *testing.T) {
 	srv := mcptest.Start(t)
 	row := seedServer(t, sqlDB, "helper", srv.URL)
 
-	if _, _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
+	if _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
 		t.Fatalf("first discover: %v", err)
 	}
 	live, ok := manager.Get("helper")
@@ -517,7 +596,7 @@ func TestReconnectFailureKeepsServingClient(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("move row: %v", err)
 	}
-	if _, _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err == nil {
+	if _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err == nil {
 		t.Fatal("reconnect past a moved row succeeded")
 	}
 	after, ok := manager.Get("helper")
@@ -539,7 +618,7 @@ func TestTransientFailureKeepsCatalogActive(t *testing.T) {
 	good := mcptest.Start(t)
 	seedServer(t, sqlDB, "helper", good.URL)
 
-	if _, _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
 		t.Fatalf("first discover: %v", err)
 	}
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
@@ -554,7 +633,7 @@ func TestTransientFailureKeepsCatalogActive(t *testing.T) {
 	}
 	manager.Close("helper")
 
-	_, _, err := discover(t, sqlDB, manager, store, "helper")
+	_, err := discover(t, sqlDB, manager, store, "helper")
 	var catalogErr *mcp.CatalogError
 	if err == nil || errors.As(err, &catalogErr) {
 		t.Fatalf("dead endpoint err = %v, want a transient failure", err)
@@ -577,7 +656,7 @@ func TestDiagnosticsSanitizedAndCoded(t *testing.T) {
 	srv := mcptest.Start(t, mcptest.WithStatus(500))
 	seedServer(t, sqlDB, "helper", srv.URL)
 
-	if _, _, err := discover(t, sqlDB, manager, store, "helper"); err == nil {
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err == nil {
 		t.Fatal("500 endpoint discovered")
 	}
 	row, err := queries.GetMcpServer(t.Context(), "helper")
@@ -608,7 +687,7 @@ func TestFailedUpsertKeepsOldGeneration(t *testing.T) {
 	srv := mcptest.Start(t)
 	row := seedServer(t, sqlDB, "helper", srv.URL)
 
-	if _, _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
+	if _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
 		t.Fatalf("first discover: %v", err)
 	}
 	client, ok := manager.Get("helper")
@@ -627,7 +706,7 @@ func TestFailedUpsertKeepsOldGeneration(t *testing.T) {
 	// The endpoint advertises a new definition, then the row moves before
 	// the publish: the fence rejects the generation.
 	srv.SetEcho("changed description", `{"type":"object","properties":{"text":{"type":"string"}}}`)
-	if _, _, err := client.SyncStaged(t.Context()); err != nil {
+	if _, err := client.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("staged sync: %v", err)
 	}
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
@@ -640,10 +719,10 @@ func TestFailedUpsertKeepsOldGeneration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("move row: %v", err)
 	}
-	if _, _, err := mcpserver.Publish(t.Context(), sqlDB, store, row, client); err == nil {
+	if _, err := mcpserver.Publish(t.Context(), sqlDB, store, row, client); err == nil {
 		t.Fatal("publish past a moved row succeeded")
 	}
-	if _, _, ok := client.StagedListing(); ok {
+	if _, ok := client.StagedListing(); ok {
 		t.Fatal("rejected generation stayed staged")
 	}
 	after, ok := client.InvokableByRemote("echo")
@@ -677,10 +756,10 @@ func TestPublishReusesStagedListing(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
-	if _, _, err := client.SyncStaged(t.Context()); err != nil {
+	if _, err := client.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("staged sync: %v", err)
 	}
-	if _, _, err := mcpserver.Publish(t.Context(), sqlDB, store, row, client); err != nil {
+	if _, err := mcpserver.Publish(t.Context(), sqlDB, store, row, client); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	if got := srv.Lists(); got != 1 {
@@ -702,7 +781,7 @@ func TestPublishVerifiedRejectKeepsServingClient(t *testing.T) {
 	srv := mcptest.Start(t)
 	row := seedServer(t, sqlDB, "helper", srv.URL)
 
-	if _, _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
+	if _, err := mcpserver.Discover(t.Context(), sqlDB, queries, manager, store, zerolog.Nop(), row); err != nil {
 		t.Fatalf("first discover: %v", err)
 	}
 	live, ok := manager.Get("helper")
@@ -719,7 +798,7 @@ func TestPublishVerifiedRejectKeepsServingClient(t *testing.T) {
 		t.Fatalf("dial candidate: %v", err)
 	}
 	t.Cleanup(func() { _ = candidate.Close() })
-	if _, _, err := candidate.SyncStaged(t.Context()); err != nil {
+	if _, err := candidate.SyncStaged(t.Context()); err != nil {
 		t.Fatalf("stage candidate: %v", err)
 	}
 
@@ -734,10 +813,10 @@ func TestPublishVerifiedRejectKeepsServingClient(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("move row: %v", err)
 	}
-	if _, _, err := mcpserver.PublishVerified(t.Context(), sqlDB, store, manager, row, candidate); err == nil {
+	if _, err := mcpserver.PublishVerified(t.Context(), sqlDB, store, manager, row, candidate); err == nil {
 		t.Fatal("verified publish past a moved row succeeded")
 	}
-	if _, _, ok := candidate.StagedListing(); ok {
+	if _, ok := candidate.StagedListing(); ok {
 		t.Fatal("rejected candidate stayed staged")
 	}
 	after, ok := manager.Get("helper")

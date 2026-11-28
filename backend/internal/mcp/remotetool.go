@@ -17,7 +17,7 @@ import (
 )
 
 // remoteTool is one listed MCP tool as an eino invokable. Its Info carries
-// the advertised (composite) name and schema captured at listing time; the
+// the provider-safe alias and schema captured at listing time; the
 // remote name is kept for tools/call dispatch. The dispatch target is
 // resolved through the owner's manager at call time,
 // so a refresh that replaces the connection never leaves a live tool

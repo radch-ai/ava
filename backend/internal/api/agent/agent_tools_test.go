@@ -290,7 +290,7 @@ func TestGlobalEnableReachesGatedAgentWithoutWrites(t *testing.T) {
 		t.Fatalf("opt out: %v", err)
 	}
 
-	// A fresh MCP tool is globally off: neither agent resolves it.
+	// This tool was explicitly disabled globally: neither agent resolves it.
 	for _, agent := range []string{"research", "other"} {
 		if ids := resolveAgent(t, queries, agent); contains(ids, "gh:search") {
 			t.Fatalf("%s resolves a globally disabled tool: %v", agent, ids)

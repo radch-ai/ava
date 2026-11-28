@@ -11,7 +11,7 @@ import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
 import * as mcpService from '#lib/services/mcp'
 import type { McpServer } from '#lib/types/mcp'
-import McpServerForm from '#routes/settings/tools/McpServerForm.svelte'
+import McpServerDialog from '#routes/plugins/McpServerDialog.svelte'
 
 // The form never hits the network; the service layer is a spy.
 vi.mock('#lib/services/mcp', () => ({
@@ -35,22 +35,22 @@ const server: McpServer = {
 	inheritEnv: false
 }
 
-/** The two callbacks the form reports through. */
-interface FormCallbacks {
+/** The two callbacks the dialog reports through. */
+interface DialogCallbacks {
 	onsaved: Mock
-	oncancel: Mock
+	onclose: Mock
 }
 
-function renderForm(
+function renderDialog(
 	row: McpServer = server,
-	oncancel = vi.fn()
-): FormCallbacks {
+	onclose = vi.fn()
+): DialogCallbacks {
 	const onsaved = vi.fn()
-	render(McpServerForm, { server: row, onsaved, oncancel })
-	return { onsaved, oncancel }
+	render(McpServerDialog, { open: true, server: row, onsaved, onclose })
+	return { onsaved, onclose }
 }
 
-describe('McpServerForm edit patch', () => {
+describe('McpServerDialog edit patch', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 	})
@@ -60,9 +60,11 @@ describe('McpServerForm edit patch', () => {
 	})
 
 	it('sends only the name for a rename — the connection fields stay absent', async () => {
-		const { onsaved } = renderForm()
+		const { onsaved } = renderDialog()
 		await page.getByLabelText('Name').fill('Notes MCP Renamed')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page.getByRole('button', { name: 'Save changes' }).click({
+			force: true
+		})
 
 		// The patch shape is the claim: a rename carries no connection
 		// fields, whatever the shared browser page's render count.
@@ -73,20 +75,24 @@ describe('McpServerForm edit patch', () => {
 	})
 
 	it('closes without a request when nothing changed', async () => {
-		const { oncancel, onsaved } = renderForm()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		const { onclose, onsaved } = renderDialog()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 
 		expect(mcpService.updateMcpServer).not.toHaveBeenCalled()
 		expect(onsaved).not.toHaveBeenCalled()
-		expect(oncancel).toHaveBeenCalledOnce()
+		expect(onclose).toHaveBeenCalledOnce()
 	})
 
 	it('replaces typed headers and sends the empty map when the clear box is checked', async () => {
-		renderForm()
+		renderDialog()
 		await page
 			.getByLabelText('Headers — KEY: VALUE per line')
 			.fill('Authorization: Bearer abc')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{ headers: { Authorization: 'Bearer abc' } }
@@ -94,9 +100,11 @@ describe('McpServerForm edit patch', () => {
 
 		vi.clearAllMocks()
 		cleanup()
-		renderForm()
+		renderDialog()
 		await page.getByRole('checkbox', { name: /Clear the 1 sealed/ }).click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{ headers: {} }
@@ -104,14 +112,16 @@ describe('McpServerForm edit patch', () => {
 	})
 
 	it('lets a ticked clear win over leftover header text', async () => {
-		renderForm()
+		renderDialog()
 		await page
 			.getByLabelText('Headers — KEY: VALUE per line')
 			.fill('Authorization: Bearer abc')
 		// The textarea keeps its state while disabled: the tick is the
 		// operator's latest word, so the clear must win.
 		await page.getByRole('checkbox', { name: /Clear the 1 sealed/ }).click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{ headers: {} }
@@ -120,13 +130,16 @@ describe('McpServerForm edit patch', () => {
 
 	it('clears a stored timeout when the field is emptied', async () => {
 		const onsaved = vi.fn()
-		render(McpServerForm, {
+		render(McpServerDialog, {
+			open: true,
 			server: { ...server, timeoutMs: 30000 },
 			onsaved,
-			oncancel: vi.fn()
+			onclose: vi.fn()
 		})
 		await page.getByLabelText('Per-call timeout (ms, optional)').fill('')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{ clearTimeoutMs: true }
@@ -136,37 +149,43 @@ describe('McpServerForm edit patch', () => {
 	// Out-of-range input is blocked before any request: the form's own
 	// range guard mirrors the backend rule.
 	it('never sends an out-of-range timeout', async () => {
-		const { oncancel } = renderForm()
+		const { onclose } = renderDialog()
 		const field = page.getByLabelText('Per-call timeout (ms, optional)')
 		for (const value of ['0', '600001']) {
 			await field.fill(value)
-			await page.getByRole('button', { name: 'Save changes' }).click()
+			await page
+				.getByRole('button', { name: 'Save changes' })
+				.click({ force: true })
 		}
 
 		await vi.waitFor(() =>
 			expect(mcpService.updateMcpServer).not.toHaveBeenCalled()
 		)
-		expect(oncancel).not.toHaveBeenCalled()
+		expect(onclose).not.toHaveBeenCalled()
 	})
 
 	// Present-but-unparseable input is an error, never a silent clear:
 	// the save is blocked before any request leaves the form.
 	it('rejects garbage in the timeout field instead of clearing it', async () => {
-		const { oncancel } = renderForm()
+		const { onclose } = renderDialog()
 		await page.getByLabelText('Per-call timeout (ms, optional)').fill('12x')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 
 		await expect
 			.element(page.getByText(/Timeout must be a whole number/))
 			.toBeInTheDocument()
 		expect(mcpService.updateMcpServer).not.toHaveBeenCalled()
-		expect(oncancel).not.toHaveBeenCalled()
+		expect(onclose).not.toHaveBeenCalled()
 	})
 
 	it('names malformed secret lines instead of dropping them', async () => {
-		renderForm()
+		renderDialog()
 		await page.getByLabelText('Headers — KEY: VALUE per line').fill('TOKEN=abc')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 
 		expect(mcpService.updateMcpServer).not.toHaveBeenCalled()
 		await expect
@@ -175,13 +194,15 @@ describe('McpServerForm edit patch', () => {
 	})
 
 	it('diffs both approvals, including an explicit clear', async () => {
-		renderForm()
+		renderDialog()
 		await page
 			.getByRole('checkbox', {
 				name: /Allow non-public destinations/
 			})
 			.click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{ allowPrivateNetwork: false }
@@ -189,9 +210,11 @@ describe('McpServerForm edit patch', () => {
 
 		vi.clearAllMocks()
 		cleanup()
-		renderForm({ ...server, allowPlaintext: false })
+		renderDialog({ ...server, allowPlaintext: false })
 		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{ allowPlaintext: true }
@@ -201,9 +224,11 @@ describe('McpServerForm edit patch', () => {
 	// A destination change invalidates its approvals: the UI mirrors the
 	// server's reset instead of sending an approval it would drop.
 	it('resets both approvals when the URL changes', async () => {
-		renderForm()
+		renderDialog()
 		await page.getByLabelText('URL').fill('https://mcp.example.com/mcp')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{
@@ -215,11 +240,13 @@ describe('McpServerForm edit patch', () => {
 	})
 
 	it('re-approves a changed destination in the same save', async () => {
-		renderForm()
+		renderDialog()
 		await page.getByLabelText('URL').fill('https://mcp.example.com/mcp')
 		// The reset ran on input; the operator approves the new endpoint.
 		await page.getByRole('checkbox', { name: /Allow non-public/ }).click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{
@@ -233,7 +260,7 @@ describe('McpServerForm edit patch', () => {
 
 // The create path serves both transports: an http endpoint, or an stdio
 // process the operator must acknowledge before it is ever spawned.
-describe('McpServerForm create', () => {
+describe('McpServerDialog create', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 	})
@@ -244,7 +271,7 @@ describe('McpServerForm create', () => {
 
 	it('creates an HTTP server with headers and approvals', async () => {
 		const onsaved = vi.fn()
-		render(McpServerForm, { onsaved, oncancel: vi.fn() })
+		render(McpServerDialog, { open: true, onsaved, onclose: vi.fn() })
 
 		await page.getByLabelText('Name').fill('Search MCP')
 		await page.getByLabelText('URL').fill('http://192.168.1.50/mcp')
@@ -253,7 +280,9 @@ describe('McpServerForm create', () => {
 			.fill('Authorization: Bearer abc')
 		await page.getByRole('checkbox', { name: /Allow non-public/ }).click()
 		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
-		await page.getByRole('button', { name: 'Add server' }).click()
+		await page
+			.getByRole('button', { name: 'Add server' })
+			.click({ force: true })
 
 		expect(mcpService.createMcpServer).toHaveBeenCalledExactlyOnceWith({
 			name: 'Search MCP',
@@ -266,11 +295,13 @@ describe('McpServerForm create', () => {
 	})
 
 	it('trims the name and URL before they leave the form', async () => {
-		render(McpServerForm, { onsaved: vi.fn(), oncancel: vi.fn() })
+		render(McpServerDialog, { open: true, onsaved: vi.fn(), onclose: vi.fn() })
 
 		await page.getByLabelText('Name').fill('  Notes  ')
 		await page.getByLabelText('URL').fill(' http://127.0.0.1:4444/mcp ')
-		await page.getByRole('button', { name: 'Add server' }).click()
+		await page
+			.getByRole('button', { name: 'Add server' })
+			.click({ force: true })
 
 		expect(mcpService.createMcpServer).toHaveBeenCalledExactlyOnceWith({
 			name: 'Notes',
@@ -297,7 +328,7 @@ const stdioServer: McpServer = {
 	inheritEnv: false
 }
 
-describe('McpServerForm stdio', () => {
+describe('McpServerDialog stdio', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 	})
@@ -307,7 +338,7 @@ describe('McpServerForm stdio', () => {
 	})
 
 	it('reveals the process view and creates an acknowledged stdio server', async () => {
-		render(McpServerForm, { onsaved: vi.fn(), oncancel: vi.fn() })
+		render(McpServerDialog, { open: true, onsaved: vi.fn(), onclose: vi.fn() })
 		await page.getByRole('radio', { name: 'stdio (local process)' }).click()
 		await expect
 			.element(page.getByRole('textbox', { name: 'Command' }))
@@ -324,7 +355,9 @@ describe('McpServerForm stdio', () => {
 		await page
 			.getByRole('checkbox', { name: /I understand this server runs/ })
 			.click()
-		await page.getByRole('button', { name: 'Add server' }).click()
+		await page
+			.getByRole('button', { name: 'Add server' })
+			.click({ force: true })
 
 		expect(mcpService.createMcpServer).toHaveBeenCalledExactlyOnceWith({
 			name: 'Local Notes',
@@ -337,11 +370,13 @@ describe('McpServerForm stdio', () => {
 	})
 
 	it('blocks the save until the process privilege is acknowledged', async () => {
-		render(McpServerForm, { onsaved: vi.fn(), oncancel: vi.fn() })
+		render(McpServerDialog, { open: true, onsaved: vi.fn(), onclose: vi.fn() })
 		await page.getByRole('radio', { name: 'stdio (local process)' }).click()
 		await page.getByLabelText('Name').fill('Local Notes')
 		await page.getByRole('textbox', { name: 'Command' }).fill('npx')
-		await page.getByRole('button', { name: 'Add server' }).click()
+		await page
+			.getByRole('button', { name: 'Add server' })
+			.click({ force: true })
 
 		await expect
 			.element(page.getByText(/Acknowledge that this server runs a process/))
@@ -350,23 +385,35 @@ describe('McpServerForm stdio', () => {
 	})
 
 	it('parses and clears the sealed env on an stdio edit', async () => {
-		render(McpServerForm, {
+		render(McpServerDialog, {
+			open: true,
 			server: stdioServer,
 			onsaved: vi.fn(),
-			oncancel: vi.fn()
+			onclose: vi.fn()
 		})
 		await page
 			.getByLabelText('Environment — KEY: VALUE per line')
 			.fill('NOTES_TOKEN: abc')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'local-notes',
 			{ env: { NOTES_TOKEN: 'abc' } }
 		)
 
 		vi.clearAllMocks()
+		cleanup()
+		render(McpServerDialog, {
+			open: true,
+			server: stdioServer,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
 		await page.getByRole('checkbox', { name: /Clear the 1 sealed/ }).click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'local-notes',
 			{ env: {} }
@@ -374,13 +421,16 @@ describe('McpServerForm stdio', () => {
 	})
 
 	it('carries the acknowledgment when a command edit re-prompts it', async () => {
-		render(McpServerForm, {
+		render(McpServerDialog, {
+			open: true,
 			server: stdioServer,
 			onsaved: vi.fn(),
-			oncancel: vi.fn()
+			onclose: vi.fn()
 		})
 		await page.getByRole('textbox', { name: 'Command' }).fill('uvx')
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		await expect
 			.element(page.getByText(/Acknowledge that this server runs a process/))
 			.toBeInTheDocument()
@@ -389,7 +439,9 @@ describe('McpServerForm stdio', () => {
 		await page
 			.getByRole('checkbox', { name: /I understand this server runs/ })
 			.click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'local-notes',
 			{ command: 'uvx', acknowledgeProcessExecution: true }
@@ -397,13 +449,20 @@ describe('McpServerForm stdio', () => {
 	})
 
 	it('switches an http server into an acknowledged stdio process', async () => {
-		render(McpServerForm, { server, onsaved: vi.fn(), oncancel: vi.fn() })
+		render(McpServerDialog, {
+			open: true,
+			server,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
 		await page.getByRole('radio', { name: 'stdio (local process)' }).click()
 		await page.getByRole('textbox', { name: 'Command' }).fill('npx')
 		await page
 			.getByRole('checkbox', { name: /I understand this server runs/ })
 			.click()
-		await page.getByRole('button', { name: 'Save changes' }).click()
+		await page
+			.getByRole('button', { name: 'Save changes' })
+			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
 			'notes-mcp',
 			{ transport: 'stdio', command: 'npx', acknowledgeProcessExecution: true }
@@ -411,9 +470,9 @@ describe('McpServerForm stdio', () => {
 	})
 })
 
-// The save response carries the listing and its cosmetic skips, so the
-// form hands it back to the page instead of dropping it.
-describe('McpServerForm saved response', () => {
+// The save response carries the listing, so the form hands it back to
+// the page instead of dropping it.
+describe('McpServerDialog saved response', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 	})
@@ -425,16 +484,17 @@ describe('McpServerForm saved response', () => {
 	it('passes the created listing back to the page', async () => {
 		const created = {
 			server: { ...server, id: 'new-mcp', name: 'New MCP' },
-			tools: [],
-			skippedTools: [{ name: 'too_long', reason: 'exceeds 64 characters' }]
+			tools: []
 		}
 		vi.mocked(mcpService.createMcpServer).mockResolvedValue(created)
 		const onsaved = vi.fn()
-		render(McpServerForm, { onsaved, oncancel: vi.fn() })
+		render(McpServerDialog, { open: true, onsaved, onclose: vi.fn() })
 
 		await page.getByLabelText('Name').fill('New MCP')
 		await page.getByLabelText('URL').fill('http://127.0.0.1:4444/mcp')
-		await page.getByRole('button', { name: 'Add server' }).click()
+		await page
+			.getByRole('button', { name: 'Add server' })
+			.click({ force: true })
 
 		await vi.waitFor(() => {
 			expect(onsaved).toHaveBeenCalledWith(created)

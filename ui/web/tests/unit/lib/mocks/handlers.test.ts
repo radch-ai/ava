@@ -1115,40 +1115,4 @@ describe('mock API MCP policy', () => {
 			'Tool "duckduckgo_search" not found on server "notes-mcp"'
 		)
 	})
-
-	it('reports the cosmetic skips of a discovery pass', async () => {
-		const created = await fetch(`${BASE}/mcp/servers`, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({
-				name: 'Skip Sentinel',
-				url: 'http://127.0.0.1:3333/skip',
-				allowPrivateNetwork: true,
-				allowPlaintext: true
-			})
-		})
-		expect(created.status).toBe(201)
-		const body = (await created.json()) as {
-			server: { id: string }
-			skippedTools?: { name: string; reason: string }[]
-		}
-		expect(body.skippedTools).toHaveLength(1)
-		expect(body.skippedTools?.[0].reason).toMatch(/exceeds 64 characters/)
-
-		const refreshed = await fetch(
-			`${BASE}/mcp/servers/${body.server.id}/refresh`,
-			{ method: 'POST' }
-		)
-		const after = (await refreshed.json()) as {
-			skippedTools?: { name: string; reason: string }[]
-		}
-		expect(after.skippedTools).toHaveLength(1)
-
-		// A server without the sentinel reports no skips at all.
-		const clean = await fetch(`${BASE}/mcp/servers/notes-mcp/refresh`, {
-			method: 'POST'
-		})
-		const cleanBody = (await clean.json()) as { skippedTools?: unknown[] }
-		expect(cleanBody.skippedTools).toBeUndefined()
-	})
 })

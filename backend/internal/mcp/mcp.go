@@ -3,8 +3,8 @@
 //
 // Two transports: streamable HTTP, and stdio — a local process ava spawns
 // and owns (minimal environment by default, process group killed on
-// teardown). The model sees {slug}_{remoteName}; the catalog id
-// {slug}:{remoteName} never leaves the database; secrets arrive already
+// teardown). The model sees provider-safe aliases; the catalog id
+// {slug}:{remoteName} retains the remote identity; secrets arrive already
 // unsealed and are handed only to the transport. A server that is down is
 // an error the caller records — never a boot failure and never a retry
 // loop owned by this package.
@@ -12,6 +12,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -88,9 +90,28 @@ type ServerConfig struct {
 // CatalogID is the DB-only catalog id: "{slug}:{remoteName}".
 func CatalogID(slug, remote string) string { return slug + ":" + remote }
 
-// ModelName is the eino-visible tool name: "{slug}_{remoteName}".
-// Providers ban the colon, so the composite model name uses an underscore.
-func ModelName(slug, remote string) string { return slug + "_" + remote }
+// ModelName is a stable provider-safe alias. The readable remote prefix
+// is bounded; the digest covers the full catalog identity, disambiguating
+// servers, normalized characters and names that share a truncated prefix.
+// Only this alias reaches the model; tools/call keeps the original name.
+func ModelName(slug, remote string) string {
+	sum := sha256.Sum256([]byte(CatalogID(slug, remote)))
+	var name [maxModelNameLen]byte
+	n := copy(name[:], "mcp_")
+	const suffixLen = 1 + 32 // separator plus a 128-bit hexadecimal digest
+	for i := 0; i < len(remote) && n < len(name)-suffixLen; i++ {
+		ch := remote[i]
+		if !(ch == '_' || ch == '-' ||
+			(ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+			ch = '_'
+		}
+		name[n] = ch
+		n++
+	}
+	name[n] = '_'
+	hex.Encode(name[n+1:n+suffixLen], sum[:16])
+	return string(name[:n+suffixLen])
+}
 
 func (c ServerConfig) timeout() time.Duration {
 	if c.Timeout <= 0 {

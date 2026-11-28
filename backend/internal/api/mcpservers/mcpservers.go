@@ -117,8 +117,7 @@ func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // verify dials cfg directly — no manager, no cache — and stages the
 // candidate's catalog under the admission bounds: a server that cannot
 // connect, initialize or list a security-valid generation is rejected
-// before anything is written. A tool whose name the provider cannot carry
-// is reported as skipped, not rejected. On success it returns
+// before anything is written. On success it returns
 // the connected client with its staged listing, and the caller publishes
 // that listing instead of listing twice; on any failure nothing is
 // left running.
@@ -135,7 +134,7 @@ func verify(ctx context.Context, cfg mcp.ServerConfig) (*mcp.Client, error) {
 	}
 	// Stage the listing here: the caller publishes the staged generation
 	// instead of listing twice, and publication re-reads it.
-	if _, _, err := client.SyncStaged(ctx); err != nil {
+	if _, err := client.SyncStaged(ctx); err != nil {
 		_ = client.Close()
 		return nil, err
 	}
@@ -232,18 +231,6 @@ func sealSecrets(ctx context.Context, vaultStore *vault.Store, slug string, secr
 	return vaultStore.Put(ctx, vault.NameRuntime, mcpserver.EntryName(slug), mcpserver.Kind, blob, nil)
 }
 
-// skippedTools renders the cosmetic skips of one discovery pass.
-func skippedTools(skipped []mcp.Skipped) []apitypes.McpSkippedTool {
-	if len(skipped) == 0 {
-		return nil
-	}
-	out := make([]apitypes.McpSkippedTool, 0, len(skipped))
-	for _, s := range skipped {
-		out = append(out, apitypes.McpSkippedTool{Name: s.Remote, Reason: s.Reason})
-	}
-	return out
-}
-
 // readServer maps the row read to 404 or a server fault. The bool is the
 // "already answered" signal: the caller returns nil instead of running on
 // with a zero row, which would append a second body to the same response.
@@ -263,9 +250,9 @@ func readServer(ctx context.Context, queries *db.Queries, w http.ResponseWriter,
 }
 
 // respondServer answers one saved server with the listing its pass
-// knows: the rebuilt row plus the discovery view (tools and skips).
+// knows: the rebuilt row plus the discovery view (tools).
 func respondServer(ctx context.Context, w http.ResponseWriter, status int, queries *db.Queries, id string,
-	listed []mcp.ListedTool, skipped []mcp.Skipped) error {
+	listed []mcp.ListedTool) error {
 	saved, err := queries.GetMcpServer(ctx, id)
 	if err != nil {
 		_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
@@ -277,8 +264,7 @@ func respondServer(ctx context.Context, w http.ResponseWriter, status int, queri
 		return fmt.Errorf("build server %q: %w", id, err)
 	}
 	return api.WriteJSON(w, status, apitypes.McpServerWithToolsResponse{
-		Server:       server,
-		Tools:        discoveredTools(id, listed),
-		SkippedTools: skippedTools(skipped),
+		Server: server,
+		Tools:  discoveredTools(id, listed),
 	})
 }

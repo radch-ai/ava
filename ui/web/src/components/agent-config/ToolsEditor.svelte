@@ -33,7 +33,7 @@
 	let { agentId, value, onchange }: Props = $props()
 
 	// The tool list refetches on every panel open: global switches and
-	// server state change on the MCP & Tools page, so a cache would need
+	// server state change on the Plugins page, so a cache would need
 	// invalidation from there for a handful of rows.
 	let tools = $state<AgentTool[]>([])
 	// The listing's server rows carry everything this panel renders
@@ -46,7 +46,7 @@
 
 	// Where every global blocker is managed: one page owns global
 	// switches, server state and definition inspection.
-	const manageUrl = resolve('/(app)/settings/tools')
+	const manageUrl = resolve('/(app)/plugins')
 
 	function adoptListing(
 		rows: AgentTool[],
@@ -147,14 +147,14 @@
 		if (!server.serverEnabled) {
 			return {
 				kind: 'server-disabled',
-				text: 'Server disabled globally — Manage in MCP & Tools',
+				text: 'Server disabled globally — Manage in Plugins',
 				manageUrl
 			}
 		}
 		if (server.catalogState === 'paused') {
 			return {
 				kind: 'paused',
-				text: 'Unavailable globally — Manage in MCP & Tools',
+				text: 'Unavailable globally — Manage in Plugins',
 				manageUrl
 			}
 		}
@@ -170,7 +170,7 @@
 		if (!tool.globalEnabled) {
 			return {
 				kind: 'globally-disabled',
-				text: 'Disabled globally — Manage in MCP & Tools',
+				text: 'Disabled globally — Manage in Plugins',
 				manageUrl
 			}
 		}
@@ -203,7 +203,7 @@
 		}
 	}
 
-	// Same list as the MCP & Tools page, compact, through the shared
+	// Same list as the Plugins page, compact, through the shared
 	// builder: no manage buttons here — a server's connection is edited
 	// globally, not per agent.
 	// A server disabled globally, or a paused catalog, is inert here too:
@@ -281,7 +281,7 @@
 					href={manageUrl}
 					class="h-auto shrink-0 p-0 text-sm"
 				>
-					Manage MCP &amp; Tools
+					Manage Plugins
 				</Button>
 			</div>
 			{#if actionError}

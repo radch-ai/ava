@@ -1,7 +1,7 @@
 package backend_test
 
 // MCP boot discovery pins the wiring: registry routing, catalog
-// upsert/prune, globally-off discovery, diagnostics. The server is the
+// upsert/prune, enabled discovery, diagnostics. The server is the
 // in-process streamable-HTTP fixture (backend/internal/mcptest).
 
 import (
@@ -15,6 +15,7 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcptest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
@@ -41,15 +42,15 @@ func seedMcpServer(t *testing.T, sqlDB *sql.DB, id, url string, timeoutMs int64)
 	})
 }
 
-// A live server's tools land in the catalog globally off, run for the
-// agent once switched on and gated, keep that state through a re-sync
-// prune, and die with the service on CloseTools.
+// A live server's tools land enabled, run for an agent that selected the
+// server, keep that state through re-sync/prune, and die with CloseTools.
 func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	ctx := t.Context()
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "research", Name: "Research", Icon: "globe"})
-	srv := mcptest.Start(t)
+	long := strings.Repeat("x", 90)
+	srv := mcptest.Start(t, mcptest.WithToolNames(long))
 	seedMcpServer(t, sqlDB, "helper", srv.URL, 5000)
 
 	svc := bootBackend(t, sqlDB)
@@ -63,10 +64,9 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 		t.Fatalf("tool row = kind %q server %v", echo.Kind, echo.ServerID)
 	}
 
-	// The new tool is globally off; the agent inherits it once the
-	// switch is on, with no per-agent row of its own.
-	if echo.Enabled != 0 {
-		t.Fatal("mcp tool installed globally on")
+	// Discovery makes every new tool available without individual approval.
+	if echo.Enabled != 1 {
+		t.Fatal("mcp tool installed globally off")
 	}
 	rows, err := queries.ListAgentTools(ctx, "research")
 	if err != nil {
@@ -82,13 +82,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 		t.Fatal("fresh tool holds a per-agent opt-out")
 	}
 
-	// Switch it on and open the agent's server gate (resolution needs
-	// both), then the turn's fetch runs it under the composite name.
-	if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
-		Enabled: 1, ID: "helper:echo",
-	}); err != nil {
-		t.Fatalf("enable tool: %v", err)
-	}
+	// Selecting the server is enough; no per-tool enable is required.
 	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
 		AgentID: "research", ServerID: "helper", Enabled: 1,
 	}); err != nil {
@@ -98,22 +92,23 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
-	var found tool.InvokableTool
-	for i, impl := range resolved.Impls {
-		if resolved.Infos[i].Name == "helper_echo" {
-			found = impl
+	for _, remote := range []string{"echo", long} {
+		var found tool.InvokableTool
+		for i, impl := range resolved.Impls {
+			if resolved.Infos[i].Name == mcp.ModelName("helper", remote) {
+				found = impl
+			}
 		}
-	}
-	if found == nil {
-		t.Fatalf("enabled mcp tool not in the turn set: %d tools", len(resolved.Impls))
-	}
-	out, err := found.InvokableRun(ctx, `{"text":"boot round"}`)
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	// A single text block arrives as text, not JSON-enveloped.
-	if out != "boot round" {
-		t.Fatalf("result = %q, want the bare text", out)
+		if found == nil {
+			t.Fatalf("remote tool %q not in the turn set: %d tools", remote, len(resolved.Impls))
+		}
+		out, err := found.InvokableRun(ctx, `{"text":"boot round"}`)
+		if err != nil {
+			t.Fatalf("run %q: %v", remote, err)
+		}
+		if out != "boot round" {
+			t.Fatalf("result %q = %q, want the bare text", remote, out)
+		}
 	}
 
 	// Diagnostics: healthy sync recorded, no error.

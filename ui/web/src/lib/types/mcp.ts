@@ -16,7 +16,6 @@ export type {
 	McpDiscoveredTool,
 	McpServer,
 	McpServerWithToolsResponse,
-	McpSkippedTool,
 	McpToolDefinitionResponse,
 	UpdateMcpServerRequest
 } from '#lib/types/gen/apitypes.gen'

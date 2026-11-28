@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -162,8 +163,9 @@ func TestStdioAckAuditTrail(t *testing.T) {
 }
 
 // TestStdioCreatePublishesListing covers the happy path end to end: the
-// process answers, its tools are published (the over-long name skipped with
-// a reason), and the sealed env value never reaches the wire.
+// process answers, its tools are published (the over-long name included
+// under a provider-safe model alias), and the sealed env value never
+// reaches the wire.
 func TestStdioCreatePublishesListing(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
@@ -193,11 +195,23 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 	for _, tool := range out.Tools {
 		names = append(names, tool.Name)
 	}
-	if !equalStrings(names, []string{"echo", "report_env"}) {
-		t.Fatalf("published tools = %v", names)
+	long := strings.Repeat("x", 70)
+	for _, want := range []string{"echo", "report_env", long} {
+		if !slices.Contains(names, want) {
+			t.Fatalf("published tools = %v, want %q among them", names, want)
+		}
 	}
-	if len(out.SkippedTools) != 1 || !strings.HasPrefix(out.SkippedTools[0].Name, "xxxx") {
-		t.Fatalf("skipped = %+v, want the over-long name", out.SkippedTools)
+	// The over-long name persists globally on, its row keyed by the
+	// exact remote name while the model alias stays provider-safe.
+	toolRow, err := queries.GetTool(t.Context(), mcp.CatalogID("local-notes", long))
+	if err != nil {
+		t.Fatalf("over-long tool missing from the catalog: %v", err)
+	}
+	if toolRow.Enabled != 1 {
+		t.Fatalf("over-long tool enabled = %d, want 1", toolRow.Enabled)
+	}
+	if alias := mcp.ModelName("local-notes", long); !safeModelName.MatchString(alias) {
+		t.Fatalf("model name %q is not provider-safe", alias)
 	}
 
 	row, err := queries.GetMcpServer(t.Context(), "local-notes")
@@ -473,7 +487,7 @@ func TestStdioRefresh(t *testing.T) {
 	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
 		t.Fatalf("decode refresh body: %v", err)
 	}
-	if len(out.Tools) != 2 || out.Server.Transport != "stdio" {
+	if len(out.Tools) != 3 || out.Server.Transport != "stdio" {
 		t.Fatalf("refresh listing = %+v", out)
 	}
 	if row, err := queries.GetMcpServer(t.Context(), "local-notes"); err != nil ||

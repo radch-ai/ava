@@ -25,7 +25,6 @@ import type {
 	CreateMcpServerRequest,
 	McpDiscoveredTool,
 	McpServer,
-	McpSkippedTool,
 	UpdateMcpServerRequest
 } from '../types/mcp.ts'
 import type {
@@ -193,20 +192,6 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				description: tool.description
 			}))
 
-	// Cosmetic skips: a name the provider wire contract cannot carry is
-	// reported with a reason, never renamed or silently dropped. The
-	// "skip" URL sentinel makes one discovery pass produce one.
-	const skippedFor = (url: string): McpSkippedTool[] =>
-		url.includes('skip')
-			? [
-					{
-						name: 'oversized_discovery_tool_name_that_exceeds_the_provider_limit',
-						reason:
-							'model name "oversized_discovery_tool_name_that_exceeds_the_provider_limit" exceeds 64 characters'
-					}
-				]
-			: []
-
 	// The one URL predicate: an absolute http(s) URL, answering with
 	// the backend's own message. It deliberately stops at the scheme —
 	// the mock admits userinfo so render-side masking has rows to mask
@@ -262,29 +247,26 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		return validateServerUrl(shape.url ?? '')
 	}
 
-	// The listing a save, refresh or install answers: the saved row, the
-	// server's catalog rows, and any cosmetic skips.
-	const listingResponse = (row: McpServerRow, status = 200) => {
-		const skipped = skippedFor(row.url ?? '')
-		return HttpResponse.json(
+	// The listing a save, refresh or install answers: the saved row and
+	// the server's catalog rows.
+	const listingResponse = (row: McpServerRow, status = 200) =>
+		HttpResponse.json(
 			{
 				server: serverView(row),
-				tools: discoveredFor(row.id),
-				...(skipped.length ? { skippedTools: skipped } : {})
+				tools: discoveredFor(row.id)
 			},
 			{ status }
 		)
-	}
 
 	// A created mock server deterministically reports one echo tool;
 	// a re-verified server re-reports it. Discovery installs it globally
-	// off, like the backend's UpsertMcpTool.
+	// on, like the backend's publisher.
 	const seedServerTools = (slug: string): void => {
 		store.tools.push({
 			id: `${slug}:echo`,
 			name: 'echo',
 			description: 'Echoes its input text.',
-			enabled: false,
+			enabled: true,
 			kind: 'mcp',
 			serverId: slug,
 			definitionJson: JSON.stringify({

@@ -21,8 +21,8 @@ import (
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
-// Create installs one MCP server. A candidate that fails to connect,
-// initialize, or fit the provider name contract writes nothing.
+// Create installs one MCP server. A candidate that fails to connect or
+// initialize writes nothing.
 func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		var req apitypes.CreateMcpServerRequest
@@ -174,7 +174,7 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 			return errors.Join(fmt.Errorf("read back mcp server %q: %w", slug, err), rollback, withdraw())
 		}
 		discoverCtx, cancel := requestContext(r.Context())
-		listed, skipped, err := mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, row, client)
+		listed, err := mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, row, client)
 		cancel()
 		if err != nil {
 			// The row and its secrets are written; a retry would collide
@@ -186,7 +186,7 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		}
 		adopted = true
 
-		return respondServer(r.Context(), w, http.StatusCreated, queries, slug, listed, skipped)
+		return respondServer(r.Context(), w, http.StatusCreated, queries, slug, listed)
 	}
 }
 

@@ -66,7 +66,7 @@ func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manage
 			// every protocol exchange share the discovery budget.
 			discoverCtx, cancel := context.WithTimeout(ctx, mcp.DiscoveryTimeout)
 			defer cancel()
-			if _, _, err := Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, server); err != nil {
+			if _, err := Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, server); err != nil {
 				logger.Warn().Err(err).Str("server", server.ID).Msg("mcp discovery failed")
 			}
 			return nil
@@ -84,11 +84,11 @@ func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manage
 // previous tool rows stay inspectable, new calls resolve nothing, and a
 // valid refresh unpauses. A transient failure leaves the
 // last validated generation active.
-func Discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, server db.McpServer) ([]mcp.ListedTool, []mcp.Skipped, error) {
+func Discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, server db.McpServer) ([]mcp.ListedTool, error) {
 	defer pubLocks.Lock(server.ID)()
-	listed, skipped, err := discover(ctx, sqlDB, queries, manager, vaultStore, server)
+	listed, err := discover(ctx, sqlDB, queries, manager, vaultStore, server)
 	if err != nil {
-		return nil, nil, RecordPublishFailure(ctx, queries, server.ID, err)
+		return nil, RecordPublishFailure(ctx, queries, server.ID, err)
 	}
 	// The listing is committed and serving: a diagnostics write that
 	// fails after it degrades the row's explanation, not the publish.
@@ -97,7 +97,7 @@ func Discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 		logger.Warn().Err(diagErr).Str("server", server.ID).
 			Msg("mcp diagnostics write failed after a committed publish")
 	}
-	return listed, skipped, nil
+	return listed, nil
 }
 
 // isCatalogRejection reports whether err rejects the generation itself
@@ -133,18 +133,18 @@ var errStaging = errors.New("mcp listing unavailable")
 // the remote no longer knows is replaced by one freshly validated
 // connection and published: a restarted server must recover on the next
 // refresh rather than explain itself forever.
-func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, server db.McpServer) ([]mcp.ListedTool, []mcp.Skipped, error) {
+func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, server db.McpServer) ([]mcp.ListedTool, error) {
 	cfg, err := Config(ctx, server, vaultStore)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	client, err := manager.Connect(ctx, cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	listed, skipped, err := Publish(ctx, sqlDB, vaultStore, server, client)
+	listed, err := Publish(ctx, sqlDB, vaultStore, server, client)
 	if err == nil {
-		return listed, skipped, nil
+		return listed, nil
 	}
 	// A rejected generation is not a connection fault: the remote answered
 	// with a listing the catalog refuses, so reconnecting would only list
@@ -152,14 +152,14 @@ func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 	// previous generation keeps serving inspection.
 	var catalogErr *mcp.CatalogError
 	if errors.As(err, &catalogErr) {
-		return nil, nil, err
+		return nil, err
 	}
 	if !errors.Is(err, errStaging) || ctx.Err() != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	replacement, dialErr := mcp.BoundedDial(ctx, cfg)
 	if dialErr != nil {
-		return nil, nil, errors.Join(err, fmt.Errorf("reconnect mcp server %s: %w", server.ID, dialErr))
+		return nil, errors.Join(err, fmt.Errorf("reconnect mcp server %s: %w", server.ID, dialErr))
 	}
 	// The catalog write commits before the replacement is installed —
 	// the same order PublishVerified holds: a failed re-publish keeps
@@ -168,15 +168,15 @@ func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 	// Discover holds this server's pubLock across the whole pass, so
 	// the publish and the Replace below are serialized as one critical
 	// section exactly like PublishVerified's.
-	listed, skipped, pubErr := Publish(ctx, sqlDB, vaultStore, server, replacement)
+	listed, pubErr := Publish(ctx, sqlDB, vaultStore, server, replacement)
 	if pubErr != nil {
 		_ = replacement.Close()
-		return nil, nil, pubErr
+		return nil, pubErr
 	}
 	// Replace retires the dead client without aborting its dispatched
 	// work (Adopt would keep it: the config is equivalent).
 	manager.Replace(cfg, replacement)
-	return listed, skipped, nil
+	return listed, nil
 }
 
 // Publish writes one already-connected client's listing into the catalog
@@ -187,7 +187,7 @@ func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 // publication never exposes a replacement implementation under an older
 // approved definition. The client's config is the authority the write
 // fence re-checks, values included (vaultStore unseals the stored set).
-func Publish(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, []mcp.Skipped, error) {
+func Publish(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, error) {
 	return publishStaged(ctx, sqlDB, vaultStore, server.ID, client)
 }
 
@@ -196,22 +196,22 @@ func Publish(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, server
 // generation discards the staging and leaves the previous one serving:
 // nothing is live that the catalog did not accept. The client's own
 // config is the single authority the fence validates.
-func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, client *mcp.Client) ([]mcp.ListedTool, []mcp.Skipped, error) {
-	listed, skipped, staged := client.StagedListing()
+func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, client *mcp.Client) ([]mcp.ListedTool, error) {
+	listed, staged := client.StagedListing()
 	if !staged {
 		var err error
-		listed, skipped, err = client.SyncStaged(ctx)
+		listed, err = client.SyncStaged(ctx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %w", errStaging, err)
+			return nil, fmt.Errorf("%w: %w", errStaging, err)
 		}
 	}
 	if err := UpsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed); err != nil {
 		// Nothing was committed: the live generation keeps serving.
 		client.Discard()
-		return nil, nil, err
+		return nil, err
 	}
 	client.Commit()
-	return listed, skipped, nil
+	return listed, nil
 }
 
 // pubLocks serializes catalog publication per server id: staging, the
@@ -250,16 +250,16 @@ func (k *keyedMutex) Lock(key string) func() {
 // the client stays with the caller, who must close it. Only a committed
 // generation transfers ownership, and Replace then retires the previous
 // client by draining it, so work already on the wire finishes.
-func PublishVerified(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, manager *mcp.Manager, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, []mcp.Skipped, error) {
+func PublishVerified(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, manager *mcp.Manager, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, error) {
 	defer pubLocks.Lock(server.ID)()
-	listed, skipped, err := publishStaged(ctx, sqlDB, vaultStore, server.ID, client)
+	listed, err := publishStaged(ctx, sqlDB, vaultStore, server.ID, client)
 	if err != nil {
 		// Nothing committed, nothing installed: the candidate's staged
 		// generation is dropped and the live one keeps serving.
-		return nil, nil, err
+		return nil, err
 	}
 	manager.Replace(client.Config(), client)
-	return listed, skipped, nil
+	return listed, nil
 }
 
 // Catalog states.
@@ -270,8 +270,9 @@ const (
 
 // UpsertListing publishes one server's listing: it revalidates the
 // server's current configuration and authority inside the write
-// transaction (the discovery fence), rejects model-name collisions with
-// another server, then upserts every tool with its definition, prunes what
+// transaction (the discovery fence), rejects a model name another
+// server already owns (the alias digest's residual hash-collision
+// guard), then upserts every tool with its definition, prunes what
 // the server no longer reports, and marks the
 // catalog active — one transaction, so readers (the catalog page, a
 // turn's tool resolution) never see a torn or half-published listing.
@@ -342,6 +343,9 @@ func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 	// under SQLite's 999 limit) cut that by an order of magnitude.
 	// sqlc cannot express variable-arity VALUES, so the statement is
 	// built here — every value is a bound parameter, never spliced.
+	// New rows land enabled — a discovered tool publishes on — and the
+	// conflict update never touches the column, so a stored opt-out
+	// survives every refresh.
 	kept := make([]string, 0, len(listed))
 	const chunkRows = 100
 	for start := 0; start < len(listed); start += chunkRows {
@@ -354,7 +358,7 @@ func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 			if i > 0 {
 				stmt.WriteByte(',')
 			}
-			stmt.WriteString("(?, ?, ?, 0, 'mcp', ?, ?)")
+			stmt.WriteString("(?, ?, ?, 1, 'mcp', ?, ?)")
 			id := mcp.CatalogID(serverID, tool.Remote)
 			args = append(args, id, tool.Remote, tool.Description, serverID, tool.DefinitionJSON)
 			kept = append(kept, id)

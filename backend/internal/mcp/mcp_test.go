@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -42,31 +43,23 @@ func newInProcess(t *testing.T, slug string, timeout time.Duration, extra ...mcp
 }
 
 // syncOnce runs one discovery pass and returns the listing.
-func syncOnce(t *testing.T, c *Client) ([]ListedTool, []Skipped) {
+func syncOnce(t *testing.T, c *Client) []ListedTool {
 	t.Helper()
-	listed, skipped, err := c.SyncStaged(context.Background())
+	listed, err := c.SyncStaged(context.Background())
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	c.Commit()
-	return listed, skipped
+	return listed
 }
 
-func TestInProcessRoundTripCompositeName(t *testing.T) {
+func TestInProcessRoundTrip(t *testing.T) {
 	c := newInProcess(t, "helper", 5*time.Second)
 
 	syncOnce(t, c)
 	inv, ok := c.InvokableByRemote("echo")
 	if !ok {
 		t.Fatal("echo not cached after sync")
-	}
-
-	info, err := inv.Info(context.Background())
-	if err != nil {
-		t.Fatalf("info: %v", err)
-	}
-	if info.Name != "helper_echo" {
-		t.Fatalf("model name = %q, want helper_echo", info.Name)
 	}
 
 	out, err := inv.InvokableRun(context.Background(), `{"text":"hello mcp"}`)
@@ -104,10 +97,7 @@ func TestTextResultNotJsonEnveloped(t *testing.T) {
 func TestSyncCachesForPerTurnLookup(t *testing.T) {
 	c := newInProcess(t, "helper", 5*time.Second)
 
-	listed, skipped := syncOnce(t, c)
-	if len(skipped) != 0 {
-		t.Fatalf("skipped = %v, want none", skipped)
-	}
+	listed := syncOnce(t, c)
 	if len(listed) != 1 || listed[0].Remote != "echo" {
 		t.Fatalf("listing = %+v, want one echo tool", listed)
 	}
@@ -122,13 +112,6 @@ func TestSyncCachesForPerTurnLookup(t *testing.T) {
 	if !ok {
 		t.Fatal("echo not cached after sync")
 	}
-	info, err := inv.Info(context.Background())
-	if err != nil {
-		t.Fatalf("info: %v", err)
-	}
-	if info.Name != "helper_echo" {
-		t.Fatalf("model name = %q", info.Name)
-	}
 	out, err := inv.InvokableRun(context.Background(), `{"text":"cached"}`)
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -142,26 +125,63 @@ func TestSyncCachesForPerTurnLookup(t *testing.T) {
 	}
 }
 
-// A name the provider wire contract cannot carry is skipped with a safe
-// reason: never renamed, never truncated, never cached.
-func TestSyncSkipsUnrepresentableNames(t *testing.T) {
-	long := strings.Repeat("x", 60) // 6+1+60 > 64 with slug "helper"
-	c := newInProcess(t, "helper", 5*time.Second,
-		mcpsdk.NewTool("echo", mcpsdk.WithDescription("ok")),
-		mcpsdk.NewTool(long, mcpsdk.WithDescription("long")))
+func TestSyncKeepsRemoteNamesAndCallsEveryTool(t *testing.T) {
+	names := []string{
+		"echo",
+		"notes.search/v2",
+		"搜索",
+		strings.Repeat("x", 90),
+		strings.Repeat("x", 90) + "y",
+	}
+	s := mcpserver.NewMCPServer("ava-test-aliases", "1.0.0")
+	for _, name := range names {
+		s.AddTool(mcpsdk.NewTool(name),
+			func(context.Context, mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
+				return mcpsdk.NewToolResultText(name), nil
+			})
+	}
+	c, err := newClient(t.Context(), ServerConfig{
+		ID: "helper", URL: "http://in-process.test/mcp", Timeout: 5 * time.Second,
+	}, transport.NewInProcessTransport(s), nil, security.NewScrubber(nil))
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	listed := syncOnce(t, c)
+	if len(listed) != len(names) {
+		t.Fatalf("listing = %+v, want every remote tool", listed)
+	}
+	valid := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	advertised := make(map[string]string, len(names))
+	for _, name := range names {
+		inv, ok := c.InvokableByRemote(name)
+		if !ok {
+			t.Fatalf("remote tool %q not cached", name)
+		}
+		info, err := inv.Info(t.Context())
+		if err != nil {
+			t.Fatalf("info %q: %v", name, err)
+		}
+		if !valid.MatchString(info.Name) {
+			t.Fatalf("provider cannot carry alias %q for %q", info.Name, name)
+		}
+		if previous, exists := advertised[info.Name]; exists {
+			t.Fatalf("alias %q shared by %q and %q", info.Name, previous, name)
+		}
+		advertised[info.Name] = name
+		out, err := inv.InvokableRun(t.Context(), `{}`)
+		if err != nil || out != name {
+			t.Fatalf("call %q = %q, %v; want original remote tool", name, out, err)
+		}
+	}
+}
 
-	listed, skipped := syncOnce(t, c)
-	if len(listed) != 1 || listed[0].Remote != "echo" {
-		t.Fatalf("listing = %+v, want only echo", listed)
-	}
-	if len(skipped) != 1 || skipped[0].Remote != long {
-		t.Fatalf("skipped = %v, want [%s]", skipped, long)
-	}
-	if !strings.Contains(skipped[0].Reason, "exceeds") {
-		t.Fatalf("skip reason %q does not explain the length cap", skipped[0].Reason)
-	}
-	if _, ok := c.InvokableByRemote(long); ok {
-		t.Fatal("skipped tool cached as invokable")
+func TestUnnamedToolRejectsCatalog(t *testing.T) {
+	c := &Client{scrub: security.NewPatternScrubber()}
+	_, err := c.buildListing([]rawTool{{}})
+	var catalog *CatalogError
+	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
+		t.Fatalf("unnamed tool error = %v, want catalog rejection", err)
 	}
 }
 
@@ -169,8 +189,26 @@ func TestNameHelpers(t *testing.T) {
 	if got := CatalogID("gh", "search_issues"); got != "gh:search_issues" {
 		t.Fatalf("CatalogID = %q", got)
 	}
-	if got := ModelName("gh", "search_issues"); got != "gh_search_issues" {
-		t.Fatalf("ModelName = %q", got)
+}
+
+func TestModelNamesDisambiguateRemoteIdentities(t *testing.T) {
+	identities := [][2]string{
+		{"a", "b_c"},
+		{"a_b", "c"},
+		{"a", "search"},
+		{"b", "search"},
+		{"a", "notes.search"},
+		{"a", "notes_search"},
+		{"a", strings.Repeat("x", 100)},
+		{"a", strings.Repeat("x", 100) + "y"},
+	}
+	seen := make(map[string][2]string, len(identities))
+	for _, identity := range identities {
+		name := ModelName(identity[0], identity[1])
+		if previous, exists := seen[name]; exists {
+			t.Fatalf("alias %q shared by %q and %q", name, previous, identity)
+		}
+		seen[name] = identity
 	}
 }
 
@@ -414,19 +452,19 @@ func TestFailedSyncClearsStaleStaging(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	if _, _, err := c.SyncStaged(context.Background()); err != nil {
+	if _, err := c.SyncStaged(context.Background()); err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
-	if _, _, ok := c.StagedListing(); !ok {
+	if _, ok := c.StagedListing(); !ok {
 		t.Fatal("staged listing missing after sync")
 	}
 	// A restarted server forgets the session: the next listing pass
 	// fails on the dead session.
 	srv.ExpireSession()
-	if _, _, err := c.SyncStaged(context.Background()); err == nil {
+	if _, err := c.SyncStaged(context.Background()); err == nil {
 		t.Fatal("sync on a dead session succeeded")
 	}
-	if _, _, ok := c.StagedListing(); ok {
+	if _, ok := c.StagedListing(); ok {
 		t.Fatal("stale staging survived a failed sync")
 	}
 }

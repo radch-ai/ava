@@ -237,8 +237,8 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		}
 
 		// respond renders the saved row with the listing the pass knows.
-		respond := func(status int, listed []mcp.ListedTool, skipped []mcp.Skipped) error {
-			return respondServer(r.Context(), w, status, queries, id, listed, skipped)
+		respond := func(status int, listed []mcp.ListedTool) error {
+			return respondServer(r.Context(), w, status, queries, id, listed)
 		}
 
 		if withdrawalOnly {
@@ -273,7 +273,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			}
 			cancelRemovedTools(canceler, id, before, keptFromListing(id, listed))
 			return errors.Join(
-				respond(http.StatusOK, listed, nil),
+				respond(http.StatusOK, listed),
 				revokeAuthority(r.Context(), queries, id, privateRemoved, plainRemoved),
 				toggleAudit)
 		}
@@ -358,10 +358,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		}
 		discoverCtx, cancel := requestContext(r.Context())
 		defer cancel()
-		var (
-			listed  []mcp.ListedTool
-			skipped []mcp.Skipped
-		)
+		var listed []mcp.ListedTool
 		switch {
 		case saved.Enabled == 0:
 			// Disabled: the stored listing, no dial.
@@ -376,7 +373,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			// publication leaves the manager untouched — the previous
 			// generation keeps serving — and ownership stays here, so
 			// the deferred close reclaims the candidate.
-			listed, skipped, err = mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, saved, verified)
+			listed, err = mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, saved, verified)
 			adopted = err == nil
 			if err != nil {
 				// A failed publication leaves the row explaining itself,
@@ -401,12 +398,11 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		case enabling:
 			// A re-enable reconnects through the manager: its failure
 			// degrades to the stored listing with diagnostics recorded.
-			if listed, skipped, err = mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, saved); err != nil {
+			if listed, err = mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, saved); err != nil {
 				if listed, err = catalogListing(r.Context(), queries, id); err != nil {
 					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 					return err
 				}
-				skipped = nil
 			}
 		default:
 			// A rename skips discovery; the response still reports the
@@ -423,7 +419,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		// a URL move's revocation included: a failed verify leaves the old
 		// endpoint's approvals in force, so the trail must not claim
 		// otherwise.
-		writeErr := respond(http.StatusOK, listed, skipped)
+		writeErr := respond(http.StatusOK, listed)
 		return errors.Join(writeErr, toggleAudit,
 			revokeAuthority(r.Context(), queries, id,
 				privateRemoved || (urlMoved && row.AllowPrivateNetwork != 0),

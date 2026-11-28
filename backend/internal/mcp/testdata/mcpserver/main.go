@@ -28,8 +28,8 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// longToolName overflows the 64-character model-name cap for any
-// realistic slug: discovery must skip it with a reason, not rename it.
+// longToolName exceeds the provider's name cap, so the adapter must use
+// an alias while dispatching the exact remote name.
 var longToolName = strings.Repeat("x", 70)
 
 func main() {

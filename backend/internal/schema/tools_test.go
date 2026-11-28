@@ -1,6 +1,5 @@
-// Tools-table rules: the catalog's DB-enforced shape — unique ids,
-// opt-out rows that die with their owner, and the insert rule that keeps
-// built-ins ON while a discovered MCP tool lands globally off.
+// Tools-table rules: unique catalog ids, the builtin enabled default,
+// and opt-out rows that die with their owner.
 package schema_test
 
 import (
@@ -96,36 +95,6 @@ func TestBuiltinInsertDefaultsOn(t *testing.T) {
 	}
 	if row.Enabled != 1 {
 		t.Errorf("builtin enabled = %d, want 1", row.Enabled)
-	}
-}
-
-// A discovered MCP tool lands globally OFF: its switch is opted in, and
-// a re-sync of the same tool never touches the saved switch.
-func TestMcpToolInsertStartsGloballyOff(t *testing.T) {
-	sqlDB := testdb.Open(t, true)
-	queries := db.New(sqlDB)
-	seedMcpServer(t, sqlDB, "github")
-	upsertMcpTool(t, sqlDB, "github:search", "github")
-	row, err := queries.GetTool(t.Context(), "github:search")
-	if err != nil {
-		t.Fatalf("get mcp tool: %v", err)
-	}
-	if row.Enabled != 0 {
-		t.Fatalf("new mcp tool enabled = %d, want 0", row.Enabled)
-	}
-	if _, err := queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{
-		Enabled: 1, ID: "github:search",
-	}); err != nil {
-		t.Fatalf("enable mcp tool: %v", err)
-	}
-	// A re-sync refreshes metadata and never touches the saved switch.
-	upsertMcpTool(t, sqlDB, "github:search", "github")
-	row, err = queries.GetTool(t.Context(), "github:search")
-	if err != nil {
-		t.Fatalf("get re-synced tool: %v", err)
-	}
-	if row.Enabled != 1 {
-		t.Errorf("re-sync reset the saved switch: enabled = %d, want 1", row.Enabled)
 	}
 }
 

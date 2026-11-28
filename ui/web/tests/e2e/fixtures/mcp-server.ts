@@ -59,7 +59,7 @@ export function startMcpFixture(host = '127.0.0.1'): Promise<McpFixture> {
 		},
 		{
 			name: LONG_NAME,
-			description: 'Unrepresentable name, skipped at discovery.',
+			description: 'Name over the provider wire cap, served via its alias.',
 			inputSchema: { type: 'object' }
 		}
 	]

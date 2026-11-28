@@ -314,10 +314,10 @@ describe('ToolsEditor global blockers', () => {
 			.toBeVisible()
 
 		const link = page.getByRole('link', {
-			name: 'Disabled globally — Manage in MCP & Tools'
+			name: 'Disabled globally — Manage in Plugins'
 		})
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/settings/tools')
+		await expect.element(link).toHaveAttribute('href', '/plugins')
 		expect(getMcpToolDefinition).not.toHaveBeenCalled()
 	})
 
@@ -327,10 +327,10 @@ describe('ToolsEditor global blockers', () => {
 		])
 
 		const link = page.getByRole('link', {
-			name: 'Server disabled globally — Manage in MCP & Tools'
+			name: 'Server disabled globally — Manage in Plugins'
 		})
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/settings/tools')
+		await expect.element(link).toHaveAttribute('href', '/plugins')
 	})
 
 	it('labels a paused catalog as unavailable globally', async () => {
@@ -341,7 +341,7 @@ describe('ToolsEditor global blockers', () => {
 		await expect
 			.element(
 				page.getByRole('link', {
-					name: 'Unavailable globally — Manage in MCP & Tools'
+					name: 'Unavailable globally — Manage in Plugins'
 				})
 			)
 			.toBeVisible()
@@ -403,9 +403,9 @@ describe('ToolsEditor listing-derived server facts', () => {
 		await expect.element(sw).toBeDisabled()
 		await expect.element(sw).toHaveAttribute('aria-checked', 'false')
 		const link = page.getByRole('link', {
-			name: 'Disabled globally — Manage in MCP & Tools'
+			name: 'Disabled globally — Manage in Plugins'
 		})
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/settings/tools')
+		await expect.element(link).toHaveAttribute('href', '/plugins')
 	})
 })

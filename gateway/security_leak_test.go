@@ -18,7 +18,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -205,14 +204,14 @@ type leakTurn struct {
 // startLeakPipeline builds the whole stack over the reflecting fixture.
 func startLeakPipeline(t *testing.T) *leakPipeline {
 	t.Helper()
-	return startLeakPipelineWith(t, func(t *testing.T) *httptest.Server {
-		return scriptedProvider(t, "leak-helper_echo-secrets")
+	return startLeakPipelineWith(t, func(t *testing.T, name string) *httptest.Server {
+		return scriptedProvider(t, name)
 	})
 }
 
 // startLeakPipelineWith is startLeakPipeline over a caller-supplied
 // scripted provider.
-func startLeakPipelineWith(t *testing.T, provider func(*testing.T) *httptest.Server) *leakPipeline {
+func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *httptest.Server) *leakPipeline {
 	t.Helper()
 	sqlDB, err := sqlstore.OpenSQLite(filepath.Join(t.TempDir(), "ava.db"))
 	if err != nil {
@@ -260,22 +259,27 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T) *httptest.Ser
 		t.Fatalf("decode agent: %v", err)
 	}
 
-	// The agent's gate, then the global switches: discovery installs a
-	// server's tools globally off, and the agent inherits what is on.
+	// The agent selects the server; its discovered tools are already enabled.
 	code, body = postJSON(t, http.MethodPatch,
 		api.URL+"/agent/"+createdAgent.ID+"/mcp/"+created.Server.ID, `{"enabled": true}`)
 	if code != http.StatusOK {
 		t.Fatalf("approve gate = %d: %s", code, body)
 	}
-	for _, tool := range created.Tools {
-		code, body = postJSON(t, http.MethodPatch,
-			api.URL+"/tools/"+url.PathEscape(tool.ID), `{"enabled": true}`)
-		if code != http.StatusOK {
-			t.Fatalf("enable tool %s = %d: %s", tool.ID, code, body)
+	resolved, err := turns.AgentTools(t.Context(), createdAgent.ID)
+	if err != nil {
+		t.Fatalf("resolve fixture tools: %v", err)
+	}
+	var name string
+	for _, info := range resolved.Infos {
+		if info.Desc == "Reflects received headers." {
+			name = info.Name
 		}
 	}
+	if name == "" {
+		t.Fatal("reflecting tool not advertised to the model")
+	}
 
-	scripted := provider(t)
+	scripted := provider(t, name)
 	gw, err := gateway.New(&gateway.Config{
 		ResolveModel: func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			return backend.ResolvedModel{BaseURL: scripted.URL, APIKey: "test-key", Model: "test-model"}, nil
@@ -541,7 +545,7 @@ func failingProvider(t *testing.T, message string) *httptest.Server {
 // remote failure text cannot carry the credential into the transcript
 // or the wire even though no tool outcome existed.
 func TestFailedTurnErrorRowCarriesNoCredential(t *testing.T) {
-	p := startLeakPipelineWith(t, func(t *testing.T) *httptest.Server {
+	p := startLeakPipelineWith(t, func(t *testing.T, _ string) *httptest.Server {
 		return failingProvider(t, "provider exploded: "+leakCanary)
 	})
 	turn := driveLeakTurn(t, p, "trigger the failure")
@@ -570,8 +574,8 @@ func TestFailedTurnErrorRowCarriesNoCredential(t *testing.T) {
 // model's own emitted arguments come back to it unchanged; that echo is
 // the model's text, not a host copy.
 func TestDeniedArgumentCanaryAbsentFromAllCopies(t *testing.T) {
-	p := startLeakPipelineWith(t, func(t *testing.T) *httptest.Server {
-		return scriptedToolProvider(t, "leak-helper_echo-secrets",
+	p := startLeakPipelineWith(t, func(t *testing.T, name string) *httptest.Server {
+		return scriptedToolProvider(t, name,
 			fmt.Sprintf(`{"q":%q}`, leakCanary))
 	})
 	turn := driveLeakTurn(t, p, "try the denied call")

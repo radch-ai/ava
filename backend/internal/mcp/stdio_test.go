@@ -119,7 +119,7 @@ func stdioConfig(t *testing.T, args ...string) ServerConfig {
 // connection: the round trip every stdio test needs.
 func syncOnceAndCall(t *testing.T, c *Client, remote, args string) string {
 	t.Helper()
-	listed, _, err := c.SyncStaged(context.Background())
+	listed, err := c.SyncStaged(context.Background())
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -159,13 +159,9 @@ func TestStdioRoundTripKillsGroup(t *testing.T) {
 		t.Fatalf("echo result = %q", out)
 	}
 
-	// The over-long name is skipped with a reason, never renamed.
-	_, skipped, err := c.SyncStaged(t.Context())
-	if err != nil {
-		t.Fatalf("second sync: %v", err)
-	}
-	if len(skipped) != 1 || !strings.HasPrefix(skipped[0].Remote, "xxxx") {
-		t.Fatalf("skipped = %+v, want the over-long tool", skipped)
+	// A long remote name remains callable through its provider-safe alias.
+	if out := syncOnceAndCall(t, c, strings.Repeat("x", 70), `{}`); out != "long" {
+		t.Fatalf("long-name tool result = %q, want long", out)
 	}
 
 	pids := readPids(t, pidfile)

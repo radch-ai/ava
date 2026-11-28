@@ -165,8 +165,8 @@ export const PROVIDER_SEED_DATA: Array<{
 	}
 ]
 
-/** The installed catalog: the built-in search tool (default ON) plus the
- * seeded MCP server's tools, which discovery installs globally OFF. */
+/** The installed catalog: built-in search defaults ON; the seeded MCP
+ * tools are explicitly disabled to exercise saved global opt-outs. */
 const TOOL_SEEDS: ToolRow[] = [
 	{
 		id: 'duckduckgo_search',
