@@ -176,6 +176,8 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger)))
 	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition",
 		api.Log(logger, mcpservers.ToolDefinition(queries)))
+	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed",
+		api.Log(logger, mcpservers.ToolDefinitionViewed(toggleThrottle, queries)))
 
 	// Providers.
 	mux.Handle("GET /providers", api.Log(logger, providers.GetProviders(queries, vaultStore)))

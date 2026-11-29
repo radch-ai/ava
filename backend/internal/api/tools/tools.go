@@ -110,11 +110,12 @@ func ToggleTool(throttle *api.Throttle, sqlDB *sql.DB, queries *db.Queries, canc
 
 func toolFromRow(row db.Tool) apitypes.Tool {
 	return apitypes.Tool{
-		ID:          row.ID,
-		Name:        row.Name,
-		Description: row.Description,
-		Enabled:     row.Enabled != 0,
-		Kind:        row.Kind,
-		ServerID:    api.ServerIDPtr(row.ServerID),
+		ID:                row.ID,
+		Name:              row.Name,
+		Description:       row.Description,
+		Enabled:           row.Enabled != 0,
+		DefinitionChanged: row.DefinitionDigest != row.ReviewedDigest,
+		Kind:              row.Kind,
+		ServerID:          api.ServerIDPtr(row.ServerID),
 	}
 }

@@ -19,7 +19,9 @@ vi.mock('#lib/services/mcp', () => ({
 	refreshMcpServer: vi.fn(),
 	createMcpServer: vi.fn(),
 	updateMcpServer: vi.fn(),
-	deleteMcpServer: vi.fn()
+	deleteMcpServer: vi.fn(),
+	getMcpToolDefinition: vi.fn(),
+	markMcpToolDefinitionViewed: vi.fn()
 }))
 
 vi.mock('$app/navigation', () => ({
@@ -47,6 +49,7 @@ const tools: Tool[] = [
 		name: 'read_note',
 		description: 'Read one note by id.',
 		enabled: true,
+		definitionChanged: false,
 		kind: 'mcp',
 		serverId: 'notes-mcp'
 	},
@@ -55,6 +58,7 @@ const tools: Tool[] = [
 		name: 'write_note',
 		description: 'Write a note.',
 		enabled: false,
+		definitionChanged: true,
 		kind: 'mcp',
 		serverId: 'notes-mcp'
 	}
@@ -186,5 +190,86 @@ describe('server detail page', () => {
 		await expect
 			.element(page.getByText(/No tools discovered yet/))
 			.toBeVisible()
+	})
+})
+
+describe('definition inspection', () => {
+	const definition = {
+		definitionJson: '{"inputSchema":{"type":"object"}}'
+	}
+
+	it('offers Show definition under every tool row, red only on changed', async () => {
+		renderPage()
+
+		const changed = page.getByRole('button', {
+			name: 'Show write_note definition'
+		})
+		const seen = page.getByRole('button', {
+			name: 'Show read_note definition'
+		})
+		await expect.element(changed).toHaveClass(/text-destructive/)
+		await expect.element(seen).not.toHaveClass(/text-destructive/)
+	})
+
+	it('opens the stored definition and records the view, clearing red', async () => {
+		vi.mocked(mcpService.getMcpToolDefinition).mockResolvedValue(definition)
+		renderPage()
+
+		await page
+			.getByRole('button', { name: 'Show write_note definition' })
+			.click()
+
+		await expect.element(page.getByRole('dialog')).toBeVisible()
+		await expect.element(page.getByText('"type": "object"')).toBeVisible()
+
+		expect(mcpService.getMcpToolDefinition).toHaveBeenCalledWith(
+			'notes-mcp',
+			't2'
+		)
+		expect(mcpService.markMcpToolDefinitionViewed).toHaveBeenCalledWith(
+			'notes-mcp',
+			't2'
+		)
+		await expect
+			.element(page.getByRole('button', { name: 'Show write_note definition' }))
+			.not.toHaveClass(/text-destructive/)
+	})
+
+	it('a failed load keeps the flag red and shows the error', async () => {
+		vi.mocked(mcpService.getMcpToolDefinition).mockRejectedValueOnce(
+			new Error('boom')
+		)
+		renderPage()
+
+		await page
+			.getByRole('button', { name: 'Show write_note definition' })
+			.click()
+
+		await expect.element(page.getByText('boom')).toBeVisible()
+		expect(mcpService.markMcpToolDefinitionViewed).not.toHaveBeenCalled()
+		await expect
+			.element(page.getByRole('button', { name: 'Show write_note definition' }))
+			.toHaveClass(/text-destructive/)
+	})
+
+	it('a failed view record keeps the flag red and the definition shown', async () => {
+		vi.mocked(mcpService.getMcpToolDefinition).mockResolvedValue(definition)
+		vi.mocked(mcpService.markMcpToolDefinitionViewed).mockRejectedValueOnce(
+			new Error('429')
+		)
+		renderPage()
+
+		await page
+			.getByRole('button', { name: 'Show write_note definition' })
+			.click()
+
+		await expect.element(page.getByRole('dialog')).toBeVisible()
+		await expect.element(page.getByText('"type": "object"')).toBeVisible()
+		await expect
+			.element(page.getByText(/Changed since you last viewed it/))
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('button', { name: 'Show write_note definition' }))
+			.toHaveClass(/text-destructive/)
 	})
 })

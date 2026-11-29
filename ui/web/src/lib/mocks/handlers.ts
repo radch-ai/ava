@@ -313,6 +313,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		name: row.name,
 		description: row.description,
 		enabled: row.enabled,
+		definitionChanged: false,
 		kind: row.kind,
 		...(row.serverId ? { serverId: row.serverId } : {})
 	})
@@ -1096,8 +1097,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			return listingResponse(row)
 		}),
 
-		// The stored definition the settings page inspects, with the
-		// connection facts beside it.
+		// The stored definition the plugins page inspects — nothing
+		// else rides along.
 		http.get('*/api/mcp/servers/:id/tools/:toolId/definition', ({ params }) => {
 			const id = String(params.id)
 			const toolId = String(params.toolId)
@@ -1123,17 +1124,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
-			const stdio = server.transport === 'stdio'
 			return HttpResponse.json({
-				definitionJson: tool.definitionJson ?? '{}',
-				...(stdio
-					? { command: server.command ?? '' }
-					: { endpoint: maskedUrl(server.url ?? '') }),
-				hasCredentials:
-					(server.headerKeys ?? []).length > 0 ||
-					(server.envKeys ?? []).length > 0,
-				allowPlaintext: stdio ? false : server.allowPlaintext,
-				allowPrivateNetwork: stdio ? false : server.allowPrivateNetwork
+				definitionJson: tool.definitionJson ?? '{}'
 			})
 		}),
 

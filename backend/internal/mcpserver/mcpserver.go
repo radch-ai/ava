@@ -7,10 +7,12 @@ package mcpserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -188,7 +190,7 @@ func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 // approved definition. The client's config is the authority the write
 // fence re-checks, values included (vaultStore unseals the stored set).
 func Publish(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, error) {
-	return publishStaged(ctx, sqlDB, vaultStore, server.ID, client)
+	return publishStaged(ctx, sqlDB, vaultStore, server.ID, client, false)
 }
 
 // publishStaged stages the client's listing when it carries none, commits
@@ -196,7 +198,7 @@ func Publish(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, server
 // generation discards the staging and leaves the previous one serving:
 // nothing is live that the catalog did not accept. The client's own
 // config is the single authority the fence validates.
-func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, client *mcp.Client) ([]mcp.ListedTool, error) {
+func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, client *mcp.Client, enableNewTools bool) ([]mcp.ListedTool, error) {
 	listed, staged := client.StagedListing()
 	if !staged {
 		var err error
@@ -205,7 +207,7 @@ func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 			return nil, fmt.Errorf("%w: %w", errStaging, err)
 		}
 	}
-	if err := UpsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed); err != nil {
+	if err := UpsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed, enableNewTools); err != nil {
 		// Nothing was committed: the live generation keeps serving.
 		client.Discard()
 		return nil, err
@@ -250,9 +252,11 @@ func (k *keyedMutex) Lock(key string) func() {
 // the client stays with the caller, who must close it. Only a committed
 // generation transfers ownership, and Replace then retires the previous
 // client by draining it, so work already on the wire finishes.
-func PublishVerified(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, manager *mcp.Manager, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, error) {
+// Only initial installation passes enableNewTools; later additions start
+// globally disabled without changing any existing switch or agent state.
+func PublishVerified(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, manager *mcp.Manager, server db.McpServer, client *mcp.Client, enableNewTools bool) ([]mcp.ListedTool, error) {
 	defer pubLocks.Lock(server.ID)()
-	listed, err := publishStaged(ctx, sqlDB, vaultStore, server.ID, client)
+	listed, err := publishStaged(ctx, sqlDB, vaultStore, server.ID, client, enableNewTools)
 	if err != nil {
 		// Nothing committed, nothing installed: the candidate's staged
 		// generation is dropped and the live one keeps serving.
@@ -276,7 +280,7 @@ const (
 // the server no longer reports, and marks the
 // catalog active — one transaction, so readers (the catalog page, a
 // turn's tool resolution) never see a torn or half-published listing.
-func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool) error {
+func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool) error {
 	tx, err := sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin listing sync: %w", err)
@@ -339,31 +343,39 @@ func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 	}
 
 	// Chunked multi-row upsert: 1,024 single inserts cost ~50ms of
-	// round-trips per refresh; 100-row statements (500 bind params,
+	// round-trips per refresh; 100-row statements (700 bind params,
 	// under SQLite's 999 limit) cut that by an order of magnitude.
 	// sqlc cannot express variable-arity VALUES, so the statement is
 	// built here — every value is a bound parameter, never spliced.
-	// New rows land enabled — a discovered tool publishes on — and the
-	// conflict update never touches the column, so a stored opt-out
-	// survives every refresh.
+	// Only the initial installation enables new rows. Rediscovery
+	// additions start globally disabled; the conflict update preserves
+	// every saved switch. New rows seed the review baseline with their
+	// own digest, and a republish moves only definition_digest — the
+	// reviewed baseline stays until the operator views it again.
+	rowValues := "(?, ?, ?, 0, 'mcp', ?, ?, ?, ?)"
+	if enableNewTools {
+		rowValues = "(?, ?, ?, 1, 'mcp', ?, ?, ?, ?)"
+	}
 	kept := make([]string, 0, len(listed))
 	const chunkRows = 100
 	for start := 0; start < len(listed); start += chunkRows {
 		end := min(start+chunkRows, len(listed))
 		rows := listed[start:end]
 		var stmt strings.Builder
-		stmt.WriteString("INSERT INTO tools (id, name, description, enabled, kind, server_id, definition_json) VALUES ")
-		args := make([]any, 0, len(rows)*5)
+		stmt.WriteString("INSERT INTO tools (id, name, description, enabled, kind, server_id, definition_json, definition_digest, reviewed_digest) VALUES ")
+		args := make([]any, 0, len(rows)*9)
 		for i, tool := range rows {
 			if i > 0 {
 				stmt.WriteByte(',')
 			}
-			stmt.WriteString("(?, ?, ?, 1, 'mcp', ?, ?)")
+			stmt.WriteString(rowValues)
 			id := mcp.CatalogID(serverID, tool.Remote)
-			args = append(args, id, tool.Remote, tool.Description, serverID, tool.DefinitionJSON)
+			digest := canonicalDigest(tool.DefinitionJSON)
+			args = append(args, id, tool.Remote, tool.Description, serverID,
+				tool.DefinitionJSON, digest, digest)
 			kept = append(kept, id)
 		}
-		stmt.WriteString(" ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, definition_json = excluded.definition_json")
+		stmt.WriteString(" ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, definition_json = excluded.definition_json, definition_digest = excluded.definition_digest")
 		if _, err := tx.ExecContext(ctx, stmt.String(), args...); err != nil {
 			return fmt.Errorf("upsert tools %d..%d for %q: %w", start, end-1, serverID, err)
 		}
@@ -468,6 +480,30 @@ func DecodeStrings(raw string) ([]string, error) {
 		out = []string{}
 	}
 	return out, nil
+}
+
+// canonicalDigest hashes a definition's canonical JSON form, so key
+// order and formatting never read as a change. Text that is not JSON
+// hashes as-is: a malformed definition still tracks its changes.
+func canonicalDigest(definitionJSON string) string {
+	raw := []byte(definitionJSON)
+	dec := json.NewDecoder(strings.NewReader(definitionJSON))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+	// One definition is exactly one JSON value: a trailing second
+	// value or garbage hashes as raw text, so it never aliases a
+	// different definition's canonical form.
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(canonical))
 }
 
 // EncodeStrings is DecodeStrings' inverse: the column form of a string

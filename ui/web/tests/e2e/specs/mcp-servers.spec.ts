@@ -244,10 +244,25 @@ test('a global enable reaches a gated agent except where it opted out', async ({
 	await expect(tool).toHaveAttribute('aria-checked', 'false')
 
 	// Gate off -> on preserves the opt-out: only the agent's own switch
-	// changes it.
+	// changes it. Each flip waits for its save — the switch is inert
+	// while a toggle is flushing.
+	const gateSaved = () =>
+		page.waitForResponse(
+			(r) =>
+				r.request().method() === 'PATCH' &&
+				r.url().includes(`/api/agent/${toolUser}/mcp/`)
+		)
+	const gateOffSaved = gateSaved()
 	await gate.click()
+	await gateOffSaved
+	await expect(gate).toHaveAttribute('aria-checked', 'false')
+	const gateOnSaved = gateSaved()
 	await gate.click()
+	await gateOnSaved
 	await expect(gate).toHaveAttribute('aria-checked', 'true')
+	// Passing through gate-off collapses the section by design; the
+	// opt-out is still in force behind the re-expanded section.
+	await sheet.getByRole('button', { name: SERVER_NAME }).click()
 	await expect(tool).toHaveAttribute('aria-checked', 'false')
 	await page.keyboard.press('Escape')
 	await expect(sheet).not.toBeVisible({ timeout: 5000 })
@@ -292,8 +307,23 @@ test('a global blocker names itself and links to the page that owns it', async (
 	await setServerEnabled(page, true)
 })
 
-test('the detail page inspects a stored definition', () => {
-	test.skip(true, 'deferred: definition inspection returns with its port')
+test('the detail page inspects a stored definition', async ({ page }) => {
+	await openServerDetail(page)
+
+	await page.getByRole('button', { name: 'Show echo definition' }).click()
+
+	const dialog = page.getByRole('dialog')
+	await expect(dialog).toBeVisible()
+	// The pretty-printed stored definition — the response carries
+	// nothing but the server-fed JSON.
+	await expect(dialog.getByText('"type": "object"')).toBeVisible()
+	// An unchanged definition never flags red.
+	await expect(
+		page.getByRole('button', { name: 'Show echo definition' })
+	).not.toHaveClass(/text-destructive/)
+
+	await page.keyboard.press('Escape')
+	await expect(dialog).not.toBeVisible()
 })
 
 test('deleting the server cascades it out of the agent panel', async ({

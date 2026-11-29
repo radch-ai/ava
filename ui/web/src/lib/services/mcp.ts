@@ -66,3 +66,11 @@ export async function getMcpToolDefinition(
 		.get(`mcp/servers/${serverId}/tools/${toolId}/definition`)
 		.json<McpToolDefinitionResponse>()
 }
+
+/** Record that the operator viewed the tool's current definition. */
+export async function markMcpToolDefinitionViewed(
+	serverId: string,
+	toolId: string
+): Promise<void> {
+	await api.post(`mcp/servers/${serverId}/tools/${toolId}/definition/viewed`)
+}

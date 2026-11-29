@@ -81,7 +81,7 @@ func upsertMcpTool(t *testing.T, sqlDB *sql.DB, id, serverID string) {
 		})
 	}
 	listed = append(listed, mcp.ListedTool{Remote: remote, Description: "", DefinitionJSON: "{}"})
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, serverID, cfg, listed); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, serverID, cfg, listed, true); err != nil {
 		t.Fatalf("upsert mcp tool %q: %v", id, err)
 	}
 }

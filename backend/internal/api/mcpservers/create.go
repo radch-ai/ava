@@ -174,7 +174,7 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 			return errors.Join(fmt.Errorf("read back mcp server %q: %w", slug, err), rollback, withdraw())
 		}
 		discoverCtx, cancel := requestContext(r.Context())
-		listed, err := mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, row, client)
+		listed, err := mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, row, client, true)
 		cancel()
 		if err != nil {
 			// The row and its secrets are written; a retry would collide

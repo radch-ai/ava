@@ -78,6 +78,7 @@ func doWithCanceler(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler 
 	mux.Handle("DELETE /mcp/servers/{id}", api.Log(zerolog.Nop(), Delete(throttle, manager, queries, vaultStore, nil)))
 	mux.Handle("POST /mcp/servers/{id}/refresh", api.Log(zerolog.Nop(), Refresh(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop())))
 	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition", api.Log(zerolog.Nop(), ToolDefinition(queries)))
+	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed", api.Log(zerolog.Nop(), ToolDefinitionViewed(throttle, queries)))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
 	return rec
@@ -532,6 +533,157 @@ func TestRefreshHealthyAndDead(t *testing.T) {
 	row, err := queries.GetMcpServer(t.Context(), "test-helper")
 	if err != nil || !row.LastError.Valid {
 		t.Fatalf("dead refresh left no diagnostics: %+v err %v", row, err)
+	}
+}
+
+// Refresh additions require a global enable, not a new agent choice:
+// existing global switches, server authority and agent state survive.
+func TestRefreshAddsToolsGloballyDisabled(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	ctx := t.Context()
+	original := mcptest.Start(t, mcptest.WithToolNames("off"))
+	createServer(t, sqlDB, "Test Helper", original, "")
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+	})
+	if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
+		ID: "test-helper:off", Enabled: 0,
+	}); err != nil {
+		t.Fatalf("disable existing tool: %v", err)
+	}
+	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
+		AgentID: "research", ServerID: "test-helper", Enabled: 1,
+	}); err != nil {
+		t.Fatalf("enable agent server gate: %v", err)
+	}
+	if err := queries.AddAgentDisabledTool(ctx, db.AddAgentDisabledToolParams{
+		AgentID: "research", ToolID: "test-helper:echo",
+	}); err != nil {
+		t.Fatalf("opt agent out of echo: %v", err)
+	}
+
+	// The next discovery reports one additional tool.
+	grown := mcptest.Start(t, mcptest.WithToolNames("off", "fresh"))
+	if _, err := sqlDB.ExecContext(ctx, "UPDATE mcp_servers SET url = ? WHERE id = ?",
+		grown.URL, "test-helper"); err != nil {
+		t.Fatalf("repoint fixture: %v", err)
+	}
+	before, err := queries.GetMcpServer(ctx, "test-helper")
+	if err != nil {
+		t.Fatalf("read server before refresh: %v", err)
+	}
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/refresh", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
+	}
+	for id, enabled := range map[string]int64{
+		"test-helper:echo": 1, "test-helper:off": 0, "test-helper:fresh": 0,
+	} {
+		row, err := queries.GetTool(ctx, id)
+		if err != nil || row.Enabled != enabled {
+			t.Fatalf("%q enabled = %d err %v, want %d", id, row.Enabled, err, enabled)
+		}
+	}
+	after, err := queries.GetMcpServer(ctx, "test-helper")
+	if err != nil {
+		t.Fatalf("read server after refresh: %v", err)
+	}
+	if after.Enabled != before.Enabled || after.AllowPrivateNetwork != before.AllowPrivateNetwork ||
+		after.AllowPlaintext != before.AllowPlaintext || after.ProcessAck != before.ProcessAck {
+		t.Fatal("refresh changed the server switch or authority approvals")
+	}
+	gates, err := queries.ListAgentMcps(ctx, "research")
+	if err != nil || len(gates) != 1 || gates[0].ServerID != "test-helper" || gates[0].Enabled != 1 {
+		t.Fatalf("agent server gates = %+v err %v, want the existing enabled gate", gates, err)
+	}
+	rows, err := queries.ListAgentTools(ctx, "research")
+	if err != nil {
+		t.Fatalf("read agent tool choices: %v", err)
+	}
+	for _, row := range rows {
+		if row.LocallyDisabled != (row.ID == "test-helper:echo") {
+			t.Fatalf("agent opt-out for %q changed: %v", row.ID, row.LocallyDisabled)
+		}
+	}
+	var optOuts int
+	if err := sqlDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM agent_disabled_tools").Scan(&optOuts); err != nil || optOuts != 1 {
+		t.Fatalf("agent opt-outs = %d err %v, want the single existing opt-out", optOuts, err)
+	}
+	// Enabling the new tool globally is sufficient for the already-on
+	// server gate; refresh must not manufacture a per-agent opt-out.
+	if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
+		ID: "test-helper:fresh", Enabled: 1,
+	}); err != nil {
+		t.Fatalf("enable new tool globally: %v", err)
+	}
+	effective, err := queries.ResolveAgentToolsDetailed(ctx, "research")
+	if err != nil {
+		t.Fatalf("resolve agent tools: %v", err)
+	}
+	for _, row := range effective {
+		if row.ID == "test-helper:fresh" {
+			return
+		}
+	}
+	t.Fatal("globally enabled new tool did not inherit the existing server gate")
+}
+
+// Viewing a definition clears the changed flag — and nothing else: the
+// flag appears on refresh after a remote definition change, the
+// reviewed baseline follows the stored definition on view, an unknown
+// tool or server answers 404, and no switch or agent row moves.
+func TestToolDefinitionViewedClearsFlag(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	ctx := t.Context()
+	srv := mcptest.Start(t)
+	createServer(t, sqlDB, "Test Helper", srv, "")
+
+	baseline, err := queries.GetTool(ctx, "test-helper:echo")
+	if err != nil {
+		t.Fatalf("read baseline tool: %v", err)
+	}
+	if baseline.DefinitionDigest == "" || baseline.DefinitionDigest != baseline.ReviewedDigest {
+		t.Fatalf("install digests = (%q, %q), want equal non-empty baseline",
+			baseline.DefinitionDigest, baseline.ReviewedDigest)
+	}
+
+	// The endpoint advertises a changed definition; the next refresh
+	// publishes it.
+	srv.SetEcho("Echoes its input text, loudly.", "")
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/refresh", ""); rec.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
+	}
+	changed, err := queries.GetTool(ctx, "test-helper:echo")
+	if err != nil {
+		t.Fatalf("read changed tool: %v", err)
+	}
+	if changed.DefinitionDigest == changed.ReviewedDigest {
+		t.Fatal("changed definition left the review baseline equal")
+	}
+
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/tools/test-helper:echo/definition/viewed", "")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("viewed status = %d body %s, want 204", rec.Code, body(rec))
+	}
+	viewed, err := queries.GetTool(ctx, "test-helper:echo")
+	if err != nil {
+		t.Fatalf("read viewed tool: %v", err)
+	}
+	if viewed.DefinitionDigest != viewed.ReviewedDigest {
+		t.Fatal("viewing did not clear the changed flag")
+	}
+	if viewed.Enabled != changed.Enabled {
+		t.Fatal("viewing moved the global switch")
+	}
+
+	// Unknown tool and mismatched server both answer 404.
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/tools/test-helper:ghost/definition/viewed", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown tool status = %d, want 404", rec.Code)
+	}
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/other/tools/test-helper:echo/definition/viewed", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("mismatched server status = %d, want 404", rec.Code)
 	}
 }
 
@@ -990,19 +1142,10 @@ func TestToolDefinitionEndpoint(t *testing.T) {
 	if err := json.Unmarshal([]byte(out.DefinitionJSON), &decoded); err != nil {
 		t.Fatalf("definition is not a JSON object: %v", err)
 	}
-	// The inspector needs the authority beside the definition: the
-	// endpoint and what the connection carries.
-	if out.Endpoint != srv.URL {
-		t.Fatalf("endpoint = %q, want %q", out.Endpoint, srv.URL)
-	}
-	if out.HasCredentials {
-		t.Fatal("hasCredentials = true for a header-less server")
-	}
-	if !out.AllowPlaintext {
-		t.Fatal("allowPlaintext = false, want the stored exception")
-	}
+	// The response is the stored definition only: connection facts
+	// live in the server config, not here.
 
-	// A server with sealed headers reports them as credential-bearing.
+	// The definition must not leak the sealed credential.
 	const credential = "canary-definition-value"
 	withCreds := createServer(t, sqlDB, "Creds", mcptest.Start(t),
 		`,"headers":{"Authorization":"Bearer `+credential+`"}`)
@@ -1010,13 +1153,6 @@ func TestToolDefinitionEndpoint(t *testing.T) {
 		"/mcp/servers/"+withCreds.Server.ID+"/tools/"+withCreds.Server.ID+":echo/definition", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("credentialed definition status = %d body %s", rec.Code, body(rec))
-	}
-	var credentialed apitypes.McpToolDefinitionResponse
-	if err := json.Unmarshal([]byte(body(rec)), &credentialed); err != nil {
-		t.Fatalf("decode credentialed definition: %v", err)
-	}
-	if !credentialed.HasCredentials {
-		t.Fatal("hasCredentials = false for a server with sealed headers")
 	}
 	if strings.Contains(body(rec), credential) {
 		t.Fatalf("definition response leaked the credential: %s", body(rec))

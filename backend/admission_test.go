@@ -49,6 +49,11 @@ func newAdmissionSetup(t *testing.T, limits backend.ToolLimits, opts ...mcptest.
 		t.Fatalf("backend.New: %v", err)
 	}
 	t.Cleanup(svc.CloseTools)
+	// These fixtures exercise admitted calls, so enable their catalog
+	// tools explicitly after boot discovery.
+	if _, err := sqlDB.ExecContext(t.Context(), "UPDATE tools SET enabled = 1 WHERE server_id = 'helper'"); err != nil {
+		t.Fatalf("enable fixture tools: %v", err)
+	}
 
 	// Selecting the server inherits its already-enabled tools.
 	if _, err := queries.SetAgentMcpEnabled(t.Context(), db.SetAgentMcpEnabledParams{

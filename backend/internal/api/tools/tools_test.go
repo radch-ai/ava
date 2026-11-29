@@ -5,12 +5,14 @@ package tools_test
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/api/tools"
 	"github.com/radch-ai/ava/backend/internal/db"
@@ -65,7 +67,7 @@ func TestGetToolsListsCatalog(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	want := `{"tools":[{"id":"ddg","name":"ddg name","description":"ddg does things","enabled":false,"kind":"builtin"},{"id":"notes","name":"notes name","description":"notes does things","enabled":true,"kind":"builtin"}]}`
+	want := `{"tools":[{"id":"ddg","name":"ddg name","description":"ddg does things","enabled":false,"definitionChanged":false,"kind":"builtin"},{"id":"notes","name":"notes name","description":"notes does things","enabled":true,"definitionChanged":false,"kind":"builtin"}]}`
 	if got := strings.TrimSpace(rec.Body.String()); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -79,7 +81,7 @@ func TestToggleToolFlipsGlobalSwitch(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	want := `{"id":"ddg","name":"ddg name","description":"ddg does things","enabled":true,"kind":"builtin"}`
+	want := `{"id":"ddg","name":"ddg name","description":"ddg does things","enabled":true,"definitionChanged":false,"kind":"builtin"}`
 	if got := strings.TrimSpace(rec.Body.String()); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -89,6 +91,32 @@ func TestToggleToolFlipsGlobalSwitch(t *testing.T) {
 	}
 	if row.Enabled != 1 {
 		t.Errorf("saved enabled = %d, want 1", row.Enabled)
+	}
+}
+
+// The catalog listing folds the review digests: a row whose stored
+// definition differs from its reviewed baseline flags true; equal
+// digests — including builtins' empty pair — flag false.
+func TestGetToolsFlagsChangedDefinition(t *testing.T) {
+	sqlDB, queries := toolStore(t)
+	if _, err := sqlDB.Exec(
+		`UPDATE tools SET definition_digest = 'a', reviewed_digest = 'b' WHERE id = 'notes'`); err != nil {
+		t.Fatalf("seed digests: %v", err)
+	}
+
+	rec := serve(t, "GET /tools", tools.GetTools(queries), http.MethodGet, "/tools", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var out apitypes.GetToolsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	for _, tool := range out.Tools {
+		want := tool.ID == "notes"
+		if tool.DefinitionChanged != want {
+			t.Errorf("%s definitionChanged = %v, want %v", tool.ID, tool.DefinitionChanged, want)
+		}
 	}
 }
 

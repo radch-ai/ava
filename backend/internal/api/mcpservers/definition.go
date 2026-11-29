@@ -1,9 +1,12 @@
-// GET /api/mcp/servers/{id}/tools/{toolId}/definition - the stored,
-// sanitized definition of one catalog tool, for the settings page's
-// definition inspector.
+// MCP tool definitions: GET /api/mcp/servers/{id}/tools/{toolId}/
+// definition answers the stored, sanitized definition for the plugins
+// page's inspector; POST …/definition/viewed records that the operator
+// viewed it, clearing the changed-since-review flag. Viewing is a pure
+// review-state write: no switch, gate or approval moves.
 package mcpservers
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -12,62 +15,79 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
-	"github.com/radch-ai/ava/backend/internal/mcp"
-	"github.com/radch-ai/ava/backend/internal/mcpserver"
 )
+
+// readTool loads one catalog tool behind its server, folding the shared
+// 404s: unknown server, unknown tool, and a server/tool mismatch.
+func readTool(ctx context.Context, queries *db.Queries, w http.ResponseWriter, serverID, toolID string) (db.Tool, bool, error) {
+	_, ok, fault := readServer(ctx, queries, w, serverID)
+	if !ok {
+		return db.Tool{}, false, fault
+	}
+	row, err := queries.GetTool(ctx, toolID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return db.Tool{}, false, api.WriteError(w, http.StatusNotFound,
+				fmt.Sprintf("Tool %q not found", toolID))
+		}
+		_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+		return db.Tool{}, false, fmt.Errorf("read tool %q: %w", toolID, err)
+	}
+	// A tool belongs to exactly one server: a mismatched path pair is
+	// a client error, not a cross-server read or write.
+	if !row.ServerID.Valid || row.ServerID.String != serverID {
+		return db.Tool{}, false, api.WriteError(w, http.StatusNotFound,
+			fmt.Sprintf("Tool %q not found on server %q", toolID, serverID))
+	}
+	return row, true, nil
+}
 
 // ToolDefinition answers one tool's stored definition.
 func ToolDefinition(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
-		serverID := r.PathValue("id")
-		toolID := r.PathValue("toolId")
-
-		server, ok, fault := readServer(r.Context(), queries, w, serverID)
+		row, ok, fault := readTool(r.Context(), queries, w, r.PathValue("id"), r.PathValue("toolId"))
 		if !ok {
 			return fault
 		}
-		row, err := queries.GetTool(r.Context(), toolID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return api.WriteError(w, http.StatusNotFound,
-					fmt.Sprintf("Tool %q not found", toolID))
-			}
-			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return fmt.Errorf("read tool %q: %w", toolID, err)
-		}
-		// A tool belongs to exactly one server: a mismatched path pair is
-		// a client error, not a cross-server read.
-		if !row.ServerID.Valid || row.ServerID.String != serverID {
-			return api.WriteError(w, http.StatusNotFound,
-				fmt.Sprintf("Tool %q not found on server %q", toolID, serverID))
-		}
-		headerKeys, err := mcpserver.DecodeStrings(server.HeaderKeys)
-		if err != nil {
-			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return fmt.Errorf("decode headerKeys for %q: %w", serverID, err)
-		}
-		envKeys, err := mcpserver.DecodeStrings(server.EnvKeys)
-		if err != nil {
-			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return fmt.Errorf("decode envKeys for %q: %w", serverID, err)
-		}
-		// The authority behind the definition: the endpoint (userinfo
-		// masked) or the command, whether credentials ride it, and the
-		// exceptions — plaintext and private-network are endpoint facts,
-		// so a stdio row reports neither.
-		out := apitypes.McpToolDefinitionResponse{
+		return api.WriteJSON(w, http.StatusOK, apitypes.McpToolDefinitionResponse{
 			DefinitionJSON: row.DefinitionJson,
-			HasCredentials: len(headerKeys) > 0 || len(envKeys) > 0,
+		})
+	}
+}
+
+// ToolDefinitionViewed marks the tool's currently stored definition as
+// viewed: the review baseline becomes what is stored now, in one
+// statement, so a definition landing mid-flight is reviewed as its
+// stored version, never a stale one. Bursts on the same tool draw a
+// 429, like the toggles; the check sits after the reads, so only a
+// real tool takes a throttle slot.
+func ToolDefinitionViewed(throttle *api.Throttle, queries *db.Queries) api.Handler {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		serverID := r.PathValue("id")
+		toolID := r.PathValue("toolId")
+
+		_, ok, fault := readTool(r.Context(), queries, w, serverID, toolID)
+		if !ok {
+			return fault
 		}
-		if server.Transport == mcp.TransportStdio {
-			out.Command = server.Command.String
-		} else {
-			if server.Url.Valid {
-				out.Endpoint = maskedURL(server.Url.String)
-			}
-			out.AllowPlaintext = server.AllowPlaintext != 0
-			out.AllowPrivateNetwork = server.AllowPrivateNetwork != 0
+		if !throttle.Allow("tool-definition:" + toolID) {
+			return api.WriteError(w, http.StatusTooManyRequests,
+				"Viewing too fast — try again in a moment")
 		}
-		return api.WriteJSON(w, http.StatusOK, out)
+		rows, err := queries.SetToolReviewedDigest(r.Context(), toolID)
+		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return fmt.Errorf("review tool %q definition: %w", toolID, err)
+		}
+		if rows == 0 {
+			// Pruned between the read and the write: the review
+			// found nothing to record, so it is not a success.
+			return api.WriteError(w, http.StatusNotFound,
+				fmt.Sprintf("Tool %q not found", toolID))
+		}
+		// 204 forbids a body, so the status goes out bare (WriteJSON
+		// would encode null after the header and fail).
+		w.WriteHeader(http.StatusNoContent)
+		return nil
 	}
 }

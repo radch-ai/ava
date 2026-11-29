@@ -74,8 +74,8 @@ func catalogState(t *testing.T, queries *db.Queries, id string) string {
 	return row.CatalogState
 }
 
-// A healthy pass publishes every tool with its definition, on by
-// default, and records no diagnostics.
+// A healthy discovery pass publishes every tool with its definition,
+// globally disabled until the operator enables it, and no diagnostics.
 func TestDiscoverPublishesDefinitions(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
@@ -94,8 +94,8 @@ func TestDiscoverPublishesDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read tool: %v", err)
 	}
-	if tool.Enabled != 1 {
-		t.Fatalf("discovered tool enabled = %d, want 1 (on by default)", tool.Enabled)
+	if tool.Enabled != 0 {
+		t.Fatalf("discovered tool enabled = %d, want 0 (off until enabled)", tool.Enabled)
 	}
 	if !strings.Contains(tool.DefinitionJson, `"inputSchema"`) {
 		t.Fatalf("stored definition = %s", tool.DefinitionJson)
@@ -109,10 +109,9 @@ func TestDiscoverPublishesDefinitions(t *testing.T) {
 	}
 }
 
-// A refresh that reports a new tool lands it enabled while a stored
-// opt-out survives: the insert default is on, and the conflict update
-// never touches the switch.
-func TestRefreshEnablesNewToolsPreservesOptOut(t *testing.T) {
+// A refresh that reports a new tool lands it disabled while a stored
+// opt-out survives: the conflict update never touches the switch.
+func TestRefreshDisablesNewToolsPreservesOptOut(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	store, manager := newStore(t, sqlDB), mcp.NewManager()
@@ -156,8 +155,8 @@ func TestRefreshEnablesNewToolsPreservesOptOut(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read fresh: %v", err)
 	}
-	if fresh.Enabled != 1 {
-		t.Fatalf("newly reported tool enabled = %d, want 1", fresh.Enabled)
+	if fresh.Enabled != 0 {
+		t.Fatalf("newly reported tool enabled = %d, want 0", fresh.Enabled)
 	}
 }
 
@@ -191,8 +190,8 @@ func TestUpsertListingChunksLargeCatalog(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", id, err)
 		}
-		if tool.Kind != "mcp" || tool.Enabled != 1 {
-			t.Fatalf("%s = kind %q enabled %d, want mcp and on", id, tool.Kind, tool.Enabled)
+		if tool.Kind != "mcp" || tool.Enabled != 0 {
+			t.Fatalf("%s = kind %q enabled %d, want mcp and off", id, tool.Kind, tool.Enabled)
 		}
 	}
 }
@@ -375,8 +374,8 @@ func TestCollidingCompositeNamesBothPublish(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", id, err)
 		}
-		if tool.Enabled != 1 {
-			t.Fatalf("%s enabled = %d, want 1", id, tool.Enabled)
+		if tool.Enabled != 0 {
+			t.Fatalf("%s enabled = %d, want 0", id, tool.Enabled)
 		}
 	}
 	for _, own := range []struct{ server, remote string }{
@@ -422,7 +421,7 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, false); err == nil {
 		t.Fatal("disabled server published a generation")
 	}
 	if _, err := queries.GetTool(t.Context(), "helper:echo"); !errors.Is(err, sql.ErrNoRows) {
@@ -437,13 +436,13 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	// Destination changed mid-flight.
 	stale := cfg
 	stale.URL = "http://127.0.0.1:9/mcp"
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
 		t.Fatal("changed destination published a generation")
 	}
 	// Credential authority changed mid-flight.
 	stale = cfg
 	stale.Headers = map[string]string{"Authorization": "Bearer new"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
 		t.Fatal("changed credential authority published a generation")
 	}
 	// Credential values rotated mid-flight: same key names, new values —
@@ -455,13 +454,13 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	if err := store.Put(t.Context(), vault.NameRuntime, mcpserver.EntryName("helper"), mcpserver.Kind, blob, nil); err != nil {
 		t.Fatalf("seal secrets: %v", err)
 	}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
 		t.Fatal("rotated credential values published a generation")
 	}
 	// The stored values still publish.
 	current := cfg
 	current.Headers = map[string]string{"Authorization": "Bearer old"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, false); err != nil {
 		t.Fatalf("current generation rejected: %v", err)
 	}
 }
@@ -490,17 +489,17 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 
 	stale := cfg
 	stale.Command = "/usr/bin/other-server"
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
 		t.Fatal("changed command published a generation")
 	}
 	stale = cfg
 	stale.Args = []string{"-x"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
 		t.Fatal("changed args published a generation")
 	}
 	stale = cfg
 	stale.InheritEnv = !stale.InheritEnv
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
 		t.Fatal("changed env inheritance published a generation")
 	}
 	// Sealed env values rotated mid-flight: the fence unseals the
@@ -514,13 +513,13 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 	}
 	stale = cfg
 	stale.Env = map[string]string{"NOTES_TOKEN": "new"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
 		t.Fatal("rotated env values published a generation")
 	}
 	// The stored values still publish.
 	current := cfg
 	current.Env = map[string]string{"NOTES_TOKEN": "old"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, false); err != nil {
 		t.Fatalf("current generation rejected: %v", err)
 	}
 }
@@ -538,6 +537,11 @@ func TestDiscoveryReplacesDeadSession(t *testing.T) {
 
 	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
 		t.Fatalf("first discover: %v", err)
+	}
+	if _, err := queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{
+		Enabled: 1, ID: "helper:echo",
+	}); err != nil {
+		t.Fatalf("enable discovered tool: %v", err)
 	}
 	if got := srv.Initializes(); got != 1 {
 		t.Fatalf("first discover dialed %d times, want 1", got)
@@ -813,7 +817,7 @@ func TestPublishVerifiedRejectKeepsServingClient(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("move row: %v", err)
 	}
-	if _, err := mcpserver.PublishVerified(t.Context(), sqlDB, store, manager, row, candidate); err == nil {
+	if _, err := mcpserver.PublishVerified(t.Context(), sqlDB, store, manager, row, candidate, false); err == nil {
 		t.Fatal("verified publish past a moved row succeeded")
 	}
 	if _, ok := candidate.StagedListing(); ok {
@@ -825,5 +829,61 @@ func TestPublishVerifiedRejectKeepsServingClient(t *testing.T) {
 	}
 	if _, ok := after.InvokableByRemote("echo"); !ok {
 		t.Fatal("previous generation stopped serving")
+	}
+}
+
+// Definition review digests: the first publish seeds the baseline (no
+// change), a same-content republish in different key order or spacing
+// still reads as unchanged, and a real content change moves only the
+// definition digest — the reviewed baseline stays.
+func TestDefinitionDigests(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	store, manager := newStore(t, sqlDB), mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	row := seedServer(t, sqlDB, "helper", mcptest.Start(t).URL)
+
+	cfg, err := mcpserver.Config(t.Context(), row, store)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	publish := func(definitionJSON string) {
+		t.Helper()
+		listed := []mcp.ListedTool{{Remote: "echo", Description: "d", DefinitionJSON: definitionJSON}}
+		if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, true); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+	}
+
+	publish(`{"b":1,"a":2}`)
+	baseline, err := queries.GetTool(t.Context(), "helper:echo")
+	if err != nil {
+		t.Fatalf("read tool: %v", err)
+	}
+	if baseline.DefinitionDigest == "" || baseline.DefinitionDigest != baseline.ReviewedDigest {
+		t.Fatalf("first publish digests = (%q, %q), want equal non-empty baseline",
+			baseline.DefinitionDigest, baseline.ReviewedDigest)
+	}
+
+	publish("{\n  \"a\": 2,\n  \"b\": 1\n}")
+	reordered, err := queries.GetTool(t.Context(), "helper:echo")
+	if err != nil {
+		t.Fatalf("read reordered tool: %v", err)
+	}
+	if reordered.DefinitionDigest != baseline.DefinitionDigest {
+		t.Fatalf("reordered definition changed the digest: %q != %q",
+			reordered.DefinitionDigest, baseline.DefinitionDigest)
+	}
+
+	publish(`{"a":2,"b":3}`)
+	changed, err := queries.GetTool(t.Context(), "helper:echo")
+	if err != nil {
+		t.Fatalf("read changed tool: %v", err)
+	}
+	if changed.DefinitionDigest == changed.ReviewedDigest {
+		t.Fatal("changed definition left the review baseline equal")
+	}
+	if changed.ReviewedDigest != baseline.DefinitionDigest {
+		t.Fatal("republish moved the reviewed baseline")
 	}
 }

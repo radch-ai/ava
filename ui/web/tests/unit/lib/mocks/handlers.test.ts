@@ -1066,23 +1066,15 @@ describe('mock API MCP policy', () => {
 		).toMatchObject({ globalEnabled: true, locallyDisabled: true })
 	})
 
-	it('serves the stored definition and the authority behind it', async () => {
+	it('serves the stored definition and nothing else', async () => {
 		const res = await fetch(
 			`${BASE}/mcp/servers/notes-mcp/tools/notes-mcp:search_notes/definition`
 		)
 		expect(res.status).toBe(200)
-		const body = (await res.json()) as {
-			definitionJson: string
-			endpoint: string
-			hasCredentials: boolean
-			allowPlaintext: boolean
-		}
-		expect(JSON.parse(body.definitionJson).name).toBe('search_notes')
-		// The inspector needs the endpoint and whether the connection
-		// carries credentials or rides plaintext.
-		expect(body.endpoint).toBe('http://127.0.0.1:3333/mcp')
-		expect(body.hasCredentials).toBe(true)
-		expect(body.allowPlaintext).toBe(true)
+		const body = (await res.json()) as Record<string, unknown>
+		// Connection facts live in the server config, not here.
+		expect(Object.keys(body)).toEqual(['definitionJson'])
+		expect(JSON.parse(String(body.definitionJson)).name).toBe('search_notes')
 
 		const missing = await fetch(
 			`${BASE}/mcp/servers/notes-mcp/tools/duckduckgo_search/definition`

@@ -42,8 +42,8 @@ func seedMcpServer(t *testing.T, sqlDB *sql.DB, id, url string, timeoutMs int64)
 	})
 }
 
-// A live server's tools land enabled, run for an agent that selected the
-// server, keep that state through re-sync/prune, and die with CloseTools.
+// Boot-discovered tools start globally off, run once explicitly enabled,
+// keep that state through re-sync/prune, and die with CloseTools.
 func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
@@ -64,9 +64,9 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 		t.Fatalf("tool row = kind %q server %v", echo.Kind, echo.ServerID)
 	}
 
-	// Discovery makes every new tool available without individual approval.
-	if echo.Enabled != 1 {
-		t.Fatal("mcp tool installed globally off")
+	// Discovery must not expand an agent's authority on its own.
+	if echo.Enabled != 0 {
+		t.Fatal("boot-discovered mcp tool installed globally on")
 	}
 	rows, err := queries.ListAgentTools(ctx, "research")
 	if err != nil {
@@ -82,11 +82,27 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 		t.Fatal("fresh tool holds a per-agent opt-out")
 	}
 
-	// Selecting the server is enough; no per-tool enable is required.
+	// Selecting the server does not bypass a new tool's global switch.
 	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
 		AgentID: "research", ServerID: "helper", Enabled: 1,
 	}); err != nil {
 		t.Fatalf("approve mcp gate: %v", err)
+	}
+	gated, err := svc.AgentTools(ctx, "research")
+	if err != nil {
+		t.Fatalf("agent tools before global enable: %v", err)
+	}
+	for _, remote := range []string{"echo", long} {
+		for _, info := range gated.Infos {
+			if info.Name == mcp.ModelName("helper", remote) {
+				t.Fatalf("globally disabled tool %q entered the turn set", remote)
+			}
+		}
+		if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
+			Enabled: 1, ID: mcp.CatalogID("helper", remote),
+		}); err != nil {
+			t.Fatalf("enable %q globally: %v", remote, err)
+		}
 	}
 	resolved, err := svc.AgentTools(ctx, "research")
 	if err != nil {

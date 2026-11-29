@@ -29,6 +29,11 @@ SELECT COUNT(*) FROM tools WHERE server_id = ?;
 -- Flip one tool's global switch; zero rows = unknown tool.
 UPDATE tools SET enabled = ? WHERE id = ?;
 
+-- name: SetToolReviewedDigest :execrows
+-- Mark the tool's current definition viewed: the review baseline
+-- becomes exactly what is stored now, atomically. Zero rows = unknown
+UPDATE tools SET reviewed_digest = definition_digest WHERE id = ?;
+
 -- name: AddAgentDisabledTool :exec
 -- The agent opts out of one globally enabled tool.
 INSERT OR IGNORE INTO agent_disabled_tools (agent_id, tool_id) VALUES (?, ?);

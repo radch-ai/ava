@@ -78,6 +78,7 @@ const builtin: Tool = {
 	name: 'DuckDuckGo Search',
 	description: 'Search the web.',
 	enabled: true,
+	definitionChanged: false,
 	kind: 'builtin'
 }
 

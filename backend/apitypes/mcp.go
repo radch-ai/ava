@@ -118,21 +118,9 @@ type DeleteMcpServerResponse struct {
 }
 
 // McpToolDefinitionResponse is GET /api/mcp/servers/{id}/tools/{toolId}/
-// definition's body: the stored, sanitized definition the settings page
-// inspects, plus the authority behind it: the endpoint (http) or the
-// command (stdio), and whether the connection carries credentials or
-// rides plaintext.
+// definition's body: the stored, sanitized definition exactly as the
+// server advertised it. Connection facts live in the server config,
+// not here.
 type McpToolDefinitionResponse struct {
 	DefinitionJSON string `json:"definitionJson"`
-	// Endpoint is the server's stored URL with userinfo masked; stdio
-	// rows report Command instead.
-	Endpoint string `json:"endpoint,omitempty"`
-	Command  string `json:"command,omitempty"`
-	// HasCredentials reports a non-empty secrets key set (headers or
-	// env); AllowPlaintext reports the stored plaintext exception,
-	// AllowPrivateNetwork the private-network exception (both are
-	// http-only facts; stdio rows report false).
-	HasCredentials      bool `json:"hasCredentials"`
-	AllowPlaintext      bool `json:"allowPlaintext"`
-	AllowPrivateNetwork bool `json:"allowPrivateNetwork"`
 }

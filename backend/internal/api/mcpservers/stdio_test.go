@@ -224,9 +224,7 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 	if !row.ProcessAck.Valid {
 		t.Fatal("stdio install stored no acknowledgment fingerprint")
 	}
-
-	// The definition's authority is the command, with credentials from the
-	// env keys and no endpoint facts.
+	// The definition response is the stored definition only.
 	rec = do(t, sqlDB, http.MethodGet, "/mcp/servers/local-notes/tools/local-notes:echo/definition", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("definition status = %d body %s", rec.Code, body(rec))
@@ -235,9 +233,8 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 	if err := json.Unmarshal([]byte(body(rec)), &def); err != nil {
 		t.Fatalf("decode definition: %v", err)
 	}
-	if def.Command != stdioBin || def.Endpoint != "" || !def.HasCredentials ||
-		def.AllowPlaintext || def.AllowPrivateNetwork {
-		t.Fatalf("definition authority = %+v", def)
+	if !strings.Contains(def.DefinitionJSON, `"inputSchema"`) {
+		t.Fatalf("definition = %s", def.DefinitionJSON)
 	}
 }
 

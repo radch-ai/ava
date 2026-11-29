@@ -1,16 +1,19 @@
 <script lang="ts">
 	import { Pencil, RefreshCw, Trash2 } from '@lucide/svelte'
-	import { SvelteMap } from 'svelte/reactivity'
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 	import * as AlertDialog from '#components/ui/alert-dialog'
 	import { Button } from '#components/ui/button'
+	import * as Dialog from '#components/ui/dialog'
 	import { Switch } from '#components/ui/switch'
 	import {
 		deleteMcpServer,
+		getMcpToolDefinition,
+		markMcpToolDefinitionViewed,
 		refreshMcpServer,
 		updateMcpServer
 	} from '#lib/services/mcp'
 	import { toggleTool } from '#lib/services/tools'
-	import type { McpServer } from '#lib/types/mcp'
+	import type { McpServer, McpToolDefinitionResponse } from '#lib/types/mcp'
 	import type { Tool } from '#lib/types/tool'
 	import { errorMessage } from '#lib/utils/errors'
 	import { createToggleQueue } from '#lib/utils/toggle-queue.svelte'
@@ -96,6 +99,68 @@
 	function onsaved(): void {
 		void invalidate('plugins:sidebar')
 	}
+
+	// Definition inspection: one dialog over the row that opened it. A
+	// successful open marks the stored version viewed — the flag clears
+	// without touching any switch — and a failed load leaves it flagged.
+	let inspectTool = $state<Tool | null>(null)
+	let inspect = $state<
+		| { state: 'loading' }
+		| { state: 'error'; message: string }
+		| { state: 'loaded'; data: McpToolDefinitionResponse }
+		| null
+	>(null)
+	const reviewedLocally = new SvelteSet<string>()
+
+	// The flag folds the listing's changed mark with views the listing
+	// has not caught up to yet; the markup renders it in lockstep.
+	function definitionChanged(tool: Tool): boolean {
+		return tool.definitionChanged && !reviewedLocally.has(tool.id)
+	}
+
+	// A fresh listing that flags a tool means a change landed after the
+	// local view: the override must not mute it.
+	$effect(() => {
+		for (const tool of data.tools) {
+			if (tool.definitionChanged) reviewedLocally.delete(tool.id)
+		}
+	})
+
+	async function showDefinition(tool: Tool): Promise<void> {
+		inspectTool = tool
+		inspect = { state: 'loading' }
+		try {
+			const loaded = await getMcpToolDefinition(data.server.id, tool.id)
+			inspect = { state: 'loaded', data: loaded }
+			try {
+				await markMcpToolDefinitionViewed(data.server.id, tool.id)
+				reviewedLocally.add(tool.id)
+			} catch {
+				// The view was shown but not recorded: the flag stays,
+				// and the next load says so.
+			}
+		} catch (e) {
+			inspect = {
+				state: 'error',
+				message: errorMessage(e, 'Failed to load definition')
+			}
+		}
+	}
+
+	function closeInspect(): void {
+		inspectTool = null
+		inspect = null
+	}
+
+	// The stored definition is canonical single-line JSON; the dialog
+	// reads it indented. A non-JSON body falls back to its raw text.
+	function prettyDefinition(json: string): string {
+		try {
+			return JSON.stringify(JSON.parse(json), null, 2)
+		} catch {
+			return json
+		}
+	}
 </script>
 
 <svelte:head>
@@ -174,6 +239,24 @@
 									{tool.description}
 								</p>
 							{/if}
+							<button
+								type="button"
+								class={[
+									'cursor-pointer text-xs hover:underline',
+									definitionChanged(tool)
+										? 'text-destructive'
+										: 'text-muted-foreground'
+								]}
+								aria-label={`Show ${tool.name} definition${
+									definitionChanged(tool) ? ' (changed since last viewed)' : ''
+								}`}
+								onclick={() => void showDefinition(tool)}
+							>
+								Show definition
+								{#if definitionChanged(tool)}
+									· changed
+								{/if}
+							</button>
 						</div>
 						<Switch
 							aria-label={`Enable ${tool.name} globally`}
@@ -216,3 +299,41 @@
 </AlertDialog.Root>
 
 <McpServerDialog bind:open={editOpen} server={data.server} {onsaved} />
+
+<Dialog.Root
+	open={inspectTool !== null}
+	onOpenChange={(open) => {
+		if (!open) closeInspect()
+	}}
+>
+	<Dialog.Content class="max-h-[calc(100svh-4rem)] overflow-y-auto">
+		<Dialog.Header>
+			<Dialog.Title>{inspectTool?.name}</Dialog.Title>
+			<Dialog.Description>
+				The stored definition, exactly as the server advertised it.
+			</Dialog.Description>
+		</Dialog.Header>
+		<div class="space-y-3">
+			{#if inspect?.state === 'loading'}
+				<p class="text-muted-foreground text-sm">Loading definition…</p>
+			{:else if inspect?.state === 'error'}
+				<p
+					class="bg-destructive/10 text-destructive rounded-lg p-3 text-sm break-words"
+				>
+					{inspect.message}
+				</p>
+			{:else if inspect?.state === 'loaded' && inspectTool}
+				{#if definitionChanged(inspectTool)}
+					<p class="text-destructive text-xs">
+						Changed since you last viewed it — reviewing changes nothing but
+						this flag.
+					</p>
+				{/if}
+
+				<pre
+					class="bg-muted max-h-80 overflow-y-auto rounded-lg p-3 text-xs leading-relaxed break-all whitespace-pre-wrap"
+				>{prettyDefinition(inspect.data.definitionJson)}</pre>
+			{/if}
+		</div>
+	</Dialog.Content>
+</Dialog.Root>

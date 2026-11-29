@@ -124,6 +124,13 @@ CREATE TABLE IF NOT EXISTS tools (
     -- The advertised definition exactly as discovered (bounded,
     -- sanitized): the UI's definition source. Never executed.
     definition_json   TEXT NOT NULL DEFAULT '',
+    -- Definition review: sha256 of the canonical definition JSON (key
+    -- order and formatting never count as a change). definition_digest
+    -- tracks the latest published definition; reviewed_digest is the
+    -- last one the operator viewed. Equal digests = nothing changed
+    -- since the last review.
+    definition_digest TEXT NOT NULL DEFAULT '',
+    reviewed_digest   TEXT NOT NULL DEFAULT '',
     created_at  BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER))
 );

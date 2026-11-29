@@ -373,7 +373,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			// publication leaves the manager untouched — the previous
 			// generation keeps serving — and ownership stays here, so
 			// the deferred close reclaims the candidate.
-			listed, err = mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, saved, verified)
+			listed, err = mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, saved, verified, false)
 			adopted = err == nil
 			if err != nil {
 				// A failed publication leaves the row explaining itself,
