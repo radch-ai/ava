@@ -1,7 +1,5 @@
 <script lang="ts">
 	import { type BeforeNavigate, beforeNavigate, goto } from '$app/navigation'
-	import { resolve } from '$app/paths'
-	import type { PathnameWithSearchOrHash } from '$app/types'
 	import UnsavedChangesDialog from './UnsavedChangesDialog.svelte'
 
 	/**
@@ -59,12 +57,8 @@
 		if (!navigation?.to?.url) return
 		isResuming = true
 		try {
-			await goto(
-				resolve(
-					(navigation.to.url.pathname +
-						navigation.to.url.search) as PathnameWithSearchOrHash
-				)
-			)
+			// biome-ignore lint/nursery/useSvelteKitResolve: already-resolved URL
+			await goto(navigation.to.url)
 		} finally {
 			isResuming = false
 		}

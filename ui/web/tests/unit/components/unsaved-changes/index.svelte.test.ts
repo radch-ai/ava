@@ -107,7 +107,10 @@ describe('UnsavedChangesGuards', () => {
 			await page.getByRole('button', { name: 'Discard' }).click()
 
 			expect(onDiscard).toHaveBeenCalledOnce()
-			expect(mockGoto).toHaveBeenCalledWith('/agent/_superagent')
+			expect(mockGoto).toHaveBeenCalledOnce()
+			expect((mockGoto.mock.calls[0]?.[0] as URL | undefined)?.href).toBe(
+				'http://localhost/agent/_superagent'
+			)
 		})
 
 		it('keep editing hides the dialog and does not navigate', async () => {
