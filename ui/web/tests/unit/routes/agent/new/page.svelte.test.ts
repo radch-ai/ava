@@ -471,16 +471,10 @@ describe('Cron Jobs on the new-agent page', () => {
 		vi.clearAllMocks()
 	})
 
-	it('shows the create-first placeholder and fetches nothing', async () => {
+	it('does not offer Cron Jobs before the agent exists', async () => {
 		render(NewAgentPage)
 
-		await page.getByRole('button', { name: /cron jobs/i }).click()
-
-		await expect
-			.element(
-				page.getByText('Create Agent first and then edit from Agent Settings.')
-			)
-			.toBeVisible()
+		expect(page.getByRole('button', { name: /cron jobs/i }).query()).toBeNull()
 		expect(getCronJobs).not.toHaveBeenCalled()
 	})
 })

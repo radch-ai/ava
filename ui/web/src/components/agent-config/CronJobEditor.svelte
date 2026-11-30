@@ -17,28 +17,27 @@
 
 	type Frequency = CronJob['frequency']
 
-	// Undefined agentId = the agent is not created yet (the new-agent
-	// page): nothing to fetch or save, only the placeholder shows.
+	// Rendered only for a persisted agent: the panel needs an id to
+	// fetch and save against.
 	interface Props {
-		agentId?: string
+		agentId: string
 	}
 
 	let { agentId }: Props = $props()
 
 	// The list lives in the cron cache; fetch happens here, on first
 	// panel open, not with the agent detail.
-	let jobs = $derived(cronJobsFor(agentId ?? '') ?? [])
+	let jobs = $derived(cronJobsFor(agentId) ?? [])
 	let isLoading = $state(false)
 	let loadError = $state<string | null>(null)
 	let actionError = $state<string | null>(null)
 	let busy = $state(false)
 
 	$effect(() => {
-		const id = agentId
-		if (!id || cronJobsFor(id)) return
+		if (cronJobsFor(agentId)) return
 		isLoading = true
 		loadError = null
-		loadCronJobs(id)
+		loadCronJobs(agentId)
 			.catch((error: unknown) => {
 				loadError = error instanceof Error ? error.message : 'Failed to load'
 			})
@@ -111,7 +110,7 @@
 	// Save the job straight to its endpoint; the cache updates from
 	// the stored row the call returns.
 	async function saveJob() {
-		if (!agentId || busy) return
+		if (busy) return
 		const job = buildCronJob()
 		busy = true
 		actionError = null
@@ -153,11 +152,7 @@
 </script>
 
 <div class="space-y-3">
-	{#if agentId === undefined}
-		<p class="text-muted-foreground text-sm">
-			Create Agent first and then edit from Agent Settings.
-		</p>
-	{:else if isLoading}
+	{#if isLoading}
 		<p class="text-muted-foreground text-sm">Loading scheduled prompts…</p>
 	{:else if loadError}
 		<p class="text-destructive text-sm">{loadError}</p>

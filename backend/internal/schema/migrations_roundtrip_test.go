@@ -53,6 +53,12 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 		`INSERT INTO threads (id, agent_id, previous_thread_id, created_at)
 			VALUES ('t2', 'a1', 't1', 0)`,
 		`UPDATE agents SET active_thread_id = 't2' WHERE id = 'a1'`,
+		// The membership relation names both of its parents.
+		`INSERT INTO subagents (id, name, icon, soul_personality, soul_identity,
+			operating_instructions, tools_context)
+			VALUES ('librarian', 'Librarian', 'globe', 's', 's', 'o', 't')`,
+		`INSERT INTO agent_subagent_memberships (agent_id, subagent_id, enabled)
+			VALUES ('a1', 'librarian', 1)`,
 	}
 	for _, q := range seed {
 		if _, err := tx.Exec(q); err != nil {
@@ -66,7 +72,10 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 	if err := m.Down(); err != nil {
 		t.Fatalf("down with data: %v", err)
 	}
-	for _, table := range []string{"agents", "threads", "tools", "mcp_servers"} {
+	for _, table := range []string{
+		"agents", "threads", "tools", "mcp_servers", "subagents",
+		"agent_subagent_memberships",
+	} {
 		if _, err := db.Exec(`SELECT 1 FROM ` + table); err == nil {
 			t.Fatalf("table %s survived down", table)
 		}
@@ -85,6 +94,11 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 			operating_instructions, tools_context, active_thread_id)
 			VALUES ('a1', 'A', 'x', 's', 's', 'o', 't', 't1')`,
 		`INSERT INTO threads (id, agent_id, created_at) VALUES ('t1', 'a1', 0)`,
+		`INSERT INTO subagents (id, name, icon, soul_personality, soul_identity,
+			operating_instructions, tools_context)
+			VALUES ('librarian', 'Librarian', 'globe', 's', 's', 'o', 't')`,
+		`INSERT INTO agent_subagent_memberships (agent_id, subagent_id, enabled)
+			VALUES ('a1', 'librarian', 1)`,
 	} {
 		if _, err := tx2.Exec(q); err != nil {
 			t.Fatalf("reseed %q: %v", q, err)

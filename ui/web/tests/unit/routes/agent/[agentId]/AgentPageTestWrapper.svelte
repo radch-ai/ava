@@ -1,14 +1,13 @@
 <script lang="ts">
 	import type { Component } from 'svelte'
 	import * as Tooltip from '#components/ui/tooltip'
-	import type { ActivityFeed, AgentThread } from '#lib/services/agent'
-	import type { AgentIdentity } from '#lib/types/agent'
+	import type { AgentThread } from '#lib/services/agent'
+	import type { AgentConfigWithIdentity, AgentIdentity } from '#lib/types/agent'
 	import AgentPage from '#routes/agent/[agentId]/+page.svelte'
 
 	interface TestPageData {
 		agent: AgentIdentity
-		activityFeed: ActivityFeed
-		activityError: string | null
+		configuration: AgentConfigWithIdentity
 		thread: AgentThread | null
 		threadError: string | null
 	}

@@ -1,9 +1,6 @@
 <script lang="ts">
-	import { ArrowRight } from '@lucide/svelte'
 	import { untrack } from 'svelte'
 	import ModelSelector from '#components/ModelSelector.svelte'
-	import { Button } from '#components/ui/button'
-	import { SUPERAGENT_AGENT_ID, SUPERAGENT_NAME } from '#lib/config'
 	import {
 		isModelSelection,
 		type ModelSelection,
@@ -15,17 +12,12 @@
 		createConversation,
 		getAgentActivityFeed
 	} from '#lib/services/agent'
-	import { resolve } from '$app/paths'
 	import type { PageData } from './$types'
 	import AgentShell from './AgentShell.svelte'
 	import QueueList from './QueueList.svelte'
 	import TextArea from './TextArea.svelte'
 
 	let { data }: { data: PageData } = $props()
-
-	// One page for every agent; the superagent id mounts the conversation
-	// surface (tabs, thread, composer) on top of the shared shell.
-	const isSuperagent = $derived(data.agent.id === SUPERAGENT_AGENT_ID)
 
 	let activeTab = $state<'conversation' | 'activity'>('conversation')
 
@@ -51,7 +43,9 @@
 	// same-agent reload, whose loaded pages and followed thread must
 	// survive — and the effect swaps the store when it does. The
 	// cleanup closes whichever store is current: the old lane's socket
-	// dies before its replacement connects, and on unmount.
+	// dies before its replacement connects, and on unmount. A switch
+	// also resets the per-agent view state and restores that agent's
+	// model choice.
 	const agentId = $derived(data.agent.id)
 	$effect(() => {
 		const nextId = agentId
@@ -64,28 +58,20 @@
 					threadError: data.threadError
 				}))
 			)
+			activeTab = 'conversation'
+			activityFeed = null
+			activityError = null
+			isLoadingActivity = false
+			selectedModel = untrack(() => readStoredModel())
 		}
 		return () => {
 			conversation.dispose()
 		}
 	})
 
-	// The activity feed's first page rides the load for other agents;
-	// the same per-agent rule as the conversation: a mid-session
-	// invalidation must not wipe a loaded feed.
-	let activityAgentId = ''
-	$effect(() => {
-		if (activityAgentId === data.agent.id) return
-		activityAgentId = data.agent.id
-		if (!isSuperagent) {
-			activityFeed = data.activityFeed
-			activityError = data.activityError
-		}
-	})
-
 	// The selected model rides each prompt frame; localStorage
-	// keeps the browser's choice across reloads.
-	const modelStorageKey = `ava.model.${data.agent.id}`
+	// keeps the browser's choice across reloads, scoped per agent.
+	const modelStorageKey = $derived(`ava.model.${data.agent.id}`)
 	let selectedModel = $state<ModelSelection>(readStoredModel())
 
 	function readStoredModel(): ModelSelection {
@@ -152,16 +138,25 @@
 
 	async function loadActivity() {
 		if (activityFeed || activityError || isLoadingActivity) return
-
+		const requestedAgentId = data.agent.id
 		isLoadingActivity = true
 		activityError = null
 
 		try {
-			activityFeed = await getAgentActivityFeed(data.agent.id)
+			const feed = await getAgentActivityFeed(requestedAgentId)
+			// A fetch resolved after an agent switch belongs to the old page.
+			if (data.agent.id === requestedAgentId) {
+				activityFeed = feed
+			}
 		} catch (e) {
-			activityError = e instanceof Error ? e.message : 'Failed to load activity'
+			if (data.agent.id === requestedAgentId) {
+				activityError =
+					e instanceof Error ? e.message : 'Failed to load activity'
+			}
 		} finally {
-			isLoadingActivity = false
+			if (data.agent.id === requestedAgentId) {
+				isLoadingActivity = false
+			}
 		}
 	}
 
@@ -194,10 +189,6 @@
 		activityFeed = feed
 		activityError = null
 	}
-
-	const ctaHref = $derived(
-		`${resolve('/(app)/agent/[agentId]', { agentId: SUPERAGENT_AGENT_ID })}?prompt=${encodeURIComponent(`Use the ${data.agent.name} agent to...`)}`
-	)
 
 	// The strip's label for each phase; the count comes from the queue
 	// projection, not the lane broadcast, so a stale broadcast cannot
@@ -235,8 +226,9 @@
 <AgentShell
 	bind:this={shell}
 	agent={data.agent}
+	configuration={data.configuration}
 	{activeTab}
-	onTabChange={isSuperagent ? selectTab : undefined}
+	onTabChange={selectTab}
 	threadItems={conversation.threadItems}
 	liveItems={conversation.liveItems}
 	threadError={conversation.threadError}
@@ -250,55 +242,42 @@
 	onActivityLoadMore={handleActivityLoadMore}
 	queueRows={conversation.queueLen()}
 >
-	{#if isSuperagent}
-		<div class="mx-auto w-full md:max-w-[calc(var(--content-max-width)+2rem)]">
-			<!-- The queue renders only with waiting work: an empty queue
-			hides the whole block, giving the thread its space back. -->
-			{#if conversation.queueItems.length > 0 || conversation.queueNextItem}
-				<div class="mb-2">
-					<QueueList
-						items={conversation.queueItems}
-						next={conversation.queueNextItem}
-						paused={conversation.queuePaused}
-						pendingId={conversation.pendingSendNowId}
-						{compacting}
-						onsendnow={(itemId) =>
-							void conversation.sendNow(itemId, selectedModel)}
-					/>
-				</div>
-			{/if}
-			<div class="mr-3.25 mb-1 flex items-center justify-end gap-1">
-				<span class="text-muted-foreground text-sm">Model:</span>
-				<ModelSelector
-					value={selectedModel}
-					onChange={handleModelChange}
-					class="!bg-overlay-dark/70 hover:!bg-overlay-light hover:!ring-ring hover:!ring-1"
+	<div class="mx-auto w-full md:max-w-[calc(var(--content-max-width)+2rem)]">
+		<!-- The queue renders only with waiting work: an empty queue
+		hides the whole block, giving the thread its space back. -->
+		{#if conversation.queueItems.length > 0 || conversation.queueNextItem}
+			<div class="mb-2">
+				<QueueList
+					items={conversation.queueItems}
+					next={conversation.queueNextItem}
+					paused={conversation.queuePaused}
+					pendingId={conversation.pendingSendNowId}
+					{compacting}
+					onsendnow={(itemId) =>
+						void conversation.sendNow(itemId, selectedModel)}
 				/>
 			</div>
-			<TextArea
-				onsubmit={handleComposerSubmit}
-				working={composerWorking}
-				oninterrupt={() => conversation.interrupt()}
-				blocked={conversation.socketState !== 'live'}
+		{/if}
+		<div class="mr-3.25 mb-1 flex items-center justify-end gap-1">
+			<span class="text-muted-foreground text-sm">Model:</span>
+			<ModelSelector
+				value={selectedModel}
+				onChange={handleModelChange}
+				class="!bg-overlay-dark/70 hover:!bg-overlay-light hover:!ring-ring hover:!ring-1"
 			/>
 		</div>
+		<TextArea
+			onsubmit={handleComposerSubmit}
+			working={composerWorking}
+			oninterrupt={() => conversation.interrupt()}
+			blocked={conversation.socketState !== 'live'}
+		/>
+	</div>
 
-		<div
-			class="text-muted-foreground mx-auto mt-1 flex w-fit items-center gap-2 text-xs"
-		>
-			<span class="size-1.5 rounded-full {strip.tone}"></span>
-			<span>{strip.text}</span>
-		</div>
-	{:else}
-		<div class="mx-auto max-w-[var(--content-max-width)]">
-			<Button
-				href={ctaHref}
-				class="bg-overlay-dark/70 text-foreground hover:bg-overlay-light w-full rounded-3xl py-6"
-				variant="outline"
-			>
-				Ask {SUPERAGENT_NAME} about this agent
-				<ArrowRight class="ml-2 size-5" />
-			</Button>
-		</div>
-	{/if}
+	<div
+		class="text-muted-foreground mx-auto mt-1 flex w-fit items-center gap-2 text-xs"
+	>
+		<span class="size-1.5 rounded-full {strip.tone}"></span>
+		<span>{strip.text}</span>
+	</div>
 </AgentShell>

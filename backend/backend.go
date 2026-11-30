@@ -18,6 +18,8 @@ import (
 	"github.com/radch-ai/ava/backend/internal/api/agents"
 	mcpservers "github.com/radch-ai/ava/backend/internal/api/mcpservers"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
+	"github.com/radch-ai/ava/backend/internal/api/subagent"
+	"github.com/radch-ai/ava/backend/internal/api/subagents"
 	"github.com/radch-ai/ava/backend/internal/api/tools"
 	"github.com/radch-ai/ava/backend/internal/api/vaults"
 	"github.com/radch-ai/ava/backend/internal/db"
@@ -139,6 +141,20 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("POST /agent", api.Log(logger, agent.CreateAgent(sqlDB, queries)))
 	mux.Handle("GET /agent/{id}/config", api.Log(logger, agent.GetAgentConfig(queries)))
 	mux.Handle("PATCH /agent/{id}/config", api.Log(logger, agent.UpdateAgentConfig(queries)))
+
+	// Subagents: configuration CRUD — no threads, heartbeat, or cron.
+	mux.Handle("GET /subagents", api.Log(logger, subagents.GetSubagents(queries)))
+	mux.Handle("POST /subagent", api.Log(logger, subagent.CreateSubagent(queries)))
+	mux.Handle("GET /subagent/{id}/config", api.Log(logger, subagent.GetSubagentConfig(queries)))
+	mux.Handle("PATCH /subagent/{id}/config", api.Log(logger, subagent.UpdateSubagentConfig(queries)))
+	mux.Handle("DELETE /subagent/{id}", api.Log(logger, subagent.DeleteSubagent(queries)))
+
+	// Team memberships: both read directions plus the one desired-state
+	// write. Independent of the configuration saves above.
+	mux.Handle("GET /subagent/{id}/agents", api.Log(logger, subagent.GetSubagentAgents(queries)))
+	mux.Handle("GET /agent/{id}/subagents", api.Log(logger, agent.GetAgentSubagents(queries)))
+	mux.Handle("PATCH /agent/{id}/subagents/{subagentId}",
+		api.Log(logger, agent.SetAgentSubagentEnabled(queries)))
 
 	// Heartbeat and cron jobs.
 	mux.Handle("PATCH /agent/{id}/heartbeat", api.Log(logger, agent.UpdateHeartbeat(queries)))

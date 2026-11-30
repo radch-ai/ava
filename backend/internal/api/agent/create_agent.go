@@ -43,8 +43,8 @@ func CreateAgent(sqlDB *sql.DB, queries *db.Queries) api.Handler {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("agent id collision check: %w", err)
 		}
-		// Absent userContext stores NULL; regular agents never send
-		// the field.
+		// Absent userContext stores NULL; the create form sends the
+		// field only when set.
 		userContext := sql.NullString{}
 		if req.UserContext != nil {
 			userContext = sql.NullString{String: *req.UserContext, Valid: true}

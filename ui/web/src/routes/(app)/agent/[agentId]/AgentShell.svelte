@@ -2,22 +2,26 @@
 	import { type Snippet, tick } from 'svelte'
 	import { Button } from '#components/ui/button'
 	import { Separator } from '#components/ui/separator'
-	import { SUPERAGENT_AGENT_ID } from '#lib/config'
 	import {
 		type ActivityFeed,
 		getAgentActivityFeed,
 		mergePastFeed,
 		threadRowKey
 	} from '#lib/services/agent'
-	import type { AgentIdentity, ThreadItem } from '#lib/types/agent'
+	import type {
+		AgentConfigWithIdentity,
+		AgentIdentity,
+		ThreadItem
+	} from '#lib/types/agent'
 	import ActivityContent from './ActivityContent.svelte'
 	import AgentHeader from './AgentHeader.svelte'
 	import ThreadContent from './ThreadContent.svelte'
 
 	interface Props {
 		agent: AgentIdentity
-		activeTab?: 'conversation' | 'activity'
-		onTabChange?: (tab: 'conversation' | 'activity') => void
+		configuration: AgentConfigWithIdentity
+		activeTab: 'conversation' | 'activity'
+		onTabChange: (tab: 'conversation' | 'activity') => void
 		threadItems?: ThreadItem[]
 		/** Live tail: turn messages assembled from gateway events. */
 		liveItems?: ThreadItem[]
@@ -40,6 +44,7 @@
 
 	let {
 		agent,
+		configuration,
 		activeTab,
 		onTabChange,
 		threadItems,
@@ -59,9 +64,7 @@
 	}: Props = $props()
 
 	const agentId = $derived(agent.id)
-	const isConversation = $derived(
-		agentId === SUPERAGENT_AGENT_ID && activeTab === 'conversation'
-	)
+	const isConversation = $derived(activeTab === 'conversation')
 	// A running turn's user row is live; the refetched stored copy must
 	// not render beside it. Live wins until the turn settles — and with no
 	// live rows there is nothing to filter, so the stored list is used
@@ -79,8 +82,18 @@
 		isConversation ? isLoadingThread : isLoadingActivity
 	)
 
-	let isLoadingMore = $state(false)
-	let loadMoreError = $state<string | null>(null)
+	let loadMore = $state<{
+		agentId: string
+		busy: boolean
+		error: string | null
+	}>({ agentId: '', busy: false, error: null })
+	// Scoped read: after an agent switch the record of the old agent is
+	// invisible — a fresh idle state, without anything resetting it.
+	const activeLoadMore = $derived(
+		loadMore.agentId === agentId
+			? loadMore
+			: { agentId: '', busy: false, error: null }
+	)
 	let scrollRegionElement: HTMLDivElement | undefined = $state()
 
 	// One scroll follower covers both growth sources: the live tail (a
@@ -148,25 +161,32 @@
 		if (isConversation) {
 			await onThreadLoadMore?.()
 		} else {
-			if (!activityFeed?.nextCursor || isLoadingMore) return
-
-			isLoadingMore = true
-			loadMoreError = null
+			if (!activityFeed?.nextCursor || activeLoadMore.busy) return
+			const requestedAgentId = agentId
+			loadMore = { agentId: requestedAgentId, busy: true, error: null }
 
 			try {
 				const olderPage = await getAgentActivityFeed(
-					agentId,
+					requestedAgentId,
 					20,
 					activityFeed.nextCursor
 				)
-				const mergedFeed = mergePastFeed(activityFeed, olderPage)
-				onActivityLoadMore?.(mergedFeed)
+				// A page resolved after an agent switch belongs to the old
+				// page — merge nothing; the record keeps its agent id, so
+				// the new agent still reads a fresh idle state.
+				if (agentId === requestedAgentId) {
+					const mergedFeed = mergePastFeed(activityFeed, olderPage)
+					onActivityLoadMore?.(mergedFeed)
+				}
 			} catch (e) {
-				loadMoreError = e instanceof Error ? e.message : 'Failed to load more'
+				loadMore = {
+					agentId: requestedAgentId,
+					busy: false,
+					error: e instanceof Error ? e.message : 'Failed to load more'
+				}
 				return
-			} finally {
-				isLoadingMore = false
 			}
+			loadMore = { agentId: requestedAgentId, busy: false, error: null }
 		}
 
 		await tick()
@@ -180,10 +200,10 @@
 		isConversation ? threadNextCursor : activityFeed?.nextCursor
 	)
 	const currentIsLoadingMore = $derived(
-		isConversation ? threadIsLoadingMore : isLoadingMore
+		isConversation ? threadIsLoadingMore : activeLoadMore.busy
 	)
 	const currentLoadMoreError = $derived(
-		isConversation ? threadLoadMoreError : loadMoreError
+		isConversation ? threadLoadMoreError : activeLoadMore.error
 	)
 </script>
 
@@ -191,7 +211,9 @@
 	<!-- Header -->
 	<header>
 		<div class="content-container">
-			<AgentHeader {agent} {activeTab} {onTabChange} />
+			{#key agent.id}
+				<AgentHeader {agent} {configuration} {activeTab} {onTabChange} />
+			{/key}
 		</div>
 		<div class="px-8 max-md:px-6">
 			<Separator />

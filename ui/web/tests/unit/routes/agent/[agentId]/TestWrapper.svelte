@@ -2,7 +2,7 @@
 	import type { Snippet } from 'svelte'
 	import * as Tooltip from '#components/ui/tooltip'
 	import type { ActivityFeed } from '#lib/services/agent'
-	import type { AgentIdentity } from '#lib/types/agent'
+	import type { AgentConfigWithIdentity, AgentIdentity } from '#lib/types/agent'
 	import AgentShell from '#routes/agent/[agentId]/AgentShell.svelte'
 
 	interface ThreadItem {
@@ -13,8 +13,21 @@
 
 	let {
 		agent,
-		activeTab,
-		onTabChange,
+		configuration = {
+			...agent,
+			soul: { personality: '', identity: '' },
+			userContext: '',
+			operatingInstructions: '',
+			toolsContext: '',
+			heartbeat: {
+				enabled: false,
+				duration: '1hr',
+				content: '',
+				model: undefined
+			}
+		},
+		activeTab = 'conversation',
+		onTabChange = () => {},
 		threadItems,
 		threadError,
 		isLoadingThread,
@@ -29,6 +42,7 @@
 		children
 	}: {
 		agent: AgentIdentity
+		configuration?: AgentConfigWithIdentity
 		activeTab?: 'conversation' | 'activity'
 		onTabChange?: (tab: 'conversation' | 'activity') => void
 		threadItems?: ThreadItem[]
@@ -49,6 +63,7 @@
 <Tooltip.Provider>
 	<AgentShell
 		{agent}
+		{configuration}
 		{activeTab}
 		{onTabChange}
 		{threadItems}

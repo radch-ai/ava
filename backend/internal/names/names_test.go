@@ -2,7 +2,7 @@ package names
 
 // Identity-rule unit tests: name validation and id derivation edges the
 // endpoint tests don't reach directly (trim, multi-word, case). The
-// mock's copies live in ui/web/src/lib/mocks/agent-id.ts.
+// mock's copies live in ui/web/src/lib/agent-id.ts.
 
 import "testing"
 

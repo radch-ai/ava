@@ -36,9 +36,11 @@ func getAgents(t *testing.T, queries *db.Queries) (int, string, error) {
 }
 
 func TestGetAgentsEmpty(t *testing.T) {
-	queries := db.New(testdb.Open(t, true))
-	// Only the seeded superagent exists and it is excluded; the list is
-	// an array, never null.
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	// Only seeded/system rows exist: the reserved prefix is excluded as a
+	// class, not one literal id. The list is an array, never null.
+	seedAgent(t, sqlDB, "_helper", "Helper", "bot")
 	code, body, err := getAgents(t, queries)
 	if err != nil || code != http.StatusOK || body != `{"agents":[]}` {
 		t.Errorf("get = %d %s (%v), want 200 {\"agents\":[]}", code, body, err)

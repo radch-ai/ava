@@ -7,7 +7,10 @@ import type {
 	AgentThread,
 	LifecycleEvent
 } from '#lib/services/agent'
-import { SUPERAGENT_AGENT } from '#lib/types/agent'
+import {
+	type AgentConfigWithIdentity,
+	SUPERAGENT_AGENT
+} from '#lib/types/agent'
 import AgentPageTestWrapper from './AgentPageTestWrapper.svelte'
 
 vi.mock('#lib/services/api', () => ({
@@ -261,11 +264,24 @@ function rowTexts(container: HTMLElement): string[] {
 	).map((el) => (el.textContent ?? '').trim())
 }
 
+const superagentConfiguration: AgentConfigWithIdentity = {
+	...SUPERAGENT_AGENT,
+	soul: { personality: '', identity: '' },
+	userContext: '',
+	operatingInstructions: '',
+	toolsContext: '',
+	heartbeat: {
+		enabled: false,
+		duration: '1hr',
+		content: '',
+		model: undefined
+	}
+}
+
 function createMockData(overrides: Record<string, unknown> = {}) {
 	return {
 		agent: SUPERAGENT_AGENT,
-		activityFeed: { items: [], nextCursor: null },
-		activityError: null,
+		configuration: superagentConfiguration,
 		thread: null,
 		threadError: null,
 		...overrides

@@ -96,6 +96,7 @@ func TestUpdateAgentConfigAppliesPatch(t *testing.T) {
 		http.MethodPatch, "/agent/research/config", `{
 			"name": "Research Two", "icon": "bot",
 			"soul": {"personality": "skeptical", "identity": "checks sources"},
+			"userContext": "prefers terse answers",
 			"operatingInstructions": "verify twice"
 		}`)
 	if err != nil {
@@ -106,6 +107,10 @@ func TestUpdateAgentConfigAppliesPatch(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"name":"Research Two"`) {
 		t.Errorf("body missing renamed name: %s", rec.Body.String())
+	}
+	// User-created ids take user context through the same patch path.
+	if !strings.Contains(rec.Body.String(), `"userContext":"prefers terse answers"`) {
+		t.Errorf("body missing userContext: %s", rec.Body.String())
 	}
 
 	row, err := queries.GetAgentConfig(t.Context(), "research")

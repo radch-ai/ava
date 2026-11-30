@@ -23,8 +23,8 @@ describe('mock API handlers', () => {
 		const body = (await res.json()) as {
 			agents: { id: string; name: string; icon: string }[]
 		}
-		// The superagent is a client-side constant; the list only carries
-		// user-created agents.
+		// System ids (the `_` prefix) are excluded from navigation; the
+		// list only carries user-created agents.
 		expect(body.agents.map((agent) => agent.id)).toEqual([
 			'research',
 			'scribe',
@@ -107,7 +107,7 @@ describe('mock API handlers', () => {
 		}
 	})
 
-	it('returns an activity feed for a known agent and an empty page for unknown agents', async () => {
+	it('returns an activity feed for a known agent and 404s for unknown agents', async () => {
 		const known = (await (
 			await fetch(`${BASE}/agent/research/activity?limit=5`)
 		).json()) as {
@@ -127,8 +127,8 @@ describe('mock API handlers', () => {
 		}
 		expect(superagent.items).toHaveLength(3)
 
-		const unknown = await (await fetch(`${BASE}/agent/ghost/activity`)).json()
-		expect(unknown).toEqual({ items: [], nextCursor: null })
+		const unknown = await fetch(`${BASE}/agent/ghost/activity`)
+		expect(unknown.status).toBe(404)
 	})
 
 	it('serves agent configuration and 404s for unknown agents', async () => {
@@ -348,6 +348,27 @@ describe('mock API handlers', () => {
 		expect(entry?.icon).toBe('bot')
 	})
 
+	it('keeps the seeded identity frozen while patching its configuration', async () => {
+		const res = await fetch(`${BASE}/agent/_superagent/config`, {
+			method: 'PATCH',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Nope',
+				icon: 'bot',
+				soul: { personality: 'patched', identity: 'patched' }
+			})
+		})
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as {
+			name: string
+			icon: string
+			soul: { personality: string }
+		}
+		expect(body.name).toBe('Ava')
+		expect(body.icon).toBe('message-square')
+		expect(body.soul.personality).toBe('patched')
+	})
+
 	it('creates agents via POST /agent and returns the derived id', async () => {
 		const created = await fetch(`${BASE}/agent`, {
 			method: 'POST',
@@ -356,6 +377,7 @@ describe('mock API handlers', () => {
 				name: 'Research Team',
 				icon: 'bot',
 				soul: { personality: '', identity: '' },
+				userContext: 'prefers terse answers',
 				operatingInstructions: '',
 				toolsContext: ''
 			})
@@ -371,8 +393,10 @@ describe('mock API handlers', () => {
 
 		const config = (await (
 			await fetch(`${BASE}/agent/research-team/config`)
-		).json()) as { name: string }
+		).json()) as { name: string; userContext?: string }
 		expect(config.name).toBe('Research Team')
+		// userContext persists at creation, like the real backend.
+		expect(config.userContext).toBe('prefers terse answers')
 	})
 
 	it('rejects duplicate derived ids with 409 and no auto-suffix', async () => {
@@ -1105,6 +1129,152 @@ describe('mock API MCP policy', () => {
 		expect(wrongOwner.status).toBe(404)
 		expect(((await wrongOwner.json()) as { message: string }).message).toBe(
 			'Tool "duckduckgo_search" not found on server "notes-mcp"'
+		)
+	})
+})
+
+describe('mock subagent endpoints', () => {
+	it('lists the seeded subagent and serves its configuration', async () => {
+		const list = (await (await fetch(`${BASE}/subagents`)).json()) as {
+			subagents: { id: string; name: string; icon: string }[]
+		}
+		expect(list.subagents).toContainEqual({
+			id: 'librarian',
+			name: 'Librarian',
+			icon: 'globe'
+		})
+
+		const detail = (await (
+			await fetch(`${BASE}/subagent/librarian/config`)
+		).json()) as Record<string, unknown>
+		expect(detail).toMatchObject({
+			id: 'librarian',
+			name: 'Librarian',
+			icon: 'globe',
+			operatingInstructions: expect.any(String),
+			toolsContext: ''
+		})
+		expect(detail.soul).toEqual({
+			personality: expect.any(String),
+			identity: expect.any(String)
+		})
+		// Subagents carry no agent-only fields.
+		expect(detail).not.toHaveProperty('heartbeat')
+		expect(detail).not.toHaveProperty('cronJobs')
+		expect(detail).not.toHaveProperty('userContext')
+	})
+
+	it('creates a subagent, rejects bad names and duplicates', async () => {
+		const created = await fetch(`${BASE}/subagent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Archivist',
+				icon: 'pencil',
+				soul: { personality: 'Tidy', identity: 'Keeper' },
+				operatingInstructions: 'File everything',
+				toolsContext: ''
+			})
+		})
+		expect(created.status).toBe(201)
+		expect(await created.json()).toEqual({ id: 'archivist' })
+
+		const invalid = await fetch(`${BASE}/subagent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Bad  Name' })
+		})
+		expect(invalid.status).toBe(400)
+		expect(((await invalid.json()) as { message: string }).message).toBe(
+			'Invalid subagent name: use letters, digits and single spaces only'
+		)
+
+		const duplicate = await fetch(`${BASE}/subagent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Archivist' })
+		})
+		expect(duplicate.status).toBe(409)
+		expect(((await duplicate.json()) as { message: string }).message).toBe(
+			'A subagent named "Archivist" already exists'
+		)
+	})
+
+	it('patches only the fields a subagent patch carries', async () => {
+		const patched = await fetch(`${BASE}/subagent/archivist/config`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ operatingInstructions: 'Cite every claim' })
+		})
+		expect(patched.status).toBe(200)
+		expect(await patched.json()).toMatchObject({
+			id: 'archivist',
+			name: 'Archivist',
+			icon: 'pencil',
+			soul: { personality: 'Tidy', identity: 'Keeper' },
+			operatingInstructions: 'Cite every claim',
+			toolsContext: ''
+		})
+
+		const missing = await fetch(`${BASE}/subagent/ghost/config`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Ghost' })
+		})
+		expect(missing.status).toBe(404)
+		expect(((await missing.json()) as { message: string }).message).toBe(
+			'Subagent "ghost" not found'
+		)
+	})
+
+	it('deletes a subagent and 404s on unknown ids', async () => {
+		const removed = await fetch(`${BASE}/subagent/archivist`, {
+			method: 'DELETE'
+		})
+		expect(removed.status).toBe(204)
+
+		expect((await fetch(`${BASE}/subagent/archivist/config`)).status).toBe(404)
+
+		const unknown = await fetch(`${BASE}/subagent/ghost`, {
+			method: 'DELETE'
+		})
+		expect(unknown.status).toBe(404)
+		expect(((await unknown.json()) as { message: string }).message).toBe(
+			'Subagent "ghost" not found'
+		)
+	})
+
+	it('answers malformed bodies with the backend 400s, before existence', async () => {
+		// The backend decodes first: a doubly-invalid request (unknown
+		// id + malformed JSON) is a 400, never a 404 or a mock 500.
+		const config = await fetch(`${BASE}/subagent/librarian/config`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: 'not json'
+		})
+		expect(config.status).toBe(400)
+		expect(((await config.json()) as { message: string }).message).toBe(
+			'Invalid request body'
+		)
+
+		const membership = await fetch(`${BASE}/agent/ghost/subagents/librarian`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: 'not json'
+		})
+		expect(membership.status).toBe(400)
+		expect(((await membership.json()) as { message: string }).message).toBe(
+			'Invalid request body'
+		)
+
+		const created = await fetch(`${BASE}/subagent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: 'not json'
+		})
+		expect(created.status).toBe(400)
+		expect(((await created.json()) as { message: string }).message).toBe(
+			'Invalid request body'
 		)
 	})
 })

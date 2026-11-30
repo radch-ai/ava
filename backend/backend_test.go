@@ -52,6 +52,29 @@ func TestRoutes(t *testing.T) {
 	if code := do(http.MethodGet, "/agent/ghost/config", ""); code != http.StatusNotFound {
 		t.Errorf("GET /agent/ghost/config = %d, want 404", code)
 	}
+	// The subagent configuration surface — list, create, detail, delete.
+	if code := do(http.MethodGet, "/subagents", ""); code != http.StatusOK {
+		t.Errorf("GET /subagents = %d, want 200", code)
+	}
+	if code := do(http.MethodPost, "/subagents", ""); code != http.StatusMethodNotAllowed {
+		t.Errorf("POST /subagents = %d, want 405", code)
+	}
+	if code := do(http.MethodGet, "/subagent/ghost/config", ""); code != http.StatusNotFound {
+		t.Errorf("GET /subagent/ghost/config = %d, want 404", code)
+	}
+	if code := do(http.MethodDelete, "/subagent/ghost", ""); code != http.StatusNotFound {
+		t.Errorf("DELETE /subagent/ghost = %d, want 404", code)
+	}
+	// Team memberships: the inverse list and the desired-state write.
+	if code := do(http.MethodGet, "/subagent/ghost/agents", ""); code != http.StatusNotFound {
+		t.Errorf("GET /subagent/ghost/agents = %d, want 404", code)
+	}
+	if code := do(http.MethodGet, "/agent/ghost/subagents", ""); code != http.StatusNotFound {
+		t.Errorf("GET /agent/ghost/subagents = %d, want 404", code)
+	}
+	if code := do(http.MethodPatch, "/agent/ghost/subagents/ghost", `{"enabled":true}`); code != http.StatusNotFound {
+		t.Errorf("PATCH /agent/ghost/subagents/ghost = %d, want 404", code)
+	}
 	if code := do(http.MethodPatch, "/agent/_superagent/config", "{}"); code != http.StatusOK {
 		t.Errorf("PATCH /agent/_superagent/config = %d, want 200", code)
 	}

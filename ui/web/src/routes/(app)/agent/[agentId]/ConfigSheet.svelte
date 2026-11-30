@@ -6,9 +6,9 @@
 		type SheetCloseGuardExports,
 		UnsavedChangesGuards
 	} from '#components/unsaved-changes'
-	import { SUPERAGENT_AGENT_ID } from '#lib/config'
 	import { updateAgentConfig, updateHeartbeat } from '#lib/services/agent'
 	import {
+		AGENT_FIELDS,
 		type AgentConfig,
 		type AgentConfigWithIdentity,
 		type AgentIdentity,
@@ -42,9 +42,6 @@
 	// Level 4 of unsaved-changes protection — see SheetCloseGuard.
 	let closeGuard = $state<SheetCloseGuardExports>()
 
-	// Determine agent type from the reserved superagent id
-	const isSuperagent = $derived(agentId === SUPERAGENT_AGENT_ID)
-
 	// Guards see changes only while the sheet is open — hasChanges stays
 	// stale true after the editor unmounts on close, so never feed it
 	// through ungated.
@@ -68,7 +65,7 @@
 		// Build partial update with only changed fields
 		const changes: Partial<AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>> =
 			{}
-		for (const field of getChangedFields(config, configuration, isSuperagent)) {
+		for (const field of getChangedFields(config, configuration, AGENT_FIELDS)) {
 			setConfigurationField(
 				changes as AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>,
 				field,
@@ -123,7 +120,6 @@
 			onSave={handleSave}
 			onCancel={handleCancel}
 			bind:hasChanges
-			{isSuperagent}
 		/>
 	</Sheet.Content>
 </Sheet.Root>

@@ -7,19 +7,24 @@
  */
 
 import { type HttpHandler, HttpResponse, http } from 'msw'
+import { deriveAgentId, isValidAgentName } from '#lib/agent-id.ts'
 import type { AgentIconName } from '../../components/agent-icons/index.ts'
-import { SUPERAGENT_AGENT_ID } from '../config.ts'
 import type { CursorPage } from '../services/utils/cursor.ts'
 import {
 	type AgentConfig,
 	type AgentConfigWithIdentity,
 	type AgentIdentity,
+	type AgentWithMembership,
 	type CronJob,
 	createDefaultHeartbeatConfig,
 	type ErrorResponse,
 	type GetAgentsResponse,
+	type GetSubagentsResponse,
 	type HeartbeatConfig,
-	SUPERAGENT_AGENT
+	type SubagentConfig,
+	type SubagentConfigWithIdentity,
+	type SubagentIdentity,
+	type SubagentWithMembership
 } from '../types/agent.ts'
 import type {
 	CreateMcpServerRequest,
@@ -35,7 +40,6 @@ import type {
 	ToggleToolRequest,
 	Tool
 } from '../types/tool.ts'
-import { deriveAgentId, isValidAgentName } from './agent-id.ts'
 import {
 	type McpServerRow,
 	type MockStore,
@@ -83,20 +87,29 @@ function normalizeCronJob(job: CronJob): CronJob {
  */
 export function createHandlers(store: MockStore): HttpHandler[] {
 	// AgentConfigWithIdentity. heartbeat is the saved row or the
-	// disabled default; name/icon come from the list entry (the
-	// constant covers the never-listed superagent).
+	// disabled default; name/icon come from the stored identity.
 	const buildDetail = (id: string): AgentConfigWithIdentity | null => {
 		const config = store.configurations.get(id)
-		if (!config) return null
-		const { name, icon } =
-			store.agents.find((agent) => agent.id === id) ?? SUPERAGENT_AGENT
+		const identity = store.agents.find((agent) => agent.id === id)
+		if (!config || !identity) return null
 		return {
 			id,
-			name,
-			icon,
+			name: identity.name,
+			icon: identity.icon,
 			...config,
 			heartbeat: store.heartbeats.get(id) ?? createDefaultHeartbeatConfig()
 		}
+	}
+
+	// SubagentConfigWithIdentity. Subagents carry identity plus their
+	// prompt texts — no heartbeat, cron jobs, or user context.
+	const buildSubagentDetail = (
+		id: string
+	): SubagentConfigWithIdentity | null => {
+		const config = store.subagentConfigurations.get(id)
+		const identity = store.subagents.find((subagent) => subagent.id === id)
+		if (!config || !identity) return null
+		return { ...identity, ...config }
 	}
 
 	// The provider catalog answers like the backend: the stored apiKey
@@ -344,11 +357,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 	}
 
 	return [
-		// The list mirrors the backend query: it never includes the system
-		// superagent. Per-id endpoints (config, thread) resolve it separately.
+		// The list mirrors the backend query: system ids (the `_` prefix)
+		// never appear. Per-id endpoints (config, thread) resolve them
+		// from the same stored identities.
 
 		http.get('*/api/agents', () =>
-			HttpResponse.json<GetAgentsResponse>({ agents: store.agents })
+			HttpResponse.json<GetAgentsResponse>({
+				agents: store.agents.filter((agent) => !agent.id.startsWith('_'))
+			})
 		),
 
 		http.post('*/api/auth/exchange', async ({ request }) => {
@@ -398,9 +414,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		http.get('*/api/agent/:id/thread', ({ request, params }) => {
 			const url = new URL(request.url)
 			const id = String(params.id)
-			const known =
-				id === SUPERAGENT_AGENT_ID ||
-				store.agents.some((agent) => agent.id === id)
+			const known = store.agents.some((agent) => agent.id === id)
 			if (!known) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: `Agent "${id}" not found` },
@@ -484,8 +498,15 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		}),
 
 		http.get('*/api/agent/:id/activity', ({ request, params }) => {
+			const id = String(params.id)
+			if (!store.agents.some((agent) => agent.id === id)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `Agent "${id}" not found` },
+					{ status: 404 }
+				)
+			}
 			const url = new URL(request.url)
-			const items = store.activity.get(String(params.id)) ?? []
+			const items = store.activity.get(id) ?? []
 			const cursor = url.searchParams.get('cursor')
 			if (cursor && !items.some((item) => item.id === cursor)) {
 				return HttpResponse.json<ErrorResponse>(
@@ -539,14 +560,17 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				...(soul !== undefined && { soul })
 			}
 			store.configurations.set(id, next)
-			// Keep the list entry in sync so refetches reflect renames/icon
-			// changes, mirroring the real backend's list behavior.
+			// Keep the stored identity in sync so refetches reflect
+			// renames/icon changes. System identity stays frozen, exactly
+			// like the backend's protection.
+			const isSystem = id.startsWith('_')
 			store.agents = store.agents.map((agent) =>
 				agent.id === id
 					? {
 							...agent,
-							...(name !== undefined && { name }),
-							...(icon !== undefined && { icon: icon as AgentIconName })
+							...(!isSystem && name !== undefined && { name }),
+							...(!isSystem &&
+								icon !== undefined && { icon: icon as AgentIconName })
 						}
 					: agent
 			)
@@ -677,10 +701,12 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				)
 			}
 
-			// Create ignores heartbeat/cronJobs like the backend; they
-			// have their own endpoints.
+			// Create ignores heartbeat/cronJobs like the backend (they
+			// have their own endpoints); userContext persists with the
+			// row, also like the backend.
 			store.configurations.set(id, {
 				soul: body.soul,
+				userContext: body.userContext,
 				operatingInstructions: body.operatingInstructions,
 				toolsContext: body.toolsContext
 			})
@@ -702,6 +728,231 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					messages: []
 				}
 			])
+			return HttpResponse.json({ id }, { status: 201 })
+		}),
+
+		// Subagents: the list mirrors the backend query (creation
+		// order), and the per-id endpoints answer 404 with the
+		// backend's message for unknown ids.
+		http.get('*/api/subagents', () =>
+			HttpResponse.json<GetSubagentsResponse>({ subagents: store.subagents })
+		),
+
+		http.get('*/api/subagent/:id/config', ({ params }) => {
+			const detail = buildSubagentDetail(String(params.id))
+			if (!detail) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `Subagent "${String(params.id)}" not found` },
+					{ status: 404 }
+				)
+			}
+			return HttpResponse.json(detail)
+		}),
+
+		http.patch('*/api/subagent/:id/config', async ({ request, params }) => {
+			const id = String(params.id)
+			let body: Partial<SubagentConfig> &
+				Partial<Pick<SubagentIdentity, 'name' | 'icon'>>
+			try {
+				body = (await request.json()) as Partial<SubagentConfig> &
+					Partial<Pick<SubagentIdentity, 'name' | 'icon'>>
+			} catch {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
+			const current = store.subagentConfigurations.get(id)
+			if (!current) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `Subagent "${id}" not found` },
+					{ status: 404 }
+				)
+			}
+			// Present fields overwrite; absent fields keep their stored
+			// value. soul replaces both columns as a unit.
+			store.subagentConfigurations.set(id, {
+				...current,
+				...(body.soul !== undefined && { soul: body.soul }),
+				...(body.operatingInstructions !== undefined && {
+					operatingInstructions: body.operatingInstructions
+				}),
+				...(body.toolsContext !== undefined && {
+					toolsContext: body.toolsContext
+				})
+			})
+			// Keep the list entry in sync so refetches reflect
+			// renames/icon changes, like the backend.
+			store.subagents = store.subagents.map((subagent) =>
+				subagent.id === id
+					? {
+							...subagent,
+							...(body.name !== undefined && { name: body.name }),
+							...(body.icon !== undefined && {
+								icon: body.icon as AgentIconName
+							})
+						}
+					: subagent
+			)
+			return HttpResponse.json(buildSubagentDetail(id))
+		}),
+
+		http.delete('*/api/subagent/:id', ({ params }) => {
+			const id = String(params.id)
+			if (!store.subagentConfigurations.has(id)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `Subagent "${id}" not found` },
+					{ status: 404 }
+				)
+			}
+			store.subagentConfigurations.delete(id)
+			store.subagents = store.subagents.filter((subagent) => subagent.id !== id)
+			// The DB's ON DELETE CASCADE: the deleted subagent's pairs go
+			// with it, leaving every other pair untouched.
+			for (const memberships of store.subagentMemberships.values()) {
+				memberships.delete(id)
+			}
+			return new HttpResponse(null, { status: 204 })
+		}),
+
+		// Team memberships: the inverse read behind the Used by list.
+		// Every stored identity is included once, system ones too.
+		http.get('*/api/subagent/:id/agents', ({ params }) => {
+			const id = String(params.id)
+			if (!store.subagentConfigurations.has(id)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `Subagent "${id}" not found` },
+					{ status: 404 }
+				)
+			}
+			const agents: AgentWithMembership[] = store.agents.map((agent) => ({
+				...agent,
+				enabled: store.subagentMemberships.get(agent.id)?.get(id) ?? false
+			}))
+			return HttpResponse.json({ agents })
+		}),
+
+		// The forward read: every configuration, disabled rows included.
+		http.get('*/api/agent/:id/subagents', ({ params }) => {
+			const id = String(params.id)
+			if (!store.agents.some((agent) => agent.id === id)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `Agent "${id}" not found` },
+					{ status: 404 }
+				)
+			}
+			const subagents: SubagentWithMembership[] = store.subagents.map(
+				(subagent) => ({
+					...subagent,
+					enabled: store.subagentMemberships.get(id)?.get(subagent.id) ?? false
+				})
+			)
+			return HttpResponse.json({ subagents })
+		}),
+
+		// The one membership write: desired state per pair, confirmed by
+		// the response. Never touches configuration or thread state.
+		http.patch(
+			'*/api/agent/:id/subagents/:subagentId',
+			async ({ request, params }) => {
+				const agentId = String(params.id)
+				const subagentId = String(params.subagentId)
+				let body: { enabled?: unknown }
+				try {
+					body = (await request.json()) as { enabled?: unknown }
+				} catch {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Invalid request body' },
+						{ status: 400 }
+					)
+				}
+				if (body.enabled === undefined || body.enabled === null) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'enabled is required' },
+						{ status: 400 }
+					)
+				}
+				if (typeof body.enabled !== 'boolean') {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Invalid request body' },
+						{ status: 400 }
+					)
+				}
+				if (!store.agents.some((agent) => agent.id === agentId)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `Agent "${agentId}" not found` },
+						{ status: 404 }
+					)
+				}
+				if (!store.subagentConfigurations.has(subagentId)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `Subagent "${subagentId}" not found` },
+						{ status: 404 }
+					)
+				}
+				let memberships = store.subagentMemberships.get(agentId)
+				if (!memberships) {
+					memberships = new Map()
+					store.subagentMemberships.set(agentId, memberships)
+				}
+				memberships.set(subagentId, body.enabled)
+				return HttpResponse.json({
+					agentId,
+					subagentId,
+					enabled: body.enabled
+				})
+			}
+		),
+
+		// Create: the server owns id derivation. Invalid names are
+		// rejected with 400, colliding derived ids with 409 — never
+		// auto-suffixed.
+		http.post('*/api/subagent', async ({ request }) => {
+			let body: Partial<Pick<SubagentIdentity, 'name' | 'icon'>> &
+				Partial<SubagentConfig>
+			try {
+				body = (await request.json()) as Partial<
+					Pick<SubagentIdentity, 'name' | 'icon'>
+				> &
+					Partial<SubagentConfig>
+			} catch {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
+			const name = body.name ?? ''
+			if (!isValidAgentName(name)) {
+				return HttpResponse.json<ErrorResponse>(
+					{
+						message:
+							'Invalid subagent name: use letters, digits and single spaces only'
+					},
+					{ status: 400 }
+				)
+			}
+
+			const id = deriveAgentId(name)
+			if (
+				store.subagentConfigurations.has(id) ||
+				store.subagents.some((subagent) => subagent.id === id)
+			) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `A subagent named "${name}" already exists` },
+					{ status: 409 }
+				)
+			}
+
+			store.subagentConfigurations.set(id, {
+				soul: body.soul ?? { personality: '', identity: '' },
+				operatingInstructions: body.operatingInstructions ?? '',
+				toolsContext: body.toolsContext ?? ''
+			})
+			store.subagents.push({
+				id,
+				name,
+				icon: (body.icon ?? 'bot') as AgentIconName
+			})
 			return HttpResponse.json({ id }, { status: 201 })
 		}),
 

@@ -6,14 +6,16 @@ import { createCronJob, deleteCronJob, getCronJobs } from '#lib/services/agent'
 import { invalidateCronJobs } from '#lib/services/agent/cron-jobs.svelte'
 import type { AgentConfig, AgentIdentity, CronJob } from '#lib/types/agent'
 
+type EditableAgentConfig = AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>
+
 vi.mock('#lib/services/agent/config', () => ({
 	getCronJobs: vi.fn(),
 	createCronJob: vi.fn(),
 	updateCronJob: vi.fn(),
 	deleteCronJob: vi.fn(),
-	// The Tools panel fetches on open; empty catalog keeps the
+	// The Tools panel fetches on open; an empty listing keeps the
 	// textarea tests free of tool rows.
-	getAgentTools: vi.fn().mockResolvedValue([]),
+	getAgentTools: vi.fn().mockResolvedValue({ tools: [], servers: [] }),
 	toggleAgentTool: vi.fn(),
 	toggleAgentMcp: vi.fn()
 }))
@@ -58,26 +60,23 @@ function createDefaultAgentConfig(): AgentConfig &
 // Helper to create props
 function createProps(
 	overrides: Partial<{
-		configuration: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>
-		onSave: (
-			config: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>
-		) => void | Promise<void>
+		agentId: string | undefined
+		configuration: EditableAgentConfig
+		onSave: (config: EditableAgentConfig) => void | Promise<void>
 		onCancel: () => void
 		saveLabel: string
 		cancelLabel: string
 		helperText: string
-		isSuperagent: boolean
 	}> = {}
 ) {
 	return {
-		agentId: '_superagent',
+		agentId: '_superagent' as string | undefined,
 		configuration: createDefaultSuperagentConfig(),
 		onSave: vi.fn(),
 		onCancel: vi.fn(),
 		saveLabel: 'Save',
 		cancelLabel: 'Cancel',
 		helperText: 'Test helper text',
-		isSuperagent: true,
 		...overrides
 	}
 }
@@ -124,12 +123,12 @@ describe('AgentConfigEditor', () => {
 		})
 	})
 
-	describe('Field list - superagent agent', () => {
+	describe('Field list - agent', () => {
 		beforeEach(() => {
 			vi.clearAllMocks()
 		})
 
-		it('shows all superagent-specific fields', async () => {
+		it('shows every agent field', async () => {
 			render(AgentConfigEditor, createProps())
 
 			// Name field button; icon has no nav entry — picker lives in the
@@ -180,41 +179,27 @@ describe('AgentConfigEditor', () => {
 		})
 	})
 
-	describe('Field list - Non-superagent agent', () => {
-		beforeEach(() => {})
-
-		it('shows fields specific to non-superagent agents (no User Context, no Cron Jobs)', async () => {
+	describe('Field list - agent creation', () => {
+		it('omits Cron Jobs until the agent exists', async () => {
 			render(
 				AgentConfigEditor,
 				createProps({
-					configuration: createDefaultAgentConfig(),
-					isSuperagent: false
+					agentId: undefined,
+					configuration: createDefaultAgentConfig()
 				})
 			)
 
-			// Name button
 			await expect
 				.element(page.getByRole('button', { name: /^name$/i }))
 				.toBeVisible()
-			expect(page.getByRole('button', { name: /^icon$/i }).query()).toBeNull()
-			// Soul button
 			await expect
-				.element(page.getByRole('button', { name: /^soul$/i }))
-				.toBeVisible()
-			await expect
-				.element(page.getByRole('button', { name: /operating instructions/i }))
-				.toBeVisible()
-			await expect
-				.element(page.getByRole('button', { name: /^Tools$/ }))
+				.element(page.getByRole('button', { name: /user context/i }))
 				.toBeVisible()
 			await expect
 				.element(page.getByRole('button', { name: /heartbeat/i }))
 				.toBeVisible()
 
-			// Should NOT have User Context or Cron Jobs
-			expect(
-				page.getByRole('button', { name: /user context/i }).query()
-			).toBeNull()
+			// Cron jobs need a persisted agent id.
 			expect(
 				page.getByRole('button', { name: /cron jobs/i }).query()
 			).toBeNull()
@@ -289,7 +274,7 @@ describe('AgentConfigEditor', () => {
 			await expect.element(page.getByLabelText(/enabled/i)).toBeVisible()
 		})
 
-		it('switches to Cron Jobs when clicked (superagent only)', async () => {
+		it('switches to Cron Jobs when clicked', async () => {
 			render(AgentConfigEditor, createProps())
 
 			await page.getByRole('button', { name: /cron jobs/i }).click()
@@ -566,51 +551,6 @@ describe('AgentConfigEditor', () => {
 			await expect.element(page.getByLabelText(/duration/i)).toBeVisible()
 			// Content textarea
 			await expect.element(page.getByLabelText(/content/i)).toBeVisible()
-		})
-	})
-
-	describe('isSuperagent prop override', () => {
-		it('uses isSuperagent=false to hide Cron Jobs even when route detection says superagent', async () => {
-			// But we explicitly set isSuperagent=false
-			render(AgentConfigEditor, createProps({ isSuperagent: false }))
-
-			// Should NOT show Cron Jobs or User Context
-			expect(
-				page.getByRole('button', { name: /cron jobs/i }).query()
-			).toBeNull()
-			expect(
-				page.getByRole('button', { name: /user context/i }).query()
-			).toBeNull()
-
-			// Should show fields for non-superagent agents
-			await expect
-				.element(page.getByRole('button', { name: /^name$/i }))
-				.toBeVisible()
-			await expect
-				.element(page.getByRole('button', { name: /soul/i }))
-				.toBeVisible()
-			await expect
-				.element(page.getByRole('button', { name: /heartbeat/i }))
-				.toBeVisible()
-		})
-
-		it('uses isSuperagent=true to show Cron Jobs even when route detection says non-superagent agent', async () => {
-			// Route detection would say non-superagent agent
-
-			// But we explicitly set isSuperagent=true with superagent config
-			const superagentConfig = createDefaultSuperagentConfig()
-			render(
-				AgentConfigEditor,
-				createProps({ configuration: superagentConfig, isSuperagent: true })
-			)
-
-			// Should show Cron Jobs and User Context
-			await expect
-				.element(page.getByRole('button', { name: /cron jobs/i }))
-				.toBeVisible()
-			await expect
-				.element(page.getByRole('button', { name: /user context/i }))
-				.toBeVisible()
 		})
 	})
 
@@ -1038,57 +978,6 @@ describe('AgentConfigEditor', () => {
 				.element(page.getByText('Weekly cache cleanup').first())
 				.toBeVisible()
 			expect(hasChanges).toBe(false)
-		})
-	})
-
-	describe('Non-superagent agent - no Cron Jobs crash', () => {
-		it('does not crash when clicking Cron Jobs on non-superagent agent (field not shown)', async () => {
-			const config = createDefaultAgentConfig()
-
-			render(
-				AgentConfigEditor,
-				createProps({ configuration: config, isSuperagent: false })
-			)
-
-			// Cron Jobs button should not exist for non-superagent agent
-			expect(
-				page.getByRole('button', { name: /cron jobs/i }).query()
-			).toBeNull()
-		})
-
-		it('uses isSuperagent prop correctly for new agent page scenario', async () => {
-			// Simulate new agent page where route would be /agents/new
-			// Route detection might return ava, but we pass isSuperagent=false
-			const agentConfig = createDefaultAgentConfig()
-			render(
-				AgentConfigEditor,
-				createProps({ configuration: agentConfig, isSuperagent: false })
-			)
-
-			// Should show fields for non-superagent agents only
-			await expect
-				.element(page.getByRole('button', { name: /^name$/i }))
-				.toBeVisible()
-			await expect
-				.element(page.getByRole('button', { name: /soul/i }))
-				.toBeVisible()
-			await expect
-				.element(page.getByRole('button', { name: /heartbeat/i }))
-				.toBeVisible()
-
-			// Should NOT show superagent-only fields
-			expect(
-				page.getByRole('button', { name: /cron jobs/i }).query()
-			).toBeNull()
-			expect(
-				page.getByRole('button', { name: /user context/i }).query()
-			).toBeNull()
-
-			// Clicking heartbeat should work without crash
-			await page.getByRole('button', { name: /heartbeat/i }).click()
-			await expect
-				.element(page.getByRole('checkbox', { name: 'Enabled' }))
-				.toBeVisible()
 		})
 	})
 })

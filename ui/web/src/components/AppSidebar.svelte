@@ -5,12 +5,14 @@
 		LogOut,
 		Plus,
 		Puzzle,
-		Server
+		Server,
+		Users
 	} from '@lucide/svelte'
 	import { onMount } from 'svelte'
 	import AgentIcon from '#components/agent-icons/index.svelte'
 	import { Button } from '#components/ui/button'
 	import * as Sidebar from '#components/ui/sidebar'
+	import { SIDEBAR_KEYBOARD_SHORTCUT } from '#components/ui/sidebar/constants'
 	import * as Tooltip from '#components/ui/tooltip'
 	import { authStore } from '#lib/auth'
 	import { APP_NAME } from '#lib/config'
@@ -43,7 +45,47 @@
 			sidebar.toggle()
 		}
 	})
+
+	// The management views (subagents, plugins) carry their own sidebar
+	// beside the app sidebar, so the app sidebar rides collapsed while one
+	// is mounted. One owner keyed on the route: switching between two
+	// management views changes nothing, leaving restores the user's
+	// persisted preference, and a mid-view manual toggle is respected
+	// because the restore reads the store, not a captured snapshot.
+	const isManagementView = $derived(
+		(page.route.id ?? '').startsWith('/(app)/subagents') ||
+			(page.route.id ?? '').startsWith('/(app)/plugins')
+	)
+	let autoCollapsed = false
+	let wasManagement = false
+
+	$effect(() => {
+		const management = isManagementView
+		if (management === wasManagement) return
+		wasManagement = management
+		if (management) {
+			if (!sidebar.isMobile && sidebar.open) {
+				sidebar.setOpen(false)
+				autoCollapsed = true
+			}
+		} else if (autoCollapsed) {
+			autoCollapsed = false
+			sidebar.setOpen(localStorage.getItem(SIDEBAR_STATE_KEY) !== 'collapsed')
+		}
+	})
+
+	// One persistence rule for every user toggle: the header button and
+	// the keyboard shortcut both write the store; programmatic shifts
+	// (management views, mobile overlay) never do.
+	function handleShortcut(e: KeyboardEvent): void {
+		if (e.key !== SIDEBAR_KEYBOARD_SHORTCUT || !(e.metaKey || e.ctrlKey)) return
+		e.preventDefault()
+		sidebar.toggle()
+		saveOrDeleteSidebarState()
+	}
 </script>
+
+<svelte:window onkeydown={handleShortcut} />
 
 <Sidebar.Root collapsible="icon">
 	<Sidebar.Header
@@ -111,7 +153,7 @@
 		</Sidebar.Group>
 		<Sidebar.Separator />
 		<Sidebar.Group class="min-h-0 flex-1">
-			<Sidebar.GroupLabel>Specialized Agents</Sidebar.GroupLabel>
+			<Sidebar.GroupLabel>Agents</Sidebar.GroupLabel>
 			<Sidebar.GroupContent class="flex min-h-0 flex-1 flex-col">
 				<Sidebar.Menu class="max-h-5/6 min-h-0 flex-1">
 					<div class="min-h-0 overflow-y-auto">
@@ -155,6 +197,25 @@
 							<Plus class="size-4" />
 							<span class="group-data-[collapsible=icon]:hidden"
 								>New Agent</span
+							>
+						</Button>
+					</Sidebar.MenuItem>
+					<!-- Manage Subagents: the subagent configurations live in
+					     their own management page. -->
+					<Sidebar.MenuItem>
+						<Button
+							variant="secondary"
+							size="sm"
+							href={resolve('/(app)/subagents')}
+							class="w-full justify-start gap-2 group-data-[collapsible=icon]:justify-center {(
+								page.route.id ?? ''
+							).startsWith('/(app)/subagents')
+								? ''
+								: 'opacity-50 hover:opacity-100'}"
+						>
+							<Users class="size-4" />
+							<span class="group-data-[collapsible=icon]:hidden"
+								>Manage Subagents</span
 							>
 						</Button>
 					</Sidebar.MenuItem>

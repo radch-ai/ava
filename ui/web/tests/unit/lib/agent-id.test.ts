@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { deriveAgentId, isValidAgentName } from '#lib/mocks/agent-id'
+import { deriveAgentId, isValidAgentName } from '#lib/agent-id'
 
 describe('isValidAgentName', () => {
 	it('accepts single words', () => {

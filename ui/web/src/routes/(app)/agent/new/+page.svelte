@@ -5,6 +5,7 @@
 		UnsavedChangesGuards,
 		type UnsavedChangesGuardsExports
 	} from '#components/unsaved-changes'
+	import { isValidAgentName } from '#lib/agent-id'
 	import { createAgent, updateHeartbeat } from '#lib/services/agent'
 	import {
 		type AgentConfig,
@@ -14,7 +15,6 @@
 	} from '#lib/types/agent'
 	import { goto, invalidate } from '$app/navigation'
 	import { resolve } from '$app/paths'
-	import { isValidAgentName } from './agent-name'
 
 	let configuration = $state(createDefaultAgentConfig())
 	let hasChanges = $state(false)
@@ -46,7 +46,13 @@
 
 		// The server derives the id from the display name and rejects
 		// invalid or duplicate names; the client never invents an id.
-		const createdAgent = await createAgent({ ...config, name })
+		// An unset user context is omitted, not sent as '': the backend
+		// stores NULL for an absent field, like the seeded agent.
+		const createdAgent = await createAgent({
+			...config,
+			name,
+			userContext: config.userContext || undefined
+		})
 		// The heartbeat row is written by its own endpoint; skip the
 		// call when the editor still holds the disabled default.
 		if (
@@ -55,9 +61,8 @@
 		) {
 			await updateHeartbeat(createdAgent.id, config.heartbeat)
 		}
-		// Refresh the agents list so the sidebar shows the new agent.
-		// Awaited so the target page's parent data already includes the
-		// new agent when its load looks it up.
+		// Refresh the agents list so the sidebar shows the new agent
+		// before navigation opens its page.
 		await invalidate('app:agents')
 		await guard?.bypassNavigation(() =>
 			goto(resolve('/(app)/agent/[agentId]', { agentId: createdAgent.id }))
@@ -80,7 +85,6 @@
 			saveLabel="Create Agent"
 			cancelLabel="Cancel"
 			helperText="Start by setting the agent name, then configure other options."
-			isSuperagent={false}
 			bind:hasChanges
 		/>
 	</div>

@@ -38,17 +38,6 @@ describe('CronJobEditor', () => {
 		vi.clearAllMocks()
 	})
 
-	it('shows the create-first placeholder without an agent', async () => {
-		render(CronJobEditor, {})
-
-		await expect
-			.element(
-				page.getByText('Create Agent first and then edit from Agent Settings.')
-			)
-			.toBeVisible()
-		expect(getCronJobs).not.toHaveBeenCalled()
-	})
-
 	it('fetches the list on open and renders it', async () => {
 		mockGet([job])
 

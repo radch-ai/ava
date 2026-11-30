@@ -92,6 +92,7 @@ test.describe('agent detail page', () => {
 		const agentName = `Detail Empty Activity ${Date.now()}`
 		await createAgentViaUi(page, agentName)
 
+		await page.getByRole('tab', { name: /activity/i }).click()
 		const noActivityText = page.getByText(/no activity yet/i)
 		await expect(noActivityText).toBeVisible()
 	})
@@ -102,6 +103,7 @@ test.describe('agent detail page', () => {
 		const agentName = `Detail Error Activity ${Date.now()}`
 		await createAgentViaUi(page, agentName)
 
+		await page.getByRole('tab', { name: /activity/i }).click()
 		const errorText = page.locator('.text-destructive')
 		const hasError = await errorText.isVisible().catch(() => false)
 
@@ -117,6 +119,7 @@ test.describe('agent detail page', () => {
 		const agentName = `Detail Loadmore Activity ${Date.now()}`
 		await createAgentViaUi(page, agentName)
 
+		await page.getByRole('tab', { name: /activity/i }).click()
 		const loadMoreButton = page.getByRole('button', { name: /load more/i })
 		const isVisible = await loadMoreButton.isVisible().catch(() => false)
 
@@ -129,6 +132,7 @@ test.describe('agent detail page', () => {
 		const agentName = `Detail Card Activity ${Date.now()}`
 		await createAgentViaUi(page, agentName)
 
+		await page.getByRole('tab', { name: /activity/i }).click()
 		const noActivityPlaceholder = page.getByText(/no activity yet/i)
 		const hasEmptyState = await noActivityPlaceholder
 			.isVisible()
@@ -144,14 +148,22 @@ test.describe('agent detail page', () => {
 		}
 	})
 
-	test('should show CTA button to ask superagent', async ({ page }) => {
+	test('should not show the former ask-Ava hand-off', async ({ page }) => {
 		const agentName = `Detail Cta ${Date.now()}`
 		await createAgentViaUi(page, agentName)
-		// CTA button is a link styled as button - use accessible selector
 		const ctaButton = page.getByRole('link', {
 			name: /ask ava about this agent/i
 		})
-		await expect(ctaButton).toBeVisible()
+		await expect(ctaButton).toHaveCount(0)
+	})
+
+	test('should offer the same conversation composer for a user-created agent', async ({
+		page
+	}) => {
+		const agentName = `Detail Composer ${Date.now()}`
+		await createAgentViaUi(page, agentName)
+
+		await expect(page.getByPlaceholder('Enter your query!')).toBeVisible()
 	})
 
 	test('should return 404 for non-existent agent', async ({ page }) => {

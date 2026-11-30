@@ -32,18 +32,9 @@
 
 	let { data, children }: { data: LayoutData; children: Snippet } = $props()
 
-	// This layout's component sits inside the app shell's provider, so
-	// useSidebar() here resolves the *app* sidebar. While the plugins
-	// view is mounted it collapses to its icon rail so this view's own
-	// sidebar fits beside it — an in-memory shift only, captured once
-	// on entry and undone on leave: the persisted state is never
-	// touched and a manual re-expand mid-view is not fought.
-	const app = Sidebar.useSidebar()
-	const collapseAppSidebar = !app.isMobile && app.open
-	if (collapseAppSidebar) app.setOpen(false)
-	$effect(() => () => {
-		if (collapseAppSidebar) app.setOpen(true)
-	})
+	// The app sidebar rides collapsed while this view is mounted; AppSidebar
+	// owns that shift (one route-keyed owner, shared with subagents).
+
 	// The footer's Add button opens the dialog in place; a saved
 	// server joins the sidebar's listing.
 	let addOpen = $state(false)

@@ -6,7 +6,9 @@ import type {
 	AgentConfig,
 	AgentIdentity,
 	CronJob,
-	HeartbeatConfig
+	HeartbeatConfig,
+	SubagentConfig,
+	SubagentIdentity
 } from '../types/agent.ts'
 /** A provider row as the mock stores it — apiKey included but never
  * sent in a response (hasKey is the response field). ids are opaque
@@ -60,8 +62,16 @@ export interface MockStore {
 	configurations: Map<string, Omit<AgentConfig, 'heartbeat' | 'cronJobs'>>
 	/** Heartbeat row per agent id — absent until one is saved. */
 	heartbeats: Map<string, HeartbeatConfig>
-	/** Cron rows per agent id — superagent only today. */
+	/** Cron rows per agent id — empty until one is created. */
 	cronJobs: Map<string, CronJob[]>
+	/** Subagent configurations — identity plus their editable text. */
+	subagents: SubagentIdentity[]
+	/** Config text per subagent id — the subagents columns. */
+	subagentConfigurations: Map<string, SubagentConfig>
+	/** Team memberships: agent id → subagent id → desired state.
+	 * Absence reads as disabled; disabling keeps the entry, matching
+	 * the backend's stored row. */
+	subagentMemberships: Map<string, Map<string, boolean>>
 	/** The provider catalog, id-ordered like the backend's query. */
 	providers: ProviderRow[]
 	/** The installed tool catalog — built-ins default ON. */
@@ -93,14 +103,17 @@ const ANCHOR = Date.parse('2026-10-23T12:00:00Z')
 const minutesAgo = (minutes: number): string =>
 	new Date(ANCHOR - minutes * 60_000).toISOString()
 
-/** Seeded user-created agents; the system superagent is never in the list. */
+/** Seeded agents in creation order — the system superagent included. The
+ * navigation list filters system ids; detail and membership reads use
+ * the stored identity directly. */
 const AGENT_SEEDS: AgentIdentity[] = [
+	{ id: SUPERAGENT_AGENT_ID, name: SUPERAGENT_NAME, icon: 'message-square' },
 	{ id: 'research', name: 'Research', icon: 'globe' },
 	{ id: 'scribe', name: 'Scribe', icon: 'pencil' },
 	{ id: 'sentinel', name: 'Sentinel', icon: 'shield' }
 ]
 
-/** Configuration seeds keyed by agent id (`_superagent` is system-reserved). */
+/** Configuration seeds keyed by agent id. */
 const SUPERAGENT_CONFIG = {
 	soul: {
 		personality:
@@ -125,9 +138,27 @@ const HEARTBEATS: Record<string, HeartbeatConfig> = {
 	}
 }
 
-/** Cron jobs are user-created; none seeded. */
-const CRON_JOBS: Record<string, CronJob[]> = {
-	[SUPERAGENT_AGENT_ID]: []
+/** Cron jobs are user-created; none seeded for any agent. */
+const CRON_JOBS: Record<string, CronJob[]> = {}
+
+/** One seeded subagent, so the management sidebar has a row to open. */
+const SUBAGENT_SEEDS: SubagentIdentity[] = [
+	{ id: 'librarian', name: 'Librarian', icon: 'globe' }
+]
+
+/** Subagent configuration seeds keyed by subagent id. */
+const SUBAGENT_CONFIGS: Record<string, SubagentConfig> = {
+	librarian: {
+		soul: {
+			personality:
+				'Patient and precise — finds the source, quotes it, and never guesses.',
+			identity:
+				'The Librarian is a reusable research worker: it reads, cross-checks, and returns cited findings.'
+		},
+		operatingInstructions:
+			'Answer with the sources you consulted. Flag anything you could not verify instead of filling the gap.',
+		toolsContext: ''
+	}
 }
 
 /** Demo catalog seed — the mock's stand-in for connections a user
@@ -461,17 +492,19 @@ export function createSeedData(): MockStore {
 		],
 		// Every other agent starts on its own empty thread, exactly as
 		// the backend seeds one at creation.
-		...AGENT_SEEDS.map((agent): [string, MockThread[]] => [
-			agent.id,
-			[
-				{
-					id: `${agent.id}-t1`,
-					previousId: null,
-					createdAt: minutesAgo(0),
-					messages: []
-				}
+		...AGENT_SEEDS.filter((agent) => agent.id !== SUPERAGENT_AGENT_ID).map(
+			(agent): [string, MockThread[]] => [
+				agent.id,
+				[
+					{
+						id: `${agent.id}-t1`,
+						previousId: null,
+						createdAt: minutesAgo(0),
+						messages: []
+					}
+				]
 			]
-		])
+		)
 	])
 
 	const store: MockStore = {
@@ -479,13 +512,14 @@ export function createSeedData(): MockStore {
 		configurations: new Map(CONFIGURATIONS),
 		heartbeats: new Map(Object.entries(HEARTBEATS)),
 		cronJobs: new Map(Object.entries(CRON_JOBS)),
+		subagents: [...SUBAGENT_SEEDS],
+		subagentConfigurations: new Map(Object.entries(SUBAGENT_CONFIGS)),
+		subagentMemberships: new Map(),
 		providers: structuredClone(PROVIDER_SEEDS),
 		tools: structuredClone(TOOL_SEEDS),
 		mcpServers: structuredClone(MCP_SERVER_SEEDS),
 		agentDisabledTools: new Map(
-			[SUPERAGENT_AGENT_ID, ...AGENT_SEEDS.map((agent) => agent.id)].map(
-				(id) => [id, new Set<string>()]
-			)
+			AGENT_SEEDS.map((agent) => [agent.id, new Set<string>()])
 		),
 		agentMcpGates: new Map(
 			[...AGENT_SEEDS.map((agent) => agent.id)].map((id) => [

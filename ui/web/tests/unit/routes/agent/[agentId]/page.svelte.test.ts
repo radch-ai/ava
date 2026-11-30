@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
-import type { ActivityFeed, AgentActivityItem } from '#lib/services/agent'
-import type { AgentIdentity } from '#lib/types/agent'
+import type {
+	ActivityFeed,
+	AgentActivityItem,
+	AgentThread
+} from '#lib/services/agent'
+import type { AgentConfigWithIdentity, AgentIdentity } from '#lib/types/agent'
 import AgentPageTestWrapper from './AgentPageTestWrapper.svelte'
 
 vi.mock('#lib/services/agent/ws', () => ({
@@ -21,44 +25,47 @@ vi.mock('#lib/services/agent', async (importOriginal) => {
 	return {
 		...actual,
 		getAgentActivityFeed: vi.fn(),
-		mergePastFeed: vi.fn(),
-		getAgentThread: vi.fn(),
-		getAgentConfig: vi.fn(),
-		updateAgentConfig: vi.fn(),
-		updateHeartbeat: vi.fn(),
-		updateCronJobs: vi.fn(),
-		createAgent: vi.fn()
+		mergePastFeed: vi.fn()
 	}
 })
 
-vi.mock('$app/paths', () => ({
-	resolve: vi.fn((path: string, params?: Record<string, string>) => {
-		const result = path.replace(/^\/?\([^)]*\)\//, '/')
-		return params?.agentId
-			? result.replace('[agentId]', params.agentId)
-			: result
-	})
+// The catalog stays deterministically unloaded: the page's phantom
+// selection revert never fires, so a stored model survives for
+// switch-scoping assertions.
+vi.mock('#lib/services/providers', () => ({
+	getModels: vi.fn().mockRejectedValue(new Error('catalog unavailable in test'))
 }))
 
-import {
-	createAgentSocket,
-	getAgentActivityFeed,
-	mergePastFeed
-} from '#lib/services/agent'
+import { getAgentActivityFeed, mergePastFeed } from '#lib/services/agent'
 
 const mockGetAgentActivityFeed = vi.mocked(getAgentActivityFeed)
 const mockMergePastFeed = vi.mocked(mergePastFeed)
 
-const agents: Record<string, AgentIdentity> = {
-	support: {
-		id: 'support',
-		name: 'Support',
-		icon: 'bot'
-	},
-	analyst: {
-		id: 'analyst',
-		name: 'Analyst',
-		icon: 'chart-column'
+const support: AgentIdentity = {
+	id: 'support',
+	name: 'Support',
+	icon: 'bot'
+}
+
+const analyst: AgentIdentity = {
+	id: 'analyst',
+	name: 'Analyst',
+	icon: 'chart-column'
+}
+
+function configurationFor(agent: AgentIdentity): AgentConfigWithIdentity {
+	return {
+		...agent,
+		soul: { personality: '', identity: '' },
+		userContext: '',
+		operatingInstructions: '',
+		toolsContext: '',
+		heartbeat: {
+			enabled: false,
+			duration: '1hr',
+			content: '',
+			model: undefined
+		}
 	}
 }
 
@@ -85,20 +92,33 @@ function createActivityFeed(
 	}
 }
 
-function createPageData(overrides: Record<string, unknown> = {}) {
+function createThread(overrides: Partial<AgentThread> = {}): AgentThread {
 	return {
-		agent: agents.support,
-		activityFeed: createActivityFeed(),
-		activityError: null,
-		thread: null,
+		items: [],
+		nextCursor: null,
+		threadId: 'thread-1',
+		...overrides
+	}
+}
+
+function createPageData(
+	agent: AgentIdentity = support,
+	overrides: Record<string, unknown> = {}
+) {
+	return {
+		agent,
+		configuration: configurationFor(agent),
+		thread: createThread(),
 		threadError: null,
 		...overrides
 	}
 }
 
-describe('AgentPage (non-superagent branch)', () => {
+describe('AgentPage', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
+		mockGetAgentActivityFeed.mockResolvedValue(createActivityFeed())
+		mockMergePastFeed.mockImplementation((current) => current)
 	})
 
 	afterEach(async () => {
@@ -106,313 +126,264 @@ describe('AgentPage (non-superagent branch)', () => {
 	})
 
 	describe('Agent header', () => {
-		it('renders support agent header', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({ agent: agents.support })
-			})
+		it('renders the agent header for a user-created agent', async () => {
+			render(AgentPageTestWrapper, { data: createPageData(support) })
 
 			await expect.element(page.getByText('Support')).toBeVisible()
-		})
-
-		it('renders analyst agent header', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({ agent: agents.analyst })
-			})
-
-			await expect.element(page.getByText('Analyst')).toBeVisible()
-		})
-
-		it('does not render tabs for non-superagent agents', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({ agent: agents.analyst })
-			})
-
 			await expect
-				.element(page.getByRole('tab', { name: /conversation/i }))
-				.not.toBeInTheDocument()
-			await expect
-				.element(page.getByRole('tab', { name: /activity/i }))
-				.not.toBeInTheDocument()
-		})
-	})
-
-	describe('Activity feed - real data', () => {
-		it('renders activity items from page data', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [createActivityItem({ action: 'Synced inbox' })]
-					})
-				})
-			})
-
-			await expect.element(page.getByText('Synced inbox')).toBeVisible()
-		})
-
-		it('shows a load more button when nextCursor exists', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [createActivityItem()],
-						nextCursor: 'cursor-abc'
-					})
-				})
-			})
-
-			await expect
-				.element(page.getByRole('button', { name: /load more/i }))
+				.element(page.getByRole('button', { name: 'Subagents for Support' }))
 				.toBeVisible()
 		})
 
-		it('does not show load more button when nextCursor is null', async () => {
+		it('renders the same tabs for every agent', async () => {
+			render(AgentPageTestWrapper, { data: createPageData(analyst) })
+
+			await expect
+				.element(page.getByRole('tab', { name: /conversation/i }))
+				.toBeVisible()
+			await expect
+				.element(page.getByRole('tab', { name: /activity/i }))
+				.toBeVisible()
+		})
+	})
+
+	describe('Conversation is the initial surface', () => {
+		it('shows the empty conversation state', async () => {
+			render(AgentPageTestWrapper, { data: createPageData() })
+
+			await expect
+				.element(page.getByText('No messages yet. Start a conversation!'))
+				.toBeVisible()
+		})
+
+		it('renders stored thread items', async () => {
 			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [createActivityItem()]
+				data: createPageData(support, {
+					thread: createThread({
+						items: [
+							{
+								id: 'm1',
+								role: 'user',
+								content: 'Hello there',
+								createdAt: new Date().toISOString()
+							}
+						]
 					})
 				})
 			})
 
-			await expect
-				.element(page.getByRole('button', { name: /load more/i }))
-				.not.toBeInTheDocument()
+			await expect.element(page.getByText('Hello there')).toBeVisible()
 		})
 
-		it('shows an empty state when no activity items exist', async () => {
+		it('shows a thread error without failing the page', async () => {
 			render(AgentPageTestWrapper, {
-				data: createPageData()
+				data: createPageData(support, { threadError: 'Thread unavailable' })
 			})
+
+			await expect.element(page.getByText('Thread unavailable')).toBeVisible()
+		})
+
+		it('renders composer and model selector for a user-created agent', async () => {
+			render(AgentPageTestWrapper, { data: createPageData() })
+
+			await expect.element(page.getByText('Model:')).toBeVisible()
+			await expect.element(page.getByRole('textbox')).toBeVisible()
+		})
+
+		it('does not render the former Ask Ava hand-off', async () => {
+			render(AgentPageTestWrapper, { data: createPageData() })
+
+			expect(page.getByRole('link', { name: /ask ava/i }).query()).toBeNull()
+		})
+
+		it('does not fetch activity before the tab is opened', async () => {
+			render(AgentPageTestWrapper, { data: createPageData() })
+
+			expect(mockGetAgentActivityFeed).not.toHaveBeenCalled()
+		})
+	})
+
+	describe('Lazy activity feed', () => {
+		it('loads and renders activity after opening the tab', async () => {
+			mockGetAgentActivityFeed.mockResolvedValue(
+				createActivityFeed({
+					items: [createActivityItem({ action: 'Synced inbox' })]
+				})
+			)
+
+			render(AgentPageTestWrapper, { data: createPageData() })
+			await page.getByRole('tab', { name: /activity/i }).click()
+
+			expect(mockGetAgentActivityFeed).toHaveBeenCalledWith('support')
+			await expect.element(page.getByText('Synced inbox')).toBeVisible()
+		})
+
+		it('shows an empty state when the feed has no items', async () => {
+			render(AgentPageTestWrapper, { data: createPageData() })
+			await page.getByRole('tab', { name: /activity/i }).click()
 
 			await expect.element(page.getByText('No activity yet.')).toBeVisible()
 		})
 
-		it('shows an error state when activityError is set', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityError: 'Failed to load activity'
-				})
-			})
+		it('shows a load error from the feed', async () => {
+			mockGetAgentActivityFeed.mockRejectedValue(
+				new Error('Failed to load activity')
+			)
+
+			render(AgentPageTestWrapper, { data: createPageData() })
+			await page.getByRole('tab', { name: /activity/i }).click()
 
 			await expect
 				.element(page.getByText('Failed to load activity'))
 				.toBeVisible()
 		})
 
-		it('shows triggeredBy and status in activity cards', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [
-							createActivityItem({
-								action: 'Processed ticket',
-								triggeredBy: 'heartbeat'
-							})
-						]
-					})
+		it('shows a load more button when the feed has more pages', async () => {
+			mockGetAgentActivityFeed.mockResolvedValue(
+				createActivityFeed({
+					items: [createActivityItem()],
+					nextCursor: 'cursor-abc'
 				})
-			})
+			)
 
-			await expect.element(page.getByText(/heartbeat/)).toBeVisible()
-			await expect.element(page.getByText('completed')).toBeVisible()
-		})
-
-		it('shows failed status indicator', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [
-							createActivityItem({
-								action: 'Error task',
-								status: 'failed',
-								message: 'Connection timeout'
-							})
-						]
-					})
-				})
-			})
+			render(AgentPageTestWrapper, { data: createPageData() })
+			await page.getByRole('tab', { name: /activity/i }).click()
 
 			await expect
-				.element(page.getByText('failed', { exact: true }))
-				.toBeVisible()
-			await expect.element(page.getByText('Connection timeout')).toBeVisible()
-		})
-
-		it('shows running status indicator', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [
-							createActivityItem({
-								action: 'Active task',
-								status: 'running'
-							})
-						]
-					})
-				})
-			})
-
-			await expect
-				.element(page.getByText('running', { exact: true }))
+				.element(page.getByRole('button', { name: /load more/i }))
 				.toBeVisible()
 		})
-	})
 
-	describe('Activity feed - load more', () => {
-		it('load more button is clickable when nextCursor exists', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [createActivityItem()],
-						nextCursor: 'cursor-abc'
-					})
-				})
-			})
-
-			const button = page.getByRole('button', { name: /load more/i })
-			await expect.element(button).toBeVisible()
-			await expect.element(button).toBeEnabled()
-		})
-
-		it('load more button shows loading state when clicked', async () => {
-			const { promise, resolve } = Promise.withResolvers<ActivityFeed>()
-			mockGetAgentActivityFeed.mockImplementation(() => promise)
-			mockMergePastFeed.mockReturnValue(
+		it('does not show load more when the feed is complete', async () => {
+			mockGetAgentActivityFeed.mockResolvedValue(
 				createActivityFeed({ items: [createActivityItem()] })
 			)
 
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [createActivityItem()],
-						nextCursor: 'cursor-abc'
-					})
-				})
-			})
-
-			const button = page.getByRole('button', { name: /load more/i })
-			await button.click()
-
-			await expect.element(page.getByText('Loading...')).toBeVisible()
-
-			resolve(createActivityFeed({ items: [createActivityItem()] }))
-			// The merged page replaces the loading state with merged items.
-			await expect.element(page.getByText('Test action')).toBeVisible()
-		}, 20000)
-	})
-
-	describe('CTA button', () => {
-		it('renders CTA button', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData()
-			})
+			render(AgentPageTestWrapper, { data: createPageData() })
+			await page.getByRole('tab', { name: /activity/i }).click()
 
 			await expect
-				.element(page.getByText('Ask Ava about this agent'))
-				.toBeVisible()
+				.element(page.getByRole('button', { name: /load more/i }))
+				.not.toBeInTheDocument()
 		})
 
-		it('links the CTA to the superagent page', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData()
+		it('fetches and merges an older page on load more', async () => {
+			const older = createActivityFeed({
+				items: [createActivityItem({ id: 'old', action: 'Older activity' })]
 			})
-
-			const cta = page.getByRole('link', {
-				name: /ask ava about this agent/i
-			})
-			await expect
-				.element(cta)
-				.toHaveAttribute(
-					'href',
-					expect.stringContaining('/agent/_superagent?prompt=')
+			mockGetAgentActivityFeed
+				.mockResolvedValueOnce(
+					createActivityFeed({
+						items: [createActivityItem({ id: 'new', action: 'Current' })],
+						nextCursor: 'cursor-abc'
+					})
 				)
+				.mockResolvedValueOnce(older)
+			mockMergePastFeed.mockReturnValue(older)
+
+			render(AgentPageTestWrapper, { data: createPageData() })
+			await page.getByRole('tab', { name: /activity/i }).click()
+			await page.getByRole('button', { name: /load more/i }).click()
+
+			expect(mockGetAgentActivityFeed).toHaveBeenCalledWith(
+				'support',
+				20,
+				'cursor-abc'
+			)
+			expect(mockMergePastFeed).toHaveBeenCalled()
+			await expect.element(page.getByText('Older activity')).toBeVisible()
 		})
 
-		it('does not render model selector for non-superagent agents', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData()
-			})
+		it('shows triggeredBy and status in activity cards', async () => {
+			mockGetAgentActivityFeed.mockResolvedValue(
+				createActivityFeed({
+					items: [
+						createActivityItem({
+							action: 'Processed ticket',
+							triggeredBy: 'heartbeat'
+						})
+					]
+				})
+			)
 
-			const modelButton = page.getByRole('button', {
-				name: /Auto|GPT|Claude|Gemini|Grok/
-			})
-			await expect.element(modelButton).not.toBeInTheDocument()
-		})
+			render(AgentPageTestWrapper, { data: createPageData() })
+			await page.getByRole('tab', { name: /activity/i }).click()
 
-		it('does not render text area for non-superagent agents', async () => {
-			render(AgentPageTestWrapper, {
-				data: createPageData({ agent: agents.analyst })
-			})
-
-			const textarea = page.getByPlaceholder('Enter your query!')
-			await expect.element(textarea).not.toBeInTheDocument()
+			await expect.element(page.getByText('Processed ticket')).toBeVisible()
+			await expect.element(page.getByText(/heartbeat/)).toBeVisible()
+			await expect.element(page.getByText('completed')).toBeVisible()
 		})
 	})
 
-	describe('Activity feed - load more error', () => {
-		it('load more failure preserves existing items', async () => {
-			mockGetAgentActivityFeed.mockRejectedValueOnce(new Error('Network error'))
+	describe('Agent switches', () => {
+		it('returns to the conversation tab when the agent changes', async () => {
+			const { rerender } = render(AgentPageTestWrapper, {
+				data: createPageData(support)
+			})
+			await page.getByRole('tab', { name: /activity/i }).click()
+			await expect
+				.element(page.getByRole('tab', { name: /activity/i }))
+				.toHaveAttribute('aria-selected', 'true')
 
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [createActivityItem({ action: 'Existing item' })],
-						nextCursor: 'cursor-abc'
-					})
-				})
+			await rerender({
+				data: createPageData(analyst)
 			})
 
-			await expect.element(page.getByText('Existing item')).toBeVisible()
-
-			const loadMoreButton = page.getByRole('button', { name: /load more/i })
-			await loadMoreButton.click()
-
-			await expect.element(page.getByText('Network error')).toBeVisible()
-			await expect.element(page.getByText('Existing item')).toBeVisible()
+			await expect
+				.element(page.getByRole('tab', { name: /conversation/i }))
+				.toHaveAttribute('aria-selected', 'true')
 		})
 
-		it('shows error message when load more fails', async () => {
-			mockGetAgentActivityFeed.mockRejectedValueOnce(new Error('Network error'))
-
-			render(AgentPageTestWrapper, {
-				data: createPageData({
-					activityFeed: createActivityFeed({
-						items: [createActivityItem()],
-						nextCursor: 'cursor-abc'
+		it('drops an activity response that lands after the switch', async () => {
+			let resolveOld: ((feed: ActivityFeed) => void) | undefined
+			mockGetAgentActivityFeed.mockImplementationOnce(
+				() =>
+					new Promise<ActivityFeed>((resolve) => {
+						resolveOld = resolve
 					})
-				})
+			)
+
+			const { rerender } = render(AgentPageTestWrapper, {
+				data: createPageData(support)
 			})
+			await page.getByRole('tab', { name: /activity/i }).click()
 
-			const loadMoreButton = page.getByRole('button', { name: /load more/i })
-			// Settle the initial render before clicking, like the sibling test —
-			// under full-suite load an immediate click can beat the mount flush.
-			await expect.element(loadMoreButton).toBeVisible()
-			await loadMoreButton.click()
+			// Switch while the first agent's feed is still pending.
+			await rerender({ data: createPageData(analyst) })
+			resolveOld?.(
+				createActivityFeed({
+					items: [createActivityItem({ action: 'Support-only event' })]
+				})
+			)
 
-			await expect.element(page.getByText('Network error')).toBeVisible()
+			// The new agent's Activity tab loads its own (empty) feed —
+			// the late response never populates it.
+			await page.getByRole('tab', { name: /activity/i }).click()
+			await expect.element(page.getByText('No activity yet.')).toBeVisible()
+			expect(page.getByText('Support-only event').query()).toBeNull()
 		})
 
-		describe('Agent switch', () => {
-			it('closes the old agent’s socket and connects the new lane', async () => {
-				const first = render(AgentPageTestWrapper, {
-					data: createPageData({ agent: agents.support })
+		it('restores each agent own stored model selection', async () => {
+			localStorage.setItem(
+				'ava.model.support',
+				JSON.stringify({ id: 'stored-model', providerId: 'p1' })
+			)
+			try {
+				const { rerender } = render(AgentPageTestWrapper, {
+					data: createPageData(support)
 				})
-				await expect.element(page.getByText('Support')).toBeVisible()
+				// The stored selection is unknown to the (unloaded) catalog,
+				// so the selector shows it as a picked-but-unknown model.
+				await expect.element(page.getByText('Select model')).toBeVisible()
 
-				await first.rerender({
-					data: createPageData({ agent: agents.analyst })
-				})
-				await expect.element(page.getByText('Analyst')).toBeVisible()
+				await rerender({ data: createPageData(analyst) })
 
-				const calls = vi.mocked(createAgentSocket).mock.calls
-				expect(calls.map((call) => call[0])).toEqual(['support', 'analyst'])
-				// The stale lane's socket is closed, so its frames can never
-				// reach the new agent's projection.
-				const sockets = vi
-					.mocked(createAgentSocket)
-					.mock.results.map((result) => result.value)
-				expect(sockets[0].close).toHaveBeenCalled()
-				expect(sockets[1].close).not.toHaveBeenCalled()
-			})
+				// No stored selection for analyst: default routing, not the
+				// other agent's key.
+				await expect.element(page.getByText('Default')).toBeVisible()
+			} finally {
+				localStorage.removeItem('ava.model.support')
+			}
 		})
 	})
 })

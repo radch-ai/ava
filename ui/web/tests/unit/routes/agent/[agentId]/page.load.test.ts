@@ -1,37 +1,58 @@
+import { HTTPError } from 'ky'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { SUPERAGENT_AGENT_ID } from '#lib/config'
-import type { AgentIdentity } from '#lib/types/agent'
+import type { AgentConfigWithIdentity } from '#lib/types/agent'
 
 vi.mock('#lib/services/agent', () => ({
-	getAgentActivityFeed: vi.fn(),
+	getAgentConfig: vi.fn(),
 	getAgentThread: vi.fn()
 }))
 
-import { getAgentActivityFeed, getAgentThread } from '#lib/services/agent'
+import { getAgentConfig, getAgentThread } from '#lib/services/agent'
 import { load } from '../../../../../src/routes/(app)/agent/[agentId]/+page'
 
-const mockGetAgentActivityFeed = vi.mocked(getAgentActivityFeed)
+const mockGetAgentConfig = vi.mocked(getAgentConfig)
 const mockGetAgentThread = vi.mocked(getAgentThread)
 
-const agentsList: AgentIdentity[] = [
-	{ id: 'support', name: 'Support', icon: 'bot' }
-]
+function configFor(id: string, name: string): AgentConfigWithIdentity {
+	return {
+		id,
+		name,
+		icon: 'bot',
+		soul: { personality: '', identity: '' },
+		userContext: '',
+		operatingInstructions: '',
+		toolsContext: '',
+		heartbeat: {
+			enabled: false,
+			duration: '1hr',
+			content: '',
+			model: undefined
+		}
+	}
+}
 
-type ParentData = { agents: AgentIdentity[]; agentsError: string | null }
-function loadEvent(
-	params: { agentId: string },
-	parentData: ParentData = { agents: agentsList, agentsError: null }
-): Parameters<typeof load>[0] {
+function notFound(): HTTPError {
+	return new HTTPError(
+		new Response(null, { status: 404 }),
+		new Request('http://localhost/api/agent/ghost/config'),
+		{} as never
+	)
+}
+
+function loadEvent(params: { agentId: string }): Parameters<typeof load>[0] {
 	return {
 		params,
-		parent: vi.fn().mockResolvedValue(parentData)
+		depends: vi.fn()
 	} as unknown as Parameters<typeof load>[0]
 }
 
 describe('agent page load', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
-		mockGetAgentActivityFeed.mockResolvedValue({ items: [], nextCursor: null })
+		mockGetAgentConfig.mockImplementation(async (id) =>
+			configFor(id, id === SUPERAGENT_AGENT_ID ? 'Ava' : 'Support')
+		)
 		mockGetAgentThread.mockResolvedValue({
 			items: [],
 			nextCursor: null,
@@ -39,43 +60,63 @@ describe('agent page load', () => {
 		})
 	})
 
-	it('returns agent data with its activity feed', async () => {
+	it('loads persisted detail and the thread for a user-created id', async () => {
 		const result = (await load(loadEvent({ agentId: 'support' }))) as {
-			agent: AgentIdentity
+			agent: { id: string; name: string }
+			configuration: AgentConfigWithIdentity
 			thread: unknown
 		}
-		expect(result.agent.id).toBe('support')
-		expect(result.thread).toBeNull()
-		expect(mockGetAgentActivityFeed).toHaveBeenCalledWith('support')
-	})
 
-	it('loads the thread instead of activity for the superagent id', async () => {
-		const result = (await load(
-			loadEvent({ agentId: SUPERAGENT_AGENT_ID })
-		)) as {
-			agent: AgentIdentity
-			thread: unknown
-			threadError: string | null
-			activityError: string | null
-		}
-
-		expect(result.agent.id).toBe(SUPERAGENT_AGENT_ID)
+		expect(result.agent).toEqual({
+			id: 'support',
+			name: 'Support',
+			icon: 'bot'
+		})
+		expect(result.configuration.id).toBe('support')
 		expect(result.thread).toEqual({
 			items: [],
 			nextCursor: null,
 			threadId: 'thread-1'
 		})
-		expect(result.threadError).toBeNull()
+		expect(mockGetAgentConfig).toHaveBeenCalledWith('support')
+		expect(mockGetAgentThread).toHaveBeenCalledWith('support')
+	})
+
+	it('loads the seeded id through the same detail lookup', async () => {
+		const result = (await load(
+			loadEvent({ agentId: SUPERAGENT_AGENT_ID })
+		)) as {
+			agent: { id: string; name: string }
+			configuration: AgentConfigWithIdentity
+		}
+
+		expect(result.agent.id).toBe(SUPERAGENT_AGENT_ID)
+		expect(result.agent.name).toBe('Ava')
+		expect(mockGetAgentConfig).toHaveBeenCalledWith(SUPERAGENT_AGENT_ID)
 		expect(mockGetAgentThread).toHaveBeenCalledWith(SUPERAGENT_AGENT_ID)
-		expect(mockGetAgentActivityFeed).not.toHaveBeenCalled()
+	})
+
+	it('does not fall back to a client constant for a missing detail', async () => {
+		mockGetAgentConfig.mockRejectedValueOnce(notFound())
+
+		await expect(
+			load(loadEvent({ agentId: SUPERAGENT_AGENT_ID }))
+		).rejects.toMatchObject({ status: 404 })
+		expect(mockGetAgentThread).not.toHaveBeenCalled()
+	})
+
+	it('rethrows non-404 detail failures instead of rendering success', async () => {
+		mockGetAgentConfig.mockRejectedValueOnce(new Error('Backend unavailable'))
+
+		await expect(load(loadEvent({ agentId: 'support' }))).rejects.toThrow(
+			'Backend unavailable'
+		)
 	})
 
 	it('surfaces thread errors without failing navigation', async () => {
 		mockGetAgentThread.mockRejectedValueOnce(new Error('Thread unavailable'))
 
-		const result = (await load(
-			loadEvent({ agentId: SUPERAGENT_AGENT_ID })
-		)) as {
+		const result = (await load(loadEvent({ agentId: 'support' }))) as {
 			thread: unknown
 			threadError: string | null
 		}
@@ -84,52 +125,13 @@ describe('agent page load', () => {
 		expect(result.threadError).toBe('Thread unavailable')
 	})
 
-	it('resolves the superagent entry from the client constant when the list failed to load', async () => {
-		// The agents API failed and the layout returned an empty list + error
-		const result = (await load(
-			loadEvent(
-				{ agentId: SUPERAGENT_AGENT_ID },
-				{ agents: [], agentsError: 'Failed to load agents' }
-			)
-		)) as {
-			agent: { id: string }
-		}
-
-		expect(result.agent.id).toBe(SUPERAGENT_AGENT_ID)
-	})
-
-	it('resolves the superagent entry from the client constant without the list', async () => {
-		// The list never carries the superagent; the id resolves from the
-		// client constant regardless of the fetch outcome.
-		const result = (await load(
-			loadEvent(
-				{ agentId: SUPERAGENT_AGENT_ID },
-				{ agents: [], agentsError: null }
-			)
-		)) as {
-			agent: { id: string }
-		}
-
-		expect(result.agent.id).toBe(SUPERAGENT_AGENT_ID)
-		expect(mockGetAgentThread).toHaveBeenCalledWith(SUPERAGENT_AGENT_ID)
-	})
-
-	it('surfaces activity errors without failing navigation', async () => {
-		mockGetAgentActivityFeed.mockRejectedValueOnce(
-			new Error('Activity unavailable')
-		)
-
-		const result = (await load(loadEvent({ agentId: 'support' }))) as {
-			activityError: string | null
-		}
-
-		expect(result.activityError).toBe('Activity unavailable')
-	})
-
-	it('throws 404 when the agent id is missing from the list', async () => {
-		await expect(load(loadEvent({ agentId: 'ghost' }))).rejects.toMatchObject({
-			status: 404,
-			body: { message: "Agent 'ghost' not found" }
-		})
+	it('declares the per-agent detail dependency', async () => {
+		const depends = vi.fn()
+		const event = {
+			params: { agentId: 'support' },
+			depends
+		} as unknown as Parameters<typeof load>[0]
+		await load(event)
+		expect(depends).toHaveBeenCalledWith('app:agent:support')
 	})
 })

@@ -25,15 +25,21 @@ export type {
 	ActivityTrigger,
 	AgentActivityItem,
 	AgentEditableFields,
+	AgentSubagentMembership,
 	CreateAgentRequest,
 	CreateAgentResponse,
+	CreateSubagentRequest,
+	CreateSubagentResponse,
 	CronFrequency,
 	CronJob,
 	ErrorResponse,
 	GetAgentsResponse,
+	GetSubagentsResponse,
 	HeartbeatConfig,
 	HeartbeatDuration,
+	SetAgentSubagentEnabledRequest,
 	SoulConfig,
+	SubagentEditableFields,
 	ThreadMessage,
 	ThreadPage,
 	ThreadRole
@@ -43,6 +49,10 @@ import type {
 	AgentConfig as GenAgentConfig,
 	AgentConfigWithIdentity as GenAgentConfigWithIdentity,
 	AgentIdentity as GenAgentIdentity,
+	AgentWithMembership as GenAgentWithMembership,
+	SubagentConfigWithIdentity as GenSubagentConfigWithIdentity,
+	SubagentIdentity as GenSubagentIdentity,
+	SubagentWithMembership as GenSubagentWithMembership,
 	HeartbeatConfig,
 	SoulConfig
 } from '#lib/types/gen/apitypes.gen'
@@ -81,9 +91,9 @@ export interface AgentIdentity extends Omit<GenAgentIdentity, 'icon'> {
 /**
  * AgentConfig flattened from the gen embedding, with the editable
  * fields required the way a loaded config always carries them —
- * userContext stays optional (superagent-only). The gen type's
- * name/icon belong to the identity and are dropped here; cron jobs
- * are fetched separately (services/agent/cron-jobs).
+ * userContext stays optional because the wire omits a null column.
+ * The gen type's name/icon belong to the identity and are dropped
+ * here; cron jobs are fetched separately (services/agent/cron-jobs).
  */
 export type AgentConfig = Pick<GenAgentConfig, 'heartbeat'> &
 	Required<
@@ -100,6 +110,86 @@ export type AgentConfigWithIdentity = Omit<
 	'icon'
 > &
 	AgentConfig & { icon: AgentIconName }
+
+/**
+ * Subagent identity — id plus the display fields, icon narrowed like
+ * AgentIdentity.
+ */
+export interface SubagentIdentity extends Omit<GenSubagentIdentity, 'icon'> {
+	icon: AgentIconName
+}
+
+/**
+ * One agent in a subagent's Used by list: identity plus its stored
+ * desired state, icon narrowed like AgentIdentity. Membership is its
+ * own relation — never a configuration field.
+ */
+export interface AgentWithMembership
+	extends Omit<GenAgentWithMembership['AgentIdentity'], 'icon'> {
+	icon: AgentIconName
+	enabled: boolean
+}
+
+/**
+ * One subagent in an agent's team list — identity plus the stored
+ * desired state, icon narrowed like SubagentIdentity.
+ */
+export interface SubagentWithMembership
+	extends Omit<GenSubagentWithMembership['SubagentIdentity'], 'icon'> {
+	icon: AgentIconName
+	enabled: boolean
+}
+
+// The membership responses are flat on the wire: the Go types embed
+// their identity, and encoding/json flattens it. Declared here rather
+// than re-exported from the generated file, whose tygo output nests
+// the embedded field.
+export interface GetSubagentAgentsResponse {
+	agents: AgentWithMembership[]
+}
+
+export interface GetAgentSubagentsResponse {
+	subagents: SubagentWithMembership[]
+}
+
+/**
+ * SubagentConfig flattened from the gen embedding: the editable fields
+ * a loaded configuration always carries. No heartbeat, cron jobs, or
+ * user context — subagents are configurations, not conversational
+ * agents.
+ */
+export type SubagentConfig = Required<
+	Pick<
+		GenSubagentConfigWithIdentity['SubagentConfig']['SubagentEditableFields'],
+		'soul' | 'operatingInstructions' | 'toolsContext'
+	>
+>
+
+/**
+ * Identity (id, name, icon) plus every SubagentConfig field at one
+ * level — the GET/PATCH subagent detail body.
+ */
+export type SubagentConfigWithIdentity = Omit<
+	GenSubagentConfigWithIdentity['SubagentIdentity'],
+	'icon'
+> &
+	SubagentConfig & { icon: AgentIconName }
+
+/**
+ * The configuration shape the shared editor edits, agent or subagent:
+ * display identity plus the prompt texts. Agent-only fields stay
+ * optional — subagent configurations never set them, and the field
+ * list decides which panels render.
+ */
+export type AnyAgentConfig = Pick<AgentIdentity, 'name' | 'icon'> & {
+	soul: SoulConfig
+	operatingInstructions: string
+	toolsContext: string
+	/** Agent-only; absent on subagent configurations. */
+	userContext?: string
+	/** Agents with a heartbeat row; absent on subagents. */
+	heartbeat?: HeartbeatConfig
+}
 
 /**
  * superagent agent definition - the primary assistant
@@ -188,35 +278,35 @@ export const FIELD_CONFIGS: Record<string, FieldConfig> = {
 }
 
 /**
- * Field display order for each agent type
+ * Field display order for each agent type. The lists are explicit:
+ * the shared editor never branches on a kind or an id.
  */
-export const AGENT_FIELDS = {
-	superagent: [
-		'name',
-		'icon',
-		'soul',
-		'userContext',
-		'operatingInstructions',
-		'toolsContext',
-		'heartbeat',
-		'cronJobs'
-	] as const,
-	agent: [
-		'name',
-		'icon',
-		'soul',
-		'operatingInstructions',
-		'toolsContext',
-		'heartbeat'
-	] as const
-}
+export const AGENT_FIELDS = [
+	'name',
+	'icon',
+	'soul',
+	'userContext',
+	'operatingInstructions',
+	'toolsContext',
+	'heartbeat',
+	'cronJobs'
+] as const
+
+// Subagents carry no heartbeat, cron jobs, or user context.
+export const SUBAGENT_FIELDS = [
+	'name',
+	'icon',
+	'soul',
+	'operatingInstructions',
+	'toolsContext'
+] as const
 
 /**
- * All possible configuration field names (union of all agent types)
+ * All possible configuration field names (union of both field lists)
  */
 export type ConfigFieldName =
-	| (typeof AGENT_FIELDS.superagent)[number]
-	| (typeof AGENT_FIELDS.agent)[number]
+	| (typeof AGENT_FIELDS)[number]
+	| (typeof SUBAGENT_FIELDS)[number]
 
 // ============================================================================
 // DEFAULT FACTORIES
@@ -243,7 +333,7 @@ export function createDefaultSoulConfig(): SoulConfig {
 
 /**
  * Create the disabled heartbeat default: empty fields until a row is
- * saved (the superagent is seeded enabled).
+ * saved (a seeded agent may carry its own initial row).
  */
 export function createDefaultHeartbeatConfig(): HeartbeatConfig {
 	return {
@@ -264,9 +354,25 @@ export function createDefaultAgentConfig(): AgentConfig &
 		name: '',
 		icon: getRandomIcon(),
 		soul: createDefaultSoulConfig(),
+		userContext: '',
 		operatingInstructions: '',
 		toolsContext: '',
 		heartbeat: createDefaultHeartbeatConfig()
+	}
+}
+
+/**
+ * Create default subagent configuration — the subagent form's starting
+ * shape. No heartbeat or user context: subagents carry neither.
+ */
+export function createDefaultSubagentConfig(): SubagentConfig &
+	Pick<SubagentIdentity, 'name' | 'icon'> {
+	return {
+		name: '',
+		icon: getRandomIcon(),
+		soul: createDefaultSoulConfig(),
+		operatingInstructions: '',
+		toolsContext: ''
 	}
 }
 
@@ -277,7 +383,7 @@ export function createDefaultAgentConfig(): AgentConfig &
 /**
  * Deep clone configuration object
  */
-export function cloneConfiguration<T extends AgentConfig>(configuration: T): T {
+export function cloneConfiguration<T>(configuration: T): T {
 	return JSON.parse(JSON.stringify(configuration))
 }
 
@@ -285,7 +391,7 @@ export function cloneConfiguration<T extends AgentConfig>(configuration: T): T {
  * Get a configuration field value safely
  */
 export function getConfigurationField(
-	configuration: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>,
+	configuration: AnyAgentConfig,
 	field: ConfigFieldName
 ): unknown {
 	return (configuration as unknown as Record<string, unknown>)[field]
@@ -295,7 +401,7 @@ export function getConfigurationField(
  * Set a configuration field value safely
  */
 export function setConfigurationField(
-	configuration: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>,
+	configuration: AnyAgentConfig,
 	field: ConfigFieldName,
 	value: unknown
 ): void {
@@ -303,25 +409,17 @@ export function setConfigurationField(
 }
 
 /**
- * Field list for an agent type — single source of truth for rendering,
- * dirty tracking and save patches
- */
-export function getAgentFields(isSuperagent: boolean) {
-	return isSuperagent ? AGENT_FIELDS.superagent : AGENT_FIELDS.agent
-}
-
-/**
- * Field names whose local value differs from the saved configuration.
- * Cron jobs are excluded: they save from their own editor, never
- * through the agent config save.
+ * Field names whose local value differs from the saved configuration,
+ * over the field list the editor renders. Cron jobs are excluded: they
+ * save from their own editor, never through the agent config save.
  */
 export function getChangedFields(
-	local: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>,
-	original: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>,
-	isSuperagent: boolean
+	local: AnyAgentConfig,
+	original: AnyAgentConfig,
+	fields: readonly ConfigFieldName[]
 ): ConfigFieldName[] {
 	const changed: ConfigFieldName[] = []
-	for (const field of getAgentFields(isSuperagent)) {
+	for (const field of fields) {
 		if (field === 'cronJobs') continue
 		const localValue = getConfigurationField(local, field)
 		const originalValue = getConfigurationField(original, field)

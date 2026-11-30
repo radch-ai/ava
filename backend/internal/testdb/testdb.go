@@ -98,3 +98,12 @@ func SeedAgent(t *testing.T, sqlDB *sql.DB, arg db.CreateAgentParams) {
 		t.Fatalf("seed agent: commit: %v", err)
 	}
 }
+
+// SeedSubagent inserts one subagent configuration — a single row:
+// subagents have no thread or heartbeat fixtures.
+func SeedSubagent(t *testing.T, sqlDB *sql.DB, arg db.CreateSubagentParams) {
+	t.Helper()
+	if err := db.New(sqlDB).CreateSubagent(context.Background(), arg); err != nil {
+		t.Fatalf("seed subagent: insert: %v", err)
+	}
+}

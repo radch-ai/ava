@@ -1,7 +1,9 @@
 -- name: GetAgents :many
--- The user's agents in creation order. The system superagent is
--- excluded: clients render it from their own constant, never from here.
+-- The navigation list: user-created agents in creation order, system
+-- rows (the "_" prefix) excluded. Clients render the seeded entries
+-- from their own constants. Detail and membership reads never use
+-- this filter.
 SELECT id, name, icon
 FROM agents
-WHERE id != '_superagent'
+WHERE substr(id, 1, 1) != '_'
 ORDER BY created_at ASC, id ASC;

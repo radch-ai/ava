@@ -69,8 +69,8 @@ vi.mock('#lib/services/agent/config', () => ({
 	createCronJob: vi.fn(),
 	updateCronJob: vi.fn(),
 	deleteCronJob: vi.fn(),
-	// The Tools panel fetches on open
-	getAgentTools: vi.fn().mockResolvedValue([]),
+	// The Tools panel fetches on open; the listing carries tools and gates.
+	getAgentTools: vi.fn().mockResolvedValue({ tools: [], servers: [] }),
 	toggleAgentTool: vi.fn(),
 	toggleAgentMcp: vi.fn()
 }))
@@ -383,8 +383,8 @@ describe('ConfigSheet', () => {
 		})
 	})
 
-	describe('Non-superagent agent configuration', () => {
-		it('shows fields specific to non-superagent agents', async () => {
+	describe('Every agent uses the same configuration fields', () => {
+		it('shows user context, heartbeat, and cron jobs for a user-created agent', async () => {
 			render(
 				ConfigSheet,
 				createProps({
@@ -400,14 +400,15 @@ describe('ConfigSheet', () => {
 			await expect
 				.element(page.getByRole('button', { name: /operating instructions/i }))
 				.toBeVisible()
-
-			// Should NOT have User Context or Cron Jobs
-			expect(
-				page.getByRole('button', { name: /user context/i }).query()
-			).toBeNull()
-			expect(
-				page.getByRole('button', { name: /cron jobs/i }).query()
-			).toBeNull()
+			await expect
+				.element(page.getByRole('button', { name: /user context/i }))
+				.toBeVisible()
+			await expect
+				.element(page.getByRole('button', { name: /heartbeat/i }))
+				.toBeVisible()
+			await expect
+				.element(page.getByRole('button', { name: /cron jobs/i }))
+				.toBeVisible()
 		})
 	})
 
@@ -784,7 +785,11 @@ describe('ConfigSheet', () => {
 			await page.getByRole('button', { name: /discard/i }).click()
 
 			expect(closeSheet).toHaveBeenCalledTimes(1)
-			expect(vi.mocked(goto)).toHaveBeenCalledWith('/agent/_superagent')
+			// The guard resumes the cancelled navigation's own (already
+			// resolved) URL.
+			expect(vi.mocked(goto)).toHaveBeenCalledWith(
+				new URL('http://localhost/agent/_superagent')
+			)
 		})
 	})
 })

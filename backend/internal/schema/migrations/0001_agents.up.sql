@@ -1,6 +1,6 @@
 -- Agents: identity (name, icon) and the five prompt-text fields,
--- one typed column each; user_context is the superagent's, NULL on
--- regular agents. Heartbeat and cron jobs live in their own
+-- one typed column each; user_context is NULL until set. Heartbeat
+-- and cron jobs live in their own
 -- agent-keyed tables, tool opt-outs in agent_disabled_tools,
 -- user-installed MCP servers in mcp_servers -- parent of the
 -- catalog's kind='mcp' rows.

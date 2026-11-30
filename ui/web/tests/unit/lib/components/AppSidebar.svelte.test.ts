@@ -4,32 +4,22 @@ import { cleanup, render } from 'vitest-browser-svelte'
 import { authStore } from '#lib/auth'
 import type { AgentIdentity } from '#lib/types/agent'
 import AppSidebarTestWrapper from './AppSidebarTestWrapper.svelte'
+import { setRoute } from './route-state.svelte'
 
-const { pageState, setRoute } = vi.hoisted(() => {
-	const state = {
-		route: { id: '/' as string | null },
-		params: {} as Record<string, string>
-	}
+// Mock stores and modules
+vi.mock('$app/state', async () => {
+	const { routeState } = await import('./route-state.svelte')
 	return {
-		pageState: state,
-		setRoute: (id: string | null, params: Record<string, string> = {}) => {
-			state.route.id = id
-			state.params = params
+		page: {
+			get route() {
+				return routeState
+			},
+			get params() {
+				return routeState.params
+			}
 		}
 	}
 })
-
-// Mock stores and modules
-vi.mock('$app/state', () => ({
-	page: {
-		get route() {
-			return pageState.route
-		},
-		get params() {
-			return pageState.params
-		}
-	}
-}))
 
 vi.mock('$app/paths', () => ({
 	resolve: (path: string, params?: Record<string, string>) =>
@@ -101,6 +91,7 @@ describe('AppSidebar', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
 		localStorageMock.getItem.mockReturnValue(null)
+		setRoute('/')
 	})
 
 	afterEach(async () => {
@@ -125,7 +116,9 @@ describe('AppSidebar', () => {
 		it('renders agents section', async () => {
 			renderSidebar()
 
-			await expect.element(page.getByText('Specialized Agents')).toBeVisible()
+			await expect
+				.element(page.getByText('Agents', { exact: true }))
+				.toBeVisible()
 			await expect.element(page.getByText('Support')).toBeVisible()
 			await expect.element(page.getByText('Analyst')).toBeVisible()
 		})
@@ -134,6 +127,22 @@ describe('AppSidebar', () => {
 			renderSidebar()
 
 			await expect.element(page.getByText('New Agent')).toBeVisible()
+		})
+
+		it('renders a secondary Manage Subagents button below New Agent', async () => {
+			renderSidebar()
+
+			const manage = page.getByRole('link', { name: 'Manage Subagents' })
+			await expect.element(manage).toBeVisible()
+			await expect.element(manage).toHaveAttribute('href', '/subagents')
+			// Secondary variant, not the default New Agent styling.
+			await expect.element(manage).toHaveClass(/bg-secondary/)
+
+			// Directly below the New Agent button in the same menu.
+			const newAgent = page.getByRole('link', { name: 'New Agent' })
+			const manageBox = manage.element().getBoundingClientRect()
+			const newAgentBox = newAgent.element().getBoundingClientRect()
+			expect(manageBox.top).toBeGreaterThan(newAgentBox.top)
 		})
 	})
 
@@ -276,6 +285,76 @@ describe('AppSidebar', () => {
 
 			// App name should be visible (open state)
 			await expect.element(page.getByText('TestApp')).toBeVisible()
+		})
+	})
+
+	describe('management view collapse', () => {
+		it('collapses on entry without writing the persisted store', async () => {
+			renderSidebar()
+			await expect.element(page.getByText('TestApp')).toBeVisible()
+
+			setRoute('/(app)/subagents')
+
+			await expect.element(page.getByText('TestApp')).not.toBeInTheDocument()
+			expect(localStorageMock.setItem).not.toHaveBeenCalled()
+		})
+
+		it('leaves a manual expand alone when switching between management views', async () => {
+			setRoute('/(app)/subagents')
+			renderSidebar()
+			await expect.element(page.getByText('TestApp')).not.toBeInTheDocument()
+
+			await expandButton().click()
+			await expect.element(page.getByText('TestApp')).toBeVisible()
+
+			setRoute('/(app)/plugins')
+
+			await expect.element(page.getByText('TestApp')).toBeVisible()
+		})
+
+		it('restores the persisted preference when leaving a management view', async () => {
+			renderSidebar()
+			setRoute('/(app)/subagents')
+			await expect.element(page.getByText('TestApp')).not.toBeInTheDocument()
+
+			setRoute('/(app)/agent/[agentId]', { agentId: 'support' })
+
+			await expect.element(page.getByText('TestApp')).toBeVisible()
+		})
+
+		it('honors a collapse the user chose mid-view when leaving', async () => {
+			renderSidebar()
+			setRoute('/(app)/subagents')
+			await expect.element(page.getByText('TestApp')).not.toBeInTheDocument()
+
+			// Mid-view the user expands, then collapses again.
+			await expandButton().click()
+			await expect.element(page.getByText('TestApp')).toBeVisible()
+			await collapseButton().click()
+			await expect.element(page.getByText('TestApp')).not.toBeInTheDocument()
+
+			// The store now says collapsed; leaving must not force-expand.
+			localStorageMock.getItem.mockReturnValue('collapsed')
+			setRoute('/(app)/agent/[agentId]', { agentId: 'support' })
+
+			await expect.element(page.getByText('TestApp')).not.toBeInTheDocument()
+		})
+	})
+
+	describe('keyboard shortcut', () => {
+		it('toggles and persists like the header button', async () => {
+			renderSidebar()
+			await expect.element(page.getByText('TestApp')).toBeVisible()
+
+			window.dispatchEvent(
+				new KeyboardEvent('keydown', { key: 'b', ctrlKey: true })
+			)
+
+			await expect.element(page.getByText('TestApp')).not.toBeInTheDocument()
+			expect(localStorageMock.setItem).toHaveBeenCalledWith(
+				'testapp-sidebar-state',
+				'collapsed'
+			)
 		})
 	})
 })
