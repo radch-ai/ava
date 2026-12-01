@@ -104,8 +104,29 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     allow_plaintext       INTEGER NOT NULL DEFAULT 0,
     -- Discovery diagnostics, so inert tools are explainable.
     last_error   TEXT NULL,
+    -- Catalog provenance: the display metadata of the registry entry a
+    -- catalog-origin install started from. Every column is NULL for a
+    -- manual addition; a connection-target edit clears the whole
+    -- snapshot, because it names the service installed, not whatever
+    -- the row points at later. Transports uses the JSON array form of
+    -- args/env_keys/header_keys.
+    catalog_name           TEXT NULL,
+    catalog_title          TEXT NULL,
+    catalog_description    TEXT NULL,
+    catalog_icon_url       TEXT NULL,
+    catalog_transports     TEXT NOT NULL DEFAULT '[]',
+    catalog_repository_url TEXT NULL,
+    catalog_website_url    TEXT NULL,
+    catalog_version        TEXT NULL,
     created_at   BIGINT NOT NULL
-        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER))
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)),
+    -- A name-less row has no provenance to display: every snapshot
+    -- fact stays absent unless the registry name is set. Optional
+    -- facts may remain absent on a catalog row.
+    CHECK (catalog_name IS NOT NULL
+        OR (catalog_title IS NULL AND catalog_description IS NULL
+            AND catalog_icon_url IS NULL AND catalog_repository_url IS NULL
+            AND catalog_website_url IS NULL AND catalog_version IS NULL))
 );
 
 -- The installed-tool catalog with its global switch. Built-ins ship

@@ -3,13 +3,16 @@ import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
 import * as mcpService from '#lib/services/mcp'
 import * as toolsService from '#lib/services/tools'
-import type { McpServer } from '#lib/types/mcp'
-import type { Tool } from '#lib/types/tool'
+import type {
+	GetInstalledResponse,
+	InstalledServerRef,
+	InstalledToolRef
+} from '#lib/types/installed'
 import { goto, invalidate } from '$app/navigation'
 import LayoutHost from './LayoutHost.svelte'
 
 // The layout's sidebar never hits the network; the service layer is a
-// spy.
+// spy. Its data is the lean installed listing: id, name, switch.
 vi.mock('#lib/services/mcp', () => ({
 	createMcpServer: vi.fn(),
 	updateMcpServer: vi.fn(),
@@ -52,35 +55,32 @@ vi.mock('$app/paths', () => ({
 			.replace(/\[(\w+)\]/g, (_match, key: string) => params?.[key] ?? '')
 }))
 
-const healthy: McpServer = {
+const healthy: InstalledServerRef = {
 	id: 'notes-mcp',
 	name: 'Notes MCP',
-	transport: 'http',
-	url: 'http://127.0.0.1:3333/mcp',
-	headerKeys: ['Authorization'],
-	enabled: true,
-	toolCount: 1,
-	catalogState: 'active',
-	allowPrivateNetwork: true,
-	allowPlaintext: true,
-	lastError: undefined
+	enabled: true
 }
 
-const disabledServer: McpServer = {
-	...healthy,
+const disabledServer: InstalledServerRef = {
 	id: 'off-mcp',
 	name: 'Off MCP',
 	enabled: false
 }
 
-const builtin: Tool = {
+const builtin: InstalledToolRef = {
 	id: 'duckduckgo_search',
 	name: 'DuckDuckGo Search',
-	description: 'Search the web.',
-	enabled: true,
-	definitionChanged: false,
-	kind: 'builtin'
+	enabled: true
 }
+
+function listing(
+	servers: InstalledServerRef[] = [],
+	builtinTools: InstalledToolRef[] = []
+): GetInstalledResponse {
+	return { servers, builtinTools }
+}
+
+const installedRoute = '/(app)/plugins/installed/[kind]/[id]'
 
 afterEach(() => {
 	cleanup()
@@ -89,7 +89,7 @@ afterEach(() => {
 
 describe('plugins layout sidebar structure', () => {
 	it('links the Plugins item back to the plugins index', async () => {
-		render(LayoutHost, { servers: [healthy] })
+		render(LayoutHost, { installed: listing() })
 
 		const link = page.getByRole('link', { name: 'Plugins' })
 		await expect.element(link).toBeVisible()
@@ -97,7 +97,7 @@ describe('plugins layout sidebar structure', () => {
 	})
 
 	it('opens the add dialog from the footer button', async () => {
-		render(LayoutHost, { servers: [] })
+		render(LayoutHost, { installed: listing() })
 
 		await page.getByRole('button', { name: 'Add MCP server' }).click()
 
@@ -106,16 +106,20 @@ describe('plugins layout sidebar structure', () => {
 			.toBeVisible()
 	})
 
-	it('links each installed row to its server page', async () => {
-		render(LayoutHost, { servers: [healthy] })
+	it('links each installed row to its kind-addressed page', async () => {
+		render(LayoutHost, { installed: listing([healthy]) })
 
 		const link = page.getByRole('link', { name: 'Notes MCP' })
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/plugins/mcp/notes-mcp')
+		await expect
+			.element(link)
+			.toHaveAttribute('href', '/plugins/installed/mcp/notes-mcp')
 	})
 
 	it('the search pill filters only matching installed rows', async () => {
-		render(LayoutHost, { servers: [healthy, disabledServer] })
+		render(LayoutHost, {
+			installed: listing([healthy, disabledServer])
+		})
 
 		const input = page.getByRole('searchbox', {
 			name: 'Search installed'
@@ -135,7 +139,7 @@ describe('plugins layout sidebar structure', () => {
 	})
 
 	it('renders the Plugins and Skills placeholders with the Installed group', async () => {
-		render(LayoutHost, { servers: [healthy] })
+		render(LayoutHost, { installed: listing([healthy]) })
 
 		await expect
 			.element(page.getByText('Plugins', { exact: true }))
@@ -148,24 +152,25 @@ describe('plugins layout sidebar structure', () => {
 	})
 
 	it('states the empty case instead of a blank group', async () => {
-		render(LayoutHost, { servers: [] })
+		render(LayoutHost, { installed: listing() })
 
 		await expect.element(page.getByText('Nothing installed yet.')).toBeVisible()
 	})
 
 	it('renders a failed load as an error line', async () => {
 		render(LayoutHost, {
-			servers: [],
-			serversError: 'Failed to load MCP servers'
+			installedError: 'Failed to load installed plugins'
 		})
 
 		await expect
-			.element(page.getByText('Failed to load MCP servers'))
+			.element(page.getByText('Failed to load installed plugins'))
 			.toBeVisible()
 	})
 
 	it('dims a disabled server row', async () => {
-		render(LayoutHost, { servers: [healthy, disabledServer] })
+		render(LayoutHost, {
+			installed: listing([healthy, disabledServer])
+		})
 
 		await expect
 			.element(page.getByRole('link', { name: 'Off MCP', exact: true }))
@@ -178,7 +183,7 @@ describe('plugins layout sidebar structure', () => {
 
 describe('plugins layout sidebar row actions', () => {
 	it('disables an enabled server through the patch endpoint', async () => {
-		render(LayoutHost, { servers: [healthy] })
+		render(LayoutHost, { installed: listing([healthy]) })
 
 		await page.getByRole('button', { name: 'Actions for Notes MCP' }).click()
 		await page.getByRole('menuitem', { name: 'Disable' }).click()
@@ -189,19 +194,49 @@ describe('plugins layout sidebar row actions', () => {
 		await vi.waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
 		)
+		// No detail page is open here: the page scope stays untouched.
+		expect(invalidate).not.toHaveBeenCalledWith('plugins:page')
+	})
+
+	it('also refreshes an open detail page when its own row is toggled', async () => {
+		routeState.id = installedRoute
+		urlState.pathname = '/plugins/installed/mcp/notes-mcp'
+		paramsState.kind = 'mcp'
+		paramsState.id = 'notes-mcp'
+		try {
+			render(LayoutHost, { installed: listing([healthy]) })
+
+			await page.getByRole('button', { name: 'Actions for Notes MCP' }).click()
+			await page.getByRole('menuitem', { name: 'Disable' }).click()
+
+			await vi.waitFor(() =>
+				expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
+			)
+			await vi.waitFor(() =>
+				expect(invalidate).toHaveBeenCalledWith('plugins:page')
+			)
+		} finally {
+			routeState.id = '/(app)/plugins'
+			urlState.pathname = '/plugins'
+			delete paramsState.kind
+			delete paramsState.id
+		}
 	})
 
 	it('offers Enable, not Disable, on a switched-off server', async () => {
-		render(LayoutHost, { servers: [disabledServer] })
+		render(LayoutHost, { installed: listing([disabledServer]) })
 
 		await page.getByRole('button', { name: 'Actions for Off MCP' }).click()
 		await expect
 			.element(page.getByRole('menuitem', { name: 'Enable' }))
 			.toBeVisible()
+		await expect
+			.element(page.getByRole('menuitem', { name: 'Disable' }))
+			.not.toBeInTheDocument()
 	})
 
 	it('deletes only after the confirmation dialog', async () => {
-		render(LayoutHost, { servers: [healthy] })
+		render(LayoutHost, { installed: listing([healthy]) })
 
 		await page.getByRole('button', { name: 'Actions for Notes MCP' }).click()
 		await page.getByRole('menuitem', { name: 'Delete' }).click()
@@ -216,12 +251,14 @@ describe('plugins layout sidebar row actions', () => {
 			expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
 		)
 	})
+
 	it('leaves for the index when the open server is deleted from the sidebar', async () => {
-		urlState.pathname = '/plugins/mcp/notes-mcp'
-		routeState.id = '/(app)/plugins/mcp/[id]'
+		routeState.id = installedRoute
+		urlState.pathname = '/plugins/installed/mcp/notes-mcp'
+		paramsState.kind = 'mcp'
 		paramsState.id = 'notes-mcp'
 		try {
-			render(LayoutHost, { servers: [healthy] })
+			render(LayoutHost, { installed: listing([healthy]) })
 
 			await page.getByRole('button', { name: 'Actions for Notes MCP' }).click()
 			await page.getByRole('menuitem', { name: 'Delete' }).click()
@@ -235,20 +272,21 @@ describe('plugins layout sidebar row actions', () => {
 			// The urlState/routeState/paramsState mocks are shared across
 			// the file: restore the defaults so later tests start from
 			// the index.
-			urlState.pathname = '/plugins'
 			routeState.id = '/(app)/plugins'
+			urlState.pathname = '/plugins'
+			delete paramsState.kind
 			delete paramsState.id
 		}
 	})
 
 	it('shows builtin rows with the same link and dimming, without Delete', async () => {
-		render(LayoutHost, { servers: [healthy], tools: [builtin] })
+		render(LayoutHost, { installed: listing([healthy], [builtin]) })
 
 		const link = page.getByRole('link', { name: 'DuckDuckGo Search' })
 		await expect.element(link).toBeVisible()
 		await expect
 			.element(link)
-			.toHaveAttribute('href', '/plugins/builtin/duckduckgo_search')
+			.toHaveAttribute('href', '/plugins/installed/builtin/duckduckgo_search')
 
 		await page
 			.getByRole('button', { name: 'Actions for DuckDuckGo Search' })
@@ -263,10 +301,14 @@ describe('plugins layout sidebar row actions', () => {
 
 	it('gates a builtin through the tool toggle', async () => {
 		vi.mocked(toolsService.toggleTool).mockResolvedValueOnce({
-			...builtin,
-			enabled: false
+			id: 'duckduckgo_search',
+			name: 'DuckDuckGo Search',
+			description: 'Search the web.',
+			enabled: false,
+			definitionChanged: false,
+			kind: 'builtin'
 		})
-		render(LayoutHost, { tools: [builtin] })
+		render(LayoutHost, { installed: listing([], [builtin]) })
 
 		await page
 			.getByRole('button', { name: 'Actions for DuckDuckGo Search' })
@@ -285,7 +327,7 @@ describe('plugins layout sidebar row actions', () => {
 		vi.mocked(mcpService.updateMcpServer).mockRejectedValueOnce(
 			new Error('boom')
 		)
-		render(LayoutHost, { servers: [healthy] })
+		render(LayoutHost, { installed: listing([healthy]) })
 
 		await page.getByRole('button', { name: 'Actions for Notes MCP' }).click()
 		await page.getByRole('menuitem', { name: 'Disable' }).click()

@@ -6,6 +6,7 @@
 	import { Separator } from '#components/ui/separator'
 	import { Textarea } from '#components/ui/textarea'
 	import { createMcpServer, updateMcpServer } from '#lib/services/mcp'
+	import type { CatalogInstallTemplate } from '#lib/types/catalog'
 	import type {
 		McpServer,
 		McpServerWithToolsResponse,
@@ -16,12 +17,16 @@
 	let {
 		open = $bindable(false),
 		server = undefined,
+		template = undefined,
 		onsaved,
 		onclose = undefined
 	}: {
 		open?: boolean
 		/** Present = edit the stored server; absent = blank add form. */
 		server?: McpServer
+		/** Catalog install template: prefills a new-server draft. Ignored
+		 * when editing a stored server — the two never coexist. */
+		template?: CatalogInstallTemplate
 		onsaved: (result?: McpServerWithToolsResponse) => void
 		/** Reports how the dialog closed: true = saved, false = not. */
 		onclose?: (saved: boolean) => void
@@ -65,9 +70,35 @@
 	const storedCommand = $derived(server?.command ?? '')
 	const storedArgs = $derived(server?.args ?? [])
 
-	// Fresh draft per open: initialize once from the server prop and
-	// never track it afterwards (write-only values stay blank = keep).
+	// Fresh draft per open: initialize once from the server or catalog
+	// template prop and never track either afterwards (write-only values
+	// stay blank = keep).
 	function resetDraft(): void {
+		if (!server && template) {
+			name = template.title || template.name
+			transport = template.remote ? 'http' : template.stdio ? 'stdio' : 'http'
+			url = template.remote?.url ?? ''
+			command = template.stdio?.command ?? ''
+			argsText = (template.stdio?.args ?? []).join('\n')
+			// Declared names arrive as blank-value lines: an offer the
+			// user fills, removes, or leaves for the connection check.
+			headersText = (template.remote?.headerNames ?? [])
+				.map((key) => `${key}: `)
+				.join('\n')
+			envText = (template.stdio?.envNames ?? [])
+				.map((key) => `${key}: `)
+				.join('\n')
+			timeoutText = ''
+			allowPrivateNetwork = false
+			allowPlaintext = false
+			inheritEnv = false
+			acknowledgeProcess = false
+			clearHeaders = false
+			clearEnv = false
+			error = null
+			return
+		}
+
 		name = server?.name ?? ''
 		transport = storedTransport
 		url = storedUrl
@@ -239,6 +270,10 @@
 				const stdio = transport === 'stdio'
 				result = await createMcpServer({
 					name: name.trim(),
+					// A template names the catalog entry this draft started
+					// from: the backend resolves and stores its display
+					// snapshot. Manual Adds send nothing.
+					...(template ? { catalogName: template.name } : {}),
 					...(stdio
 						? {
 								transport,

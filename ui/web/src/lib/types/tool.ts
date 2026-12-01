@@ -14,7 +14,6 @@ export type {
 	AgentMcpPreference,
 	AgentTool,
 	GetAgentToolsResponse,
-	GetToolsResponse,
 	ToggleAgentMcpRequest,
 	ToggleAgentToolRequest,
 	ToggleToolRequest,

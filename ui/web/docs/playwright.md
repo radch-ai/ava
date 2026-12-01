@@ -25,6 +25,7 @@
 - `tests/e2e/specs/error-handling.spec.ts`: covers 404 behavior for missing agents, error banners when the agents API fails or is unreachable, concurrent-edit handling, and large-input tolerance.
 - `tests/e2e/specs/api.spec.ts`: verifies the running app emits the expected list/create/update requests, JSON payloads, and content-type headers.
 - `tests/e2e/specs/superagent.spec.ts`: checks the seeded agent page at `/agent/_superagent` (including the `/` redirect), composer and model selector presence, selected-model persistence across reloads, and navigation to it from the sidebar. The persistence scenario is skipped when no model is configured; backend-free runs use the seeded catalog.
+- `tests/e2e/specs/plugins-catalog.spec.ts`: covers the Plugins catalog against the embedded Featured snapshot — two-column rows, offline cursor paging, catalog-only search, identity links with independent + buttons, and (in mock mode, where upstreams are deterministic) the + → prefilled setup dialog with cancel preserving browsing and the registry source switch, and the detail pages: row navigation, Back restoring page and rows, direct detail URLs, no Tools section on catalog details, and Add-from-detail landing on the installed server with its snapshot.
 
 ## Main User Flows Covered
 

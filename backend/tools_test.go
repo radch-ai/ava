@@ -39,7 +39,7 @@ func toolsDB(t *testing.T, ephemeral bool) (*sql.DB, *db.Queries, *backend.TurnS
 // builtinID reads the one catalog row the boot sync wrote.
 func builtinID(t *testing.T, queries *db.Queries) string {
 	t.Helper()
-	rows, err := queries.ListTools(context.Background())
+	rows, err := queries.ListBuiltinToolRefs(context.Background())
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestAgentToolsIncludesReadToolOutput(t *testing.T) {
 	if got := strings.Count(strings.Join(toolNames(resolved), ","), "read_tool_output"); got != 1 {
 		t.Fatalf("read_tool_output offered %d times = %v, want exactly one", got, toolNames(resolved))
 	}
-	catalog, err := queries.ListTools(context.Background())
+	catalog, err := queries.ListBuiltinToolRefs(context.Background())
 	if err != nil {
 		t.Fatalf("list catalog: %v", err)
 	}

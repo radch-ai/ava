@@ -20,6 +20,7 @@ func SeedMcpServer(t *testing.T, sqlDB *sql.DB, id, url string, opts ...func(*db
 		EnvKeys:             "[]",
 		Url:                 sql.NullString{String: url, Valid: url != ""},
 		HeaderKeys:          "[]",
+		CatalogTransports:   "[]",
 		AllowPrivateNetwork: 1,
 		AllowPlaintext:      1,
 	}

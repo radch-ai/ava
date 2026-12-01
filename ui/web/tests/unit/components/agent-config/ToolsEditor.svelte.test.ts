@@ -315,7 +315,7 @@ describe('ToolsEditor global blockers', () => {
 		await expect.element(link).toBeVisible()
 		await expect
 			.element(link)
-			.toHaveAttribute('href', '/plugins/builtin/ghost_tool')
+			.toHaveAttribute('href', '/plugins/installed/builtin/ghost_tool')
 	})
 
 	it('labels a server disabled globally', async () => {
@@ -327,7 +327,9 @@ describe('ToolsEditor global blockers', () => {
 			name: 'Server disabled globally — Manage in Plugins'
 		})
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/plugins/mcp/notes-mcp')
+		await expect
+			.element(link)
+			.toHaveAttribute('href', '/plugins/installed/mcp/notes-mcp')
 	})
 
 	it('labels a paused catalog as unavailable globally', async () => {
@@ -390,7 +392,7 @@ describe('ToolsEditor listing-derived server facts', () => {
 		await expect.element(helper).toBeVisible()
 		await expect
 			.element(helper)
-			.toHaveAttribute('href', '/plugins/mcp/notes-mcp')
+			.toHaveAttribute('href', '/plugins/installed/mcp/notes-mcp')
 		await expect
 			.element(page.getByText('Disabled globally', { exact: true }))
 			.toBeVisible()

@@ -402,3 +402,30 @@ func TestMcpServerTransportChecked(t *testing.T) {
 			row.Transport, row.Args, row.EnvKeys, row.InheritEnv, row.ProcessAck.String)
 	}
 }
+
+// Catalog provenance is all-or-nothing on the name: the DB refuses a
+// snapshot payload without its registry name, while a named entry may
+// keep optional facts absent.
+func TestCatalogSnapshotColumnsRequireRegistryName(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	base := func(id string) db.CreateMcpServerParams {
+		return db.CreateMcpServerParams{
+			ID: id, Name: id, Transport: "http",
+			Args: "[]", EnvKeys: "[]", HeaderKeys: "[]",
+			Url: sql.NullString{String: "https://" + id + ".example/mcp", Valid: true},
+		}
+	}
+
+	orphan := base("orphan")
+	orphan.CatalogTitle = sql.NullString{String: "Leaked title", Valid: true}
+	err := db.New(sqlDB).CreateMcpServer(t.Context(), orphan)
+	if err == nil || !strings.Contains(err.Error(), "CHECK") {
+		t.Fatalf("name-less snapshot payload: err = %v, want CHECK rejection", err)
+	}
+
+	named := base("named")
+	named.CatalogName = sql.NullString{String: "io.demo/named", Valid: true}
+	if err := db.New(sqlDB).CreateMcpServer(t.Context(), named); err != nil {
+		t.Fatalf("named snapshot with absent optionals rejected: %v", err)
+	}
+}

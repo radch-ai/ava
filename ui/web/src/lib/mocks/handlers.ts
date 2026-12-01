@@ -27,7 +27,15 @@ import {
 	type SubagentWithMembership
 } from '../types/agent.ts'
 import type {
+	CatalogInstallTemplate,
+	CatalogServer,
+	CatalogServerDetail,
+	GetCatalogServersResponse
+} from '../types/catalog.ts'
+import type { GetInstalledResponse } from '../types/installed.ts'
+import type {
 	CreateMcpServerRequest,
+	GetMcpServerResponse,
 	McpDiscoveredTool,
 	McpServer,
 	UpdateMcpServerRequest
@@ -35,12 +43,12 @@ import type {
 import type {
 	AgentMcpPreference,
 	AgentTool,
-	GetToolsResponse,
 	ToggleAgentToolRequest,
 	ToggleToolRequest,
 	Tool
 } from '../types/tool.ts'
 import {
+	CATALOG_DETAIL_OVERRIDES,
 	type McpServerRow,
 	type MockStore,
 	PROVIDER_SEED_DATA,
@@ -78,6 +86,49 @@ function normalizeCronJob(job: CronJob): CronJob {
 	return {
 		...job,
 		cronExpression: job.frequency === 'custom' ? job.cronExpression : undefined
+	}
+}
+
+/** Install templates the mock catalog answers, keyed by canonical name:
+ * the published connection definition behind a catalog entry's +. */
+const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
+	'io.github/github-mcp-server': {
+		name: 'io.github/github-mcp-server',
+		title: 'GitHub',
+		transports: ['http', 'stdio'],
+		remote: {
+			url: 'https://api.githubcopilot.com/mcp/',
+			headerNames: ['Authorization']
+		}
+	},
+	'io.microsoft/playwright': {
+		name: 'io.microsoft/playwright',
+		title: 'Playwright',
+		transports: ['stdio'],
+		stdio: {
+			command: 'npx',
+			args: ['-y', '@playwright/mcp@latest'],
+			envNames: ['PLAYWRIGHT_BROWSERS_PATH']
+		}
+	},
+	'io.demo/featured-01': {
+		name: 'io.demo/featured-01',
+		title: 'Featured 1',
+		transports: ['http'],
+		remote: {
+			url: 'https://featured.example/mcp',
+			headerNames: ['Authorization']
+		}
+	},
+	'io.demo/featured-02': {
+		name: 'io.demo/featured-02',
+		title: 'Featured 2',
+		transports: ['stdio'],
+		stdio: {
+			command: 'npx',
+			args: ['-y', '@demo/featured'],
+			envNames: ['DEMO_TOKEN']
+		}
 	}
 }
 
@@ -160,6 +211,31 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		}
 	}
 
+	// The catalog detail the backend derives from the registry: a seed's
+	// display facts plus the version (and fuller description) the
+	// listing omits. Unknown names are undefined.
+	const detailFor = (name: string): CatalogServerDetail | undefined => {
+		const entry = [...store.catalogServers, ...store.catalogFeatured].find(
+			(seed) => seed.name === name
+		)
+		if (!entry) return undefined
+		const extra = CATALOG_DETAIL_OVERRIDES[name]
+		return {
+			...entry,
+			description: extra?.description ?? entry.description,
+			version: extra?.version ?? '1.0.0'
+		}
+	}
+
+	// The listing's card shape: display facts the grid renders, nothing
+	// more — the mock mirrors the trimmed wire contract.
+	const cardView = (entry: CatalogServerDetail): CatalogServer => ({
+		name: entry.name,
+		...(entry.title ? { title: entry.title } : {}),
+		...(entry.description ? { description: entry.description } : {}),
+		...(entry.iconUrl ? { iconUrl: entry.iconUrl } : {})
+	})
+
 	// Wire view of one server row: key names only, the tool count
 	// derived from the catalog, and the fields of the row's own
 	// transport.
@@ -179,12 +255,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		catalogState: row.catalogState,
 		allowPrivateNetwork: row.allowPrivateNetwork,
 		allowPlaintext: row.allowPlaintext,
-		...(row.lastError ? { lastError: row.lastError } : {})
+		...(row.lastError ? { lastError: row.lastError } : {}),
+		...(row.catalog ? { catalog: row.catalog } : {})
 	})
 
 	// The agent tool listing's server rows: id, display name, this
 	// agent's gate and the global blockers — the panel's whole server
-	// surface, so it never needs GET /api/mcp/servers.
+	// surface.
 	const agentServerView = (
 		row: McpServerRow,
 		gates: Map<string, boolean>
@@ -1021,12 +1098,19 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			})
 		}),
 
-		// The tool catalog: the whole list, then the global switch.
-		http.get('*/api/tools', () =>
-			HttpResponse.json<GetToolsResponse>({
-				tools: store.tools.map(toolView)
-			})
-		),
+		// One catalog row: the built-in plugin page's read, then the
+		// global switch.
+		http.get('*/api/tools/:id', ({ params }) => {
+			const id = String(params.id)
+			const row = store.tools.find((tool) => tool.id === id)
+			if (!row) {
+				return HttpResponse.json(
+					{ message: `Tool "${id}" not found` },
+					{ status: 404 }
+				)
+			}
+			return HttpResponse.json(toolView(row))
+		}),
 
 		http.patch('*/api/tools/:id', async ({ params, request }) => {
 			const id = String(params.id)
@@ -1048,9 +1132,123 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			return HttpResponse.json(toolView(row))
 		}),
 
-		http.get('*/api/mcp/servers', () =>
-			HttpResponse.json({ servers: store.mcpServers.map(serverView) })
+		// The Plugins sidebar's lean listing: entries and global switches
+		// only — detail data is each page's own read.
+		http.get('*/api/plugins/installed', () =>
+			HttpResponse.json<GetInstalledResponse>({
+				servers: store.mcpServers.map((row) => ({
+					id: row.id,
+					name: row.name,
+					enabled: row.enabled
+				})),
+				builtinTools: store.tools
+					.filter((tool) => tool.kind === 'builtin')
+					.map((tool) => ({
+						id: tool.id,
+						name: tool.name,
+						enabled: tool.enabled
+					}))
+			})
 		),
+
+		// One server with its persisted tool rows: the installed MCP
+		// page's read.
+		http.get('*/api/mcp/servers/:id', ({ params }) => {
+			const id = String(params.id)
+			const row = store.mcpServers.find((server) => server.id === id)
+			if (!row) {
+				return HttpResponse.json(
+					{ message: `MCP server "${id}" not found` },
+					{ status: 404 }
+				)
+			}
+			return HttpResponse.json<GetMcpServerResponse>({
+				server: serverView(row),
+				tools: store.tools.filter((tool) => tool.serverId === id).map(toolView)
+			})
+		}),
+
+		http.get('*/api/catalog/servers', ({ request }) => {
+			const url = new URL(request.url)
+			// Empty means registry, mirroring the backend's omission default.
+			const source = url.searchParams.get('source') || 'registry'
+			if (source !== 'featured' && source !== 'registry') {
+				return HttpResponse.json(
+					{ message: 'Unknown catalog source' },
+					{ status: 400 }
+				)
+			}
+			const pool =
+				source === 'featured' ? store.catalogFeatured : store.catalogServers
+			const search = (url.searchParams.get('search') ?? '').trim().toLowerCase()
+			if (search.length > 0 && search.length < 3) {
+				return HttpResponse.json(
+					{ message: 'Search must contain at least 3 characters' },
+					{ status: 400 }
+				)
+			}
+			const limit = Math.min(
+				Math.max(Number(url.searchParams.get('limit') ?? '20') || 20, 1),
+				100
+			)
+			const rawCursor = url.searchParams.get('cursor') ?? ''
+			let cursor = 0
+			if (rawCursor !== '') {
+				// Strict decimal parse mirroring the backend's Atoi rules.
+				// The f: dialect is the mock's own paging format for both
+				// pools — opaque to the UI, like real cursors.
+				const digits = rawCursor.slice(2)
+				const offset = Number(digits)
+				if (
+					!rawCursor.startsWith('f:') ||
+					!/^\d+$/.test(digits) ||
+					!Number.isSafeInteger(offset) ||
+					offset < 1
+				) {
+					return HttpResponse.json(
+						{ message: 'Invalid featured cursor' },
+						{ status: 400 }
+					)
+				}
+				cursor = offset
+			}
+			const matched = pool.filter((s) => s.name.toLowerCase().includes(search))
+			const slice = matched.slice(cursor, cursor + limit)
+			return HttpResponse.json<GetCatalogServersResponse>({
+				servers: slice.map(cardView),
+				nextCursor: cursor + limit < matched.length ? `f:${cursor + limit}` : ''
+			})
+		}),
+
+		http.get('*/api/catalog/server', ({ request }) => {
+			const name = new URL(request.url).searchParams.get('name') ?? ''
+			if (!name) {
+				return HttpResponse.json(
+					{ message: 'Missing server name' },
+					{ status: 400 }
+				)
+			}
+			const detail = detailFor(name)
+			if (!detail) {
+				return HttpResponse.json(
+					{ message: 'Server not found in registry' },
+					{ status: 404 }
+				)
+			}
+			return HttpResponse.json<CatalogServerDetail>(detail)
+		}),
+
+		http.get('*/api/catalog/install', ({ request }) => {
+			const name = new URL(request.url).searchParams.get('name') ?? ''
+			const template = CATALOG_INSTALL_TEMPLATES[name]
+			if (!template) {
+				return HttpResponse.json(
+					{ message: 'Server not found in registry' },
+					{ status: 404 }
+				)
+			}
+			return HttpResponse.json(template)
+		}),
 
 		http.post('*/api/mcp/servers', async ({ request }) => {
 			const body = (await request.json()) as CreateMcpServerRequest
@@ -1108,6 +1306,18 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			const stdio = transport === 'stdio'
 			const command = (body.command ?? '').trim()
 			const args = body.args ?? []
+			// A catalog-origin install keeps the entry's display
+			// snapshot, exactly like the backend's row columns.
+			let catalog: CatalogServerDetail | undefined
+			if (body.catalogName) {
+				catalog = detailFor(body.catalogName)
+				if (!catalog) {
+					return HttpResponse.json(
+						{ message: 'That plugin is no longer available in the catalog' },
+						{ status: 400 }
+					)
+				}
+			}
 			const row: McpServerRow = {
 				id: slug,
 				name: body.name.trim(),
@@ -1126,7 +1336,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				enabled: true,
 				catalogState: 'active',
 				allowPrivateNetwork: stdio ? false : body.allowPrivateNetwork === true,
-				allowPlaintext: stdio ? false : body.allowPlaintext === true
+				allowPlaintext: stdio ? false : body.allowPlaintext === true,
+				...(catalog ? { catalog } : {})
 			}
 			store.mcpServers.push(row)
 			seedServerTools(slug)
@@ -1244,6 +1455,15 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				body.headers !== undefined ||
 				body.env !== undefined
 
+			// The snapshot names the service the row was installed from;
+			// a connection-target edit clears it (backend parity — a
+			// name, credential or timeout edit keeps it).
+			const catalogCleared =
+				transportChanged ||
+				urlChanged ||
+				command !== (row.command ?? '') ||
+				JSON.stringify(args) !== JSON.stringify(row.args ?? [])
+
 			// The global switch is a pure state flip: no connection
 			// check, no config rewrite (mirrors the backend) — and it
 			// lands only after every validation passed, so a rejected
@@ -1282,6 +1502,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				delete row.processAck
 				delete row.envKeys
 			}
+			if (catalogCleared) delete row.catalog
 			if (connectionChanged) {
 				reconcileServerTools(id)
 				row.lastError = undefined

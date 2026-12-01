@@ -12,7 +12,7 @@
 
 export type {
 	CreateMcpServerRequest,
-	GetMcpServersResponse,
+	GetMcpServerResponse,
 	McpDiscoveredTool,
 	McpServer,
 	McpServerWithToolsResponse,

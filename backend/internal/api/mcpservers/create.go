@@ -14,6 +14,7 @@ import (
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
+	"github.com/radch-ai/ava/backend/internal/api/catalog"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
@@ -23,7 +24,8 @@ import (
 
 // Create installs one MCP server. A candidate that fails to connect or
 // initialize writes nothing.
-func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store) api.Handler {
+func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store,
+	resolver CatalogResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		var req apitypes.CreateMcpServerRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -47,6 +49,28 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("server id collision check: %w", err)
+		}
+
+		// A catalog-origin install records the entry's display snapshot
+		// with the row. Resolution happens before any dial or audit
+		// write: a metadata failure leaves nothing to clean up.
+		var snapshot *apitypes.CatalogServerDetail
+		if catalogName := strings.TrimSpace(req.CatalogName); catalogName != "" {
+			if len(catalogName) > maxCatalogName {
+				_ = api.WriteError(w, http.StatusBadRequest, "Catalog name too long")
+				return nil // handled client error
+			}
+			detail, err := resolver.Detail(r.Context(), catalogName)
+			if err != nil {
+				if errors.Is(err, catalog.ErrNotExist) {
+					_ = api.WriteError(w, http.StatusBadRequest,
+						"That plugin is no longer available in the catalog")
+					return nil // handled client error
+				}
+				_ = api.WriteError(w, http.StatusBadGateway, "Catalog unavailable")
+				return fmt.Errorf("resolve catalog entry %q: %w", catalogName, err)
+			}
+			snapshot = &detail
 		}
 
 		// A new authority — the destination exception or the process
@@ -97,6 +121,7 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		if req.TimeoutMs != nil {
 			timeout = sql.NullInt64{Int64: *req.TimeoutMs, Valid: true}
 		}
+		snap := snapshotFor(snapshot)
 		// Install and its enable-record commit together: creation is an
 		// activation, exactly like PATCH-enable, so no server goes live
 		// unrecorded. A failure here leaves no row and no record.
@@ -108,19 +133,27 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		defer func() { _ = tx.Rollback() }()
 		txq := db.New(tx)
 		if err := txq.CreateMcpServer(r.Context(), db.CreateMcpServerParams{
-			ID:                  slug,
-			Name:                strings.TrimSpace(req.Name),
-			Transport:           cfg.Transport,
-			Command:             storedCommand(cfg.Transport, cfg.Command),
-			Args:                mcpserver.EncodeStrings(cfg.Args),
-			EnvKeys:             mcpserver.EnvKeys(cfg.Env),
-			InheritEnv:          boolInt(cfg.InheritEnv),
-			ProcessAck:          storedAck(cfg.Transport, cfg.Command, cfg.Args),
-			Url:                 storedURL(cfg.Transport, cfg.URL),
-			HeaderKeys:          mcpserver.HeaderKeys(cfg.Headers),
-			TimeoutMs:           timeout,
-			AllowPrivateNetwork: boolInt(cfg.AllowPrivateNetwork),
-			AllowPlaintext:      boolInt(cfg.AllowPlaintext),
+			ID:                   slug,
+			Name:                 strings.TrimSpace(req.Name),
+			Transport:            cfg.Transport,
+			Command:              storedCommand(cfg.Transport, cfg.Command),
+			Args:                 mcpserver.EncodeStrings(cfg.Args),
+			EnvKeys:              mcpserver.EnvKeys(cfg.Env),
+			InheritEnv:           boolInt(cfg.InheritEnv),
+			ProcessAck:           storedAck(cfg.Transport, cfg.Command, cfg.Args),
+			Url:                  storedURL(cfg.Transport, cfg.URL),
+			HeaderKeys:           mcpserver.HeaderKeys(cfg.Headers),
+			TimeoutMs:            timeout,
+			AllowPrivateNetwork:  boolInt(cfg.AllowPrivateNetwork),
+			AllowPlaintext:       boolInt(cfg.AllowPlaintext),
+			CatalogName:          snap.name,
+			CatalogTitle:         snap.title,
+			CatalogDescription:   snap.description,
+			CatalogIconUrl:       snap.iconURL,
+			CatalogTransports:    snap.transports,
+			CatalogRepositoryUrl: snap.repositoryURL,
+			CatalogWebsiteUrl:    snap.websiteURL,
+			CatalogVersion:       snap.version,
 		}); err != nil {
 			// Release the transaction before any error arm runs: withdraw()
 			// and rollbackInstall() use the connection pool, which a

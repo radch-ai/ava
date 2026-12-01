@@ -518,6 +518,85 @@ func TestHTTPPatchRejectsStdioFields(t *testing.T) {
 	}
 }
 
+// TestProcessEditsClearCatalogSnapshot pins every arm of the clear
+// predicate beyond the URL move: a transport, command or args edit is a
+// different service, so the catalog association clears on each.
+func TestProcessEditsClearCatalogSnapshot(t *testing.T) {
+	httpSrv := mcptest.Start(t)
+	cases := []struct {
+		name  string
+		patch func(command string) apitypes.UpdateMcpServerRequest
+	}{
+		{"args", func(string) apitypes.UpdateMcpServerRequest {
+			return apitypes.UpdateMcpServerRequest{
+				Args:                        []string{"-stderr-flood", "1024"},
+				AcknowledgeProcessExecution: true,
+			}
+		}},
+		{"command", func(command string) apitypes.UpdateMcpServerRequest {
+			return apitypes.UpdateMcpServerRequest{
+				Command:                     ptr(command),
+				AcknowledgeProcessExecution: true,
+			}
+		}},
+		{"transport", func(string) apitypes.UpdateMcpServerRequest {
+			return apitypes.UpdateMcpServerRequest{
+				Transport:           ptr("http"),
+				URL:                 ptr(httpSrv.URL),
+				AllowPrivateNetwork: ptr(true),
+				AllowPlaintext:      ptr(true),
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sqlDB := testdb.Open(t, true)
+			command := stdioBin
+			if tc.name == "command" {
+				command = filepath.Join(t.TempDir(), "mcpserver-copy")
+				copyBinary(t, stdioBin, command)
+			}
+			req := createStdioRequest("Catalog Local", stdioBin,
+				[]string{"-pidfile", filepath.Join(t.TempDir(), "pid")}, nil)
+			req.CatalogName = "io.github.upstash/context7"
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatalf("encode create: %v", err)
+			}
+			rec := doWithCatalog(t, sqlDB, stubCatalog{detail: catalogDetailFixture()},
+				http.MethodPost, "/mcp/servers", string(raw))
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
+			}
+			row, err := db.New(sqlDB).GetMcpServer(t.Context(), "catalog-local")
+			if err != nil {
+				t.Fatalf("read created row: %v", err)
+			}
+			if !row.CatalogName.Valid {
+				t.Fatal("install stored no snapshot")
+			}
+
+			raw, err = json.Marshal(tc.patch(command))
+			if err != nil {
+				t.Fatalf("encode patch: %v", err)
+			}
+			rec = doWithCatalog(t, sqlDB, stubCatalog{detail: catalogDetailFixture()},
+				http.MethodPatch, "/mcp/servers/catalog-local", string(raw))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("patch status = %d (body %s)", rec.Code, body(rec))
+			}
+			row, err = db.New(sqlDB).GetMcpServer(t.Context(), "catalog-local")
+			if err != nil {
+				t.Fatalf("read patched row: %v", err)
+			}
+			if row.CatalogName.Valid || row.CatalogTitle.Valid ||
+				row.CatalogTransports != "[]" {
+				t.Fatalf("%s edit kept the snapshot: %+v", tc.name, row)
+			}
+		})
+	}
+}
+
 // ptr is the pointer form the wire's absent-keeps fields use (the module
 // predates Go 1.26's new(expr)).
 func ptr[T any](v T) *T { return &v }

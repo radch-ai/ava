@@ -31,6 +31,9 @@ type McpServer struct {
 	AllowPrivateNetwork bool    `json:"allowPrivateNetwork"`
 	AllowPlaintext      bool    `json:"allowPlaintext"`
 	LastError           *string `json:"lastError,omitempty"`
+	// Catalog is the display metadata of the catalog entry this server
+	// was installed from; absent for manual or legacy installs.
+	Catalog *CatalogServerDetail `json:"catalog,omitempty"`
 }
 
 // McpDiscoveredTool is one tool a server reported, in create/refresh
@@ -48,7 +51,10 @@ type McpDiscoveredTool struct {
 // Command and AcknowledgeProcessExecution, and rejects the http-only
 // fields.
 type CreateMcpServerRequest struct {
-	Name                string            `json:"name"`
+	Name string `json:"name"`
+	// CatalogName is the canonical registry entry the install started
+	// from; the backend resolves and stores its display snapshot.
+	CatalogName         string            `json:"catalogName,omitempty"`
 	Transport           string            `json:"transport,omitempty"` // "http" (default) | "stdio"
 	URL                 string            `json:"url,omitempty"`
 	Command             string            `json:"command,omitempty"`
@@ -107,9 +113,13 @@ type McpServerWithToolsResponse struct {
 	Tools  []McpDiscoveredTool `json:"tools"`
 }
 
-// GetMcpServersResponse is GET /api/mcp/servers' body.
-type GetMcpServersResponse struct {
-	Servers []McpServer `json:"servers"`
+// GetMcpServerResponse is GET /api/mcp/servers/{id}'s body: one
+// configured server plus its persisted catalog rows. The write
+// responses keep their discovery-report shape; this read answers the
+// persisted switches the detail page renders.
+type GetMcpServerResponse struct {
+	Server McpServer `json:"server"`
+	Tools  []Tool    `json:"tools"`
 }
 
 // DeleteMcpServerResponse is DELETE /api/mcp/servers/{id}'s body.

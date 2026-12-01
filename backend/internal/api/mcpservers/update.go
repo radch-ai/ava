@@ -99,6 +99,15 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			(disabling || privateRemoved || plainRemoved)
 		connectionEdit := (next.connectionChanged || req.Headers != nil || req.Env != nil) && !withdrawalOnly
 
+		// A catalog-origin install keeps its display snapshot while its
+		// local name, credentials, timeout and switches change; a
+		// transport, endpoint, command or argument edit is a different
+		// service, so the association is cleared rather than
+		// mislabelled with the old entry's identity.
+		commandChanged := !sameNullString(storedCommand(next.transport, next.command), row.Command)
+		argsChanged := mcpserver.EncodeStrings(next.args) != row.Args
+		catalogCleared := transportChanged || urlMoved || commandChanged || argsChanged
+
 		var secrets, storedSecrets mcpserver.Secrets
 		secretsReplaced := false
 		if connectionEdit {
@@ -173,20 +182,32 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			if !configTouched {
 				return nil
 			}
+			snap := snapshotOfRow(row)
+			if catalogCleared {
+				snap = catalogSnapshot{transports: "[]"}
+			}
 			if err := queries.UpdateMcpServer(r.Context(), db.UpdateMcpServerParams{
-				Name:                next.name,
-				Transport:           next.transport,
-				Command:             storedCommand(next.transport, next.command),
-				Args:                mcpserver.EncodeStrings(next.args),
-				EnvKeys:             envKeys,
-				InheritEnv:          boolInt(next.inheritEnv),
-				ProcessAck:          processAckCol,
-				Url:                 next.url,
-				HeaderKeys:          headerKeys,
-				TimeoutMs:           next.timeout,
-				AllowPrivateNetwork: boolInt(next.allowPrivateNetwork),
-				AllowPlaintext:      boolInt(next.allowPlaintext),
-				ID:                  id,
+				Name:                 next.name,
+				Transport:            next.transport,
+				Command:              storedCommand(next.transport, next.command),
+				Args:                 mcpserver.EncodeStrings(next.args),
+				EnvKeys:              envKeys,
+				InheritEnv:           boolInt(next.inheritEnv),
+				ProcessAck:           processAckCol,
+				Url:                  next.url,
+				HeaderKeys:           headerKeys,
+				TimeoutMs:            next.timeout,
+				AllowPrivateNetwork:  boolInt(next.allowPrivateNetwork),
+				AllowPlaintext:       boolInt(next.allowPlaintext),
+				CatalogName:          snap.name,
+				CatalogTitle:         snap.title,
+				CatalogDescription:   snap.description,
+				CatalogIconUrl:       snap.iconURL,
+				CatalogTransports:    snap.transports,
+				CatalogRepositoryUrl: snap.repositoryURL,
+				CatalogWebsiteUrl:    snap.websiteURL,
+				CatalogVersion:       snap.version,
+				ID:                   id,
 			}); err != nil {
 				var rollback error
 				if secretsReplaced {

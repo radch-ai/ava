@@ -57,6 +57,16 @@ vendor-model-catalog:
     @bin=$(command -v jq || command -v jaq) && test -n "$bin" && tmp=$(mktemp) && curl -fsSL https://models.dev/api.json | "$bin" -c 'reduce to_entries[] as $p ({}; reduce ($p.value.models // {} | to_entries[]) as $m (. ; if $m.value.limit.context and $m.value.limit.context > 0 and ((.[$m.key] // 10000000000) > $m.value.limit.context) then . + {($m.key): $m.value.limit.context} else . end))' > "$tmp" && mv "$tmp" backend/internal/modelcatalog/catalog.json
     @wc -c backend/internal/modelcatalog/catalog.json
 
+# Regenerate the committed featured catalog snapshot from the curated
+# manifest (backend/internal/api/catalog/featured.json →
+# featured.snapshot.json) by resolving every reference against the
+# official MCP Registry. Maintenance-only; ava embeds the result.
+refresh-catalog:
+    go build -o bin/catalog-refresh ./backend/cmd/catalog-refresh
+    bin/catalog-refresh \
+        -manifest backend/internal/api/catalog/featured.json \
+        -output backend/internal/api/catalog/featured.snapshot.json
+
 ## --- build / run ---
 
 # Build a service into ./bin. Usage: just build <service>

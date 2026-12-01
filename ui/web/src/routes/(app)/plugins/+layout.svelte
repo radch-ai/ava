@@ -21,8 +21,6 @@
 	import * as Sidebar from '#components/ui/sidebar'
 	import { deleteMcpServer, updateMcpServer } from '#lib/services/mcp'
 	import { toggleTool } from '#lib/services/tools'
-	import type { McpServer } from '#lib/types/mcp'
-	import type { Tool } from '#lib/types/tool'
 	import { errorMessage } from '#lib/utils/errors'
 	import { goto, invalidate } from '$app/navigation'
 	import { resolve } from '$app/paths'
@@ -41,51 +39,53 @@
 	// Row actions report failures here; the sidebar is the one listing.
 	let actionError = $state<string | null>(null)
 	let busy = new SvelteSet<string>()
-	// Deleting holds the server awaiting confirmation; the dialog's
+	// Deleting holds the row awaiting confirmation; the dialog's
 	// open state is separate so Cancel/overlay close both clear.
-	let deleting = $state<McpServer | null>(null)
+	let deleting = $state<PluginRow | null>(null)
 	let confirmDelete = $state(false)
 	// The pill filters only the Installed list below.
 	let search = $state('')
 
 	// One row shape for both kinds. Rendering is uniform — same link,
 	// same dimming, same Enable/Disable; Delete is the only
-	// kind-visible difference.
+	// kind-visible difference. The lean listing carries only what this
+	// sidebar renders: id, name, switch.
 	type PluginRow = {
 		id: string
 		name: string
 		enabled: boolean
 		isMcp: boolean
 		href: string
-		server?: McpServer
-		tool?: Tool
 	}
 	const rows = $derived(
-		data.servers
-			.map(
-				(server): PluginRow => ({
-					id: server.id,
-					name: server.name,
-					enabled: server.enabled,
-					isMcp: true,
-					href: resolve('/(app)/plugins/mcp/[id]', { id: server.id }),
-					server
-				})
-			)
-			.concat(
-				data.tools
-					.filter((tool) => tool.kind === 'builtin')
-					.map(
+		data.installed
+			? [
+					...data.installed.servers.map(
+						(server): PluginRow => ({
+							id: server.id,
+							name: server.name,
+							enabled: server.enabled,
+							isMcp: true,
+							href: resolve('/(app)/plugins/installed/[kind]/[id]', {
+								kind: 'mcp',
+								id: server.id
+							})
+						})
+					),
+					...data.installed.builtinTools.map(
 						(tool): PluginRow => ({
 							id: tool.id,
 							name: tool.name,
 							enabled: tool.enabled,
 							isMcp: false,
-							href: resolve('/(app)/plugins/builtin/[id]', { id: tool.id }),
-							tool
+							href: resolve('/(app)/plugins/installed/[kind]/[id]', {
+								kind: 'builtin',
+								id: tool.id
+							})
 						})
 					)
-			)
+				]
+			: []
 	)
 	const filteredRows = $derived.by(() => {
 		const needle = search.trim().toLowerCase()
@@ -110,28 +110,36 @@
 		} finally {
 			busy.delete(row.id)
 			void invalidate('plugins:sidebar')
+			// The switch is also this row's page data: an open detail
+			// page refreshes with it instead of showing a stale gate.
+			if (
+				page.route.id === '/(app)/plugins/installed/[kind]/[id]' &&
+				page.params.id === row.id
+			) {
+				void invalidate('plugins:page')
+			}
 		}
 	}
 
 	function beginDelete(row: PluginRow): void {
-		deleting = row.server ?? null
+		deleting = row
 		confirmDelete = true
 	}
 
 	async function remove(): Promise<void> {
-		if (!deleting) return
-		const server = deleting
+		const row = deleting
+		if (!row) return
 		actionError = null
 		try {
-			await deleteMcpServer(server.id)
+			await deleteMcpServer(row.id)
 			deleting = null
 			confirmDelete = false
 			void invalidate('plugins:sidebar')
 			// Deleting the open server would strand its page on a 404:
 			// leave for the index.
 			if (
-				page.route.id === '/(app)/plugins/mcp/[id]' &&
-				page.params.id === server.id
+				page.route.id === '/(app)/plugins/installed/[kind]/[id]' &&
+				page.params.id === row.id
 			) {
 				void goto(resolve('/(app)/plugins'))
 			}
@@ -188,13 +196,9 @@
 					<Sidebar.GroupContent class="flex min-h-0 flex-1 flex-col">
 						<Sidebar.Menu class="max-h-full min-h-0 flex-1">
 							<div class="min-h-0 overflow-y-auto">
-								{#if data.serversError}
+								{#if data.installedError}
 									<p class="text-destructive px-2 py-1 text-xs">
-										{data.serversError}
-									</p>
-								{:else if data.toolsError}
-									<p class="text-destructive px-2 py-1 text-xs">
-										{data.toolsError}
+										{data.installedError}
 									</p>
 								{:else if rows.length === 0}
 									<p class="text-muted-foreground px-2 py-1 text-xs">
@@ -211,9 +215,8 @@
 											     form and tools, a builtin's own row. -->
 											<Sidebar.MenuButton
 												class={row.enabled ? '' : 'opacity-60'}
-												isActive={(page.route.id ===
-													'/(app)/plugins/mcp/[id]' ||
-													page.route.id === '/(app)/plugins/builtin/[id]') &&
+												isActive={page.route.id ===
+													'/(app)/plugins/installed/[kind]/[id]' &&
 													page.params.id === row.id}
 												tooltipContent={row.name}
 											>

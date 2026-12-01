@@ -1,0 +1,133 @@
+[
+  {
+    "name": "io.github.github/github-mcp-server",
+    "title": "GitHub",
+    "description": "Connect AI assistants to GitHub - manage repos, issues, PRs, and workflows through natural language."
+  },
+  {
+    "name": "com.microsoft/playwright-cloud-browsers",
+    "title": "Playwright Cloud Browsers",
+    "description": "Managed Playwright cloud browsers for scalable browser automation and AI agent workflows"
+  },
+  {
+    "name": "io.github.ChromeDevTools/chrome-devtools-mcp",
+    "title": "Chrome DevTools MCP",
+    "description": "MCP server for Chrome DevTools"
+  },
+  {
+    "name": "io.github.upstash/context7",
+    "title": "Context7",
+    "description": "Up-to-date docs for AI agents",
+    "iconUrl": "https://raw.githubusercontent.com/upstash/context7/master/public/icon.png"
+  },
+  {
+    "name": "com.stripe/mcp",
+    "description": "MCP server integrating with Stripe - tools for customers, products, payments, and more."
+  },
+  {
+    "name": "com.notion/mcp",
+    "description": "Official Notion MCP server"
+  },
+  {
+    "name": "com.atlassian/atlassian-mcp-server",
+    "title": "Atlassian Rovo MCP Server",
+    "description": "Connect to Atlassian Jira, Confluence, Loom, and more to search, create, and manage your work."
+  },
+  {
+    "name": "com.supabase/mcp",
+    "title": "Supabase",
+    "description": "MCP server for interacting with the Supabase platform",
+    "iconUrl": "https://supabase.com/favicon/favicon-16x16.png"
+  },
+  {
+    "name": "com.neon/mcp",
+    "title": "Neon",
+    "description": "Official Neon MCP server for managing Neon projects and Lakebase Postgres databases.",
+    "iconUrl": "https://neon.com/brand/neon-logomark-light-color.svg"
+  },
+  {
+    "name": "com.gitlab/mcp",
+    "description": "Official GitLab MCP Server"
+  },
+  {
+    "name": "io.github.getsentry/sentry-mcp",
+    "title": "Sentry",
+    "description": "MCP server for Sentry - error monitoring, issue tracking, and debugging for AI assistants",
+    "iconUrl": "https://mcp.sentry.dev/sentry-icon.png"
+  },
+  {
+    "name": "io.github.firecrawl/firecrawl-mcp-server",
+    "title": "Firecrawl MCP Server",
+    "description": "Firecrawl, the context API for AI agents: search, scrape, interact with the web, plus paper search."
+  },
+  {
+    "name": "ai.exa/exa",
+    "title": "Exa",
+    "description": "Official Exa MCP for web search, content fetching, and multi-step research.",
+    "iconUrl": "https://exa.ai/images/logo/exa-logomark-blue.svg"
+  },
+  {
+    "name": "io.github.firebase/firebase-mcp",
+    "description": "Gives AI development tools Firebase-specific capabilities and expertise."
+  },
+  {
+    "name": "ai.perplexity/mcp-server",
+    "title": "Perplexity API Platform",
+    "description": "Real-time web search, reasoning, and research through Perplexity's API"
+  },
+  {
+    "name": "com.figma.mcp/mcp",
+    "title": "Figma MCP Server",
+    "description": "The Figma MCP server brings Figma design context directly into your AI workflow."
+  },
+  {
+    "name": "io.github.appwrite/mcp",
+    "description": "Build and deploy backends: auth, Postgres/MySQL/vector databases, storage, functions, hosting, CDN"
+  },
+  {
+    "name": "com.cloudflare.mcp/mcp",
+    "description": "Cloudflare MCP servers"
+  },
+  {
+    "name": "io.github.mongodb-js/mongodb-mcp-server",
+    "description": "Official MongoDB MCP server: let AI agents search and manage databases and the Atlas data platform"
+  },
+  {
+    "name": "com.digitalocean/mcp",
+    "title": "DigitalOcean",
+    "description": "Build, deploy, manage, and troubleshoot applications and infrastructure on DigitalOcean."
+  },
+  {
+    "name": "app.linear/linear",
+    "title": "Linear",
+    "description": "Find and manage issues, projects, and documents in your Linear workspace.",
+    "iconUrl": "https://static.linear.app/integrations/mcp/icon.svg"
+  },
+  {
+    "name": "com.airtable/mcp",
+    "description": "Official Airtable MCP server — database and operations layer for agents."
+  },
+  {
+    "name": "io.github.sourcegraph/mcp",
+    "title": "Sourcegraph MCP Server",
+    "description": "Sourcegraph code search, semantic search, go-to-definition, find-references, and diff search."
+  },
+  {
+    "name": "io.github.googleapis/mcp-toolbox",
+    "title": "MCP Toolbox for Databases",
+    "description": "MCP Toolbox for Databases enables your agent to connect to your database.",
+    "iconUrl": "https://github.com/googleapis/mcp-toolbox/blob/main/.hugo/assets/icons/logo.svg"
+  },
+  {
+    "name": "com.googleapis.compute/mcp",
+    "description": "Provides capabilities that let LLM agents perform a range of infrastructure management tasks."
+  },
+  {
+    "name": "com.googleapis.firestore/mcp",
+    "description": "Interact with your Google Cloud Firestore resources using natural language commands."
+  },
+  {
+    "name": "com.googleapis.sqladmin/mcp",
+    "description": "Create, manage, and query your Google Cloud SQL resources."
+  }
+]

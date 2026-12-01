@@ -6,18 +6,16 @@
 
 import type {
 	CreateMcpServerRequest,
-	GetMcpServersResponse,
-	McpServer,
+	GetMcpServerResponse,
 	McpServerWithToolsResponse,
 	McpToolDefinitionResponse,
 	UpdateMcpServerRequest
 } from '#lib/types/mcp'
 import { api } from './api'
 
-/** The installed servers with tool counts and diagnostics. */
-export async function getMcpServers(): Promise<McpServer[]> {
-	const { servers } = await api.get('mcp/servers').json<GetMcpServersResponse>()
-	return servers
+/** One installed server with its persisted tool rows: a detail page's read. */
+export async function getMcpServer(id: string): Promise<GetMcpServerResponse> {
+	return api.get(`mcp/servers/${id}`).json<GetMcpServerResponse>()
 }
 
 /** Install a server: verify-before-save, then discovery. */

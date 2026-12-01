@@ -25,7 +25,7 @@ async function closeSheet(sheet: Locator): Promise<void> {
 async function setGlobalEnabled(page: Page, enabled: boolean): Promise<void> {
 	await page.goto('/plugins')
 	await page.getByRole('link', { name: 'DuckDuckGo Search' }).click()
-	await expect(page).toHaveURL(/\/plugins\/builtin\//)
+	await expect(page).toHaveURL(/\/plugins\/installed\/builtin\//)
 	const sw = page.getByRole('switch', {
 		name: 'Enable DuckDuckGo Search globally'
 	})
@@ -91,7 +91,10 @@ test.describe('agent tools panel', () => {
 				exact: true
 			})
 			await expect(link).toBeVisible()
-			await expect(link).toHaveAttribute('href', /\/plugins\/builtin\//)
+			await expect(link).toHaveAttribute(
+				'href',
+				/\/plugins\/installed\/builtin\//
+			)
 			await closeSheet(sheet)
 
 			// Re-enabling globally restores the switch in its saved
@@ -125,7 +128,10 @@ test('labels a globally off MCP tool and links to the tools page', async ({
 	// management catalog to render its rows.
 	const catalogFetches: string[] = []
 	page.on('request', (request) => {
-		if (request.url().includes('/api/mcp/servers')) {
+		if (
+			request.url().includes('/api/mcp/servers') ||
+			request.url().includes('/api/plugins/installed')
+		) {
 			catalogFetches.push(request.url())
 		}
 	})
@@ -144,5 +150,5 @@ test('labels a globally off MCP tool and links to the tools page', async ({
 	await expect(link.first()).toBeVisible()
 	expect(catalogFetches).toEqual([])
 	await link.first().click()
-	await expect(page).toHaveURL(/\/plugins\/mcp\//)
+	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
 })

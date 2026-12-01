@@ -1,6 +1,7 @@
--- name: ListTools :many
--- The catalog in creation order.
-SELECT * FROM tools ORDER BY created_at, id;
+-- name: ListBuiltinToolRefs :many
+-- The Plugins sidebar's built-in rows: identity and global switch
+-- only. MCP tool rows are their server page's own read.
+SELECT id, name, enabled FROM tools WHERE kind = 'builtin' ORDER BY created_at, id;
 
 -- name: GetTool :one
 SELECT * FROM tools WHERE id = ?;

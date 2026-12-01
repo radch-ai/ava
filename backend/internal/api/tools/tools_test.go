@@ -60,16 +60,25 @@ func toolStore(t *testing.T) (*sql.DB, *db.Queries) {
 	return sqlDB, queries
 }
 
-func TestGetToolsListsCatalog(t *testing.T) {
+func TestGetToolAnswersOneRow(t *testing.T) {
 	_, queries := toolStore(t)
 
-	rec := serve(t, "GET /tools", tools.GetTools(queries), http.MethodGet, "/tools", "")
+	rec := serve(t, "GET /tools/{id}", tools.GetTool(queries), http.MethodGet, "/tools/ddg", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	want := `{"tools":[{"id":"ddg","name":"ddg name","description":"ddg does things","enabled":false,"definitionChanged":false,"kind":"builtin"},{"id":"notes","name":"notes name","description":"notes does things","enabled":true,"definitionChanged":false,"kind":"builtin"}]}`
+	want := `{"id":"ddg","name":"ddg name","description":"ddg does things","enabled":false,"definitionChanged":false,"kind":"builtin"}`
 	if got := strings.TrimSpace(rec.Body.String()); got != want {
 		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+func TestGetToolUnknownIs404(t *testing.T) {
+	_, queries := toolStore(t)
+
+	rec := serve(t, "GET /tools/{id}", tools.GetTool(queries), http.MethodGet, "/tools/ghost", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", rec.Code)
 	}
 }
 
@@ -94,28 +103,27 @@ func TestToggleToolFlipsGlobalSwitch(t *testing.T) {
 	}
 }
 
-// The catalog listing folds the review digests: a row whose stored
+// The by-id read folds the review digests: a row whose stored
 // definition differs from its reviewed baseline flags true; equal
 // digests — including builtins' empty pair — flag false.
-func TestGetToolsFlagsChangedDefinition(t *testing.T) {
+func TestGetToolFlagsChangedDefinition(t *testing.T) {
 	sqlDB, queries := toolStore(t)
 	if _, err := sqlDB.Exec(
 		`UPDATE tools SET definition_digest = 'a', reviewed_digest = 'b' WHERE id = 'notes'`); err != nil {
 		t.Fatalf("seed digests: %v", err)
 	}
 
-	rec := serve(t, "GET /tools", tools.GetTools(queries), http.MethodGet, "/tools", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	var out apitypes.GetToolsResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	for _, tool := range out.Tools {
-		want := tool.ID == "notes"
-		if tool.DefinitionChanged != want {
-			t.Errorf("%s definitionChanged = %v, want %v", tool.ID, tool.DefinitionChanged, want)
+	for id, want := range map[string]bool{"notes": true, "ddg": false} {
+		rec := serve(t, "GET /tools/{id}", tools.GetTool(queries), http.MethodGet, "/tools/"+id, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", id, rec.Code)
+		}
+		var out apitypes.Tool
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s: decode: %v", id, err)
+		}
+		if out.DefinitionChanged != want {
+			t.Errorf("%s definitionChanged = %v, want %v", id, out.DefinitionChanged, want)
 		}
 	}
 }

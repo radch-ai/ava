@@ -10,7 +10,8 @@ import {
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
 import * as mcpService from '#lib/services/mcp'
-import type { McpServer } from '#lib/types/mcp'
+import type { CatalogInstallTemplate } from '#lib/types/catalog'
+import type { McpServer, McpServerWithToolsResponse } from '#lib/types/mcp'
 import McpServerDialog from '#routes/plugins/McpServerDialog.svelte'
 
 // The form never hits the network; the service layer is a spy.
@@ -499,5 +500,207 @@ describe('McpServerDialog saved response', () => {
 		await vi.waitFor(() => {
 			expect(onsaved).toHaveBeenCalledWith(created)
 		})
+	})
+})
+
+// Catalog install templates: a catalog + starts a prefilled new-server
+// draft in the same dialog. Manual Add and Edit are untouched.
+function templateSaved(): McpServerWithToolsResponse {
+	return {
+		server: {
+			id: 'saved-1',
+			name: 'Saved',
+			transport: 'http',
+			url: 'https://mcp.example/mcp',
+			enabled: true,
+			toolCount: 0,
+			catalogState: 'active',
+			allowPrivateNetwork: false,
+			allowPlaintext: false
+		},
+		tools: []
+	}
+}
+
+const remoteTemplate: CatalogInstallTemplate = {
+	name: 'io.github.github/github-mcp-server',
+	title: 'GitHub',
+	transports: ['http', 'stdio'],
+	remote: {
+		url: 'https://api.githubcopilot.com/mcp/',
+		headerNames: ['Authorization']
+	}
+}
+
+const stdioOnlyTemplate: CatalogInstallTemplate = {
+	name: 'io.google.chrome-devtools/chrome-devtools-mcp',
+	title: 'Chrome DevTools',
+	transports: ['stdio'],
+	stdio: {
+		command: 'npx',
+		args: ['-y', 'chrome-devtools-mcp'],
+		envNames: ['DEVTOOLS_API_KEY']
+	}
+}
+
+describe('McpServerDialog catalog template', () => {
+	beforeEach(() => {
+		vi.clearAllMocks()
+	})
+
+	afterEach(() => {
+		cleanup()
+	})
+
+	it('prefills the http draft from a remote template', async () => {
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await expect.element(page.getByLabelText('Name')).toHaveValue('GitHub')
+		await expect
+			.element(page.getByLabelText('URL'))
+			.toHaveValue('https://api.githubcopilot.com/mcp/')
+		// Both transports offered: HTTP is the default, same as backup.
+		await expect
+			.element(page.getByRole('radio', { name: 'HTTP' }))
+			.toBeChecked()
+		// Header names arrive as blank-value lines the user fills in.
+		await expect
+			.element(page.getByLabelText(/Headers — KEY: VALUE per line/))
+			.toHaveValue('Authorization: ')
+	})
+
+	it('prefills the stdio draft from a package template', async () => {
+		render(McpServerDialog, {
+			open: true,
+			template: stdioOnlyTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await expect
+			.element(page.getByRole('radio', { name: 'stdio (local process)' }))
+			.toBeChecked()
+		await expect.element(page.getByLabelText('Command')).toHaveValue('npx')
+		await expect
+			.element(page.getByLabelText(/Arguments — one per line/))
+			.toHaveValue('-y\nchrome-devtools-mcp')
+		await expect
+			.element(page.getByLabelText(/Environment — KEY: VALUE per line/))
+			.toHaveValue('DEVTOOLS_API_KEY: ')
+	})
+
+	it('lets a blank template value through: the connection check decides', async () => {
+		vi.mocked(mcpService.createMcpServer).mockResolvedValue(templateSaved())
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await page.getByRole('button', { name: 'Add server' }).click()
+
+		// The blank "Authorization: " line is an offer, not a gate:
+		// save submits it as an empty value and the check rejects it
+		// when the server truly requires a credential.
+		await vi.waitFor(() =>
+			expect(mcpService.createMcpServer).toHaveBeenCalledTimes(1)
+		)
+		expect(mcpService.createMcpServer).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: 'GitHub',
+				url: 'https://api.githubcopilot.com/mcp/',
+				headers: { Authorization: '' }
+			})
+		)
+	})
+
+	it('removing the template credential line submits an empty map', async () => {
+		vi.mocked(mcpService.createMcpServer).mockResolvedValue(templateSaved())
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await page.getByLabelText(/Headers — KEY: VALUE per line/).fill('')
+		await page.getByRole('button', { name: 'Add server' }).click()
+		await vi.waitFor(() =>
+			expect(mcpService.createMcpServer).toHaveBeenCalledTimes(1)
+		)
+		expect(mcpService.createMcpServer).toHaveBeenCalledWith(
+			expect.objectContaining({ headers: {} })
+		)
+	})
+
+	it('submits the prefilled stdio payload once acknowledged', async () => {
+		vi.mocked(mcpService.createMcpServer).mockResolvedValue(templateSaved())
+		render(McpServerDialog, {
+			open: true,
+			template: stdioOnlyTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await page
+			.getByLabelText(/Environment — KEY: VALUE per line/)
+			.fill('DEVTOOLS_API_KEY: sekrit')
+		await page
+			.getByRole('checkbox', { name: /I understand this server runs/ })
+			.click()
+		await page.getByRole('button', { name: 'Add server' }).click()
+
+		await vi.waitFor(() =>
+			expect(mcpService.createMcpServer).toHaveBeenCalledTimes(1)
+		)
+		expect(mcpService.createMcpServer).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: 'Chrome DevTools',
+				transport: 'stdio',
+				command: 'npx',
+				args: ['-y', 'chrome-devtools-mcp'],
+				env: { DEVTOOLS_API_KEY: 'sekrit' },
+				acknowledgeProcessExecution: true
+			})
+		)
+	})
+
+	it('ignores a template when editing a saved server', async () => {
+		render(McpServerDialog, {
+			open: true,
+			server,
+			template: remoteTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await expect.element(page.getByLabelText('Name')).toHaveValue('Notes MCP')
+		await expect
+			.element(page.getByLabelText('URL'))
+			.toHaveValue('http://127.0.0.1:3333/mcp')
+	})
+
+	it('starts a blank draft when reopened without a template', async () => {
+		const onsaved = vi.fn()
+		const onclose = vi.fn()
+		const { rerender } = render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			onsaved,
+			onclose
+		})
+		await expect.element(page.getByLabelText('Name')).toHaveValue('GitHub')
+
+		await rerender({ open: false, template: undefined, onsaved, onclose })
+		await rerender({ open: true, template: undefined, onsaved, onclose })
+
+		await expect.element(page.getByLabelText('Name')).toHaveValue('')
+		await expect.element(page.getByLabelText('URL')).toHaveValue('')
 	})
 })

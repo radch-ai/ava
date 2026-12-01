@@ -10,6 +10,7 @@ import type {
 	SubagentConfig,
 	SubagentIdentity
 } from '../types/agent.ts'
+import type { CatalogServerDetail } from '../types/catalog.ts'
 /** A provider row as the mock stores it — apiKey included but never
  * sent in a response (hasKey is the response field). ids are opaque
  * (uuid), never derived from the name. models are the operator's
@@ -78,6 +79,10 @@ export interface MockStore {
 	tools: ToolRow[]
 	/** The MCP server rows; their tools live in tools by serverId. */
 	mcpServers: McpServerRow[]
+	/** The registry catalog entries, in seed order. */
+	catalogServers: CatalogServerDetail[]
+	/** The curated featured entries, in display order. */
+	catalogFeatured: CatalogServerDetail[]
 	/** Tool ids per agent that the agent explicitly disabled — absence is
 	 * inheritance. Mirrors agent_disabled_tools: presence is the whole
 	 * meaning. */
@@ -261,6 +266,22 @@ export interface McpServerRow {
 	allowPrivateNetwork: boolean
 	allowPlaintext: boolean
 	lastError?: string
+	/** Display metadata of the catalog entry this row was installed
+	 * from; absent for manual installs. */
+	catalog?: CatalogServerDetail
+}
+
+/** The GitHub row's installation-time catalog snapshot: the same
+ * display facts the catalog detail mock answers. */
+const CATALOG_ROW_SNAPSHOT: CatalogServerDetail = {
+	name: 'io.github/github-mcp-server',
+	title: 'GitHub',
+	description:
+		'Repos, issues and pull requests from the official GitHub MCP server. Browse code, triage issues, review pull requests, and manage releases without leaving the conversation.',
+	transports: ['http', 'stdio'],
+	iconUrl: 'https://github.com/favicon.ico',
+	repositoryUrl: 'https://github.com/github/github-mcp-server',
+	version: '0.9.0'
 }
 
 const MCP_SERVER_SEEDS: McpServerRow[] = [
@@ -274,6 +295,18 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		catalogState: 'active',
 		allowPrivateNetwork: true,
 		allowPlaintext: true
+	},
+	{
+		id: 'github-mcp',
+		name: 'GitHub',
+		transport: 'http',
+		url: 'https://api.githubcopilot.com/mcp/',
+		headerKeys: ['Authorization'],
+		enabled: true,
+		catalogState: 'active',
+		allowPrivateNetwork: false,
+		allowPlaintext: false,
+		catalog: CATALOG_ROW_SNAPSHOT
 	},
 	{
 		id: 'local-notes',
@@ -291,6 +324,90 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		allowPlaintext: false
 	}
 ]
+
+/** Registry catalog seeds: three recognizable entries plus generated
+ * filler, in fixed seed order, covering pagination and search. Stored
+ * with their full detail facts; the listing handler projects the card
+ * shape the wire contract carries. */
+const CATALOG_SEEDS: CatalogServerDetail[] = [
+	{
+		name: 'io.github/github-mcp-server',
+		title: 'GitHub',
+		description:
+			'Repos, issues and pull requests from the official GitHub MCP server.',
+		transports: ['http', 'stdio'],
+		iconUrl: 'https://github.com/favicon.ico',
+		repositoryUrl: 'https://github.com/github/github-mcp-server'
+	},
+	{
+		name: 'io.upstash/context7',
+		title: 'Context7',
+		description: 'Up-to-date code docs for libraries and frameworks.',
+		transports: ['http'],
+		iconUrl: 'https://www.upstash.com/favicon.ico',
+		websiteUrl: 'https://context7.com'
+	},
+	{
+		name: 'io.microsoft/playwright',
+		title: 'Playwright',
+		description: 'Browser automation through the Playwright MCP server.',
+		transports: ['stdio'],
+		repositoryUrl: 'https://github.com/microsoft/playwright-mcp'
+	},
+	...Array.from(
+		{ length: 42 },
+		(_, i): CatalogServerDetail => ({
+			name: `io.github.demo/server-${String(i + 1).padStart(2, '0')}`,
+			title: `Demo Server ${i + 1}`,
+			description: `Deterministic catalog entry ${i + 1} covering pagination and search.`,
+			transports: i % 3 === 0 ? ['http'] : i % 3 === 1 ? ['stdio'] : ['sse'],
+			...(i % 2 === 0
+				? { repositoryUrl: `https://github.com/demo/server-${i + 1}` }
+				: {}),
+			...(i % 5 === 0
+				? { websiteUrl: `https://demo.example/server-${i + 1}` }
+				: {})
+		})
+	)
+]
+
+/** Detail-only facts the listing omits: the published server version
+ * and, for the rich entries, the fuller description a detail page
+ * shows. Names absent here still resolve with a deterministic version. */
+export const CATALOG_DETAIL_OVERRIDES: Record<
+	string,
+	{ version: string; description?: string }
+> = {
+	'io.github/github-mcp-server': {
+		version: '0.9.0',
+		description:
+			'Repos, issues and pull requests from the official GitHub MCP server. Browse code, triage issues, review pull requests, and manage releases without leaving the conversation.'
+	},
+	'io.upstash/context7': {
+		version: '2.1.0',
+		description:
+			'Up-to-date code documentation for libraries and frameworks. Resolves the exact version in your project and serves its current API surface, so answers cite the API you actually run.'
+	},
+	'io.microsoft/playwright': { version: '0.0.40' }
+}
+
+/** Featured catalog seeds: a curated-looking subset in its own display
+ * order, distinct from the registry seeds, long enough to page. */
+const CATALOG_FEATURED_SEEDS: CatalogServerDetail[] = Array.from(
+	{ length: 45 },
+	(_, i): CatalogServerDetail => ({
+		name: `io.demo/featured-${String(i + 1).padStart(2, '0')}`,
+		title: `Featured ${i + 1}`,
+		description: `Curated featured entry ${i + 1} with deterministic facts.`,
+		transports: i % 2 === 0 ? ['http'] : ['stdio'],
+		...(i % 3 === 0 ? { iconUrl: 'https://github.com/favicon.ico' } : {}),
+		...(i % 4 === 0
+			? { repositoryUrl: `https://github.com/curated/repo-${i + 1}` }
+			: {}),
+		...(i % 6 === 0 ? { websiteUrl: `https://curated.example/${i + 1}` } : {})
+	})
+)
+
 /** The seeded rows: keyless, no custom models — mirroring a store
  * the user created them against. */
 const PROVIDER_SEEDS: ProviderRow[] = PROVIDER_SEED_DATA.map((row) => ({
@@ -518,6 +635,8 @@ export function createSeedData(): MockStore {
 		providers: structuredClone(PROVIDER_SEEDS),
 		tools: structuredClone(TOOL_SEEDS),
 		mcpServers: structuredClone(MCP_SERVER_SEEDS),
+		catalogServers: structuredClone(CATALOG_SEEDS),
+		catalogFeatured: structuredClone(CATALOG_FEATURED_SEEDS),
 		agentDisabledTools: new Map(
 			AGENT_SEEDS.map((agent) => [agent.id, new Set<string>()])
 		),

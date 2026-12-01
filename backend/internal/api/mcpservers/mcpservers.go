@@ -141,6 +141,63 @@ func verify(ctx context.Context, cfg mcp.ServerConfig) (*mcp.Client, error) {
 	return client, nil
 }
 
+// maxCatalogName bounds a create request's canonical catalog name; the
+// registry's own name cap is 200 and 512 leaves headroom without letting
+// an absurd value reach the resolver.
+const maxCatalogName = 512
+
+// CatalogResolver resolves one catalog entry's display metadata for a
+// catalog-origin install; *catalog.Service implements it.
+type CatalogResolver interface {
+	Detail(ctx context.Context, name string) (apitypes.CatalogServerDetail, error)
+}
+
+// catalogSnapshot is one server's catalog provenance in column form.
+type catalogSnapshot struct {
+	name, title, description, iconURL, repositoryURL, websiteURL, version sql.NullString
+	transports                                                            string
+}
+
+// snapshotFor maps a resolved catalog detail onto column values; a nil
+// detail is a manual install with no association.
+func snapshotFor(detail *apitypes.CatalogServerDetail) catalogSnapshot {
+	if detail == nil {
+		return catalogSnapshot{transports: "[]"}
+	}
+	return catalogSnapshot{
+		name:          nullText(detail.Name),
+		title:         nullText(detail.Title),
+		description:   nullText(detail.Description),
+		iconURL:       nullText(detail.IconURL),
+		repositoryURL: nullText(detail.RepositoryURL),
+		websiteURL:    nullText(detail.WebsiteURL),
+		version:       nullText(detail.Version),
+		transports:    mcpserver.EncodeStrings(detail.Transports),
+	}
+}
+
+// snapshotOfRow round-trips a stored row's association unchanged.
+func snapshotOfRow(row db.McpServer) catalogSnapshot {
+	return catalogSnapshot{
+		name:          row.CatalogName,
+		title:         row.CatalogTitle,
+		description:   row.CatalogDescription,
+		iconURL:       row.CatalogIconUrl,
+		repositoryURL: row.CatalogRepositoryUrl,
+		websiteURL:    row.CatalogWebsiteUrl,
+		version:       row.CatalogVersion,
+		transports:    row.CatalogTransports,
+	}
+}
+
+// nullText stores "" as NULL: absent facts stay absent.
+func nullText(value string) sql.NullString {
+	if value == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: value, Valid: true}
+}
+
 // buildServer renders one server row with its tool count; secret
 // values never appear, only the key names the row stores.
 func buildServer(ctx context.Context, queries *db.Queries, row db.McpServer) (apitypes.McpServer, error) {
@@ -191,6 +248,24 @@ func serverView(row db.McpServer, toolCount int64) (apitypes.McpServer, error) {
 	}
 	if out.EnvKeys, err = mcpserver.DecodeStrings(row.EnvKeys); err != nil {
 		return apitypes.McpServer{}, fmt.Errorf("decode envKeys for %q: %w", row.ID, err)
+	}
+	if row.CatalogName.Valid {
+		transports, err := mcpserver.DecodeStrings(row.CatalogTransports)
+		if err != nil {
+			return apitypes.McpServer{}, fmt.Errorf("decode catalog transports for %q: %w", row.ID, err)
+		}
+		// The snapshot is display metadata captured at install time:
+		// the row's own name and connection stay authoritative.
+		out.Catalog = &apitypes.CatalogServerDetail{
+			Name:          row.CatalogName.String,
+			Title:         row.CatalogTitle.String,
+			Description:   row.CatalogDescription.String,
+			Transports:    transports,
+			RepositoryURL: row.CatalogRepositoryUrl.String,
+			WebsiteURL:    row.CatalogWebsiteUrl.String,
+			IconURL:       row.CatalogIconUrl.String,
+			Version:       row.CatalogVersion.String,
+		}
 	}
 	return out, nil
 }

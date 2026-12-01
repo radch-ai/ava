@@ -801,6 +801,13 @@ describe('mock API handlers', () => {
 					catalogState: 'active'
 				},
 				{
+					serverId: 'github-mcp',
+					name: 'GitHub',
+					agentEnabled: false,
+					serverEnabled: true,
+					catalogState: 'active'
+				},
+				{
 					serverId: 'local-notes',
 					name: 'Local Notes',
 					agentEnabled: false,
@@ -959,16 +966,28 @@ describe('mock API handlers', () => {
 // The mock mirrors the backend's policy rules so the UI exercises them
 // without a server.
 describe('mock API MCP policy', () => {
-	// The definition is read through the per-tool endpoint; the catalog
-	// list must not ship the stored JSON on every row.
-	it('lists tools without their stored definitions', async () => {
-		const body = (await (await fetch(`${BASE}/tools`)).json()) as {
-			tools: Record<string, unknown>[]
+	// The sidebar listing carries only entry identity and the switch;
+	// stored definitions stay on the per-tool endpoint.
+	it('answers the lean installed listing without page data', async () => {
+		const body = (await (await fetch(`${BASE}/plugins/installed`)).json()) as {
+			servers: Record<string, unknown>[]
+			builtinTools: Record<string, unknown>[]
 		}
-		expect(body.tools.length).toBeGreaterThan(0)
-		for (const tool of body.tools) {
-			expect(tool).not.toHaveProperty('definitionJson')
+		expect(body.builtinTools.length).toBeGreaterThan(0)
+		const allowed = ['id', 'name', 'enabled']
+		for (const row of [...body.servers, ...body.builtinTools]) {
+			for (const key of Object.keys(row)) {
+				expect(allowed.includes(key), `unexpected key ${key}`).toBe(true)
+			}
 		}
+
+		const id = String(body.builtinTools[0].id)
+		const tool = (await (await fetch(`${BASE}/tools/${id}`)).json()) as Record<
+			string,
+			unknown
+		>
+		expect(tool).not.toHaveProperty('definitionJson')
+		expect(tool).toHaveProperty('enabled')
 	})
 
 	it('masks userinfo in every rendered endpoint, like the backend', async () => {
@@ -989,10 +1008,12 @@ describe('mock API MCP policy', () => {
 		expect(row.url).toContain('%5Bredacted%5D')
 		expect(row.url).not.toContain('secret-pass')
 
-		const listed = (await (await fetch(`${BASE}/mcp/servers`)).json()) as {
-			servers: { id: string; url?: string }[]
+		const read = (await (
+			await fetch(`${BASE}/mcp/servers/${row.id}`)
+		).json()) as {
+			server: { id: string; url?: string }
 		}
-		const view = listed.servers.find((s) => s.id === row.id)?.url ?? ''
+		const view = read.server.url ?? ''
 		expect(view).toContain('%5Bredacted%5D')
 		expect(view).not.toContain('secret-pass')
 
@@ -1057,10 +1078,12 @@ describe('mock API MCP policy', () => {
 		})
 		expect(rejected.status).toBe(400)
 
-		const listing = (await (await fetch(`${BASE}/mcp/servers`)).json()) as {
-			servers: { id: string; enabled: boolean }[]
+		const read = (await (
+			await fetch(`${BASE}/mcp/servers/${row.id}`)
+		).json()) as {
+			server: { id: string; enabled: boolean }
 		}
-		expect(listing.servers.find((s) => s.id === row.id)?.enabled).toBe(true)
+		expect(read.server.enabled).toBe(true)
 	})
 
 	it('reaches a gated agent on a global enable, except where it opted out', async () => {
@@ -1276,5 +1299,83 @@ describe('mock subagent endpoints', () => {
 		expect(((await created.json()) as { message: string }).message).toBe(
 			'Invalid request body'
 		)
+	})
+})
+
+// The catalog detail endpoint and the installation snapshot share one
+// source of truth: the detail the mock answers is the snapshot a
+// catalog-origin install stores, and a connection-target edit clears it.
+describe('catalog detail and installation snapshot', () => {
+	const detailUrl = (name: string) =>
+		`${BASE}/catalog/server?name=${encodeURIComponent(name)}`
+
+	it('answers one entry’s detail with the published version', async () => {
+		const res = await fetch(detailUrl('io.upstash/context7'))
+		expect(res.status).toBe(200)
+		const detail = (await res.json()) as {
+			name: string
+			version: string
+			transports: string[]
+		}
+		expect(detail.name).toBe('io.upstash/context7')
+		expect(detail.version).toBe('2.1.0')
+		expect(detail.transports).toEqual(['http'])
+	})
+
+	it('separates a missing entry from a missing name', async () => {
+		expect((await fetch(detailUrl('io.github/missing'))).status).toBe(404)
+		expect((await fetch(`${BASE}/catalog/server`)).status).toBe(400)
+	})
+
+	it('keeps a catalog snapshot across local edits and clears it on a target move', async () => {
+		const created = await fetch(`${BASE}/mcp/servers`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Snapshot Test',
+				url: 'https://snapshot.example/mcp',
+				catalogName: 'io.upstash/context7'
+			})
+		})
+		expect(created.status).toBe(201)
+		const body = (await created.json()) as {
+			server: { id: string; catalog?: { version: string } }
+		}
+		expect(body.server.catalog?.version).toBe('2.1.0')
+
+		const renamed = await fetch(`${BASE}/mcp/servers/${body.server.id}`, {
+			method: 'PATCH',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ name: 'Snapshot Renamed' })
+		})
+		const renamedBody = (await renamed.json()) as {
+			server: { name: string; catalog?: { version: string } }
+		}
+		expect(renamedBody.server.name).toBe('Snapshot Renamed')
+		expect(renamedBody.server.catalog?.version).toBe('2.1.0')
+
+		const moved = await fetch(`${BASE}/mcp/servers/${body.server.id}`, {
+			method: 'PATCH',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ url: 'https://other.example/mcp' })
+		})
+		expect(moved.status).toBe(200)
+		const movedBody = (await moved.json()) as {
+			server: { catalog?: unknown }
+		}
+		expect(movedBody.server.catalog).toBeUndefined()
+	})
+
+	it('rejects an install naming an entry the catalog no longer has', async () => {
+		const res = await fetch(`${BASE}/mcp/servers`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Orphan',
+				url: 'https://orphan.example/mcp',
+				catalogName: 'io.github/missing'
+			})
+		})
+		expect(res.status).toBe(400)
 	})
 })

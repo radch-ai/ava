@@ -16,6 +16,8 @@ import (
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/api/agent"
 	"github.com/radch-ai/ava/backend/internal/api/agents"
+	mcpcatalog "github.com/radch-ai/ava/backend/internal/api/catalog"
+	"github.com/radch-ai/ava/backend/internal/api/installed"
 	mcpservers "github.com/radch-ai/ava/backend/internal/api/mcpservers"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
 	"github.com/radch-ai/ava/backend/internal/api/subagent"
@@ -99,6 +101,14 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("read sync history: %w", err)
 	}
+	// The MCP catalog service: the embedded featured snapshot plus the
+	// official registry behind a short-lived in-process cache. A broken
+	// embedded snapshot is a build-time mistake, so it fails here —
+	// before the prune worker below starts.
+	catalogService, err := mcpcatalog.New(mcpcatalog.DefaultBaseURL, mcpcatalog.DefaultTTL, time.Now)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("catalog service: %w", err)
+	}
 	// The invocation boundary: one admitter and one cancellation
 	// registry per process, shared by every turn.
 	registry2 := tooladmission.NewCancelRegistry()
@@ -176,14 +186,16 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("PATCH /agent/{id}/tools/{toolId}",
 		api.Log(logger, agent.ToggleAgentTool(toggleThrottle, sqlDB, queries, turns)))
 
-	// Tool catalog.
-	mux.Handle("GET /tools", api.Log(logger, tools.GetTools(queries)))
+	// Tool catalog: one row by id (the built-in plugin page's read) plus
+	// the global switch. The whole-catalog list died with its only
+	// consumer.
+	mux.Handle("GET /tools/{id}", api.Log(logger, tools.GetTool(queries)))
 	mux.Handle("PATCH /tools/{id}", api.Log(logger, tools.ToggleTool(toggleThrottle, sqlDB, queries, turns)))
 
 	// MCP servers: CRUD + refresh; writes throttled per server.
 	mcpThrottle := api.NewThrottle(500 * time.Millisecond)
-	mux.Handle("GET /mcp/servers", api.Log(logger, mcpservers.List(queries)))
-	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sqlDB, queries, vaultStore)))
+	mux.Handle("GET /mcp/servers/{id}", api.Log(logger, mcpservers.Get(queries)))
+	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sqlDB, queries, vaultStore, catalogService)))
 	mux.Handle("PATCH /mcp/servers/{id}",
 		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger)))
 	mux.Handle("DELETE /mcp/servers/{id}",
@@ -194,6 +206,16 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		api.Log(logger, mcpservers.ToolDefinition(queries)))
 	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed",
 		api.Log(logger, mcpservers.ToolDefinitionViewed(toggleThrottle, queries)))
+
+	// Catalog routes are read-only; an install reuses the MCP create
+	// flow.
+	mux.Handle("GET /catalog/servers", api.Log(logger, mcpcatalog.List(catalogService)))
+	mux.Handle("GET /catalog/server", api.Log(logger, mcpcatalog.Detail(catalogService)))
+	mux.Handle("GET /catalog/install", api.Log(logger, mcpcatalog.Install(catalogService)))
+
+	// Plugins sidebar: the lean installed listing — entries and global
+	// switches only; detail data is the pages' own reads.
+	mux.Handle("GET /plugins/installed", api.Log(logger, installed.Get(queries)))
 
 	// Providers.
 	mux.Handle("GET /providers", api.Log(logger, providers.GetProviders(queries, vaultStore)))

@@ -46,7 +46,10 @@
 	// a server's page owns its switch and tools, a built-in's page owns
 	// the tool's global switch.
 	function manageServerUrl(serverId: string): string {
-		return resolve('/(app)/plugins/mcp/[id]', { id: serverId })
+		return resolve('/(app)/plugins/installed/[kind]/[id]', {
+			kind: 'mcp',
+			id: serverId
+		})
 	}
 
 	function adoptListing(
@@ -252,7 +255,10 @@
 		return {
 			kind: 'globally-disabled',
 			text: 'Disabled globally — Manage in Plugins',
-			manageUrl: resolve('/(app)/plugins/builtin/[id]', { id: tool.id })
+			manageUrl: resolve('/(app)/plugins/installed/[kind]/[id]', {
+				kind: 'builtin',
+				id: tool.id
+			})
 		}
 	}
 

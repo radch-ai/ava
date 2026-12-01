@@ -33,7 +33,7 @@ test.beforeAll(async ({ request }) => {
 		await request.post('/api/auth/exchange', {
 			data: { token: process.env.AVA_UI_TOKEN }
 		})
-		const servers = (await (await request.get('/api/mcp/servers')).json())
+		const servers = (await (await request.get('/api/plugins/installed')).json())
 			.servers as { id: string; name: string }[]
 		await Promise.all(
 			servers
@@ -62,7 +62,7 @@ function sidebarLink(page: Page, name: string): Locator {
 async function openServerDetail(page: Page, name = SERVER_NAME): Promise<void> {
 	await page.goto('/plugins')
 	await sidebarLink(page, name).click()
-	await expect(page).toHaveURL(/\/plugins\/mcp\//)
+	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
 	await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
 }
 
@@ -100,8 +100,10 @@ async function setEchoEnabled(page: Page, enabled: boolean): Promise<void> {
 	await expect(sw).toHaveAttribute('aria-checked', String(enabled))
 }
 
-test('the page states the inheritance rule', async ({ page }) => {
+test('the installed page states the inheritance rule', async ({ page }) => {
 	await page.goto('/plugins')
+	await page.getByRole('link', { name: 'Notes MCP' }).click()
+	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
 	await expect(
 		page.getByText(/available to every agent using that server/)
 	).toBeVisible()
@@ -301,7 +303,7 @@ test('a global blocker names itself and links to the page that owns it', async (
 	})
 	await expect(link).toBeVisible()
 	await link.click()
-	await expect(page).toHaveURL(/\/plugins\/mcp\//)
+	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
 
 	// Restore for the remaining tests.
 	await setServerEnabled(page, true)
@@ -330,7 +332,7 @@ test('deleting the server cascades it out of the agent panel', async ({
 	page
 }) => {
 	await openServerDetail(page)
-	await page.getByRole('button', { name: `Delete ${SERVER_NAME}` }).click()
+	await page.getByRole('button', { name: 'Remove' }).click()
 	const dialog = page.getByRole('alertdialog', {
 		name: `Delete ${SERVER_NAME}?`
 	})

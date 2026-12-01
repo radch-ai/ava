@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
+	"github.com/radch-ai/ava/backend/internal/api/catalog"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
@@ -34,6 +36,22 @@ import (
 )
 
 var testMasterKey = []byte("0123456789abcdef0123456789abcdef")
+
+// stubCatalog resolves catalog detail lookups for these tests. The
+// zero value with errNoCatalogStub fails loudly: only tests that send a
+// catalogName should ever trigger a lookup.
+type stubCatalog struct {
+	detail apitypes.CatalogServerDetail
+	err    error
+}
+
+func (s stubCatalog) Detail(context.Context, string) (apitypes.CatalogServerDetail, error) {
+	return s.detail, s.err
+}
+
+// errNoCatalogStub marks a catalog lookup in a test that did not expect
+// one, so it surfaces as a failed request instead of silent metadata.
+var errNoCatalogStub = errors.New("catalog lookup not expected in this test")
 
 func newTestStore(t *testing.T, sqlDB *sql.DB) *vault.Store {
 	t.Helper()
@@ -69,11 +87,28 @@ func doWith(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, method, target, b
 // real router passes in, so a test can observe what a write canceled.
 func doWithCanceler(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api.Canceler, method, target, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doWithResolver(t, sqlDB, manager, canceler, stubCatalog{err: errNoCatalogStub}, method, target, body)
+}
+
+// doWithCatalog mounts the routes over a caller-supplied catalog
+// resolver, so an install can carry its display snapshot through the
+// real route shape.
+func doWithCatalog(t *testing.T, sqlDB *sql.DB, resolver CatalogResolver, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	return doWithResolver(t, sqlDB, manager, nil, resolver, method, target, body)
+}
+
+// doWithResolver is the one route table these tests exercise; every
+// variant above delegates here.
+func doWithResolver(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
 	throttle := api.NewThrottle(time.Nanosecond)
 	mux := http.NewServeMux()
-	mux.Handle("GET /mcp/servers", api.Log(zerolog.Nop(), List(queries)))
-	mux.Handle("POST /mcp/servers", api.Log(zerolog.Nop(), Create(manager, sqlDB, queries, vaultStore)))
+	mux.Handle("GET /mcp/servers/{id}", api.Log(zerolog.Nop(), Get(queries)))
+	mux.Handle("POST /mcp/servers", api.Log(zerolog.Nop(), Create(manager, sqlDB, queries, vaultStore, resolver)))
 	mux.Handle("PATCH /mcp/servers/{id}", api.Log(zerolog.Nop(), Update(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop())))
 	mux.Handle("DELETE /mcp/servers/{id}", api.Log(zerolog.Nop(), Delete(throttle, manager, queries, vaultStore, nil)))
 	mux.Handle("POST /mcp/servers/{id}/refresh", api.Log(zerolog.Nop(), Refresh(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop())))
@@ -85,6 +120,17 @@ func doWithCanceler(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler 
 }
 
 func body(rec *httptest.ResponseRecorder) string { return strings.TrimSpace(rec.Body.String()) }
+
+// countTools is the whole-table row count: rollback assertions must see
+// zero rows of any kind, built-in or MCP.
+func countTools(t *testing.T, sqlDB *sql.DB) int64 {
+	t.Helper()
+	var n int64
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM tools`).Scan(&n); err != nil {
+		t.Fatalf("count tools: %v", err)
+	}
+	return n
+}
 
 // createBody builds a create request for one fixture endpoint. The
 // fixture listens on loopback, so the destination and plaintext approvals
@@ -124,8 +170,8 @@ func TestCreateVerifyFailWritesNothing(t *testing.T) {
 	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("dead")); !errors.Is(err, vault.ErrNotFound) {
 		t.Fatalf("failed verify sealed something: %v", err)
 	}
-	if tools, err := queries.ListTools(t.Context()); err != nil || len(tools) != 0 {
-		t.Fatalf("failed verify wrote %d tools (err %v)", len(tools), err)
+	if n := countTools(t, sqlDB); n != 0 {
+		t.Fatalf("failed verify wrote %d tools", n)
 	}
 }
 
@@ -239,6 +285,199 @@ func TestRenameSkipsDialAndKeepsKeys(t *testing.T) {
 	}
 }
 
+// catalogDetailFixture is the resolved display metadata a catalog-origin
+// create records: every supported field populated.
+func catalogDetailFixture() apitypes.CatalogServerDetail {
+	return apitypes.CatalogServerDetail{
+		Name:          "io.github.upstash/context7",
+		Title:         "Context7",
+		Description:   "Up-to-date library documentation.",
+		Transports:    []string{"http", "stdio"},
+		RepositoryURL: "https://github.com/upstash/context7",
+		WebsiteURL:    "https://context7.com",
+		IconURL:       "https://context7.com/icon.png",
+		Version:       "2.1.0",
+	}
+}
+
+// A catalog-origin install records the entry's display snapshot on the
+// row and echoes it; the snapshot never becomes connection config.
+func TestCreateRecordsCatalogSnapshot(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	rec := doWithCatalog(t, sqlDB, stubCatalog{detail: catalogDetailFixture()},
+		http.MethodPost, "/mcp/servers",
+		createBody("Context7", srv.URL, `,"catalogName":"io.github.upstash/context7"`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
+	}
+	var out apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	got := out.Server.Catalog
+	if got == nil {
+		t.Fatal("create response carries no catalog snapshot")
+	}
+	if got.Name != "io.github.upstash/context7" || got.Title != "Context7" ||
+		got.Description != "Up-to-date library documentation." || got.Version != "2.1.0" {
+		t.Fatalf("snapshot = %+v", got)
+	}
+	if !slices.Equal(got.Transports, []string{"http", "stdio"}) {
+		t.Fatalf("snapshot transports = %v", got.Transports)
+	}
+	if got.IconURL != "https://context7.com/icon.png" ||
+		got.WebsiteURL != "https://context7.com" ||
+		got.RepositoryURL != "https://github.com/upstash/context7" {
+		t.Fatalf("snapshot links = %+v", got)
+	}
+	// The by-id read returns the same columns through serverView.
+	rec = do(t, sqlDB, http.MethodGet, "/mcp/servers/"+out.Server.ID, "")
+	if !strings.Contains(body(rec), `"version":"2.1.0"`) {
+		t.Fatalf("by-id read lost the snapshot: %s", body(rec))
+	}
+}
+
+// A metadata failure installs nothing: no row, no sealed blob, no dial.
+func TestCreateCatalogLookupFailureWritesNothing(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	rec := doWithCatalog(t, sqlDB, stubCatalog{err: errors.New("registry down")},
+		http.MethodPost, "/mcp/servers",
+		createBody("Doomed", srv.URL, `,"catalogName":"io.github.x/y"`))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (body %s)", rec.Code, body(rec))
+	}
+	if got := srv.Initializes(); got != 0 {
+		t.Fatalf("catalog failure dialed the candidate %d times", got)
+	}
+	if _, err := db.New(sqlDB).GetMcpServer(t.Context(), "doomed"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("failed install left a row: %v", err)
+	}
+	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime,
+		mcpserver.EntryName("doomed")); !errors.Is(err, vault.ErrNotFound) {
+		t.Fatalf("failed install left sealed secrets: %v", err)
+	}
+}
+
+// A registry miss is the user's answer, not a gateway failure.
+func TestCreateCatalogEntryGoneIsClientError(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	rec := doWithCatalog(t, sqlDB, stubCatalog{err: fmt.Errorf("lookup: %w", catalog.ErrNotExist)},
+		http.MethodPost, "/mcp/servers",
+		createBody("Gone", srv.URL, `,"catalogName":"io.github.x/y"`))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body %s)", rec.Code, body(rec))
+	}
+}
+
+// Local edits that do not move the connection keep the snapshot.
+func TestRenameKeepsCatalogSnapshot(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	rec := doWithCatalog(t, sqlDB, stubCatalog{detail: catalogDetailFixture()},
+		http.MethodPost, "/mcp/servers",
+		createBody("Catalog Me", srv.URL, `,"catalogName":"io.github.upstash/context7"`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
+	}
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/catalog-me", `{"name":"Renamed Server"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename status = %d (body %s)", rec.Code, body(rec))
+	}
+	var out apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
+		t.Fatalf("decode rename body: %v", err)
+	}
+	if out.Server.Name != "Renamed Server" {
+		t.Fatalf("name = %q", out.Server.Name)
+	}
+	if out.Server.Catalog == nil || out.Server.Catalog.Version != "2.1.0" {
+		t.Fatalf("rename lost the snapshot: %+v", out.Server.Catalog)
+	}
+}
+
+// A connection-target edit is a different service: the association is
+// cleared rather than mislabelled.
+func TestConnectionEditClearsCatalogSnapshot(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	first, second := mcptest.Start(t), mcptest.Start(t)
+	rec := doWithCatalog(t, sqlDB, stubCatalog{detail: catalogDetailFixture()},
+		http.MethodPost, "/mcp/servers",
+		createBody("Catalog Me", first.URL, `,"catalogName":"io.github.upstash/context7"`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
+	}
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/catalog-me",
+		`{"url":"`+second.URL+`","allowPrivateNetwork":true,"allowPlaintext":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("move status = %d (body %s)", rec.Code, body(rec))
+	}
+	var out apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
+		t.Fatalf("decode move body: %v", err)
+	}
+	if out.Server.Catalog != nil {
+		t.Fatalf("moved endpoint kept the old entry's snapshot: %+v", out.Server.Catalog)
+	}
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "catalog-me")
+	if err != nil {
+		t.Fatalf("read moved row: %v", err)
+	}
+	if row.CatalogName.Valid || row.CatalogTransports != "[]" {
+		t.Fatalf("row kept snapshot columns: name %v transports %q",
+			row.CatalogName, row.CatalogTransports)
+	}
+}
+
+// A manual install carries no catalog association: every provenance
+// column stays NULL and transports stays the empty JSON array.
+func TestManualCreateStoresNoCatalogSnapshot(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("Manual One", srv.URL, ""))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
+	}
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "manual-one")
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if row.CatalogName.Valid || row.CatalogTitle.Valid || row.CatalogDescription.Valid ||
+		row.CatalogIconUrl.Valid || row.CatalogRepositoryUrl.Valid ||
+		row.CatalogWebsiteUrl.Valid || row.CatalogVersion.Valid ||
+		row.CatalogTransports != "[]" {
+		t.Fatalf("manual install kept provenance: %+v", row)
+	}
+}
+
+// Local edits that never move the connection — a timeout change or a
+// switch flip — write the row but keep the catalog association.
+func TestLocalEditsKeepCatalogSnapshot(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	rec := doWithCatalog(t, sqlDB, stubCatalog{detail: catalogDetailFixture()},
+		http.MethodPost, "/mcp/servers",
+		createBody("Catalog Me", srv.URL, `,"catalogName":"io.github.upstash/context7"`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
+	}
+	for _, patch := range []string{`{"timeoutMs":9000}`, `{"enabled":false}`} {
+		rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/catalog-me", patch)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("patch %s status = %d (body %s)", patch, rec.Code, body(rec))
+		}
+		row, err := db.New(sqlDB).GetMcpServer(t.Context(), "catalog-me")
+		if err != nil {
+			t.Fatalf("read patched row: %v", err)
+		}
+		if !row.CatalogName.Valid || row.CatalogTransports == "[]" {
+			t.Fatalf("patch %s lost the snapshot: %+v", patch, row)
+		}
+	}
+}
+
 // A healthy create answers 201 with the slug id, key names only, the
 // discovered catalog tools — and the credential sealed, never echoed.
 func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
@@ -253,7 +492,7 @@ func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
 	if len(out.Tools) == 0 || out.Tools[0].ID != "test-helper:echo" {
 		t.Fatalf("tools = %+v, want test-helper:echo first", out.Tools)
 	}
-	raw := body(do(t, sqlDB, http.MethodGet, "/mcp/servers", ""))
+	raw := body(do(t, sqlDB, http.MethodGet, "/mcp/servers/"+out.Server.ID, ""))
 	if strings.Contains(raw, "canary-value-xyz") {
 		t.Fatal("credential value leaked into a response")
 	}
@@ -957,8 +1196,8 @@ func TestCreateRollsBackWhenDiscoveryFails(t *testing.T) {
 	if _, ok := manager.Get("flaky"); ok {
 		t.Fatal("rollback left a cached client")
 	}
-	if tools, err := queries.ListTools(t.Context()); err != nil || len(tools) != 0 {
-		t.Fatalf("rollback left %d tools (err %v)", len(tools), err)
+	if n := countTools(t, sqlDB); n != 0 {
+		t.Fatalf("rollback left %d tools", n)
 	}
 	if _, err := sqlDB.Exec(`DROP TRIGGER fail_tool_insert;`); err != nil {
 		t.Fatalf("drop trigger: %v", err)
@@ -991,7 +1230,7 @@ func TestCreateDuplicateNameRace(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				mux := http.NewServeMux()
-				mux.Handle("POST /mcp/servers", api.Log(logger, Create(managers[i], sqlDB, queries, store)))
+				mux.Handle("POST /mcp/servers", api.Log(logger, Create(managers[i], sqlDB, queries, store, stubCatalog{err: errNoCatalogStub})))
 				rec := httptest.NewRecorder()
 				mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp/servers", strings.NewReader(req)))
 				codes <- rec.Code
@@ -1061,8 +1300,8 @@ func TestCreateSealFailureLeavesNothing(t *testing.T) {
 	if _, ok := manager.Get("flaky"); ok {
 		t.Fatal("seal failure left a cached client")
 	}
-	if tools, err := queries.ListTools(t.Context()); err != nil || len(tools) != 0 {
-		t.Fatalf("seal failure left %d tools (err %v)", len(tools), err)
+	if n := countTools(t, sqlDB); n != 0 {
+		t.Fatalf("seal failure left %d tools", n)
 	}
 	// The failed install left no trace: the same name installs cleanly.
 	mustExec(t, sqlDB, `DROP TRIGGER fail_vault_write;`)
@@ -1532,17 +1771,19 @@ func TestUserinfoURLRowIsMasked(t *testing.T) {
 	testdb.SeedMcpServer(t, sqlDB, "userinfo", "http://u:secret-pass@127.0.0.1:3333/mcp")
 	testdb.SeedMcpServer(t, sqlDB, "passonly", "http://:only-pass@127.0.0.1:3333/mcp")
 
-	rec := do(t, sqlDB, http.MethodGet, "/mcp/servers", "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("list = %d body %s", rec.Code, body(rec))
-	}
-	for _, leaked := range []string{"secret-pass", "only-pass", "u:", "u@", ":only-pass@"} {
-		if strings.Contains(body(rec), leaked) {
-			t.Fatalf("view leaked %q: %s", leaked, body(rec))
+	for _, id := range []string{"userinfo", "passonly"} {
+		rec := do(t, sqlDB, http.MethodGet, "/mcp/servers/"+id, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s read = %d body %s", id, rec.Code, body(rec))
 		}
-	}
-	if !strings.Contains(body(rec), url.UserPassword("[redacted]", "[redacted]").String()) {
-		t.Fatalf("view did not mask the userinfo: %s", body(rec))
+		for _, leaked := range []string{"secret-pass", "only-pass", "u:", "u@", ":only-pass@"} {
+			if strings.Contains(body(rec), leaked) {
+				t.Fatalf("%s view leaked %q: %s", id, leaked, body(rec))
+			}
+		}
+		if !strings.Contains(body(rec), url.UserPassword("[redacted]", "[redacted]").String()) {
+			t.Fatalf("%s view did not mask the userinfo: %s", id, body(rec))
+		}
 	}
 
 	// The runtime refuses to connect such a row at all.

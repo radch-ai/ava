@@ -30,11 +30,6 @@ type AgentTool struct {
 	ServerID        *string `json:"serverId,omitempty"`
 }
 
-// GetToolsResponse is GET /api/tools' body: the whole catalog.
-type GetToolsResponse struct {
-	Tools []Tool `json:"tools"`
-}
-
 // AgentMcpPreference is one agent's parent gate over one MCP server
 // (agent_mcp_preferences). AgentEnabled=false means off, whether the row
 // is absent or stored disabled: the gate decides only whether the agent

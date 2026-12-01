@@ -3,13 +3,12 @@
  * Tools settings page.
  */
 
-import type { GetToolsResponse, ToggleToolRequest, Tool } from '#lib/types/tool'
+import type { ToggleToolRequest, Tool } from '#lib/types/tool'
 import { api } from './api'
 
-/** The installed catalog: metadata plus each tool's global switch. */
-export async function getTools(): Promise<Tool[]> {
-	const { tools } = await api.get('tools').json<GetToolsResponse>()
-	return tools
+/** One catalog row: the built-in plugin page's read. */
+export async function getTool(id: string): Promise<Tool> {
+	return api.get(`tools/${id}`).json<Tool>()
 }
 
 /** Flip one tool's global switch; answers the saved record. */

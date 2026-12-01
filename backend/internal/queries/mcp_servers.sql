@@ -6,8 +6,12 @@
 -- Connection is verified by the API before this runs.
 INSERT INTO mcp_servers (id, name, transport, command, args, env_keys,
                          inherit_env, process_ack, url, header_keys, timeout_ms,
-                         allow_private_network, allow_plaintext)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                         allow_private_network, allow_plaintext,
+                         catalog_name, catalog_title, catalog_description,
+                         catalog_icon_url, catalog_transports,
+                         catalog_repository_url, catalog_website_url,
+                         catalog_version)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: ListMcpServers :many
 -- Servers in creation order, diagnostics included so a down server's
@@ -25,7 +29,12 @@ SELECT * FROM mcp_servers WHERE id = ?;
 UPDATE mcp_servers
 SET name = ?, transport = ?, command = ?, args = ?, env_keys = ?,
     inherit_env = ?, process_ack = ?, url = ?, header_keys = ?, timeout_ms = ?,
-    allow_private_network = ?, allow_plaintext = ?
+    allow_private_network = ?, allow_plaintext = ?,
+    -- Catalog provenance passes through untouched; a connection-target
+    -- edit clears it (the API writes the nulls).
+    catalog_name = ?, catalog_title = ?, catalog_description = ?,
+    catalog_icon_url = ?, catalog_transports = ?,
+    catalog_repository_url = ?, catalog_website_url = ?, catalog_version = ?
 WHERE id = ?;
 
 -- name: ToggleMcpServerEnabled :execrows
@@ -45,11 +54,7 @@ UPDATE mcp_servers SET catalog_state = ? WHERE id = ?;
 -- Post-discovery state: last error (NULL = healthy).
 UPDATE mcp_servers SET last_error = ? WHERE id = ?;
 
--- name: ListMcpServersWithCounts :many
--- Servers in creation order with their catalog tool counts: one query,
--- no per-row count round-trip.
-SELECT sqlc.embed(s), COUNT(t.id) AS tool_count
-FROM mcp_servers s
-LEFT JOIN tools t ON t.server_id = s.id
-GROUP BY s.id
-ORDER BY s.created_at, s.id;
+-- name: ListMcpServerRefs :many
+-- The Plugins sidebar's lean rows: identity and global switch only.
+-- Detail pages read their own row by id.
+SELECT id, name, enabled FROM mcp_servers ORDER BY created_at, id;

@@ -15,19 +15,20 @@ import (
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 )
 
-// GetTools answers the installed catalog in creation order.
-func GetTools(queries *db.Queries) api.Handler {
+// GetTool answers one catalog row: the built-in plugin page's read. The
+// id is the stable catalog identifier; unknown ids are a real 404.
+func GetTool(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
-		rows, err := queries.ListTools(r.Context())
+		id := r.PathValue("id")
+		row, err := queries.GetTool(r.Context(), id)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Tool %q not found", id))
+			}
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return fmt.Errorf("list tools: %w", err)
+			return fmt.Errorf("get tool %q: %w", id, err)
 		}
-		out := apitypes.GetToolsResponse{Tools: make([]apitypes.Tool, 0, len(rows))}
-		for _, row := range rows {
-			out.Tools = append(out.Tools, toolFromRow(row))
-		}
-		return api.WriteJSON(w, http.StatusOK, out)
+		return api.WriteJSON(w, http.StatusOK, ToolFromRow(row))
 	}
 }
 
@@ -104,11 +105,13 @@ func ToggleTool(throttle *api.Throttle, sqlDB *sql.DB, queries *db.Queries, canc
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("read tool %q after save: %w", id, err)
 		}
-		return errors.Join(api.WriteJSON(w, http.StatusOK, toolFromRow(row)), auditErr)
+		return errors.Join(api.WriteJSON(w, http.StatusOK, ToolFromRow(row)), auditErr)
 	}
 }
 
-func toolFromRow(row db.Tool) apitypes.Tool {
+// ToolFromRow maps one stored catalog row to the wire shape: the single
+// translation every tool read shares.
+func ToolFromRow(row db.Tool) apitypes.Tool {
 	return apitypes.Tool{
 		ID:                row.ID,
 		Name:              row.Name,
