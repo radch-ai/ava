@@ -304,7 +304,7 @@ func TestWatermarkSeededFromStore(t *testing.T) {
 	}
 
 	// A fresh service over the same store — the boot-time seed.
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}

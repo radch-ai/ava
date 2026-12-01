@@ -279,7 +279,7 @@ func newJournalStack(t *testing.T, agentIDs ...string) *journalStack {
 		t.Fatalf("opening store failed: %v", err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	api, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	api, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("building backend failed: %v", err)
 	}

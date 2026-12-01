@@ -251,6 +251,18 @@ BEGIN
     WHERE vault = 'runtime' AND name = 'mcp-oauth/' || OLD.id;
 END;
 
+CREATE TABLE memory_config (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    mode               TEXT    NOT NULL DEFAULT 'off'
+                               CHECK (mode IN ('off', 'external', 'local')),
+    base_url           TEXT    NOT NULL DEFAULT '',
+    runtime_path       TEXT    NOT NULL DEFAULT '',
+    install_if_missing INTEGER NOT NULL DEFAULT 0
+                               CHECK (install_if_missing IN (0, 1)),
+    model              TEXT,
+    provider_id        TEXT    REFERENCES providers(id) ON DELETE SET NULL
+);
+
 CREATE TABLE providers (
     id                          TEXT NOT NULL PRIMARY KEY,
     name                        TEXT NOT NULL,

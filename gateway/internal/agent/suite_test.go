@@ -38,7 +38,7 @@ func journalFor(t *testing.T) (*sql.DB, *backend.RunService) {
 	sqlDB, err := sqlstore.OpenSQLite(":memory:")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
 	return sqlDB, runs
 }

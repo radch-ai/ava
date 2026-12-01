@@ -63,7 +63,9 @@ func (s *Store) Put(ctx context.Context, vaultName, name, kind string, plaintext
 }
 
 // PutThrough is Put through caller-supplied queries — the caller's open
-// transaction — so an entry and the row it belongs to commit together.
+// transaction — so an entry and the row it belongs to commit together,
+// and a single-connection pool never deadlocks waiting for the
+// transaction to release the connection.
 func (s *Store) PutThrough(ctx context.Context, queries *db.Queries, vaultName, name, kind string, plaintext, meta []byte) error {
 	envelope, err := seal(s.aead, vaultName, name, plaintext)
 	if err != nil {

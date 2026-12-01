@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/rs/zerolog"
@@ -16,6 +17,7 @@ import (
 type config struct {
 	Addr       string
 	DBPath     string
+	DataDir    string
 	MasterKey  []byte
 	Token      string
 	ToolLimits backend.ToolLimits
@@ -41,6 +43,10 @@ type config struct {
 //
 // AVA_UI_TOKEN: the UI access token exchanged at login for a session
 // cookie, required.
+//
+// AVA_DATA_DIR: the writable data root for ava-owned runtime state
+// (local Hindsight installations and receipts), defaulting to the XDG
+// data directory's ava/ directory.
 // The AVA_MCP_CONCURRENCY_PER_SERVER and AVA_TOOL_CONCURRENCY_GLOBAL
 // bindings are the invocation capacity budget: operator-set limits that
 // neither a model nor a server can raise.
@@ -59,6 +65,7 @@ func loadConfig(logger zerolog.Logger) config {
 	return config{
 		Addr:            utils.GetEnv("AVA_ADDR", ":8080"),
 		DBPath:          utils.GetEnvRequired("AVA_DB", logger),
+		DataDir:         dataDir(logger),
 		MasterKey:       masterKeyFromEnv(logger, "AVA_SECRETS_MASTER_KEY"),
 		Token:           utils.GetEnvRequired("AVA_UI_TOKEN", logger),
 		ToolLimits:      loadToolLimits(logger),
@@ -66,6 +73,29 @@ func loadConfig(logger zerolog.Logger) config {
 		ModelCatalogURL: modelCatalogURL(),
 		OAuth:           loadOAuthConfig(logger),
 	}
+}
+
+// dataDir resolves AVA_DATA_DIR, defaulting to the XDG data root's ava
+// directory. It is absolute so runtime paths and receipts do not move
+// with the process working directory.
+func dataDir(logger zerolog.Logger) string {
+	raw := utils.GetEnv("AVA_DATA_DIR", "")
+	if raw == "" {
+		base := os.Getenv("XDG_DATA_HOME")
+		if base == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				logger.Fatal().Err(err).Msg("resolve home directory for AVA_DATA_DIR")
+			}
+			base = filepath.Join(home, ".local", "share")
+		}
+		raw = filepath.Join(base, "ava")
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("resolve AVA_DATA_DIR")
+	}
+	return abs
 }
 
 // defaultModelCatalogURL is the vendored snapshot's upstream.

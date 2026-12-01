@@ -701,7 +701,7 @@ func TestCompactLaneRestartCarriesSummary(t *testing.T) {
 	successor := activeThreadID(t, sqlDB, "agent-compactcold")
 
 	// A fresh process and lane on the same store.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
 	freshSess := windowedSession(t, 128<<10, testprovider.TextStream("resp-cold", "final_answer", "cold answer"))
 	fresh := stackSessionMock(t, freshSess)

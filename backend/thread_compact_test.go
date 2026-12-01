@@ -177,7 +177,7 @@ func TestExecuteCompactionEmptySummaryRejected(t *testing.T) {
 // Compacted divider.
 func TestExecuteCompactionRestartReplaysSummary(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestExecuteCompactionRestartReplaysSummary(t *testing.T) {
 
 	// A fresh process on the same file: the summary is the only
 	// model-facing message of the active thread.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("reopen backend: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestExecuteCompactionRestartReplaysSummary(t *testing.T) {
 // reference read is agent-scoped, not thread-scoped.
 func TestExecuteCompactionKeepsReferencesRestorable(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}

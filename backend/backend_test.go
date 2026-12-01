@@ -25,7 +25,7 @@ import (
 var testMasterKey = bytes.Repeat([]byte{0x42}, 32)
 
 func TestRoutes(t *testing.T) {
-	handler, _, _, err := backend.New(testdb.Open(t, true), zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	handler, _, _, err := backend.New(testdb.Open(t, true), zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -151,7 +151,7 @@ func tamperedVault(t *testing.T, vaultName string) *sql.DB {
 func TestNewRejectsInvalidOAuthConfig(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	_, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil,
-		backend.OAuthConfig{ClientMetadataURLs: map[string]string{"http://as.example.com": "https://ava.example.com/client.json"}})
+		backend.OAuthConfig{ClientMetadataURLs: map[string]string{"http://as.example.com": "https://ava.example.com/client.json"}}, "")
 	if err == nil {
 		t.Fatal("an invalid OAuth mapping booted")
 	}
@@ -161,16 +161,16 @@ func TestNewRejectsInvalidOAuthConfig(t *testing.T) {
 // keyset. No envelope walk runs — a tampered entry fails its own read,
 // not the plane.
 func TestNewBootChecksMasterKeyOnly(t *testing.T) {
-	if _, _, _, err := backend.New(tamperedVault(t, "runtime"), zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}); err != nil {
+	if _, _, _, err := backend.New(tamperedVault(t, "runtime"), zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, ""); err != nil {
 		t.Errorf("tampered entry must not fail boot: %v", err)
 	}
 
 	sqlDB := testdb.Open(t, true)
-	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}); err != nil {
+	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, ""); err != nil {
 		t.Fatalf("first boot: %v", err)
 	}
 	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x43}, 32),
-		backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}); err == nil {
+		backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, ""); err == nil {
 		t.Error("wrong master key: New succeeded, want boot failure")
 	}
 }
