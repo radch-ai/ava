@@ -53,3 +53,24 @@
 
 - E2E specs live under `tests/e2e/specs/*.spec.ts`.
 - Test count is intentionally not tracked here — it changes with every addition. Note that static `test(` counting undercounts the suite: the `guardSurfaces` loop in `navigation.spec.ts` generates tests at runtime for each editing surface.
+
+## Opt-in Memory runtime acceptance
+
+From the repository root run `just memory-acceptance`. This uses a separate
+Playwright configuration and spec directory; `bun run test:e2e` does not
+discover it. The runner owns its backend, browser and UI origins and never
+borrows an existing developer server or credentials.
+
+The journey asserts a real older-version install, local ModelEntry/process
+ownership and saved-state restart, explicit upgrade with version/release-link
+feedback, then keyless and protected External HTTP Test/Save using the same
+installed executable. Private vault audits distinguish genuinely absent keys
+from blank-input reuse of a stored, encrypted key. No Hindsight success
+response is mocked and no memory/inference operations are requested.
+
+The suite needs the existing project tools, Chromium and network access for
+the real package/model downloads. Missing prerequisites fail explicitly.
+All runtime state and private test artifacts are allocated under OS temp and
+removed by independent runner teardown, including after application failure
+or SIGINT/SIGTERM. Cleanup leaks fail the run. Hard-killing the runner or
+losing the host prevents teardown; host temp policy is not a cleanup guarantee.

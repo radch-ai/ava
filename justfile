@@ -92,6 +92,12 @@ test service test_path="":
     go tool cover -html=coverage.{{ service }}.out -o coverage.{{ service }}.html
     @echo "Coverage report: coverage.{{ service }}.html"
 
+# Opt-in real-runtime Memory acceptance (minutes long, several GB):
+# builds the acceptance binary, drives a real browser through a
+# private run root, and audits the vault. Never reuses dev state.
+memory-acceptance:
+    @exec bun ui/web/tests/e2e/memory/run.ts
+
 ## --- migrate ---
 
 # Run migrations via golang-migrate CLI (manual rollbacks; startup runs them

@@ -20,6 +20,7 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
+	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
@@ -30,7 +31,7 @@ import (
 func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, *backend.TurnService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), catalog)
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), catalog, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -410,5 +411,20 @@ func TestResolveModelKeylessProviderFails(t *testing.T) {
 	if got, err := svc.ResolveModel(context.Background(),
 		&apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "prov-2"}); err == nil || got != (backend.ResolvedModel{}) {
 		t.Fatalf("ResolveModel keyless provider = (%+v, %v), want zero value and an error", got, err)
+	}
+}
+
+// TestResolveModelWithoutDefaultIsARefusal: a fresh install has no
+// default model; the memory save path must answer it as an actionable
+// refusal rather than an internal failure.
+func TestResolveModelWithoutDefaultIsARefusal(t *testing.T) {
+	_, svc := resolverDB(t, nil)
+
+	_, err := svc.ResolveModel(context.Background(), nil)
+	if err == nil {
+		t.Fatal("missing default resolved")
+	}
+	if !mem.IsStateError(err) {
+		t.Errorf("missing default classified as internal: %v", err)
 	}
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		Brain,
 		Ellipsis,
 		Plus,
 		Power,
@@ -162,8 +163,8 @@
 				<Sidebar.Group class="pb-0">
 					<Sidebar.Menu>
 						<!-- Plugins is wired to the plugins index: the back
-					     target from the detail pages. Skills waits for
-					     its own page. -->
+					     target from the detail pages. Memory opens its
+					     configuration page; Skills waits for its own. -->
 						<Sidebar.MenuItem>
 							<Sidebar.MenuButton isActive={page.route.id === '/(app)/plugins'}>
 								{#snippet child({ props })}
@@ -178,6 +179,18 @@
 							<Sidebar.MenuButton>
 								<Sparkles class="size-4" />
 								<span class="font-medium">Skills</span>
+							</Sidebar.MenuButton>
+						</Sidebar.MenuItem>
+						<Sidebar.MenuItem>
+							<Sidebar.MenuButton
+								isActive={page.route.id === '/(app)/plugins/memory'}
+							>
+								{#snippet child({ props })}
+									<a href={resolve('/(app)/plugins/memory')} {...props}>
+										<Brain class="size-4" />
+										<span class="font-medium">Memory</span>
+									</a>
+								{/snippet}
 							</Sidebar.MenuButton>
 						</Sidebar.MenuItem>
 					</Sidebar.Menu>

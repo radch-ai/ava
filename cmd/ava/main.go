@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,6 +28,7 @@ var Version = "dev"
 type config struct {
 	Addr       string
 	DBPath     string
+	DataDir    string
 	MasterKey  []byte
 	Token      string
 	ToolLimits backend.ToolLimits
@@ -45,6 +47,11 @@ type config struct {
 //
 // AVA_UI_TOKEN: the UI access token exchanged at login for a session
 // cookie, required.
+//
+// AVA_DATA_DIR: the writable data root for ava-owned runtime state
+// (local Hindsight installations and receipts), defaulting to the XDG
+// data directory's ava/ directory.
+//
 // The AVA_MCP_CONCURRENCY_PER_SERVER and AVA_TOOL_CONCURRENCY_GLOBAL
 // bindings are the invocation capacity budget: operator-set limits that
 // neither a model nor a server can raise.
@@ -58,11 +65,35 @@ func loadConfig(logger zerolog.Logger) config {
 	return config{
 		Addr:            utils.GetEnv("AVA_ADDR", ":8080"),
 		DBPath:          utils.GetEnvRequired("AVA_DB", logger),
+		DataDir:         dataDir(logger),
 		MasterKey:       masterKeyFromEnv(logger, "AVA_SECRETS_MASTER_KEY"),
 		Token:           utils.GetEnvRequired("AVA_UI_TOKEN", logger),
 		ToolLimits:      loadToolLimits(logger),
 		ModelCatalogURL: modelCatalogURL(),
 	}
+}
+
+// dataDir resolves AVA_DATA_DIR, defaulting to the XDG data root's ava
+// directory. It is absolute so runtime paths and receipts do not move
+// with the process working directory.
+func dataDir(logger zerolog.Logger) string {
+	raw := utils.GetEnv("AVA_DATA_DIR", "")
+	if raw == "" {
+		base := os.Getenv("XDG_DATA_HOME")
+		if base == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				logger.Fatal().Err(err).Msg("resolve home directory for AVA_DATA_DIR")
+			}
+			base = filepath.Join(home, ".local", "share")
+		}
+		raw = filepath.Join(base, "ava")
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("resolve AVA_DATA_DIR")
+	}
+	return abs
 }
 
 // defaultModelCatalogURL is the vendored snapshot's upstream.
@@ -131,7 +162,9 @@ func main() {
 		}
 	}
 
-	serve(logger)
+	if err := serve(logger); err != nil {
+		logger.Fatal().Err(err).Msg("Server failed")
+	}
 }
 
 // runRotateMaster re-wraps the vault keyset under a new master key,
@@ -177,7 +210,7 @@ func runRotateKeys(logger zerolog.Logger) {
 }
 
 // serve runs the API server.
-func serve(logger zerolog.Logger) {
+func serve(logger zerolog.Logger) error {
 	logger.Info().Str("version", Version).Msg("starting ava")
 
 	// Load configuration
@@ -194,8 +227,11 @@ func serve(logger zerolog.Logger) {
 	// Open the store here so the backend stays engine-agnostic.
 	sqlDB, err := sqlstore.OpenSQLite(cfg.DBPath)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Failed to open store")
+		return fmt.Errorf("open store: %w", err)
 	}
+	// Cleanup runs on every return path below; the caller logs and
+	// exits only after the defers have unwound.
+	defer func() { _ = sqlDB.Close() }()
 
 	// The catalog's cache lives beside the database: the directory is
 	// the one this process owns and already exists for a file-backed
@@ -206,16 +242,16 @@ func serve(logger zerolog.Logger) {
 	}
 	catalog, err := backend.LoadModelCatalog(cfg.ModelCatalogURL, catalogCache, logger)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Model catalog bootstrap failed")
+		return fmt.Errorf("model catalog bootstrap: %w", err)
 	}
 
-	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, catalog)
+	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, catalog, cfg.DataDir)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Vault bootstrap failed")
+		return fmt.Errorf("backend bootstrap: %w", err)
 	}
 	authMiddleware, err := auth.NewMiddleware(cfg.Token, authSessions)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Auth bootstrap failed")
+		return fmt.Errorf("auth bootstrap: %w", err)
 	}
 	apiHandler := authMiddleware.Authenticate(apiRouter)
 
@@ -228,7 +264,7 @@ func serve(logger zerolog.Logger) {
 		NoteDiscoveredWindow: turnSvc.RecordDiscoveredWindow,
 	}, logger)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Failed to create gateway handler")
+		return fmt.Errorf("create gateway handler: %w", err)
 	}
 
 	// Component mounts: the API under /api, prefix stripped on the way
@@ -238,9 +274,11 @@ func serve(logger zerolog.Logger) {
 	root.Handle("/api/", http.StripPrefix("/api", apiHandler))
 	root.Handle("GET /ws", authMiddleware.Guard(gw))
 
-	if err := utils.Serve(ctx, root, cfg.Addr, logger); err != nil {
-		logger.Fatal().Err(err).Msg("Server failed")
-	}
+	// Memory readiness never gates chat or the API: the saved local
+	// runtime starts in the background and reports its own failures.
+	turnSvc.StartMemory(ctx)
+
+	serveErr := utils.Serve(ctx, root, cfg.Addr, logger)
 	// Retire the signal handler now that Serve returned: a second
 	// Ctrl-C during the drain below otherwise lands in a channel
 	// nobody reads.
@@ -251,7 +289,21 @@ func serve(logger zerolog.Logger) {
 	// thread before the process exits.
 	gw.Drain(10 * time.Second)
 
+	// Stop the owned runtime tree before the tool layer and database
+	// go away: a fresh context, because the signal context is already
+	// cancelled. 85s covers stopProcess's worst case — 45s drain
+	// grace and two 15s group-exit waits around a 5s kill wait —
+	// with headroom.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 85*time.Second)
+	defer shutdownCancel()
+	turnSvc.CloseMemory(shutdownCtx)
+
 	// Close the tool layer: live MCP clients are torn down and the audit
 	// retention ticker stops.
 	turnSvc.CloseTools()
+
+	if serveErr != nil {
+		return fmt.Errorf("server: %w", serveErr)
+	}
+	return nil
 }

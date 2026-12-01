@@ -39,3 +39,7 @@ sql:
             go_type: "database/sql.NullString"
           - column: "agent_effective_tools.server_id"
             go_type: "database/sql.NullString"
+          - column: "memory_config.model"
+            go_type: "database/sql.NullString"
+          - column: "memory_config.provider_id"
+            go_type: "database/sql.NullString"

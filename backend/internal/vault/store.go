@@ -59,11 +59,19 @@ func NewStore(sqlDB *sql.DB, master tink.AEAD) (*Store, error) {
 // Put seals plaintext and inserts the entry, overwriting any existing
 // entry at the same (vault, name).
 func (s *Store) Put(ctx context.Context, vaultName, name, kind string, plaintext, meta []byte) error {
+	return s.PutThrough(ctx, s.q, vaultName, name, kind, plaintext, meta)
+}
+
+// PutThrough seals and writes through caller-supplied queries — the
+// caller's open transaction — so a settings row and its credential
+// commit together, and a single-connection pool never deadlocks waiting
+// for the transaction to release the connection.
+func (s *Store) PutThrough(ctx context.Context, queries *db.Queries, vaultName, name, kind string, plaintext, meta []byte) error {
 	envelope, err := seal(s.aead, vaultName, name, plaintext)
 	if err != nil {
 		return err
 	}
-	err = s.q.PutVaultEntry(ctx, db.PutVaultEntryParams{
+	err = queries.PutVaultEntry(ctx, db.PutVaultEntryParams{
 		Vault:     vaultName,
 		Name:      name,
 		Kind:      kind,

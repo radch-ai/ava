@@ -25,7 +25,7 @@ import (
 func toolsDB(t *testing.T, ephemeral bool) (*sql.DB, *db.Queries, *backend.TurnService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, ephemeral)
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), nil)
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), nil, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestSyncPreservesSavedGlobalSwitch(t *testing.T) {
 
 	// Reboot over the same file: metadata refreshes, the switch
 	// stays OFF.
-	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), nil); err != nil {
+	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), nil, ""); err != nil {
 		t.Fatalf("second boot: %v", err)
 	}
 	after, err := db.New(sqlDB).GetTool(t.Context(), id)
@@ -191,7 +191,7 @@ func TestSyncDoesNotRestoreOptOut(t *testing.T) {
 		t.Fatalf("opt out %s: %v", id, err)
 	}
 
-	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), nil); err != nil {
+	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), nil, ""); err != nil {
 		t.Fatalf("second boot: %v", err)
 	}
 	queries = db.New(sqlDB)
