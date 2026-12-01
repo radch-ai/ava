@@ -485,6 +485,19 @@ func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 	// The summarizer saw the older prefix, not the live round.
 	require.Equal(t, 1, llm.summarizerCalls())
 
+	// The queued prompt claims next and writes its user row into the
+	// same successor — the queue continues in the rotated thread. The
+	// claim races this test's own queries, so wait for the row instead
+	// of trusting the scheduler.
+	require.Eventually(t, func() bool {
+		for _, r := range compactRows(t, sqlDB, "agent-mlrotate", successor) {
+			if r[0] == "user" && r[1] == "behind" {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond)
+
 	// The next model request ran in the successor: its answer row and
 	// the retained rows project as the successor's context.
 	rows := compactRows(t, sqlDB, "agent-mlrotate", successor)

@@ -6,7 +6,8 @@
 
 - E2E is integration testing: the specs run against the **real backend** through the preview server's `/api` proxy (derived from the backend's `AVA_ADDR`, like `AVA_UI_TOKEN` — the same env the backend reads) and a real browser, authenticated via `AVA_UI_TOKEN`. They never use mocks.
 - Unit-level correctness against the mock API belongs in Vitest — see `docs/vitest.md`.
-- The MCP lifecycle spec is self-contained in real-backend mode: it starts its own streamable-HTTP MCP fixture (`tests/e2e/fixtures/mcp-server.ts`) on an ephemeral port, including the `/__fixture/pause` control its paused-catalog flow drives. Set `AVA_E2E_MCP_URL` to point the suite at an external MCP server instead.
+- The MCP lifecycle spec is self-contained in real-backend mode: it starts its own streamable-HTTP MCP fixture (`tests/e2e/fixtures/mcp-server.ts`) on an ephemeral port, including the `/__fixture/pause` control its paused-catalog flow drives. Set `AVA_E2E_MCP_URL` to point the suite at an external MCP server instead — it must serve the same `/__fixture/pause` and `/__fixture/ok` controls, which the paused-catalog test drives.
+- The plugins catalog's registry surfaces (listing switch, detail lookups, install templates) resolve an upstream registry. A hermetic real-backend run starts the local registry stub (`tests/e2e/fixtures/registry-stub.ts`, port 3519) and points ava at it via `AVA_MCP_REGISTRY_URL` — the full procedure lives in `AGENTS.md` ("Real-backend e2e"). The specs require that env in real mode and fail with the setup instructions when it is absent — a quiet skip would hide the untested surface; against the live registry's publisher-controlled content the assertions would drift. The stub's install template remote is `127.0.0.1:3520`, where the install spec starts an MCP fixture for the connection check.
 
 ## Coverage Model
 
@@ -25,7 +26,7 @@
 - `tests/e2e/specs/error-handling.spec.ts`: covers 404 behavior for missing agents, error banners when the agents API fails or is unreachable, concurrent-edit handling, and large-input tolerance.
 - `tests/e2e/specs/api.spec.ts`: verifies the running app emits the expected list/create/update requests, JSON payloads, and content-type headers.
 - `tests/e2e/specs/superagent.spec.ts`: checks the seeded agent page at `/agent/_superagent` (including the `/` redirect), composer and model selector presence, selected-model persistence across reloads, and navigation to it from the sidebar. The persistence scenario is skipped when no model is configured; backend-free runs use the seeded catalog.
-- `tests/e2e/specs/plugins-catalog.spec.ts`: covers the Plugins catalog against the embedded Featured snapshot — two-column rows, offline cursor paging, catalog-only search, identity links with independent + buttons, and (in mock mode, where upstreams are deterministic) the + → prefilled setup dialog with cancel preserving browsing and the registry source switch, and the detail pages: row navigation, Back restoring page and rows, direct detail URLs, no Tools section on catalog details, and Add-from-detail landing on the installed server with its snapshot.
+- `tests/e2e/specs/plugins-catalog.spec.ts`: covers the Plugins catalog against the embedded Featured snapshot — two-column rows, offline cursor paging, catalog-only search, identity links with independent + buttons, and (in mock mode or against the registry stub behind `AVA_MCP_REGISTRY_URL`, where upstreams are deterministic) the + → prefilled setup dialog with cancel preserving browsing and the registry source switch, and the detail pages: row navigation, Back restoring page and rows, direct detail URLs, no Tools section on catalog details, and Add-from-detail landing on the installed server with its snapshot.
 
 ## Main User Flows Covered
 

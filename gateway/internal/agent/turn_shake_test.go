@@ -351,7 +351,7 @@ func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 	drainToTerminal(t, c, shakeID)
 
 	// A fresh backend and manager over the same store: the read is cold.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x43}, 32), backend.DefaultToolLimits(), nil)
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x43}, 32), backend.DefaultToolLimits(), "", nil)
 	require.NoError(t, err)
 	llm := newScriptedLLM(t, sseChunk("cold answer"))
 	coldMgr := hookedManager(t, &agent.UserAgentManagerOptions{

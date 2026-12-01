@@ -1,5 +1,7 @@
 // tests/e2e/specs/agent-tools-panel.spec.ts
 import type { Locator, Page } from '@playwright/test'
+import type { McpServerWithToolsResponse } from '#lib/types/mcp'
+import { type McpFixture, startMcpFixture } from '../fixtures/mcp-server'
 import { createAgentViaUi, openToolsPanel } from '../fixtures/ui'
 import { expect, test } from '../setup/fixtures'
 
@@ -113,42 +115,73 @@ test.describe('agent tools panel', () => {
 
 /**
  * A globally off MCP tool under a healthy server labels itself and links
- * to the page that owns the switch. Mock mode seeds the Notes MCP server
- * with its tools globally off, so no UI setup can create that state
- * against the real backend's empty catalog.
+ * to the page that owns the switch. Mock mode reads the seeded Notes
+ * MCP; a real-backend run provisions that state itself — one fixture
+ * server whose every discovered tool is flipped globally off — and
+ * removes it afterwards.
  */
 test('labels a globally off MCP tool and links to the tools page', async ({
 	page
 }) => {
-	test.skip(
-		!useMocks,
-		'seeded MCP server with globally off tools: mock mode only'
-	)
-	// Server facts ride the tool listing: the panel must not fetch the
-	// management catalog to render its rows.
-	const catalogFetches: string[] = []
-	page.on('request', (request) => {
-		if (
-			request.url().includes('/api/mcp/servers') ||
-			request.url().includes('/api/plugins/installed')
-		) {
-			catalogFetches.push(request.url())
+	let fixture: McpFixture | undefined
+	let serverId: string | undefined
+	const serverName = useMocks ? 'Notes MCP' : 'Gated Notes'
+	let agentPath = '/agent/research'
+	try {
+		if (!useMocks) {
+			fixture = await startMcpFixture()
+			const created = (await (
+				await page.request.post('/api/mcp/servers', {
+					data: {
+						name: serverName,
+						url: `${fixture.url}/mcp`,
+						allowPrivateNetwork: true,
+						allowPlaintext: true
+					}
+				})
+			).json()) as McpServerWithToolsResponse
+			serverId = created.server.id
+			for (const tool of created.tools) {
+				await page.request.patch(`/api/tools/${tool.id}`, {
+					data: { enabled: false }
+				})
+			}
+			const agentId = await createAgentViaUi(page, `Tools Mcp ${Date.now()}`)
+			agentPath = `/agent/${agentId}`
 		}
-	})
-	await page.goto('/agent/research')
-	const sheet = await openToolsPanel(page)
 
-	// The seeded gate is off: turn it on so the nested tools render.
-	await sheet
-		.getByRole('switch', { name: 'Enable Notes MCP for this agent' })
-		.click()
-	await sheet.getByRole('button', { name: 'Notes MCP' }).click()
+		// Server facts ride the tool listing: the panel must not fetch
+		// the management catalog to render its rows. Attached after the
+		// provisioning so only the panel's own reads count.
+		const catalogFetches: string[] = []
+		page.on('request', (request) => {
+			if (
+				request.url().includes('/api/mcp/servers') ||
+				request.url().includes('/api/plugins/installed')
+			) {
+				catalogFetches.push(request.url())
+			}
+		})
+		await page.goto(agentPath)
+		const sheet = await openToolsPanel(page)
 
-	const link = sheet.getByRole('link', {
-		name: 'Tools disabled globally — Manage in Plugins'
-	})
-	await expect(link.first()).toBeVisible()
-	expect(catalogFetches).toEqual([])
-	await link.first().click()
-	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
+		// The server's gate is off: turn it on so the nested tools render.
+		await sheet
+			.getByRole('switch', { name: `Enable ${serverName} for this agent` })
+			.click()
+		await sheet.getByRole('button', { name: serverName }).click()
+
+		const link = sheet.getByRole('link', {
+			name: 'Tools disabled globally — Manage in Plugins'
+		})
+		await expect(link.first()).toBeVisible()
+		expect(catalogFetches).toEqual([])
+		await link.first().click()
+		await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
+	} finally {
+		if (serverId) {
+			await page.request.delete(`/api/mcp/servers/${serverId}`)
+		}
+		await fixture?.close()
+	}
 })

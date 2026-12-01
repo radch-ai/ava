@@ -74,7 +74,10 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 //
 // catalog is the vendored models.dev snapshot the resolver falls back
 // to; nil disables that tier.
-func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, catalog *ModelCatalog) (http.Handler, auth.Sessions, *TurnService, error) {
+//
+// registryURL overrides the MCP Registry the plugins catalog resolves
+// against; empty takes the official registry.
+func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog) (http.Handler, auth.Sessions, *TurnService, error) {
 	master, err := vault.NewMasterAEAD(masterKey)
 	if err != nil {
 		return nil, nil, nil, err
@@ -105,7 +108,11 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	// official registry behind a short-lived in-process cache. A broken
 	// embedded snapshot is a build-time mistake, so it fails here —
 	// before the prune worker below starts.
-	catalogService, err := mcpcatalog.New(mcpcatalog.DefaultBaseURL, mcpcatalog.DefaultTTL, time.Now)
+	registryBaseURL := mcpcatalog.DefaultBaseURL
+	if registryURL != "" {
+		registryBaseURL = registryURL
+	}
+	catalogService, err := mcpcatalog.New(registryBaseURL, mcpcatalog.DefaultTTL, time.Now)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("catalog service: %w", err)
 	}

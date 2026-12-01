@@ -30,7 +30,7 @@ import (
 func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, *backend.TurnService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), catalog)
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", catalog)
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}

@@ -68,3 +68,26 @@ func TestModelCatalogURL(t *testing.T) {
 		})
 	}
 }
+
+// The registry override is a plain GetEnv binding with its trailing
+// slash trimmed: unset or empty takes the official registry, a value
+// points the catalog service elsewhere.
+func TestRegistryURL(t *testing.T) {
+	master := bytes.Repeat([]byte{0x42}, 32)
+	t.Setenv("AVA_DB", "/tmp/some-ava.db")
+	t.Setenv("AVA_SECRETS_MASTER_KEY", hex.EncodeToString(master))
+	t.Setenv("AVA_UI_TOKEN", "ui-token-xyz")
+
+	if got := loadConfig(zerolog.Nop()).RegistryURL; got != "" {
+		t.Errorf("RegistryURL = %q, want empty when unset", got)
+	}
+	t.Setenv("AVA_MCP_REGISTRY_URL", "http://127.0.0.1:3519")
+	if got := loadConfig(zerolog.Nop()).RegistryURL; got != "http://127.0.0.1:3519" {
+		t.Errorf("RegistryURL = %q, want the override", got)
+	}
+
+	t.Setenv("AVA_MCP_REGISTRY_URL", "http://127.0.0.1:3519/")
+	if got := loadConfig(zerolog.Nop()).RegistryURL; got != "http://127.0.0.1:3519" {
+		t.Errorf("RegistryURL = %q, want the override without its trailing slash", got)
+	}
+}

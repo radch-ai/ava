@@ -255,7 +255,7 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 	successor := activeThreadID(t, sqlDB, "agent-ppcold")
 
 	// A fresh process over the same store: replay reads the successor.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), coldKey(t), backend.DefaultToolLimits(), nil)
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), coldKey(t), backend.DefaultToolLimits(), "", nil)
 	require.NoError(t, err)
 	msgs, err := cold.GetAgentThread(context.Background(), "agent-ppcold")
 	require.NoError(t, err)

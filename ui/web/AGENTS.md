@@ -19,6 +19,20 @@ Run from `ui/web/` with [bun](https://bun.sh):
 - `bun run test:unit` — vitest (unit + component), runs backend-free via msw/node — see `docs/vitest.md`
 - `bun run test:e2e` — Playwright e2e (browser provisioned by the postinstall hook); real backend by default, mock mode without one — see `docs/playwright.md`
 
+### Real-backend e2e
+
+`bun run test:e2e` runs against the real backend by default; the plugins-catalog specs require the local registry stub and fail with instructions when it is missing (`AVA_MCP_REGISTRY_URL` both points ava at the stub and satisfies the specs' guard). Hermetic run — loopback only, nothing from `.env`:
+
+```sh
+bun tests/e2e/fixtures/registry-stub.ts &          # :3519 — keep running
+just build ava && AVA_ADDR=127.0.0.1:8080 AVA_DB=:memory: \
+  AVA_SECRETS_MASTER_KEY=$(openssl rand -hex 32) AVA_UI_TOKEN=e2e-$(openssl rand -hex 16) \
+  AVA_MCP_REGISTRY_URL=http://127.0.0.1:3519 ./bin/ava &
+VITE_USE_MOCKS=false AVA_UI_TOKEN=<same token> AVA_ADDR=127.0.0.1:8080 \
+  AVA_MCP_REGISTRY_URL=http://127.0.0.1:3519 bun run test:e2e
+kill %1 %2                                        # teardown when done
+```
+
 ### UI verification
 
 After changing anything user-facing (routes, components, styles, interactions), verify in a real browser before reporting done: run `bun run dev`, open the changed surface, and confirm the behavior visually. Without a backend: `VITE_USE_MOCKS=true bun run dev` serves the deterministic mock API from the dev server itself (log in with the token `ava-mock-token`) — otherwise run the backend (`just run ava` from the repo root) and the dev server proxies `/api` and `/ws` to the backend's `AVA_ADDR` (defaults to `:8080`; pass the same `AVA_ADDR` to `bun run dev` when the backend doesn't use the default). Use whatever agentic browser tooling your environment provides to drive and inspect the page. Unit and component tests are not a substitute for this check.

@@ -24,6 +24,9 @@ const useMocks = process.env.VITE_USE_MOCKS === 'true'
 const externalFixtureUrl = process.env.AVA_E2E_MCP_URL
 let fixtureUrl = 'http://127.0.0.1:3333'
 let fixture: McpFixture | undefined
+// Serial state: the gated-agent test mints a second agent whose panel
+// the blocker and cascade tests read.
+let toolTwoAgentId = ''
 
 test.beforeAll(async ({ request }) => {
 	if (!useMocks) {
@@ -100,15 +103,6 @@ async function setEchoEnabled(page: Page, enabled: boolean): Promise<void> {
 	await expect(sw).toHaveAttribute('aria-checked', String(enabled))
 }
 
-test('the installed page states the inheritance rule', async ({ page }) => {
-	await page.goto('/plugins')
-	await page.getByRole('link', { name: 'Notes MCP' }).click()
-	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
-	await expect(
-		page.getByText(/available to every agent using that server/)
-	).toBeVisible()
-})
-
 test('the http create form opens on the endpoint field', async ({ page }) => {
 	await page.goto('/plugins')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
@@ -162,6 +156,17 @@ test('a healthy create lands a sidebar row with its tools enabled', async ({
 	).toHaveAttribute('aria-checked', 'true')
 })
 
+// Runs after the create: in real mode the suite's own server is the
+// only installed row; mock mode also carries the seeded Notes MCP.
+test('the installed page states the inheritance rule', async ({ page }) => {
+	await page.goto('/plugins')
+	await page.getByRole('link', { name: SERVER_NAME }).click()
+	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
+	await expect(
+		page.getByText(/available to every agent using that server/)
+	).toBeVisible()
+})
+
 test('the server switch persists its off state', async ({ page }) => {
 	await openServerDetail(page)
 	const gate = page.getByRole('switch', {
@@ -192,11 +197,94 @@ test('the server switch persists its off state', async ({ page }) => {
 	await expect(gate).toHaveAttribute('aria-checked', 'true')
 })
 
-test('a rejected refresh pauses the catalog until a healthy one', () => {
-	test.skip(
-		true,
-		'deferred: paused-catalog status returns with the catalog port'
+test('a rejected refresh pauses the catalog until a healthy one', async ({
+	page
+}) => {
+	test.slow()
+	// Rejected generation: mock mode re-aims the edit dialog at a URL
+	// the refresh handler treats as security-invalid; the real run
+	// flips its own fixture to the deep-schema listing.
+	if (useMocks) {
+		await openServerDetail(page)
+		await page.getByRole('button', { name: `Edit ${SERVER_NAME}` }).click()
+		await page.getByLabel('URL').fill(`${fixtureUrl}/paused`)
+		// The destination change resets both approvals: re-approve the
+		// loopback destination the sentinel lives on.
+		await page
+			.getByRole('checkbox', { name: /Allow non-public destinations/ })
+			.click()
+		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
+		const saved = page.waitForResponse(
+			(r) =>
+				r.request().method() === 'PATCH' &&
+				r.url().includes('/api/mcp/servers/')
+		)
+		await page.getByRole('button', { name: 'Save changes' }).click()
+		await saved
+	} else {
+		await page.request.get(`${fixtureUrl}/__fixture/pause`)
+	}
+
+	// The refresh answers with the rejection and the page shows it —
+	// the banner carries the rejection's own code, not the fallback.
+	await openServerDetail(page)
+	await page.getByRole('button', { name: `Refresh ${SERVER_NAME}` }).click()
+	await expect(page.getByText(/catalog_invalid_schema/)).toBeVisible()
+
+	// The pause is durable where it renders: an agent's panel carries
+	// the server as globally unavailable, linked to this page.
+	const agentId = await createAgentViaUi(page, `Paused Probe ${Date.now()}`)
+	await page.goto(`/agent/${agentId}`)
+	const sheet = await openToolsPanel(page)
+	const pausedLink = sheet.getByRole('link', {
+		name: 'Unavailable globally — Manage in Plugins'
+	})
+	await expect(pausedLink).toBeVisible()
+	await page.keyboard.press('Escape')
+	await expect(sheet).not.toBeVisible({ timeout: 5000 })
+
+	// A healthy listing unpauses the same way: mock mode's second
+	// refresh on the sentinel falls through to the healthy branch, the
+	// real fixture restores its listing.
+	if (!useMocks) {
+		await page.request.get(`${fixtureUrl}/__fixture/ok`)
+	}
+	await openServerDetail(page)
+	const recovered = page.waitForResponse(
+		(r) => r.request().method() === 'POST' && r.url().includes('/refresh')
 	)
+	await page.getByRole('button', { name: `Refresh ${SERVER_NAME}` }).click()
+	await recovered
+	await expect(page.getByText(/catalog_invalid_schema/)).toHaveCount(0)
+
+	// The paused blocker is gone from the agent's panel.
+	await page.goto(`/agent/${agentId}`)
+	const reopened = await openToolsPanel(page)
+	await expect(
+		reopened.getByRole('link', {
+			name: 'Unavailable globally — Manage in Plugins'
+		})
+	).toHaveCount(0)
+	await page.keyboard.press('Escape')
+	await expect(reopened).not.toBeVisible({ timeout: 5000 })
+
+	// Mock mode leaves the sentinel URL behind: restore the original.
+	if (useMocks) {
+		await openServerDetail(page)
+		await page.getByRole('button', { name: `Edit ${SERVER_NAME}` }).click()
+		await page.getByLabel('URL').fill(`${fixtureUrl}/mcp`)
+		await page
+			.getByRole('checkbox', { name: /Allow non-public destinations/ })
+			.click()
+		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
+		const restored = page.waitForResponse(
+			(r) =>
+				r.request().method() === 'PATCH' &&
+				r.url().includes('/api/mcp/servers/')
+		)
+		await page.getByRole('button', { name: 'Save changes' }).click()
+		await restored
+	}
 })
 
 test('refresh keeps a healthy server healthy', async ({ page }) => {
@@ -219,7 +307,7 @@ test('a global enable reaches a gated agent except where it opted out', async ({
 	test.slow()
 	// The operator enables the tool globally; nothing is written per agent.
 	await setEchoEnabled(page, true)
-	const toolUser = await createAgentViaUi(page, 'Tool User')
+	const toolUser = await createAgentViaUi(page, `Tool User ${Date.now()}`)
 
 	// The agent's gate inherits the tool.
 	let sheet = await openToolsPanel(page)
@@ -270,7 +358,8 @@ test('a global enable reaches a gated agent except where it opted out', async ({
 	await expect(sheet).not.toBeVisible({ timeout: 5000 })
 
 	// A second agent inherits the same globally enabled tool.
-	await createAgentViaUi(page, 'Tool Two')
+	const toolTwo = await createAgentViaUi(page, `Tool Two ${Date.now()}`)
+	toolTwoAgentId = toolTwo
 	sheet = await openToolsPanel(page)
 	const secondGate = sheet.getByRole('switch', {
 		name: `Enable ${SERVER_NAME} for this agent`
@@ -290,7 +379,7 @@ test('a global blocker names itself and links to the page that owns it', async (
 }) => {
 	await setServerEnabled(page, false)
 
-	await page.goto('/agent/tool-two')
+	await page.goto(`/agent/${toolTwoAgentId}`)
 	const sheet = await openToolsPanel(page)
 	const gate = sheet.getByRole('switch', {
 		name: `Enable ${SERVER_NAME} for this agent`
@@ -346,7 +435,7 @@ test('deleting the server cascades it out of the agent panel', async ({
 	).toHaveCount(0)
 
 	// The agent's panel lost the server row with its tools.
-	await page.goto('/agent/tool-two')
+	await page.goto(`/agent/${toolTwoAgentId}`)
 	const sheet = await openToolsPanel(page)
 	await expect(
 		sheet.getByRole('switch', {

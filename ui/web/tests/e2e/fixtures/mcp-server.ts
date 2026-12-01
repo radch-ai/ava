@@ -33,7 +33,10 @@ function rejectedSchema(): Record<string, unknown> {
 	return schema
 }
 
-export function startMcpFixture(host = '127.0.0.1'): Promise<McpFixture> {
+export function startMcpFixture(
+	host = '127.0.0.1',
+	port = 0
+): Promise<McpFixture> {
 	let paused = false
 
 	const tools = () => [
@@ -126,7 +129,7 @@ export function startMcpFixture(host = '127.0.0.1'): Promise<McpFixture> {
 
 	return new Promise<McpFixture>((resolve, reject) => {
 		server.once('error', reject)
-		server.listen(0, host, () => {
+		server.listen(port, host, () => {
 			const address = server.address()
 			if (typeof address !== 'object' || address === null) {
 				reject(new Error('fixture has no port'))

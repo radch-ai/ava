@@ -662,8 +662,9 @@ describe('AgentConfigEditor', () => {
 		it('uses flexbox layout for stable footer positioning', async () => {
 			const { container } = render(AgentConfigEditor, createProps())
 
-			// Find the main flex container with h-full for stable layout
-			const flexContainer = container.querySelector('.flex.h-full')
+			// The editor fills the height its host leaves — flex-1 with
+			// min-h-0 — so the footer stays inside the sheet's own height.
+			const flexContainer = container.querySelector('.flex.min-h-0.flex-1')
 			expect(flexContainer).toBeTruthy()
 		})
 

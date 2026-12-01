@@ -126,7 +126,7 @@
 	}
 </script>
 
-<div class="flex h-full flex-col">
+<div class="flex min-h-0 flex-1 flex-col">
 	<!-- Top section: Field list + Content area (flex-1 to take remaining space) -->
 	<div class="flex flex-1 overflow-hidden border-t">
 		<!-- Left panel: Field list -->

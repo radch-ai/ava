@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,6 +34,9 @@ type config struct {
 	// ModelCatalogURL is the models.dev snapshot the context-window
 	// catalog refreshes from; empty disables refresh.
 	ModelCatalogURL string
+	// RegistryURL overrides the MCP Registry the catalog service
+	// resolves against; empty takes the official registry.
+	RegistryURL string
 }
 
 // loadConfig binds env vars onto the config — all env reading lives here.
@@ -54,6 +58,11 @@ type config struct {
 // empty disables refresh, leaving the embedded snapshot — the switch
 // has to be expressible, so this read bypasses GetEnv's
 // empty-as-unset rule.
+//
+// AVA_MCP_REGISTRY_URL: the MCP Registry the plugins catalog resolves
+// listing, detail and install lookups against. Unset (or empty) takes
+// the official registry. A trailing slash is trimmed — the service
+// concatenates the path.
 func loadConfig(logger zerolog.Logger) config {
 	return config{
 		Addr:            utils.GetEnv("AVA_ADDR", ":8080"),
@@ -61,6 +70,7 @@ func loadConfig(logger zerolog.Logger) config {
 		MasterKey:       masterKeyFromEnv(logger, "AVA_SECRETS_MASTER_KEY"),
 		Token:           utils.GetEnvRequired("AVA_UI_TOKEN", logger),
 		ToolLimits:      loadToolLimits(logger),
+		RegistryURL:     strings.TrimSuffix(utils.GetEnv("AVA_MCP_REGISTRY_URL", ""), "/"),
 		ModelCatalogURL: modelCatalogURL(),
 	}
 }
@@ -209,7 +219,7 @@ func serve(logger zerolog.Logger) {
 		logger.Fatal().Err(err).Msg("Model catalog bootstrap failed")
 	}
 
-	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, catalog)
+	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("Vault bootstrap failed")
 	}

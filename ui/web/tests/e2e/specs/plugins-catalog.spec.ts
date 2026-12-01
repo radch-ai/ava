@@ -1,3 +1,4 @@
+import { type McpFixture, startMcpFixture } from '../fixtures/mcp-server'
 import { expect, test } from '../setup/fixtures'
 
 /**
@@ -6,11 +7,25 @@ import { expect, test } from '../setup/fixtures'
  * touching the Installed sidebar, keeps entries non-interactive except
  * their +, and hands + to the existing MCP setup dialog.
  *
- * Registry browsing and install-template lookups proxy live upstreams,
- * so those run only in mock mode where the deterministic handlers serve
- * them.
+ * Registry browsing, detail and install lookups resolve upstream, so
+ * they run in mock mode or — for real-backend runs — against the local
+ * registry stub behind AVA_MCP_REGISTRY_URL (see ui/web/AGENTS.md,
+ * "Real-backend e2e"). A real run without either fails outright with
+ * instructions: the live registry's publisher-controlled content would
+ * drift through assertions, and a quiet skip would hide the untested
+ * surface.
  */
 const useMocks = process.env.VITE_USE_MOCKS === 'true'
+const registryStubbed = Boolean(process.env.AVA_MCP_REGISTRY_URL)
+
+/** Fail, never skip: an untested registry surface must go red. */
+function requireRegistryStub(): void {
+	if (!useMocks && !registryStubbed) {
+		throw new Error(
+			'real-backend run needs the local registry stub: start it and set AVA_MCP_REGISTRY_URL (see ui/web/AGENTS.md, "Real-backend e2e"), or run with VITE_USE_MOCKS=true'
+		)
+	}
+}
 
 test.describe('plugins catalog', () => {
 	test('browses the featured snapshot with offline paging', async ({
@@ -27,6 +42,9 @@ test.describe('plugins catalog', () => {
 
 		await page.getByRole('button', { name: 'Next' }).click()
 		await expect(page.getByText('Page 2')).toBeVisible()
+		// Page two's count pins the whole snapshot: the embedded
+		// curated 27 (7 here) in real runs, 45 seeds (20) in mocks.
+		await expect(entries).toHaveCount(useMocks ? 20 : 7)
 		// The pager's disabled-at-the-end rules are unit-covered; here the
 		// back edge proves cursor history survived the forward step.
 		await expect(page.getByRole('button', { name: 'Previous' })).toBeEnabled()
@@ -70,21 +88,21 @@ test.describe('plugins catalog', () => {
 	test('opens the prefilled setup dialog and keeps browsing on cancel', async ({
 		page
 	}) => {
-		test.skip(
-			!useMocks,
-			'real-backend install lookups resolve through the live MCP Registry'
-		)
+		requireRegistryStub()
 
 		await page.goto('/plugins')
 		const entries = page.locator('[data-catalog-entry]')
 		await expect(entries).toHaveCount(20)
 
-		await page
-			.getByRole('button', { name: 'Add Featured 1', exact: true })
-			.click()
-		await expect(page.getByLabel('Name')).toHaveValue('Featured 1')
+		// The first row's + prefills the shared setup dialog from the
+		// entry's install template: the mock's Featured 1, the curated
+		// GitHub entry against the stub.
+		await entries.first().getByRole('button').click()
+		await expect(page.getByLabel('Name')).toHaveValue(
+			useMocks ? 'Featured 1' : 'GitHub'
+		)
 		await expect(page.getByLabel('URL')).toHaveValue(
-			'https://featured.example/mcp'
+			useMocks ? 'https://featured.example/mcp' : 'http://127.0.0.1:3520/mcp'
 		)
 
 		await page.getByRole('button', { name: 'Cancel' }).click()
@@ -94,10 +112,7 @@ test.describe('plugins catalog', () => {
 	})
 
 	test('switches to the registry listing', async ({ page }) => {
-		test.skip(
-			!useMocks,
-			'registry browsing proxies the live MCP Registry in real-backend runs'
-		)
+		requireRegistryStub()
 
 		await page.goto('/plugins')
 		await expect(page.locator('[data-catalog-entry]')).toHaveCount(20)
@@ -118,14 +133,11 @@ test.describe('plugins catalog', () => {
 	})
 })
 
-// Detail lookups resolve through the live MCP Registry in real-backend
-// runs, so the detail surface is exercised in mock mode where the
-// deterministic handlers serve both the entry and its snapshot.
+// Detail lookups resolve upstream: mock mode reads the seeded handlers,
+// a real-backend run the registry stub behind AVA_MCP_REGISTRY_URL —
+// and its absence fails every test below rather than skipping.
 test.describe('catalog plugin detail', () => {
-	test.skip(
-		!useMocks,
-		'detail lookups proxy the live MCP Registry in real-backend runs'
-	)
+	test.beforeEach(() => requireRegistryStub())
 
 	test('links from a row and restores browsing on Back', async ({ page }) => {
 		await page.goto('/plugins')
@@ -133,35 +145,48 @@ test.describe('catalog plugin detail', () => {
 		await page.getByRole('button', { name: 'Next' }).click()
 		await expect(page.getByText('Page 2')).toBeVisible()
 
-		await page.getByRole('link', { name: 'Featured 31', exact: true }).click()
+		// Whichever row page two starts with — the mock's Featured 21,
+		// the curated Linear in real runs — its link owns the detail.
+		// Mocks serve the row's own title; the stub echoes the canonical
+		// name as the detail's title, so the heading matches the row
+		// only where the title is the fixture's fact.
+		const link = page.locator('[data-catalog-entry]').first().getByRole('link')
+		const title = ((await link.getAttribute('aria-label')) ?? '').trim()
+		await link.click()
 
 		// The detail page is its own route: identity, information, and no
 		// Tools section (nothing is installed from here).
-		await expect(
-			page.getByRole('heading', { name: 'Featured 31' })
-		).toBeVisible()
+		if (useMocks) {
+			await expect(
+				page.getByRole('heading', { name: title, exact: true })
+			).toBeVisible()
+		} else {
+			await expect(page).toHaveURL(/\/plugins\/catalog\/[A-Za-z0-9_-]+/)
+		}
 		await expect(page.getByText('Catalog version')).toBeVisible()
 		await expect(page.getByRole('heading', { name: /^Tools/ })).toHaveCount(0)
 		await expect(page.getByRole('switch')).toHaveCount(0)
 
 		await page.goBack()
 		await expect(page.getByText('Page 2')).toBeVisible()
-		await expect(page.locator('[data-catalog-entry]')).toHaveCount(20)
+		await expect(page.locator('[data-catalog-entry]')).toHaveCount(
+			useMocks ? 20 : 7
+		)
 	})
 
 	test('loads a detail URL directly', async ({ page }) => {
-		// Encode io.upstash/context7 exactly as the app does.
 		await page.goto('/plugins')
-		const href = await page
-			.locator('[data-catalog-entry]')
-			.getByRole('link', { name: 'Featured 5', exact: true })
-			.getAttribute('href')
+		const link = page.locator('[data-catalog-entry]').first().getByRole('link')
+		const title = ((await link.getAttribute('aria-label')) ?? '').trim()
+		const href = await link.getAttribute('href')
 		expect(href).toBeTruthy()
 
 		await page.goto(href ?? '')
 		await expect(
-			page.getByRole('heading', { name: 'Featured 5' })
+			page.getByRole('heading', { name: title, exact: true })
 		).toBeVisible()
+		// The version is pinned fixture data in both modes: the mock's
+		// default and the stub's echo agree.
 		await expect(page.getByText('1.0.0')).toBeVisible()
 		await expect(page.getByText('Registry name')).toBeVisible()
 	})
@@ -169,26 +194,61 @@ test.describe('catalog plugin detail', () => {
 	test('adds from the detail page and lands on the installed server', async ({
 		page
 	}) => {
-		await page.goto('/plugins')
-		await page.getByRole('link', { name: 'Featured 1', exact: true }).click()
+		// A real install connects to the template's remote — the stub
+		// points it at a local MCP fixture, running before the create.
+		let mcp: McpFixture | undefined
+		if (!useMocks) {
+			mcp = await startMcpFixture('127.0.0.1', 3520)
+		}
+		try {
+			await page.goto('/plugins')
+			await page
+				.getByRole('link', {
+					name: useMocks ? 'Featured 1' : 'GitHub',
+					exact: true
+				})
+				.click()
 
-		await page.getByRole('button', { name: 'Add plugin' }).click()
-		await expect(page.getByLabel('Name')).toHaveValue('Featured 1')
-		await expect(page.getByLabel('URL')).toHaveValue(
-			'https://featured.example/mcp'
-		)
+			await page.getByRole('button', { name: 'Add plugin' }).click()
+			await expect(page.getByLabel('Name')).toHaveValue(
+				useMocks ? 'Featured 1' : 'GitHub'
+			)
+			await expect(page.getByLabel('URL')).toHaveValue(
+				useMocks ? 'https://featured.example/mcp' : 'http://127.0.0.1:3520/mcp'
+			)
 
-		await page
-			.getByLabel(/Headers — KEY: VALUE per line/)
-			.fill('Authorization: token')
-		await page.getByRole('button', { name: 'Add server' }).click()
+			await page
+				.getByLabel(/Headers — KEY: VALUE per line/)
+				.fill('Authorization: token')
+			if (!useMocks) {
+				// The stub's remote is a loopback cleartext destination:
+				// both approvals must be re-ticked.
+				await page
+					.getByRole('checkbox', { name: /Allow non-public destinations/ })
+					.click()
+				await page
+					.getByRole('checkbox', { name: /Allow insecure HTTP/ })
+					.click()
+			}
+			await page.getByRole('button', { name: 'Add server' }).click()
 
-		// The new server's own page: snapshot facts, Remove, real tools.
-		await expect(page).toHaveURL(/\/plugins\/installed\/mcp\/featured-1$/)
-		await expect(page.getByText('Catalog version')).toBeVisible()
-		await expect(page.getByRole('button', { name: 'Remove' })).toBeVisible()
-		await expect(
-			page.getByRole('heading', { name: /^Tools\s*\(/ })
-		).toBeVisible()
+			// The new server's own page: snapshot facts, Remove, real tools.
+			await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
+			await expect(page.getByText('Catalog version')).toBeVisible()
+			await expect(page.getByRole('button', { name: 'Remove' })).toBeVisible()
+			await expect(
+				page.getByRole('heading', { name: /^Tools\s*\(/ })
+			).toBeVisible()
+
+			// Real runs share one long-lived service: leave nothing behind.
+			if (!useMocks) {
+				await page.getByRole('button', { name: 'Remove' }).click()
+				const dialog = page.getByRole('alertdialog')
+				await dialog.getByRole('button', { name: 'Delete server' }).click()
+				await expect(page).toHaveURL(/\/plugins$/)
+			}
+		} finally {
+			await mcp?.close()
+		}
 	})
 })

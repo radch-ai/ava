@@ -764,7 +764,7 @@ func TestCompactLaneRestartCarriesSummary(t *testing.T) {
 	successor := activeThreadID(t, sqlDB, "agent-compactcold")
 
 	// A fresh process and lane on the same store.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), coldKey(t), backend.DefaultToolLimits(), nil)
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), coldKey(t), backend.DefaultToolLimits(), "", nil)
 	require.NoError(t, err)
 	fresh := newCompactLLM(t, []string{sseChunk("cold answer")}, nil)
 	coldMgr := laneCompactManager(t, fresh.url, cold, 128<<10, nil)

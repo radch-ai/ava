@@ -1601,6 +1601,40 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			})
 		}),
 
+		// Recording a review clears the changed flag server-side; the
+		// mock never sets the flag, so this only mirrors the lookup
+		// chain and answers the page's fire-and-forget marker — without
+		// it the POST falls through to the dev proxy and surfaces as a
+		// session expiry whenever a real backend listens behind it.
+		http.post(
+			'*/api/mcp/servers/:id/tools/:toolId/definition/viewed',
+			({ params }) => {
+				const id = String(params.id)
+				const toolId = String(params.toolId)
+				const server = store.mcpServers.find((row) => row.id === id)
+				if (!server) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `MCP server "${id}" not found` },
+						{ status: 404 }
+					)
+				}
+				const tool = store.tools.find((row) => row.id === toolId)
+				if (!tool) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `Tool "${toolId}" not found` },
+						{ status: 404 }
+					)
+				}
+				if (tool.serverId !== id) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `Tool "${toolId}" not found on server "${id}"` },
+						{ status: 404 }
+					)
+				}
+				return new HttpResponse(null, { status: 204 })
+			}
+		),
+
 		// The agent's tool view: inheritance by default, an explicit
 		// opt-out per tool, and every server's gate state.
 		http.get('*/api/agent/:id/tools', ({ params }) => {
