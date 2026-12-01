@@ -59,7 +59,10 @@ test.describe('agent configuration', () => {
 			const sheet = await openSheetWithChanges(page, agentName)
 
 			await sheet.getByRole('button', { name: 'Cancel' }).click()
-			await page.getByRole('button', { name: 'Keep Editing' }).click()
+			await page
+				.getByRole('alertdialog')
+				.getByRole('button', { name: 'Keep Editing' })
+				.click()
 
 			await expect(page.getByRole('alertdialog')).not.toBeVisible()
 			await expect(sheet).toBeVisible()

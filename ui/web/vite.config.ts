@@ -113,7 +113,7 @@ export default defineConfig(({ mode }) => {
 						filename.includes('node_modules') ? undefined : true
 				}
 			}),
-			...(useMocks ? [avaApiMocks()] : [])
+			...(useMocks || process.env.VITEST ? [avaApiMocks()] : [])
 		],
 		server: {
 			proxy: backendProxy

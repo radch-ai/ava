@@ -38,12 +38,12 @@ test.describe('subagent management', () => {
 			page.getByRole('button', { name: /user context/i })
 		).toHaveCount(0)
 
-		await page.getByLabel(/name/i).fill(name)
+		await page.getByLabel('Name', { exact: true }).fill(name)
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 
 		await expect(page).toHaveURL(new RegExp(`/subagents/${id}$`))
 		await expect(page.getByRole('heading', { name })).toBeVisible()
-		await expect(page.getByLabel(/name/i)).toHaveValue(name)
+		await expect(page.getByLabel('Name', { exact: true })).toHaveValue(name)
 		await expect(page.getByRole('link', { name })).toBeVisible()
 
 		// Available to: the team read includes Ava, and its toggle persists on

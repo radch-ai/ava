@@ -10,6 +10,7 @@
 - Unit tests run against the mock API, never a real backend.
 - Service and handler tests intercept HTTP with `msw/node` against `createHandlers(createSeedData())` from `src/lib/mocks` — the same handlers the dev server mounts in mock mode.
 - No env configuration is needed: node-mode tests load `tests/setup/fetch-base.ts`, which resolves relative request URLs against a fixed base (Node's fetch cannot construct them), so the api client's same-origin `/api` default works unchanged.
+- The vitest browser server mounts the same `ava-api-mocks` middleware as `VITE_USE_MOCKS=true` dev, so fetches that component tests don't `vi.mock` (e.g. the model catalog) are still answered by the mock API instead of the dead backend proxy.
 - Component tests mock the `api` module directly.
 - End-to-end integration belongs in Playwright against the real backend — see `docs/playwright.md`.
 

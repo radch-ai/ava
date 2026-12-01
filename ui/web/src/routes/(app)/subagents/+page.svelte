@@ -7,9 +7,9 @@
 	     configuration form; this page is the overview description. -->
 	<header class="space-y-3 border-b pb-4">
 		<p class="text-muted-foreground text-sm">
-			Reusable worker configurations an agent can call on. A subagent
-			carries its own identity, instructions, and tools — no conversation,
-			heartbeat, or scheduled jobs.
+			Reusable worker configurations an agent can call on. A subagent carries
+			its own identity, instructions, and tools — no conversation, heartbeat, or
+			scheduled jobs.
 		</p>
 		<p class="text-muted-foreground text-xs">
 			Pick a subagent in the sidebar to edit it, or use Add new subagent to

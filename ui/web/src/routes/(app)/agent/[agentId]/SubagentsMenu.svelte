@@ -182,7 +182,7 @@
 				{:else}
 					{#each enabledSubagents as subagent (subagent.id)}
 						<DropdownMenu.Item
-							class="min-w-0 has-[button:hover]:data-highlighted:bg-transparent has-[button:hover]:data-highlighted:text-foreground"
+							class="has-[button:hover]:data-highlighted:text-foreground min-w-0 has-[button:hover]:data-highlighted:bg-transparent"
 							onSelect={() =>
 								void goto(
 									resolve('/(app)/subagents/[id]', { id: subagent.id })
@@ -193,7 +193,7 @@
 							<Button
 								variant="ghost"
 								size="icon-sm"
-								class="ml-auto h-5 w-5 cursor-pointer hover:text-destructive"
+								class="hover:text-destructive ml-auto h-5 w-5 cursor-pointer"
 								aria-label="Remove {subagent.name} from {agent.name}"
 								onclick={(e) => {
 									// Row action only: no navigation, and the
