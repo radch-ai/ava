@@ -27,7 +27,7 @@ import (
 func journalService(t *testing.T) (*backend.RunService, *sql.DB) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -557,7 +557,7 @@ func TestSyncSnapshotPairsPageWithHead(t *testing.T) {
 
 func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, first, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, first, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -600,7 +600,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 
 	// Reopening the same database is the restart: recovery runs at boot.
 	reopened := testdb.Open(t, false)
-	_, _, runs, err := backend.New(reopened, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(reopened, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New after restart: %v", err)
 	}
@@ -664,7 +664,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 		t.Fatalf("close reopened store: %v", err)
 	}
 	third := testdb.Open(t, false)
-	_, _, again, err := backend.New(third, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, again, err := backend.New(third, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New after second restart: %v", err)
 	}

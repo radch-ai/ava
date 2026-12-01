@@ -32,7 +32,7 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 	t.Cleanup(func() { journalPruneEvery, journalRetainPerAgent = oldEvery, oldRetain })
 
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -218,7 +218,7 @@ func TestReconcileAcceptedUpdateCommitError(t *testing.T) {
 // never closes answers an error, never a partial page.
 func TestReplayFailsOnOpenBatchTail(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestReplayFailsOnOpenBatchTail(t *testing.T) {
 // read instead of extending across an unbounded journal.
 func TestReplayFailsOnUnboundedPage(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

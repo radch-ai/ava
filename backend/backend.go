@@ -12,6 +12,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/auth"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/api/agent"
@@ -19,6 +20,7 @@ import (
 	mcpcatalog "github.com/radch-ai/ava/backend/internal/api/catalog"
 	"github.com/radch-ai/ava/backend/internal/api/installed"
 	mcpservers "github.com/radch-ai/ava/backend/internal/api/mcpservers"
+	memoryapi "github.com/radch-ai/ava/backend/internal/api/memory"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
 	"github.com/radch-ai/ava/backend/internal/api/subagent"
 	"github.com/radch-ai/ava/backend/internal/api/subagents"
@@ -27,6 +29,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcpauth"
 	mcpserver "github.com/radch-ai/ava/backend/internal/mcpserver"
+	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	toolreg "github.com/radch-ai/ava/backend/internal/tools"
@@ -82,7 +85,11 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 //
 // registryURL overrides the MCP Registry the plugins catalog resolves
 // against; empty takes the official registry.
-func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog, oauth OAuthConfig) (http.Handler, auth.Sessions, *RunService, error) {
+//
+// dataDir is the binary's writable data root (AVA_DATA_DIR): the local
+// runtime defaults and ava's installation receipts live under it. An
+// empty value disables local-runtime path defaults, not memory itself.
+func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog, oauth OAuthConfig, dataDir string) (http.Handler, auth.Sessions, *RunService, error) {
 	if err := oauth.Validate(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -144,6 +151,19 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		historyID:       historyID,
 	}
 	runs.grants = grants
+	memMgr := mem.New(sqlDB, queries, vaultStore, dataDir, logger,
+		func(ctx context.Context, entry *apitypes.ModelEntry) (mem.ModelConfig, error) {
+			resolved, err := runs.ResolveModel(ctx, entry)
+			if err != nil {
+				return mem.ModelConfig{}, err
+			}
+			return mem.ModelConfig{
+				BaseURL: resolved.BaseURL,
+				APIKey:  resolved.APIKey,
+				Model:   resolved.Model,
+			}, nil
+		})
+	runs.memory = memMgr
 	if err := runs.recoverUnfinished(context.Background()); err != nil {
 		return nil, nil, nil, err
 	}
@@ -272,6 +292,15 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("GET /vault", api.Log(logger, vaults.GetVault(vaultStore)))
 	mux.Handle("PUT /vault/{name}", api.Log(logger, vaults.PutSecret(vaultStore)))
 	mux.Handle("DELETE /vault/{name}", api.Log(logger, vaults.DeleteSecret(vaultStore)))
+
+	// Memory plugin: saved configuration, connection test, and explicit
+	// runtime updates. An enabled save re-tests server-side.
+	mux.Handle("GET /memory", api.Log(logger, memoryapi.Get(memMgr)))
+	mux.Handle("POST /memory/test", api.Log(logger, memoryapi.Test(memMgr)))
+	mux.Handle("PUT /memory", api.Log(logger, memoryapi.Put(memMgr)))
+	mux.Handle("POST /memory/updates/check", api.Log(logger, memoryapi.CheckUpdates(memMgr)))
+	mux.Handle("POST /memory/updates/apply", api.Log(logger, memoryapi.ApplyUpdate(memMgr)))
+	mux.Handle("DELETE /memory/api-key", api.Log(logger, memoryapi.DeleteAPIKey(memMgr)))
 
 	if err := seedDevProviders(context.Background(), queries, logger); err != nil {
 		return nil, nil, nil, fmt.Errorf("dev providers: %w", err)

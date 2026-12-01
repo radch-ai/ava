@@ -21,7 +21,7 @@ import (
 
 func TestReadbackBatchAnswersAppliedCommits(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 
 	sqlDB := testdb.Open(t, false)
 	master := bytes.Repeat([]byte{0x42}, 32)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 	// must advance even though the append counter never fired.
 	reopened := testdb.Open(t, false)
 	defer func() { _ = reopened.Close() }()
-	if _, _, _, err := New(reopened, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{}); err != nil {
+	if _, _, _, err := New(reopened, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{}, ""); err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
 	var floor int64
@@ -203,7 +203,7 @@ func TestRecoveryPreservesEditedAcceptedItem(t *testing.T) {
 // bookkeeping for an outcome nobody observed.
 func TestRecoverySettlesOpenInvocations(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -244,7 +244,7 @@ func TestRecoverySettlesOpenInvocations(t *testing.T) {
 // which submissions never ran from the snapshot itself.
 func TestSyncSnapshotCarriesCancelledNotices(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestSyncSnapshotCarriesCancelledNotices(t *testing.T) {
 // the run is over, so nothing can finish them afterwards.
 func TestFinishItemSettlesOpenInvocations(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

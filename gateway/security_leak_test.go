@@ -159,7 +159,7 @@ func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testin
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	router, _, runs, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	router, _, runs, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}

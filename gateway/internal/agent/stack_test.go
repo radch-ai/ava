@@ -42,7 +42,7 @@ func newStackBackend(t *testing.T) *stackBackend {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	api, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testKey,
-		backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+		backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
 	return &stackBackend{sqlDB: sqlDB, api: api, runs: runs}
 }

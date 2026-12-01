@@ -46,7 +46,7 @@ func newAdmissionSetup(t *testing.T, limits backend.ToolLimits, opts ...mcptest.
 		params.ID = "helper"
 		params.TimeoutMs = sql.NullInt64{Int64: 5000, Valid: true}
 	})
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, limits, "", nil, backend.OAuthConfig{})
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, limits, "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
+	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
@@ -32,7 +33,7 @@ import (
 func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, http.Handler, *backend.RunService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	api, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", catalog, backend.OAuthConfig{})
+	api, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", catalog, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -534,5 +535,20 @@ func TestResolveModelAnthropicLimits(t *testing.T) {
 	}
 	if got := hits.Load(); got != 2 {
 		t.Errorf("listing hits = %d, want 2 (one fetch per protocol)", got)
+	}
+}
+
+// TestResolveModelWithoutDefaultIsARefusal: a fresh install has no
+// default model; the memory save path must answer it as an actionable
+// refusal rather than an internal failure.
+func TestResolveModelWithoutDefaultIsARefusal(t *testing.T) {
+	_, _, svc := resolverDB(t, nil)
+
+	_, err := svc.ResolveModel(context.Background(), nil)
+	if err == nil {
+		t.Fatal("missing default resolved")
+	}
+	if !mem.IsStateError(err) {
+		t.Errorf("missing default classified as internal: %v", err)
 	}
 }
