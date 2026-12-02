@@ -1187,32 +1187,53 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 400 }
 				)
 			}
-			const limit = Math.min(
-				Math.max(Number(url.searchParams.get('limit') ?? '20') || 20, 1),
-				100
-			)
-			const rawCursor = url.searchParams.get('cursor') ?? ''
-			let cursor = 0
-			if (rawCursor !== '') {
-				// Strict decimal parse mirroring the backend's Atoi rules.
-				// The f: dialect is the mock's own paging format for both
-				// pools — opaque to the UI, like real cursors.
-				const digits = rawCursor.slice(2)
-				const offset = Number(digits)
-				if (
-					!rawCursor.startsWith('f:') ||
-					!/^\d+$/.test(digits) ||
-					!Number.isSafeInteger(offset) ||
-					offset < 1
-				) {
+			// strconv.Atoi, then the 1..100 range, as the backend: a
+			// non-numeric or out-of-range limit is a 400, never clamped.
+			const rawLimit = url.searchParams.get('limit')
+			let limit = 20
+			if (rawLimit !== null && rawLimit !== '') {
+				if (!/^[+-]?\d+$/.test(rawLimit)) {
 					return HttpResponse.json(
-						{ message: 'Invalid featured cursor' },
+						{ message: 'Invalid limit' },
 						{ status: 400 }
 					)
 				}
-				cursor = offset
+				limit = Number(rawLimit)
+				if (limit < 1 || limit > 100) {
+					return HttpResponse.json(
+						{ message: 'Invalid limit' },
+						{ status: 400 }
+					)
+				}
 			}
 			const matched = pool.filter((s) => s.name.toLowerCase().includes(search))
+			const rawCursor = url.searchParams.get('cursor') ?? ''
+			let cursor = 0
+			if (rawCursor !== '') {
+				// strconv.Atoi on the offset, then the backend's bounds: at
+				// least 1 and strictly inside the match count — a cursor past
+				// the last match is invalid, not an empty page. The f:
+				// dialect is the mock's own paging format for both pools —
+				// opaque to the UI, like real cursors.
+				const digits = rawCursor.slice(2)
+				const invalid = () =>
+					HttpResponse.json(
+						{ message: 'Invalid featured cursor' },
+						{ status: 400 }
+					)
+				if (!rawCursor.startsWith('f:') || !/^[+-]?\d+$/.test(digits)) {
+					return invalid()
+				}
+				const offset = Number(digits)
+				if (
+					!Number.isSafeInteger(offset) ||
+					offset < 1 ||
+					offset >= matched.length
+				) {
+					return invalid()
+				}
+				cursor = offset
+			}
 			const slice = matched.slice(cursor, cursor + limit)
 			return HttpResponse.json<GetCatalogServersResponse>({
 				servers: slice.map(cardView),
@@ -1240,6 +1261,12 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.get('*/api/catalog/install', ({ request }) => {
 			const name = new URL(request.url).searchParams.get('name') ?? ''
+			if (!name) {
+				return HttpResponse.json(
+					{ message: 'Missing server name' },
+					{ status: 400 }
+				)
+			}
 			const template = CATALOG_INSTALL_TEMPLATES[name]
 			if (!template) {
 				return HttpResponse.json(

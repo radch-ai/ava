@@ -330,10 +330,11 @@ func TestRefreshEncodesNameAsSingleSegment(t *testing.T) {
 
 func TestParseSnapshotRejectsInvalidArtifacts(t *testing.T) {
 	for name, raw := range map[string]string{
-		"non-array":     `{"servers": []}`,
-		"empty name":    `[{"name":""}]`,
-		"dupe identity": `[{"name":"a/x"},{"name":"a/x"}]`,
-		"bad icon":      `[{"name":"a/x","iconUrl":"http://x.example/i.png"}]`,
+		"non-array":      `{"servers": []}`,
+		"empty name":     `[{"name":""}]`,
+		"dupe identity":  `[{"name":"a/x"},{"name":"a/x"}]`,
+		"bad icon":       `[{"name":"a/x","iconUrl":"http://x.example/i.png"}]`,
+		"oversized text": `[{"name":"a/x","description":"` + strings.Repeat("d", maxDetailDescription+1) + `"}]`,
 	} {
 		if _, err := ParseSnapshot([]byte(raw)); err == nil {
 			t.Errorf("%s: ParseSnapshot = nil error, want rejection", name)

@@ -96,12 +96,41 @@ describe('catalog service', () => {
 	})
 
 	it('rejects malformed cursors exactly like the backend', async () => {
-		for (const cursor of ['f:0', 'f:1e3', 'f:0x10', 'f: 5', 'f:', 'c1']) {
+		for (const cursor of [
+			'f:0',
+			'f:1e3',
+			'f:0x10',
+			'f: 5',
+			'f:',
+			'c1',
+			// Past the last match: the backend bounds the offset by the
+			// match count rather than answering an empty page.
+			'f:45',
+			'f:999'
+		]) {
 			const res = await fetch(
 				`http://localhost/api/catalog/servers?source=featured&cursor=${encodeURIComponent(cursor)}`
 			)
 			expect(res.status).toBe(400)
 		}
+	})
+
+	it('rejects a non-numeric or out-of-range limit like the backend', async () => {
+		for (const limit of ['abc', '0', '500', '-1']) {
+			const res = await fetch(
+				`http://localhost/api/catalog/servers?limit=${limit}`
+			)
+			expect(res.status).toBe(400)
+		}
+		const res = await fetch('http://localhost/api/catalog/servers?limit=5')
+		expect(res.status).toBe(200)
+		const page = (await res.json()) as { servers: unknown[] }
+		expect(page.servers).toHaveLength(5)
+	})
+
+	it('answers an empty install name with a 400, like the backend', async () => {
+		const res = await fetch('http://localhost/api/catalog/install?name=')
+		expect(res.status).toBe(400)
 	})
 
 	it('serves one entry’s detail with the published version', async () => {

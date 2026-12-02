@@ -141,11 +141,6 @@ func verify(ctx context.Context, cfg mcp.ServerConfig) (*mcp.Client, error) {
 	return client, nil
 }
 
-// maxCatalogName bounds a create request's canonical catalog name; the
-// registry's own name cap is 200 and 512 leaves headroom without letting
-// an absurd value reach the resolver.
-const maxCatalogName = 512
-
 // CatalogResolver resolves one catalog entry's display metadata for a
 // catalog-origin install; *catalog.Service implements it.
 type CatalogResolver interface {

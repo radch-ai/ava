@@ -52,12 +52,17 @@ func New(baseURL string, ttl time.Duration, now func() time.Time) (*Service, err
 		baseURL: baseURL,
 		client: &http.Client{
 			Timeout: 10 * time.Second,
-			// Registry pages answer directly: a redirect that leaves
-			// the original host is an upstream failure, not
-			// something the proxy follows.
+			// Registry pages answer directly: a redirect that leaves the
+			// original scheme or host — or loops — is an upstream failure,
+			// not something the proxy follows. Same policy as the refresh
+			// command's client.
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if req.URL.Host != via[0].URL.Host {
-					return fmt.Errorf("registry redirect to %s", req.URL.Host)
+				first := via[0].URL
+				if req.URL.Host != first.Host || req.URL.Scheme != first.Scheme {
+					return fmt.Errorf("registry redirect to %s %s", req.URL.Scheme, req.URL.Host)
+				}
+				if len(via) >= 5 {
+					return fmt.Errorf("registry redirect loop")
 				}
 				return nil
 			},
@@ -250,22 +255,21 @@ func normalizeEntry(entry registryEntry) normalizedEntry {
 func cardView(entry normalizedEntry) apitypes.CatalogServer {
 	return apitypes.CatalogServer{
 		Name:        entry.Name,
-		Title:       entry.Title,
-		Description: entry.Description,
+		Title:       boundText(entry.Title, maxTemplateString),
+		Description: boundText(entry.Description, maxDetailDescription),
 		IconURL:     entry.IconURL,
 	}
 }
 
-// detailOf bounds the shared base and extends it with the explicit
-// published server version (the listing shape deliberately omits both
-// the extra facts and the bounding — a card renders its four fields
-// raw).
+// detailOf extends the card's bounded base with the remaining display
+// facts and the explicit published server version.
 func detailOf(entry registryEntry) apitypes.CatalogServerDetail {
 	view := normalizeEntry(entry)
+	card := cardView(view)
 	return apitypes.CatalogServerDetail{
-		Name:          view.Name,
-		Title:         boundText(view.Title, maxTemplateString),
-		Description:   boundText(view.Description, maxDetailDescription),
+		Name:          card.Name,
+		Title:         card.Title,
+		Description:   card.Description,
 		Transports:    view.Transports,
 		RepositoryURL: view.RepositoryURL,
 		WebsiteURL:    view.WebsiteURL,
@@ -300,15 +304,16 @@ func isControl(r rune) bool {
 	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f)
 }
 
-// safeURL keeps absolute http(s) URLs only: registry entries are
-// third-party published, and anything else — javascript:, data:,
-// schemeless — must never reach a clickable href.
+// safeURL keeps absolute http(s) URLs with a host only: registry entries
+// are third-party published, and anything else — javascript:, data:,
+// schemeless, or a bare scheme such as `https:/path` — must never reach
+// a clickable href.
 func safeURL(raw string) string {
 	if len(raw) > maxDetailURL {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return ""
 	}
 	return raw

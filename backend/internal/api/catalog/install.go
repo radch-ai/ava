@@ -30,8 +30,19 @@ const (
 	maxTemplateArgs   = 64
 )
 
+// envNameShape is a POSIX-style variable name: the shape a declared
+// environment name must take to reach the form as a blank `KEY:` line.
+const envNameShape = `[A-Za-z_][A-Za-z0-9_]*`
+
+var envNameToken = regexp.MustCompile(`^` + envNameShape + `$`)
+
 // envKeyValue pulls the KEY off a `-e KEY={token}` placeholder value.
-var envKeyValue = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)=`)
+var envKeyValue = regexp.MustCompile(`^(` + envNameShape + `)=`)
+
+// headerNameToken matches an RFC 7230 token: the only shape a published
+// header name may take to reach the form. Names are publisher-controlled —
+// a colon would prefill a value, a newline an extra line.
+var headerNameToken = regexp.MustCompile("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$")
 
 // Install answers one entry's installation template: fresh cache hits
 // return directly, concurrent lookups of the same name share one
@@ -93,7 +104,7 @@ func installTemplate(entry registryEntry) apitypes.CatalogInstallTemplate {
 			for _, h := range remote.Headers {
 				names = append(names, h.Name)
 			}
-			headerNames = capNames(names)
+			headerNames = capNames(names, headerNameToken)
 		}
 		tpl.Remote = &apitypes.CatalogRemoteInstall{
 			URL:         safeURL(remote.URL),
@@ -115,9 +126,14 @@ func installTemplate(entry registryEntry) apitypes.CatalogInstallTemplate {
 
 // stdioInstall derives the local command line for one stdio package:
 // the runner (runtime hint, else the registry type's default) plus
-// arguments assembled per that runner's CLI semantics. A package with
-// no recognizable runner yields nil rather than a guessed command.
+// no recognizable runner yields nil rather than a guessed command, and
+// so does a package whose identifier is oversized: it lands on the
+// command line like any argument, and dropping it whole means dropping
+// the package — without it the line would run something else.
 func stdioInstall(pkg registryPackage) *apitypes.CatalogStdioInstall {
+	if len(pkg.Identifier) > maxTemplateString {
+		return nil
+	}
 	runner := pkg.RuntimeHint
 	if runner == "" {
 		switch pkg.RegistryType {
@@ -131,13 +147,14 @@ func stdioInstall(pkg registryPackage) *apitypes.CatalogStdioInstall {
 	}
 	runtimeArgs, runtimeEnv := mapArgs(pkg.RuntimeArguments)
 	packageArgs, packageEnv := mapArgs(pkg.PackageArguments)
+	// Names pulled off `-e KEY={token}` placeholders are required by the
+	// published command line: they stay whatever the declared list looks
+	// like.
 	envKeys := append(runtimeEnv, packageEnv...)
 	// Declared environment names beyond the cap are a bulk wall of
-	// mostly-optional entries: omit the whole list instead of asking
+	// mostly-optional entries: omit the declared list instead of asking
 	// the user to judge dozens of blank fields.
-	if len(pkg.EnvironmentVariables) > maxTemplateNames {
-		envKeys = nil
-	} else {
+	if len(pkg.EnvironmentVariables) <= maxTemplateNames {
 		for _, v := range pkg.EnvironmentVariables {
 			envKeys = append(envKeys, v.Name)
 		}
@@ -178,7 +195,7 @@ func stdioInstall(pkg registryPackage) *apitypes.CatalogStdioInstall {
 		return nil // a bulk argument dump is not a command line
 	}
 	install := &apitypes.CatalogStdioInstall{Command: runner, Args: args}
-	if names := capNames(envKeys); len(names) > 0 {
+	if names := capNames(envKeys, envNameToken); len(names) > 0 {
 		install.EnvNames = names
 	}
 	return install
@@ -213,13 +230,15 @@ func mapArgs(args []registryArgument) (argv, envKeys []string) {
 	return argv, envKeys
 }
 
-// capNames keeps non-empty names, deduped, in declaration order,
-// capped at maxTemplateNames.
-func capNames(names []string) []string {
+// capNames keeps the names matching valid, deduped, in declaration
+// order, capped at maxTemplateNames. A published name outside its
+// grammar or over maxTemplateString is dropped, never truncated: it
+// cannot become a blank `KEY:` line without smuggling a value.
+func capNames(names []string, valid *regexp.Regexp) []string {
 	out := make([]string, 0, maxTemplateNames)
 	seen := make(map[string]bool, len(names))
 	for _, name := range names {
-		if name == "" || seen[name] {
+		if len(name) > maxTemplateString || !valid.MatchString(name) || seen[name] {
 			continue
 		}
 		seen[name] = true
@@ -241,7 +260,7 @@ func Install(service *Service) api.Handler {
 			_ = api.WriteError(w, http.StatusBadRequest, "Missing server name")
 			return nil // handled client error
 		}
-		if len(name) > maxParamLen {
+		if len(name) > MaxParamLen {
 			_ = api.WriteError(w, http.StatusBadRequest, "Server name too long")
 			return nil // handled client error
 		}

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Puzzle } from '@lucide/svelte'
+	import { SvelteMap } from 'svelte/reactivity'
 	import { Avatar, AvatarFallback, AvatarImage } from '#components/ui/avatar'
 
 	let {
@@ -15,13 +16,22 @@
 		iconClass?: string
 	} = $props()
 
-	// The avatar primitive owns the load probe; the keyed remount keeps
-	// a new URL from inheriting the previous one's settled status.
-	let status: 'loading' | 'loaded' | 'error' = $state('loading')
+	// The avatar primitive owns the load probe. One status per URL: the
+	// Avatar re-created by the key block reads its own entry, so it never
+	// inherits the previous URL's settled value — bits-ui skips probing a
+	// URL it believes already loaded.
+	const probes = new SvelteMap<string, 'loading' | 'loaded' | 'error'>()
+	let status = $derived(probes.get(url) ?? 'loading')
 </script>
 
 {#key url}
-	<Avatar class={className} bind:loadingStatus={status}>
+	<Avatar
+		class={className}
+		bind:loadingStatus={
+			() => probes.get(url) ?? 'loading',
+			(next) => probes.set(url, next)
+		}
+	>
 		{#if url}
 			<AvatarImage
 				src={url}

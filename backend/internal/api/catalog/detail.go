@@ -67,7 +67,7 @@ func Detail(service *Service) api.Handler {
 			_ = api.WriteError(w, http.StatusBadRequest, "Missing server name")
 			return nil // handled client error
 		}
-		if len(name) > maxParamLen {
+		if len(name) > MaxParamLen {
 			_ = api.WriteError(w, http.StatusBadRequest, "Server name too long")
 			return nil // handled client error
 		}

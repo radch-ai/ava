@@ -56,7 +56,7 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		// write: a metadata failure leaves nothing to clean up.
 		var snapshot *apitypes.CatalogServerDetail
 		if catalogName := strings.TrimSpace(req.CatalogName); catalogName != "" {
-			if len(catalogName) > maxCatalogName {
+			if len(catalogName) > catalog.MaxParamLen {
 				_ = api.WriteError(w, http.StatusBadRequest, "Catalog name too long")
 				return nil // handled client error
 			}

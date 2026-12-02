@@ -181,7 +181,7 @@ func TestDetailRejectsInvalidNames(t *testing.T) {
 	if rec := doDetail(t, svc, "/catalog/server"); rec.Code != http.StatusBadRequest {
 		t.Fatalf("missing name status = %d", rec.Code)
 	}
-	overlong := "/catalog/server?name=" + strings.Repeat("x", maxParamLen+1)
+	overlong := "/catalog/server?name=" + strings.Repeat("x", MaxParamLen+1)
 	if rec := doDetail(t, svc, overlong); rec.Code != http.StatusBadRequest {
 		t.Fatalf("overlong name status = %d", rec.Code)
 	}
@@ -261,6 +261,27 @@ func TestDetailFiltersUnsafeLinks(t *testing.T) {
 	}
 	if got.IconURL != "" {
 		t.Fatalf("insecure icon survived: %q", got.IconURL)
+	}
+}
+
+// A scheme without a host is not a link destination: `https:/path` and
+// `http:opaque` parse as http(s) yet carry no host, so they must not
+// reach the page's href.
+func TestDetailDropsHostlessLinks(t *testing.T) {
+	server := `{
+		"name": "io.github.evil/server",
+		"description": "x",
+		"version": "1.0.0",
+		"websiteUrl": "https:/host-less.example/x",
+		"repository": {"url": "http:opaque"}
+	}`
+	svc, _ := newDetailService(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(entryJSON(server)))
+	})
+	got := decodeDetail(t, doDetail(t, svc,
+		"/catalog/server?name="+url.QueryEscape("io.github.evil/server")))
+	if got.WebsiteURL != "" || got.RepositoryURL != "" {
+		t.Fatalf("host-less links survived: %+v", got)
 	}
 }
 

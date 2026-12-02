@@ -620,6 +620,68 @@ describe('McpServerDialog catalog template', () => {
 		)
 	})
 
+	it('tags the create with the catalog entry while the draft targets the template', async () => {
+		vi.mocked(mcpService.createMcpServer).mockResolvedValue(templateSaved())
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await page.getByRole('button', { name: 'Add server' }).click()
+		await vi.waitFor(() =>
+			expect(mcpService.createMcpServer).toHaveBeenCalledTimes(1)
+		)
+		expect(mcpService.createMcpServer).toHaveBeenCalledWith(
+			expect.objectContaining({ catalogName: remoteTemplate.name })
+		)
+	})
+
+	// The association names the service installed: a draft pointed at
+	// another URL or command line is a different service, and the saved
+	// snapshot must not label it with the entry's identity.
+	it('drops the catalog entry once the URL is edited away from the template', async () => {
+		vi.mocked(mcpService.createMcpServer).mockResolvedValue(templateSaved())
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await page.getByLabelText('URL').fill('https://elsewhere.example/mcp')
+		await page.getByRole('button', { name: 'Add server' }).click()
+		await vi.waitFor(() =>
+			expect(mcpService.createMcpServer).toHaveBeenCalledTimes(1)
+		)
+		expect(mcpService.createMcpServer).toHaveBeenCalledWith(
+			expect.not.objectContaining({ catalogName: remoteTemplate.name })
+		)
+	})
+
+	it('drops the catalog entry once the stdio arguments are edited', async () => {
+		vi.mocked(mcpService.createMcpServer).mockResolvedValue(templateSaved())
+		render(McpServerDialog, {
+			open: true,
+			template: stdioOnlyTemplate,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await page.getByLabelText(/Arguments — one per line/).fill('-y\nother-mcp')
+		await page
+			.getByRole('checkbox', { name: /I understand this server runs/ })
+			.click()
+		await page.getByRole('button', { name: 'Add server' }).click()
+		await vi.waitFor(() =>
+			expect(mcpService.createMcpServer).toHaveBeenCalledTimes(1)
+		)
+		expect(mcpService.createMcpServer).toHaveBeenCalledWith(
+			expect.not.objectContaining({ catalogName: stdioOnlyTemplate.name })
+		)
+	})
+
 	it('removing the template credential line submits an empty map', async () => {
 		vi.mocked(mcpService.createMcpServer).mockResolvedValue(templateSaved())
 		render(McpServerDialog, {

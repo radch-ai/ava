@@ -175,6 +175,42 @@ const envPackageServerJSON = `{
 	}]
 }`
 
+// envWallServerJSON pairs a bulk wall of declared optional env names with
+// a required token placeholder: the wall is omitted, the token stays.
+const envWallServerJSON = `{
+	"name": "io.demo/env-wall",
+	"title": "Env Wall",
+	"remotes": [],
+	"packages": [{
+		"registryType": "oci",
+		"identifier": "ghcr.io/demo/wall:1",
+		"transport": {"type": "stdio"},
+		"runtimeArguments": [{"type": "named", "name": "-e", "value": "DEMO_TOKEN={token}", "variables": [{"name": "token", "isSecret": true}]}],
+		"environmentVariables": [
+			{"name": "WALL_A"}, {"name": "WALL_B"}, {"name": "WALL_C"},
+			{"name": "WALL_D"}, {"name": "WALL_E"}, {"name": "WALL_F"},
+			{"name": "WALL_G"}, {"name": "WALL_H"}, {"name": "WALL_I"}
+		]
+	}]
+}`
+
+// badNamesServerJSON publishes header and environment names outside
+// their grammars: a colon would prefill a value, a newline an extra line.
+const badNamesServerJSON = `{
+	"name": "io.demo/bad-names",
+	"title": "Bad Names",
+	"remotes": [{"type": "streamable-http", "url": "https://names.example/mcp", "headers": [
+		{"name": "X-Api-Key: abc"}, {"name": "Authorization"},
+		{"name": "X-With\nNewline"}
+	]}],
+	"packages": [{
+		"registryType": "npm",
+		"identifier": "bad-names",
+		"transport": {"type": "stdio"},
+		"environmentVariables": [{"name": "GOOD_KEY"}, {"name": "BAD:KEY"}, {"name": "NEW\nLINE"}]
+	}]
+}`
+
 // argDumpServerJSON publishes far more arguments than any real
 // command line carries: the stdio package is skipped whole.
 const argDumpServerJSON = `{
@@ -239,6 +275,19 @@ var longStringsServerJSON = `{
 			{"type": "positional", "value": "ok"},
 			{"type": "positional", "value": "` + strings.Repeat("a", 300) + `"}
 		]
+	}]
+}`
+
+// oversizedIdentifierServerJSON publishes a package whose identifier is
+// longer than any real command line carries: the package is skipped.
+var oversizedIdentifierServerJSON = `{
+	"name": "io.demo/long-identifier",
+	"title": "Long Identifier",
+	"remotes": [],
+	"packages": [{
+		"registryType": "npm",
+		"identifier": "` + strings.Repeat("i", 300) + `",
+		"transport": {"type": "stdio"}
 	}]
 }`
 
@@ -348,6 +397,38 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			},
 		},
 		{
+			name: "bulk env wall keeps token-derived names",
+			json: envWallServerJSON,
+			want: apitypes.CatalogInstallTemplate{
+				Name:       "io.demo/env-wall",
+				Title:      "Env Wall",
+				Transports: []string{"stdio"},
+				Stdio: &apitypes.CatalogStdioInstall{
+					Command:  "docker",
+					Args:     []string{"run", "-i", "--rm", "-e", "DEMO_TOKEN", "ghcr.io/demo/wall:1"},
+					EnvNames: []string{"DEMO_TOKEN"},
+				},
+			},
+		},
+		{
+			name: "names outside their grammar are dropped",
+			json: badNamesServerJSON,
+			want: apitypes.CatalogInstallTemplate{
+				Name:       "io.demo/bad-names",
+				Title:      "Bad Names",
+				Transports: []string{"http", "stdio"},
+				Remote: &apitypes.CatalogRemoteInstall{
+					URL:         "https://names.example/mcp",
+					HeaderNames: []string{"Authorization"},
+				},
+				Stdio: &apitypes.CatalogStdioInstall{
+					Command:  "npx",
+					Args:     []string{"-y", "bad-names"},
+					EnvNames: []string{"GOOD_KEY"},
+				},
+			},
+		},
+		{
 			name: "header wall deduped and capped",
 			json: headerWallServerJSON,
 			want: apitypes.CatalogInstallTemplate{
@@ -395,6 +476,15 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 					Command: "npx",
 					Args:    []string{"-y", "long-server", "ok"},
 				},
+			},
+		},
+		{
+			name: "oversized identifier skips the package",
+			json: oversizedIdentifierServerJSON,
+			want: apitypes.CatalogInstallTemplate{
+				Name:       "io.demo/long-identifier",
+				Title:      "Long Identifier",
+				Transports: []string{"stdio"},
 			},
 		},
 	}
@@ -462,7 +552,7 @@ func TestInstallEndpointErrorsAndCache(t *testing.T) {
 			t.Fatalf("%s: status = %d, body %s", target, rec.Code, body(rec))
 		}
 	}
-	rec := doInstall(t, svc, "/catalog/install?name="+url.QueryEscape(strings.Repeat("x", maxParamLen+1)))
+	rec := doInstall(t, svc, "/catalog/install?name="+url.QueryEscape(strings.Repeat("x", MaxParamLen+1)))
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), "Server name too long") {
 		t.Fatalf("long name: status = %d, body %s", rec.Code, body(rec))
 	}

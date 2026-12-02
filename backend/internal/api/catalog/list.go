@@ -9,10 +9,11 @@ import (
 	"github.com/radch-ai/ava/backend/internal/api"
 )
 
-// maxParamLen bounds the pass-through search and cursor values:
+// MaxParamLen bounds the pass-through search and cursor values and the
+// registry names the detail, install and create handlers resolve:
 // generous for any real query, small enough to keep the upstream
-// request and cache keys bounded.
-const maxParamLen = 256
+// request, cache keys and stored snapshot bounded.
+const MaxParamLen = 256
 
 // List answers one catalog page. `source=featured` pages the embedded
 // curated snapshot locally; `source=registry` (or none) fetches the
@@ -40,7 +41,7 @@ func List(service *Service) api.Handler {
 			_ = api.WriteError(w, http.StatusBadRequest, "Search must contain at least 3 characters")
 			return nil // handled client error
 		}
-		if len(search) > maxParamLen || len(cursor) > maxParamLen {
+		if len(search) > MaxParamLen || len(cursor) > MaxParamLen {
 			_ = api.WriteError(w, http.StatusBadRequest, "Search or cursor too long")
 			return nil // handled client error
 		}

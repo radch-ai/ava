@@ -1,5 +1,6 @@
-// The tool catalog endpoints: GET and PATCH /api/tools — the global
-// switches the MCP & Tools page edits.
+// The tool catalog endpoints: GET /api/tools/{id} (one row — the
+// built-in plugin page's read) and PATCH /api/tools/{id} — the global
+// switch the page edits.
 package tools
 
 import (

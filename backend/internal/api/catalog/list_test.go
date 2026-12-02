@@ -268,6 +268,43 @@ func TestFetchRejectsCrossHostRedirect(t *testing.T) {
 	}
 }
 
+// The runtime proxy follows redirects only within the original scheme
+// and host, and only a handful of hops — the refresh command's policy.
+// A same-host scheme change or a same-host loop is rejected by that
+// policy, not left to a TLS handshake or the client timeout.
+func TestFetchRejectsSchemeChangeAndRedirectLoops(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{
+			name: "scheme change",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusFound)
+			},
+		},
+		{
+			name: "redirect loop",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, r.URL.RequestURI(), http.StatusFound)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+			svc, err := New(srv.URL, time.Hour, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = svc.Fetch(context.Background(), "", "", DefaultLimit)
+			if err == nil || !strings.Contains(err.Error(), "redirect") {
+				t.Fatalf("%s: err = %v, want a redirect-policy rejection", tc.name, err)
+			}
+		})
+	}
+}
+
 // The cache holds MaxCachedPages entries FIFO: the oldest fetched
 // page is evicted once more than that accumulate, and refetching it
 // goes upstream again.
@@ -460,6 +497,42 @@ func TestListCarriesOnlyCardFields(t *testing.T) {
 				t.Errorf("server %d carries non-card field %q", i, key)
 			}
 		}
+	}
+}
+
+// Listing text is publisher-controlled and reaches every client: it is
+// bounded and control-free on the list path, exactly as on the detail
+// read, so a hostile entry cannot push megabytes into the grid.
+func TestListBoundsPublisherText(t *testing.T) {
+	page := fmt.Sprintf(`{
+		"servers": [{
+			"server": {
+				"name": "io.demo/wall",
+				"title": "Wa\u0007ll",
+				"description": %q
+			}
+		}],
+		"metadata": {}
+	}`, strings.Repeat("d", maxDetailDescription*4))
+	fake := newFakeRegistry(t, page)
+	svc, err := New(fake.srv.URL, time.Hour, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got apitypes.GetCatalogServersResponse
+	if err := json.Unmarshal(do(t, svc, "/catalog/servers").Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Servers) != 1 {
+		t.Fatalf("servers = %d, want 1", len(got.Servers))
+	}
+	entry := got.Servers[0]
+	if entry.Title != "Wall" {
+		t.Errorf("title = %q, want control characters stripped", entry.Title)
+	}
+	if len(entry.Description) != maxDetailDescription {
+		t.Errorf("description = %d bytes, want %d", len(entry.Description), maxDetailDescription)
 	}
 }
 

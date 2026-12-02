@@ -67,6 +67,9 @@ func ParseSnapshot(data []byte) ([]apitypes.CatalogServer, error) {
 		if bad := unsafeStoredURL(entry.IconURL); bad != "" {
 			return nil, fmt.Errorf("snapshot entry %q has unsafe iconUrl %q", entry.Name, bad)
 		}
+		if len(entry.Title) > maxTemplateString || len(entry.Description) > maxDetailDescription {
+			return nil, fmt.Errorf("snapshot entry %q carries oversized text", entry.Name)
+		}
 	}
 	return entries, nil
 }

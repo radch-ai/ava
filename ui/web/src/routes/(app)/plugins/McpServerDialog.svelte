@@ -70,6 +70,24 @@
 	const storedCommand = $derived(server?.command ?? '')
 	const storedArgs = $derived(server?.args ?? [])
 
+	// The catalog association names the service installed: it holds only
+	// while the draft still targets the template's own connection. An
+	// edited URL, command or argument line is a different service, and
+	// the saved snapshot must not label it with the entry's identity.
+	const fromCatalog = $derived.by(() => {
+		if (!template) return false
+		if (transport === 'http') return url.trim() === (template.remote?.url ?? '')
+		const want = template.stdio
+		if (!want) return false
+		const wantArgs = want.args ?? []
+		const args = parseArgs(argsText)
+		return (
+			command.trim() === want.command &&
+			args.length === wantArgs.length &&
+			args.every((arg, i) => arg === wantArgs[i])
+		)
+	})
+
 	// Fresh draft per open: initialize once from the server or catalog
 	// template prop and never track either afterwards (write-only values
 	// stay blank = keep).
@@ -270,10 +288,9 @@
 				const stdio = transport === 'stdio'
 				result = await createMcpServer({
 					name: name.trim(),
-					// A template names the catalog entry this draft started
-					// from: the backend resolves and stores its display
-					// snapshot. Manual Adds send nothing.
-					...(template ? { catalogName: template.name } : {}),
+					// The backend resolves the entry and stores its display
+					// snapshot; a manual Add or a draft edited away sends none.
+					...(fromCatalog && template ? { catalogName: template.name } : {}),
 					...(stdio
 						? {
 								transport,
