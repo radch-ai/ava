@@ -21,20 +21,30 @@
 		oncancel: () => void
 	} = $props()
 
-	let name = $state(provider?.name ?? '')
-	let baseUrl = $state(provider?.baseUrl ?? '')
+	// The draft is seeded once per form from the provider being edited;
+	// a later prop change must not overwrite what the user typed.
+	function initialDraft() {
+		const declared = provider?.models ?? []
+		return {
+			name: provider?.name ?? '',
+			baseUrl: provider?.baseUrl ?? '',
+			// One box per model: the model id is all a model is. The
+			// window rides the row, so renaming an id keeps its value.
+			models: declared.map((m) => m.id),
+			// Per-row declared context windows in tokens — the capacity
+			// budget the server measures /compact against; blank =
+			// undeclared.
+			windows: declared.map((m) => m.contextWindow || '')
+		}
+	}
+	const initial = initialDraft()
+	let name = $state(initial.name)
+	let baseUrl = $state(initial.baseUrl)
 	// Blank key keeps the stored one — the server never echoes keys,
 	// only hasKey.
 	let apiKey = $state('')
-	// One box per model: the model id is all a model is. The window
-	// rides the row, so renaming an id keeps its value.
-	const declared = provider?.models ?? []
-	let models = $state<string[]>(declared.map((m) => m.id))
-	// Per-row declared context windows in tokens — the capacity budget
-	// the server measures /compact against; blank = undeclared.
-	let windows = $state<(number | '')[]>(
-		declared.map((m) => m.contextWindow || '')
-	)
+	let models = $state<string[]>(initial.models)
+	let windows = $state<(number | '')[]>(initial.windows)
 	let error = $state<string | null>(null)
 	let saving = $state(false)
 	// System models: fetched when an existing provider's form opens;
