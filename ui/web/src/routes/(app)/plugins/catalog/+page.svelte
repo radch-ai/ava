@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { LoaderCircle, Search } from '@lucide/svelte'
-	import { onMount } from 'svelte'
+	import { getContext, onMount } from 'svelte'
 	import { Button } from '#components/ui/button'
 	import { Input } from '#components/ui/input'
 	import type { CatalogSource } from '#lib/services/catalog'
@@ -11,8 +11,10 @@
 	} from '#lib/types/catalog'
 	import { errorMessage } from '#lib/utils/errors'
 	import { invalidate, snapshot } from '$app/navigation'
-	import CatalogEntry from './CatalogEntry.svelte'
-	import McpServerDialog from './McpServerDialog.svelte'
+	import { resolve } from '$app/paths'
+	import CatalogEntry from '../CatalogEntry.svelte'
+	import McpServerDialog from '../McpServerDialog.svelte'
+	import { CATALOG_OAUTH_KEY, type CatalogOAuthContext } from '../oauth-flow'
 
 	// One heading per listing; the buttons above choose which is live.
 	const SOURCE_HEADERS: Record<
@@ -56,11 +58,15 @@
 	// Exactly one entry spins while its install template resolves; a
 	// failed fetch reports above the grid — the rows stay browsable.
 	let installingName = $state<string | null>(null)
+	let connectingName = $state<string | null>(null)
 	let installError = $state<string | null>(null)
 	// The setup dialog is the app's own; the page owns only the open
 	// state and the one-shot template that prefills it.
 	let setupOpen = $state(false)
 	let setupTemplate = $state<CatalogInstallTemplate | undefined>(undefined)
+
+	// Connect is the layout's flow: it owns the banner and the setup dialog.
+	const oauth = getContext<CatalogOAuthContext | undefined>(CATALOG_OAUTH_KEY)
 
 	// Browsing state rides in the history entry: Back from a detail page
 	// restores source, query, page, rows and scroll; a new entry still
@@ -212,7 +218,7 @@
 	// it to the setup dialog as a new-server draft. Failure stays on the
 	// page: no blank form, no server created.
 	async function install(entry: CatalogServer): Promise<void> {
-		if (installingName) return
+		if (installingName || connectingName) return
 		const generation = loadGeneration
 		installingName = entry.name
 		installError = null
@@ -226,6 +232,22 @@
 			installError = errorMessage(e, 'Failed to load the catalog template')
 		} finally {
 			installingName = null
+		}
+	}
+
+	// A failed preparation reports through the layout's banner; a
+	// successful one replaces this page with the provider.
+	async function connect(entry: CatalogServer): Promise<void> {
+		if (connectingName || installingName) return
+		connectingName = entry.name
+		try {
+			await oauth?.connect(
+				{ catalogName: entry.name },
+				entry.title || entry.name,
+				resolve('/(app)/plugins/catalog')
+			)
+		} finally {
+			connectingName = null
 		}
 	}
 </script>
@@ -326,7 +348,9 @@
 							<CatalogEntry
 								server={entry}
 								busy={installingName === entry.name}
+								busyConnect={connectingName === entry.name}
 								onadd={() => void install(entry)}
+								onconnect={() => void connect(entry)}
 							/>
 						{/each}
 					</div>

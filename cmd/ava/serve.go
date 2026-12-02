@@ -99,7 +99,7 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 		logger.Fatal().Err(err).Msg("Model catalog load failed")
 	}
 
-	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog)
+	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("Backend init failed")
 	}
@@ -107,7 +107,7 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	if err != nil {
 		logger.Fatal().Err(err).Msg("Auth setup failed")
 	}
-	apiHandler := authMiddleware.Authenticate(apiRouter)
+	apiHandler := authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute)
 
 	gw, err := gateway.New(&gateway.Config{
 		ResolveModel:         turnSvc.ResolveModel,

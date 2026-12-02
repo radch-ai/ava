@@ -15,6 +15,8 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/mcp"
+	"github.com/radch-ai/ava/backend/internal/mcpauth"
 )
 
 const (
@@ -25,19 +27,26 @@ const (
 	// MaxCachedPages caps the in-process page cache; the oldest
 	// entry is evicted FIFO once it fills.
 	MaxCachedPages = 64
+	// discoveryBudget bounds one catalog capability probe: the detail
+	// page keeps its fast path, and a slow endpoint answers "unknown".
+	discoveryBudget = 5 * time.Second
 )
 
 // Service serves the curated featured snapshot locally and fetches
 // registry pages on demand — the latter cached briefly, with
 // concurrent identical fetches collapsed into one upstream call.
 type Service struct {
-	baseURL  string
-	client   *http.Client
-	ttl      time.Duration
-	now      func() time.Time
-	cache    *ttlCache
-	sf       singleflight.Group
-	featured []apitypes.CatalogServer
+	baseURL        string
+	client         *http.Client
+	ttl            time.Duration
+	now            func() time.Time
+	cache          *ttlCache
+	sf             singleflight.Group
+	featured       []apitypes.CatalogServer
+	featuredByName map[string]apitypes.CatalogServer
+	// probe resolves one endpoint's advertised OAuth support; nil means
+	// inconclusive. Tests replace it with a stub.
+	probe func(ctx context.Context, endpoint string) *bool
 }
 
 // New builds the catalog service. It also loads and validates the
@@ -48,7 +57,11 @@ func New(baseURL string, ttl time.Duration, now func() time.Time) (*Service, err
 	if err != nil {
 		return nil, err
 	}
-	return &Service{
+	featuredByName := make(map[string]apitypes.CatalogServer, len(featured))
+	for _, entry := range featured {
+		featuredByName[entry.Name] = entry
+	}
+	svc := &Service{
 		baseURL: baseURL,
 		client: &http.Client{
 			Timeout: 10 * time.Second,
@@ -67,11 +80,24 @@ func New(baseURL string, ttl time.Duration, now func() time.Time) (*Service, err
 				return nil
 			},
 		},
-		ttl:      ttl,
-		now:      now,
-		cache:    newTTLCache(MaxCachedPages),
-		featured: featured,
-	}, nil
+		ttl:            ttl,
+		now:            now,
+		cache:          newTTLCache(MaxCachedPages),
+		featured:       featured,
+		featuredByName: featuredByName,
+	}
+	// A capability probe is one bounded, uncached discovery pass over the
+	// selected endpoint; an inconclusive result stays nil (omitted).
+	svc.probe = func(ctx context.Context, endpoint string) *bool {
+		ctx, cancel := context.WithTimeout(ctx, discoveryBudget)
+		defer cancel()
+		supported, err := mcpauth.Discover(ctx, endpoint, mcp.DiscoveryClient(endpoint))
+		if err != nil {
+			return nil
+		}
+		return supported
+	}
+	return svc, nil
 }
 
 // Fetch answers one registry page. Fresh cache hits return directly;
@@ -208,6 +234,22 @@ var transportNames = map[string]string{
 	"streamable-http": "http",
 	"stdio":           "stdio",
 	"sse":             "sse",
+}
+
+// firstHTTPRemote picks the remote a client would actually install: the
+// first streamable-http entry with a safe URL. Detail discovery and the
+// install template read the same endpoint through this one rule.
+func firstHTTPRemote(server registryServer) (registryRemote, bool) {
+	for _, remote := range server.Remotes {
+		if transportNames[remote.Type] != "http" {
+			continue
+		}
+		if safeURL(remote.URL) == "" {
+			continue
+		}
+		return remote, true
+	}
+	return registryRemote{}, false
 }
 
 func normalize(page registryPage) apitypes.GetCatalogServersResponse {

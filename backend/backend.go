@@ -25,6 +25,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/api/tools"
 	"github.com/radch-ai/ava/backend/internal/api/vaults"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/mcpauth"
 	mcpserver "github.com/radch-ai/ava/backend/internal/mcpserver"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
@@ -66,6 +67,10 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 // masterKey unlocks the secret vault: a key that does not unwrap the
 // stored keyset fails here, at boot.
 //
+// oauth is the sign-in configuration (OAuthConfig); the zero value
+// keeps ordinary operation. The provider callback is chosen per
+// attempt from the page the user is on.
+//
 // limits is the admission budget: operator-set starting defaults,
 // never model- or server-influenced.
 //
@@ -77,7 +82,10 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 //
 // registryURL overrides the MCP Registry the plugins catalog resolves
 // against; empty takes the official registry.
-func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog) (http.Handler, auth.Sessions, *TurnService, error) {
+func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog, oauth OAuthConfig) (http.Handler, auth.Sessions, *TurnService, error) {
+	if err := oauth.Validate(); err != nil {
+		return nil, nil, nil, err
+	}
 	master, err := vault.NewMasterAEAD(masterKey)
 	if err != nil {
 		return nil, nil, nil, err
@@ -86,6 +94,10 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// Managed OAuth grants: boot discovery and the MCP routes resolve
+	// them through this one store, so every connection uses the same
+	// credentials.
+	grants := mcpauth.NewGrantStore(sqlDB, vaultStore, mcpauth.GrantOptions{})
 	queries := db.New(sqlDB)
 	registry, err := toolreg.New()
 	if err != nil {
@@ -131,6 +143,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		lastPersistedMs: watermark,
 		historyID:       historyID,
 	}
+	turns.grants = grants
 	if err := turns.recoverUnfinished(context.Background()); err != nil {
 		return nil, nil, nil, err
 	}
@@ -144,7 +157,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	}
 	// MCP discovery is best-effort per server: a down server's
 	// tools stay listed but inert; boot never fails on it.
-	if err := mcpserver.SyncEnabled(context.Background(), sqlDB, queries, registry.MCP(), vaultStore, logger); err != nil {
+	if err := mcpserver.SyncEnabled(context.Background(), sqlDB, queries, registry.MCP(), vaultStore, logger, grants); err != nil {
 		turns.stopPrune()
 		return nil, nil, nil, err
 	}
@@ -204,11 +217,11 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("GET /mcp/servers/{id}", api.Log(logger, mcpservers.Get(queries)))
 	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sqlDB, queries, vaultStore, catalogService)))
 	mux.Handle("PATCH /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger)))
+		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger, grants)))
 	mux.Handle("DELETE /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), queries, vaultStore, turns)))
+		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), queries, vaultStore, turns, grants)))
 	mux.Handle("POST /mcp/servers/{id}/refresh",
-		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger)))
+		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger, grants)))
 	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition",
 		api.Log(logger, mcpservers.ToolDefinition(queries)))
 	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed",
@@ -223,6 +236,26 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	// Plugins sidebar: the lean installed listing — entries and global
 	// switches only; detail data is the pages' own reads.
 	mux.Handle("GET /plugins/installed", api.Log(logger, installed.Get(queries)))
+
+	// OAuth sign-in for HTTP MCP servers. The provider callback is the
+	// one route the session guard does not wrap (OAuthCallbackRoute):
+	// it arrives cross-site without the Strict cookie and validates a
+	// pending attempt instead.
+	sessions := auth.NewVaultSessions(vaultStore)
+	oauthService := mcpauth.NewService(sqlDB, queries, vaultStore, mcpauth.Config{
+		Sessions:     sessions,
+		Catalog:      catalogService,
+		Grants:       grants,
+		MetadataURLs: oauth.ClientMetadataURLs,
+	})
+	oauthHandlers := mcpservers.OAuthDeps{
+		Service: oauthService, Grants: grants, Manager: registry.MCP(),
+		SQLDB: sqlDB, Queries: queries, Vault: vaultStore, Canceler: turns,
+		Logger: logger,
+	}
+	mux.Handle("POST /mcp/oauth/prepare", api.Log(logger, oauthHandlers.Prepare))
+	mux.Handle("POST /mcp/oauth/attempts/{id}/start", api.Log(logger, oauthHandlers.Start))
+	mux.Handle(OAuthCallbackRoute, api.Log(logger, oauthHandlers.Callback))
 
 	// Providers.
 	mux.Handle("GET /providers", api.Log(logger, providers.GetProviders(queries, vaultStore)))
@@ -240,5 +273,5 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("PUT /vault/{name}", api.Log(logger, vaults.PutSecret(vaultStore)))
 	mux.Handle("DELETE /vault/{name}", api.Log(logger, vaults.DeleteSecret(vaultStore)))
 
-	return mux, auth.NewVaultSessions(vaultStore), turns, nil
+	return mux, sessions, turns, nil
 }

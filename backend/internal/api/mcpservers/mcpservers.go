@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"modernc.org/sqlite"
@@ -142,9 +143,10 @@ func verify(ctx context.Context, cfg mcp.ServerConfig) (*mcp.Client, error) {
 }
 
 // CatalogResolver resolves one catalog entry's display metadata for a
-// catalog-origin install; *catalog.Service implements it.
+// catalog-origin install; *catalog.Service implements it. Metadata never
+// probes the entry's endpoint: capability belongs to the detail request.
 type CatalogResolver interface {
-	Detail(ctx context.Context, name string) (apitypes.CatalogServerDetail, error)
+	Metadata(ctx context.Context, name string) (apitypes.CatalogServerDetail, error)
 }
 
 // catalogSnapshot is one server's catalog provenance in column form.
@@ -215,6 +217,7 @@ func serverView(row db.McpServer, toolCount int64) (apitypes.McpServer, error) {
 		ToolCount:           toolCount,
 		CatalogState:        row.CatalogState,
 		InheritEnv:          row.InheritEnv != 0,
+		AuthMode:            row.AuthMode,
 		AllowPrivateNetwork: row.AllowPrivateNetwork != 0,
 		AllowPlaintext:      row.AllowPlaintext != 0,
 	}
@@ -294,11 +297,70 @@ func discoveredTools(slug string, listed []mcp.ListedTool) []apitypes.McpDiscove
 // with the full effective secrets: a patch that replaces only the
 // header map clears the rest.
 func sealSecrets(ctx context.Context, vaultStore *vault.Store, slug string, secrets mcpserver.Secrets) error {
+	return sealSecretsVia(ctx, slug, secrets, func(kind string, blob []byte) error {
+		return vaultStore.Put(ctx, vault.NameRuntime, mcpserver.EntryName(slug), kind, blob, nil)
+	})
+}
+
+// sealSecretsThrough is sealSecrets inside the caller's open transaction,
+// so the blob commits with the row it belongs to.
+func sealSecretsThrough(ctx context.Context, vaultStore *vault.Store, queries *db.Queries, slug string, secrets mcpserver.Secrets) error {
+	return sealSecretsVia(ctx, slug, secrets, func(kind string, blob []byte) error {
+		return vaultStore.PutThrough(ctx, queries, vault.NameRuntime, mcpserver.EntryName(slug), kind, blob, nil)
+	})
+}
+
+// sealSecretsVia encodes the blob and hands it to put.
+func sealSecretsVia(ctx context.Context, slug string, secrets mcpserver.Secrets, put func(kind string, blob []byte) error) error {
 	blob, err := json.Marshal(secrets)
 	if err != nil {
 		return fmt.Errorf("encode secrets: %w", err)
 	}
-	return vaultStore.Put(ctx, vault.NameRuntime, mcpserver.EntryName(slug), mcpserver.Kind, blob, nil)
+	return put(mcpserver.Kind, blob)
+}
+
+// storedSecretsThrough reads a server's static blob inside the caller's
+// transaction: a cutover fences the snapshot it verified against.
+func storedSecretsThrough(ctx context.Context, vaultStore *vault.Store, queries *db.Queries, slug string) (mcpserver.Secrets, bool, error) {
+	blob, _, err := vaultStore.GetThrough(ctx, queries, vault.NameRuntime, mcpserver.EntryName(slug))
+	if errors.Is(err, vault.ErrNotFound) {
+		return mcpserver.Secrets{}, false, nil
+	}
+	if err != nil {
+		return mcpserver.Secrets{}, false, err
+	}
+	var secrets mcpserver.Secrets
+	if err := json.Unmarshal(blob, &secrets); err != nil {
+		return mcpserver.Secrets{}, false, err
+	}
+	return secrets, true, nil
+}
+
+// hasAuthorization reports whether a headers map claims the
+// Authorization header — the one a managed OAuth grant owns alone.
+func hasAuthorization(headers map[string]string) bool {
+	for key := range headers {
+		if strings.EqualFold(key, "Authorization") {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutAuthorization is headers minus the Authorization header — the
+// one a managed OAuth grant owns alone.
+func withoutAuthorization(headers map[string]string) map[string]string {
+	var kept map[string]string
+	for key, value := range headers {
+		if strings.EqualFold(key, "Authorization") {
+			continue
+		}
+		if kept == nil {
+			kept = make(map[string]string, len(headers))
+		}
+		kept[key] = value
+	}
+	return kept
 }
 
 // readServer maps the row read to 404 or a server fault. The bool is the

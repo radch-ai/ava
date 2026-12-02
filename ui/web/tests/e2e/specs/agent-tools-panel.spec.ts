@@ -25,7 +25,7 @@ async function closeSheet(sheet: Locator): Promise<void> {
 
 /** Flip the global switch on the builtin's detail page and wait for the save. */
 async function setGlobalEnabled(page: Page, enabled: boolean): Promise<void> {
-	await page.goto('/plugins')
+	await page.goto('/plugins/catalog')
 	await page.getByRole('link', { name: 'DuckDuckGo Search' }).click()
 	await expect(page).toHaveURL(/\/plugins\/installed\/builtin\//)
 	const sw = page.getByRole('switch', {

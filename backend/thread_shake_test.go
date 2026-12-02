@@ -317,7 +317,7 @@ func TestShakeRejectsWrongItem(t *testing.T) {
 // placeholder exactly as the writing process did.
 func TestShakeElisionSurvivesRestart(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil)
+	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -337,7 +337,7 @@ func TestShakeElisionSurvivesRestart(t *testing.T) {
 	})
 	runShake(t, turns, "research", "shake-1")
 
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil)
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("reopen backend: %v", err)
 	}

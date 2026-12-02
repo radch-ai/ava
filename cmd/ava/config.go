@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 
@@ -23,6 +25,10 @@ type config struct {
 	// RegistryURL overrides the MCP Registry the catalog service
 	// resolves against; empty takes the official registry.
 	RegistryURL string
+	// OAuth is the sign-in configuration (the optional client
+	// metadata mapping); the provider callback is chosen per attempt
+	// from the page the user is on.
+	OAuth backend.OAuthConfig
 }
 
 // loadConfig binds env vars onto the config — all env reading lives here.
@@ -58,6 +64,7 @@ func loadConfig(logger zerolog.Logger) config {
 		ToolLimits:      loadToolLimits(logger),
 		RegistryURL:     strings.TrimSuffix(utils.GetEnv("AVA_MCP_REGISTRY_URL", ""), "/"),
 		ModelCatalogURL: modelCatalogURL(),
+		OAuth:           loadOAuthConfig(logger),
 	}
 }
 
@@ -71,6 +78,36 @@ func modelCatalogURL() string {
 		return raw
 	}
 	return defaultModelCatalogURL
+}
+
+// loadOAuthConfig binds the OAuth sign-in settings, fatally answering a
+// malformed value. The provider callback is not configuration: it is
+// chosen per attempt from the page the user is on.
+//
+// AVA_MCP_OAUTH_CLIENT_METADATA_URLS: optional JSON object mapping an
+// exact authorization-server issuer to the HTTPS client-ID metadata
+// document ava publishes for it.
+func loadOAuthConfig(logger zerolog.Logger) backend.OAuthConfig {
+	cfg, err := parseOAuthConfig(os.Getenv("AVA_MCP_OAUTH_CLIENT_METADATA_URLS"))
+	if err != nil {
+		logger.Fatal().Err(err).Msg("Invalid OAuth configuration")
+	}
+	return cfg
+}
+
+// parseOAuthConfig binds the OAuth settings from the raw environment
+// value, answering the error instead of exiting so the parse is testable.
+func parseOAuthConfig(raw string) (backend.OAuthConfig, error) {
+	cfg := backend.OAuthConfig{ClientMetadataURLs: map[string]string{}}
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cfg.ClientMetadataURLs); err != nil {
+			return backend.OAuthConfig{}, fmt.Errorf("AVA_MCP_OAUTH_CLIENT_METADATA_URLS: %w", err)
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return backend.OAuthConfig{}, err
+	}
+	return cfg, nil
 }
 
 // loadToolLimits binds the capacity budget, fatally answering a malformed

@@ -5,12 +5,14 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/radch-ai/ava/backend/apitypes"
@@ -42,8 +44,12 @@ func (m *Middleware) Guard(h http.Handler) http.Handler {
 }
 
 // Authenticate wraps an API handler with this layer; both sides are
-// mount-relative.
-func (m *Middleware) Authenticate(apiHandler http.Handler) http.Handler {
+// mount-relative. public is the exact method-and-path pattern of the one
+// route the session guard does not wrap (the OAuth provider callback,
+// which arrives cross-site without the Strict cookie); it validates its
+// own request. Every other route and method stays guarded. An empty
+// public string means no exception.
+func (m *Middleware) Authenticate(apiHandler http.Handler, public string) http.Handler {
 	guarded := http.NewServeMux()
 	// me is 200-empty proof: by the time it runs, the guard has already
 	// verified the session (and answers 401 when it has not).
@@ -55,8 +61,29 @@ func (m *Middleware) Authenticate(apiHandler http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /auth/exchange", exchange(m.token, m.sessions))
 	mux.HandleFunc("POST /auth/logout", logout(m.sessions))
+	if public != "" {
+		mux.Handle(public, exactMethod(public, apiHandler))
+	}
 	mux.Handle("/", guard(m.sessions, guarded))
 	return mux
+}
+
+// exactMethod pins a public pattern's method. net/http's mux matches a
+// GET pattern for HEAD too, but the guard exception must be exactly the
+// method it names.
+func exactMethod(pattern string, h http.Handler) http.Handler {
+	method, _, ok := strings.Cut(pattern, " ")
+	if !ok {
+		return h
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			w.Header().Set("Allow", method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // exchange trades the long-lived UI token for a sealed session and its
@@ -131,12 +158,23 @@ func guard(sessions Sessions, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if c, err := r.Cookie(sessionCookie); err == nil && validSessionID(c.Value) {
 			if sessions.Verify(r.Context(), c.Value) == nil {
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, r.WithContext(
+					context.WithValue(r.Context(), sessionKey{}, c.Value)))
 				return
 			}
 		}
 		writeError(w, http.StatusUnauthorized, "No session")
 	})
+}
+
+// sessionKey carries the verified session id a guarded handler acts for.
+type sessionKey struct{}
+
+// SessionID returns the id of the verified session a guarded request
+// acts for; ok is false on an unguarded route.
+func SessionID(ctx context.Context) (id string, ok bool) {
+	id, ok = ctx.Value(sessionKey{}).(string)
+	return id, ok && id != ""
 }
 
 // writeError renders the UI's {message} error body.

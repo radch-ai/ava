@@ -10,6 +10,7 @@ import type {
 import type { McpServerWithToolsResponse } from '#lib/types/mcp'
 import CatalogDetailPage from '#routes/plugins/catalog/[slugid]/+page.svelte'
 import { goto, invalidate } from '$app/navigation'
+import DetailHost from '../DetailHost.svelte'
 
 vi.mock('#lib/services/catalog', () => ({
 	getCatalogServer: vi.fn(),
@@ -32,6 +33,18 @@ vi.mock('$app/paths', () => ({
 		path
 			.replace(/^\/\(app\)/, '')
 			.replace(/\[(\w+)\]/g, (_match, key: string) => params?.[key] ?? '')
+}))
+
+const { urlState } = vi.hoisted(() => ({
+	urlState: { pathname: '/plugins/catalog/aW8u' }
+}))
+
+vi.mock('$app/state', () => ({
+	page: {
+		get url() {
+			return urlState
+		}
+	}
 }))
 
 const detail: CatalogServerDetail = {
@@ -72,6 +85,7 @@ function saved(): McpServerWithToolsResponse {
 		server: {
 			id: 'context7',
 			name: 'Context7',
+			authMode: 'manual',
 			transport: 'http',
 			url: 'https://mcp.context7.com/mcp',
 			enabled: true,
@@ -200,5 +214,60 @@ describe('catalog plugin detail page', () => {
 			expect(goto).toHaveBeenCalledWith('/plugins/installed/mcp/context7')
 		)
 		expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
+	})
+})
+
+describe('catalog detail sign-in', () => {
+	it('offers Connect in the header only when the entry proves it', async () => {
+		render(DetailHost, {
+			connect: vi.fn(),
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				detail: { ...detail, oauthSupported: true }
+			}
+		})
+		await expect
+			.element(page.getByRole('button', { name: 'Connect' }))
+			.toBeVisible()
+		cleanup()
+
+		render(DetailHost, {
+			connect: vi.fn(),
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				detail
+			}
+		})
+		expect(page.getByRole('button', { name: 'Connect' }).query()).toBeNull()
+	})
+
+	it('connects with the entry and the detail return path', async () => {
+		const connect = vi.fn()
+		render(DetailHost, {
+			connect,
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				detail: { ...detail, oauthSupported: true }
+			}
+		})
+
+		await page.getByRole('button', { name: 'Connect' }).click()
+
+		await vi.waitFor(() =>
+			expect(connect).toHaveBeenCalledWith(
+				{ catalogName: detail.name },
+				'Context7',
+				'/plugins/catalog/aW8u'
+			)
+		)
 	})
 })

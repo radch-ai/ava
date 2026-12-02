@@ -28,11 +28,16 @@ import (
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
+// errAuthMoved: the row's credential owner changed between the edit's
+// read and its commit — the write must not restore a static
+// Authorization header under a fresh managed grant (or vice versa).
+var errAuthMoved = errors.New("the credential owner changed during the edit")
+
 // Update applies one patch. Renames without connection changes skip the
 // re-verify, the vault, and discovery; anything that changes what a dial
 // looks like proves the new config connects before a single write
-// happens.
-func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger) api.Handler {
+// happens. grants resolves the managed OAuth grant of an oauth row.
+func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger, grants mcpserver.GrantResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		var req apitypes.UpdateMcpServerRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -96,8 +101,25 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		// connection path, so the reconnect is never skipped.
 		withdrawalOnly := !authorityAdded && req.Headers == nil && req.Env == nil &&
 			!processTouched && !transportChanged && !enabling && !shapeChanged &&
+			req.AuthMode == nil &&
 			(disabling || privateRemoved || plainRemoved)
-		connectionEdit := (next.connectionChanged || req.Headers != nil || req.Env != nil) && !withdrawalOnly
+		managed := row.AuthMode == mcp.AuthModeOAuth
+		manualCutover := req.AuthMode != nil
+		if manualCutover && *req.AuthMode != mcp.AuthModeManual {
+			return api.WriteError(w, http.StatusBadRequest,
+				`authMode may only be "manual"; start a sign-in to use OAuth`)
+		}
+		connectionEdit := (next.connectionChanged || req.Headers != nil || req.Env != nil || manualCutover) && !withdrawalOnly
+		// An oauth row keeps its managed grant through edits that
+		// preserve its binding — name, timeout, policy flags, headers
+		// other than Authorization. A destination, transport or
+		// Authorization-header edit is verified with static credentials
+		// alone and, on success, switches the row to manual: old tokens
+		// never reach a new destination or share the header, and a
+		// failed check leaves the grant in place. An explicit
+		// authMode=manual is the same cutover without moving anything.
+		dropGrant := managed && (manualCutover ||
+			connectionEdit && (urlMoved || transportChanged || (req.Headers != nil && hasAuthorization(req.Headers))))
 
 		// A catalog-origin install keeps its display snapshot while its
 		// local name, credentials, timeout and switches change; a
@@ -108,21 +130,26 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		argsChanged := mcpserver.EncodeStrings(next.args) != row.Args
 		catalogCleared := transportChanged || urlMoved || commandChanged || argsChanged
 
-		var secrets, storedSecrets mcpserver.Secrets
+		var secrets mcpserver.Secrets
 		secretsReplaced := false
 		if connectionEdit {
-			var err error
-			// One unseal path: mcpserver.Config reads the stored blob
-			// with the same missing-means-empty rule.
-			storedCfg, err := mcpserver.Config(r.Context(), row, vaultStore)
+			var (
+				err       error
+				storedCfg mcp.ServerConfig
+			)
+			// One unseal path: Config reads the stored blob with the same
+			// missing-means-empty rule. A cutover edit reads it without
+			// the grant it is about to leave.
+			if dropGrant {
+				storedCfg, err = mcpserver.ConfigStatic(r.Context(), row, vaultStore)
+			} else {
+				storedCfg, err = mcpserver.Config(r.Context(), row, vaultStore, grants)
+			}
 			if err != nil {
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 				return fmt.Errorf("unseal secrets for %q: %w", id, err)
 			}
 			secrets = mcpserver.Secrets{Headers: storedCfg.Headers, Env: storedCfg.Env}
-			// The stored values ride along in case the row write below
-			// fails after a successful re-seal and must be restored.
-			storedSecrets = secrets
 			if req.Headers != nil {
 				secrets.Headers = req.Headers
 				secretsReplaced = true
@@ -170,15 +197,9 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			req.Transport != nil || req.Command != nil || req.Args != nil ||
 			req.InheritEnv != nil
 
-		// writeRow seals the replaced secrets and persists the row. The
-		// row write is the commit point; a failure restores the blob it
-		// replaced (the single-entry rule) and reports both.
-		writeRow := func() error {
-			if secretsReplaced {
-				if err := sealSecrets(r.Context(), vaultStore, id, secrets); err != nil {
-					return fmt.Errorf("seal secrets for %q: %w", id, err)
-				}
-			}
+		// updateRow persists the whole-config replace through runner —
+		// the request's queries, or a commit transaction's.
+		updateRow := func(runner *db.Queries) error {
 			if !configTouched {
 				return nil
 			}
@@ -186,7 +207,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			if catalogCleared {
 				snap = catalogSnapshot{transports: "[]"}
 			}
-			if err := queries.UpdateMcpServer(r.Context(), db.UpdateMcpServerParams{
+			return runner.UpdateMcpServer(r.Context(), db.UpdateMcpServerParams{
 				Name:                 next.name,
 				Transport:            next.transport,
 				Command:              storedCommand(next.transport, next.command),
@@ -208,16 +229,50 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 				CatalogWebsiteUrl:    snap.websiteURL,
 				CatalogVersion:       snap.version,
 				ID:                   id,
-			}); err != nil {
-				var rollback error
-				if secretsReplaced {
-					if rbErr := sealSecrets(r.Context(), vaultStore, id, storedSecrets); rbErr != nil {
-						rollback = fmt.Errorf("restore sealed secrets for %q: %w", id, rbErr)
-					}
-				}
-				return errors.Join(fmt.Errorf("update mcp server %q: %w", id, err), rollback)
+			})
+		}
+
+		// writeRow seals the replaced secrets and persists the row in one
+		// transaction, fenced on the credential owner the edit read: a
+		// sign-in that switched the row to oauth meanwhile must not get
+		// a static Authorization header restored under it. The blob write
+		// shares the transaction, so a failed row write leaves it as it
+		// was.
+		writeRow := func() error {
+			tx, err := sqlDB.BeginTx(r.Context(), nil)
+			if err != nil {
+				return fmt.Errorf("begin edit commit for %q: %w", id, err)
 			}
-			return nil
+			defer func() { _ = tx.Rollback() }()
+			committer := db.New(tx)
+			fresh, err := committer.GetMcpServer(r.Context(), id)
+			if err != nil {
+				return fmt.Errorf("re-read server %q: %w", id, err)
+			}
+			if fresh.AuthMode != row.AuthMode || fresh.OauthGeneration != row.OauthGeneration {
+				return errAuthMoved
+			}
+			if secretsReplaced {
+				if err := sealSecretsThrough(r.Context(), vaultStore, committer, id, secrets); err != nil {
+					return fmt.Errorf("seal secrets for %q: %w", id, err)
+				}
+			}
+			if err := updateRow(committer); err != nil {
+				return fmt.Errorf("update mcp server %q: %w", id, err)
+			}
+			return tx.Commit()
+		}
+
+		// writeRowFault answers a failed row write: a fence rejection is a
+		// conflict the operator can retry, anything else is internal.
+		writeRowFault := func(w http.ResponseWriter, err error) error {
+			if errors.Is(err, errAuthMoved) {
+				_ = api.WriteError(w, http.StatusConflict,
+					"The server's credentials changed while the edit was being verified — try again")
+				return err
+			}
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return err
 		}
 
 		// toggle applies the global switch through the shared grant/revoke
@@ -263,6 +318,9 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		}
 
 		if withdrawalOnly {
+			// The commit section holds the publication lock against
+			// OAuth cutovers and deletes.
+			defer mcpserver.Lock(id)()
 			// The tightening persists with no dial at all, and the live
 			// client is closed so the next enable reconnects under the
 			// new policy: a switch toggle's teardown rides ApplyToggle's
@@ -272,8 +330,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			// error, never the save.
 			before := toolIDs(r.Context(), queries, id)
 			if err := writeRow(); err != nil {
-				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-				return err
+				return writeRowFault(w, err)
 			}
 			if req.Enabled == nil {
 				// A pure flag withdrawal carries no switch toggle.
@@ -281,6 +338,12 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 				if canceler != nil {
 					canceler.CancelServerTools(id)
 				}
+			}
+			// The live source refreshed under the withdrawn approval;
+			// retiring it forces the next resolve to re-read the row
+			// and hold refresh to the public-only policy.
+			if privateRemoved && grants != nil {
+				grants.Retire(id)
 			}
 			toggleAudit, err := toggle()
 			if err != nil {
@@ -343,6 +406,22 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			// operator's words before any authority is exercised: a
 			// field belonging to the other transport is a request
 			// defect, not a connection failure.
+			if managed && !dropGrant {
+				// The binding is preserved: the candidate carries the live
+				// managed grant, so the check exercises the credentials the
+				// row keeps serving with.
+				if grants == nil {
+					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+					return errors.Join(errors.New("oauth grants are not wired"), withdraw())
+				}
+				source, live, err := grants.Resolve(r.Context(), row)
+				if err != nil {
+					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+					return errors.Join(fmt.Errorf("resolve oauth grant for %q: %w", id, err), withdraw())
+				}
+				verifyCfg.AuthMode, verifyCfg.OAuthGeneration = mcp.AuthModeOAuth, row.OauthGeneration
+				verifyCfg.Tokens, verifyCfg.TokenSecrets = source, live
+			}
 			if msg := configProblem(verifyCfg); msg != "" {
 				return errors.Join(
 					api.WriteError(w, http.StatusBadRequest, msg), withdraw())
@@ -362,9 +441,118 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		}
 
 		before := toolIDs(r.Context(), queries, id)
+		// The commit section holds the server's publication lock: the
+		// row write, the credential cutover and the publication advance
+		// as one critical section against OAuth sign-ins and deletes, so
+		// the publication calls below are the ...Held variants.
+		defer mcpserver.Lock(id)()
+		discoverCtx, cancel := requestContext(r.Context())
+		defer cancel()
+
+		if dropGrant {
+			// Manual cutover: the row write, the static blob, the grant
+			// removal and the verified listing commit together, or
+			// nothing does. A switch that moves rides the same
+			// transaction, so a stale cutover cannot leave it behind.
+			if grants == nil {
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+				return errors.Join(errors.New("oauth grants are not wired"), withdraw())
+			}
+			saved, err := queries.GetMcpServer(r.Context(), id)
+			if err != nil {
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+				return errors.Join(fmt.Errorf("read back mcp server %q: %w", id, err), withdraw())
+			}
+			switchOn := req.Enabled != nil && *req.Enabled
+			switchOff := req.Enabled != nil && !*req.Enabled
+			// The row's other columns move inside the cutover's write,
+			// after its expectation check read the stored endpoint.
+			commit := mcpserver.Commit{
+				Auth: &mcpserver.AuthCutover{
+					Mode:       mcp.AuthModeManual,
+					HeaderKeys: headerKeys,
+					ExpectMode: mcp.AuthModeOAuth, ExpectGeneration: row.OauthGeneration,
+					ExpectEndpoint: row.Url.String,
+					Write: func(ctx context.Context, runner *db.Queries) error {
+						if err := updateRow(runner); err != nil {
+							return fmt.Errorf("update mcp server %q: %w", id, err)
+						}
+						if secretsReplaced {
+							if err := sealSecretsThrough(ctx, vaultStore, runner, id, secrets); err != nil {
+								return fmt.Errorf("seal secrets for %q: %w", id, err)
+							}
+						}
+						return grants.RemoveThrough(ctx, runner, id)
+					},
+				},
+			}
+			if switchOn {
+				// Activation commits the switch and its record with
+				// the cutover, never ahead of it.
+				commit.Before = func(ctx context.Context, runner *db.Queries) error {
+					if _, err := runner.ToggleMcpServerEnabled(ctx, db.ToggleMcpServerEnabledParams{
+						Enabled: 1, ID: id,
+					}); err != nil {
+						return fmt.Errorf("enable mcp server %q: %w", id, err)
+					}
+					return tooladmission.RecordDecision(ctx, runner, tooladmission.Decision{
+						Event:    tooladmission.EventApprovalChange,
+						ServerID: id,
+						Outcome:  "approve",
+						Reason:   "server_enabled",
+					})
+				}
+				commit.Client = verified
+			} else if !switchOff && saved.Enabled != 0 {
+				commit.Client = verified
+			}
+			listed, err := mcpserver.CommitVerifiedHeld(discoverCtx, sqlDB, vaultStore, manager, id, commit)
+			if err != nil {
+				if errors.Is(err, mcpserver.ErrStaleGeneration) {
+					_ = api.WriteError(w, http.StatusConflict,
+						"The server's credentials changed while the edit was being verified — try again")
+					return errors.Join(err, withdraw())
+				}
+				_ = mcpserver.RecordPublishFailure(r.Context(), queries, id, err)
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+				return errors.Join(fmt.Errorf("credential cutover for %q: %w", id, err), withdraw())
+			}
+			adopted = commit.Client != nil
+			grants.Retire(id)
+			if canceler != nil {
+				canceler.CancelServerTools(id)
+			}
+			var toggleAudit error
+			if switchOff {
+				// The restriction runs only once the cutover committed:
+				// a failed cutover leaves the switch where it was.
+				toggleAudit, err = toggle()
+				if err != nil {
+					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+					return errors.Join(err, withdraw())
+				}
+			}
+			if commit.Client == nil {
+				if listed, err = catalogListing(r.Context(), queries, id); err != nil {
+					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+					return errors.Join(err, toggleAudit)
+				}
+			}
+			cancelRemovedTools(canceler, id, before, keptFromListing(id, listed))
+			return errors.Join(respond(http.StatusOK, listed), toggleAudit,
+				revokeAuthority(r.Context(), queries, id,
+					privateRemoved || (urlMoved && row.AllowPrivateNetwork != 0),
+					plainRemoved || (urlMoved && row.AllowPlaintext != 0)))
+		}
+
 		if err := writeRow(); err != nil {
-			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return errors.Join(err, withdraw())
+			return errors.Join(writeRowFault(w, err), withdraw())
+		}
+		// An edit that withdrew the private approval also ends the live
+		// source: the next resolve re-reads the row and refreshes under
+		// the public-only policy.
+		if privateRemoved && grants != nil {
+			grants.Retire(id)
 		}
 		toggleAudit, err := toggle()
 		if err != nil {
@@ -377,8 +565,6 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("read back mcp server %q: %w", id, err)
 		}
-		discoverCtx, cancel := requestContext(r.Context())
-		defer cancel()
 		var listed []mcp.ListedTool
 		switch {
 		case saved.Enabled == 0:
@@ -394,7 +580,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			// publication leaves the manager untouched — the previous
 			// generation keeps serving — and ownership stays here, so
 			// the deferred close reclaims the candidate.
-			listed, err = mcpserver.PublishVerified(discoverCtx, sqlDB, vaultStore, manager, saved, verified, false)
+			listed, err = mcpserver.PublishVerifiedHeld(discoverCtx, sqlDB, vaultStore, manager, id, verified, false)
 			adopted = err == nil
 			if err != nil {
 				// A failed publication leaves the row explaining itself,
@@ -419,7 +605,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		case enabling:
 			// A re-enable reconnects through the manager: its failure
 			// degrades to the stored listing with diagnostics recorded.
-			if listed, err = mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, saved); err != nil {
+			if listed, err = mcpserver.DiscoverHeld(discoverCtx, sqlDB, queries, manager, vaultStore, logger, saved, grants); err != nil {
 				if listed, err = catalogListing(r.Context(), queries, id); err != nil {
 					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 					return err

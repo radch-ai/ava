@@ -219,7 +219,7 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *http
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	router, _, turns, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil)
+	router, _, turns, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}

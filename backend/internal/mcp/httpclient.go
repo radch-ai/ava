@@ -50,7 +50,7 @@ var (
 // it validated — the same pass runs at connect time, so a DNS answer
 // cannot drift between policy check and TCP connect.
 func guardedDial(cfg ServerConfig) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	plaintextCreds := endpointPlaintext(cfg) && len(cfg.Headers) > 0
+	plaintextCreds := endpointPlaintext(cfg) && (len(cfg.Headers) > 0 || cfg.Tokens != nil)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -106,7 +106,7 @@ func newHTTPClient(cfg ServerConfig, scrub *security.Scrubber) *http.Client {
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	return &http.Client{
+	client := &http.Client{
 		Transport: &limitRT{
 			rt:             rt,
 			allowPlaintext: cfg.AllowPlaintext,
@@ -115,13 +115,102 @@ func newHTTPClient(cfg ServerConfig, scrub *security.Scrubber) *http.Client {
 			scrub:          scrub,
 		},
 		// Redirects are denied outright: an approved endpoint's
-		// authority cannot be widened by a 3xx, and credentials are
+		// authority cannot be widened by a 3x, and credentials are
 		// never forwarded to another host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		// The whole-call deadline belongs to the invocation context,
 		// not to the HTTP client.
 		Timeout: 0,
 	}
+	if cfg.Tokens != nil {
+		// The token layer sits outermost: the policy below it then
+		// sees the Authorization header it injects and holds the
+		// connection to the plaintext-credential rules. The bound
+		// resource is parsed once, not per request.
+		bound, err := url.Parse(cfg.URL)
+		if err != nil {
+			// A URL the parser refuses carries no resource to bind to:
+			// the token layer then refuses every request (fail closed).
+			bound = nil
+		}
+		client.Transport = &tokenRT{src: cfg.Tokens, base: client.Transport, bound: bound}
+	}
+	return client
+}
+
+// DiscoveryClient builds the hardened client a pre-install catalog probe
+// rides: the same pinning dial, bounded body and no-redirect policy as a
+// live connection, with no credentials to disclose. Private destinations
+// stay denied, so a catalog-supplied URL can never become an SSRF hop.
+func DiscoveryClient(endpoint string) *http.Client {
+	return newHTTPClient(
+		ServerConfig{Transport: TransportHTTP, URL: endpoint},
+		security.NewScrubber(nil),
+	)
+}
+
+// OAuthClient builds the hardened client one OAuth protocol request
+// rides — metadata, registration, code exchange or refresh. Policy is
+// classified against destination, the URL actually requested, never
+// against the MCP endpoint the grant is for: HTTPS is required, private
+// destinations are denied unless approved, bodies stay bounded. The
+// client carries no credentials of its own.
+func OAuthClient(destination string, allowPrivateNetwork bool) (*http.Client, error) {
+	u, err := url.Parse(destination)
+	if err != nil || u.Host == "" || u.Scheme != "https" {
+		return nil, errors.New("oauth endpoints must be https urls")
+	}
+	return newHTTPClient(ServerConfig{
+		Transport:           TransportHTTP,
+		URL:                 destination,
+		AllowPrivateNetwork: allowPrivateNetwork,
+	}, security.NewPatternScrubber()), nil
+}
+
+// errTokenDestination: the managed token is bound to one MCP resource.
+var errTokenDestination = errors.New(
+	"managed access token refused: the request is not for the bound MCP resource")
+
+// tokenRT mints the Authorization header per request from a
+// TokenSource. The header goes to the bound MCP resource only; a token
+// failure is an ordinary transport error and nothing is dispatched.
+type tokenRT struct {
+	src   TokenSource
+	base  http.RoundTripper
+	bound *url.URL
+}
+
+// RoundTrip obtains a token and sends a clone of the request with the
+// Bearer header set.
+func (t *tokenRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !sameResourceURL(req.URL, t.bound) {
+		return nil, errTokenDestination
+	}
+	token, err := t.src.Token(req.Context())
+	if err != nil {
+		return nil, fmt.Errorf("access token: %w", err)
+	}
+	if token == "" {
+		return nil, errors.New("access token: the source returned no token")
+	}
+	out := req.Clone(req.Context())
+	out.Header.Set("Authorization", "Bearer "+token)
+	return t.base.RoundTrip(out)
+}
+
+// sameResourceURL reports whether the request targets exactly the
+// bound resource: scheme and host compared case-insensitively, path and
+// query exactly — the same identity discovery validates a resource
+// against, so a token follows one resource, not one path prefix.
+func sameResourceURL(req *url.URL, bound *url.URL) bool {
+	if bound == nil {
+		return false
+	}
+	return strings.EqualFold(req.Scheme, bound.Scheme) &&
+		strings.EqualFold(req.Host, bound.Host) &&
+		req.EscapedPath() == bound.EscapedPath() &&
+		req.RawQuery == bound.RawQuery &&
+		req.ForceQuery == bound.ForceQuery
 }
 
 // endpointPlaintext reports whether the configured endpoint is plaintext
@@ -146,7 +235,7 @@ type limitRT struct {
 func (l *limitRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	// The request is the authority on whether credentials ride it —
 	// net/http injects Basic auth from URL userinfo before RoundTrip.
-	hasCreds := l.hasCreds || req.URL.User != nil
+	hasCreds := l.hasCreds || req.URL.User != nil || req.Header.Get("Authorization") != ""
 	if l.plaintext && hasCreds && !l.allowPlaintext {
 		return nil, ErrInsecureCredentials
 	}
@@ -154,9 +243,10 @@ func (l *limitRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		// mcp-go reads this body into an error string; a bounded,
-		// scrubbed copy is all it may see.
+		// scrubbed copy is all it may see. Success stays raw — a 201
+		// registration answer must parse.
 		resp.Body = sanitizedErrorBody(resp.Body, l.scrub)
 		return resp, nil
 	}
@@ -258,4 +348,68 @@ func (l scrubLogger) write(errLevel bool, format string, v ...any) {
 		event = l.log.Error()
 	}
 	event.Msg(line)
+}
+
+// ProbeClient is DiscoveryClient for an endpoint the operator already
+// approved: a catalog probe and a pending sign-in ride it to reach the
+// MCP server's own authorization metadata. No credentials ride it, and
+// the approvals reach the probed endpoint's origin only: a challenge may
+// name any metadata URL, and whatever lies outside that origin is held
+// to the default public-HTTPS policy.
+func ProbeClient(endpoint string, allowPrivateNetwork, allowPlaintext bool) *http.Client {
+	cfg := ServerConfig{Transport: TransportHTTP, URL: endpoint}
+	cfg.AllowPrivateNetwork, cfg.AllowPlaintext = allowPrivateNetwork, allowPlaintext
+	if !allowPrivateNetwork && !allowPlaintext {
+		return newHTTPClient(cfg, security.NewPatternScrubber())
+	}
+	approved := newHTTPClient(cfg, security.NewPatternScrubber())
+	cfg.AllowPrivateNetwork, cfg.AllowPlaintext = false, false
+	return &http.Client{
+		Transport: approvalScope{
+			origin:   originOf(endpoint),
+			approved: approved.Transport,
+			deflt:    newHTTPClient(cfg, security.NewPatternScrubber()).Transport,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       0,
+	}
+}
+
+// approvalScope routes each request to the transport its destination
+// earned: the approved one for the probed endpoint's own origin, the
+// default policy everywhere else.
+type approvalScope struct {
+	origin   string
+	approved http.RoundTripper
+	deflt    http.RoundTripper
+}
+
+// RoundTrip picks the policy by request origin.
+func (s approvalScope) RoundTrip(req *http.Request) (*http.Response, error) {
+	if originOf(req.URL.String()) == s.origin {
+		return s.approved.RoundTrip(req)
+	}
+	return s.deflt.RoundTrip(req)
+}
+
+// originOf is a URL's scheme://host origin, lowercased and with the
+// scheme's default port elided; "" when unparsable.
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host
 }

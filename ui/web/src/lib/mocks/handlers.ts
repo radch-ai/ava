@@ -41,6 +41,11 @@ import type {
 	UpdateMcpServerRequest
 } from '../types/mcp.ts'
 import type {
+	PrepareOAuthRequest,
+	PrepareOAuthResponse,
+	StartOAuthResponse
+} from '../types/oauth.ts'
+import type {
 	AgentMcpPreference,
 	AgentTool,
 	ToggleAgentToolRequest,
@@ -228,12 +233,16 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 	}
 
 	// The listing's card shape: display facts the grid renders, nothing
-	// more — the mock mirrors the trimmed wire contract.
+	// more — the mock mirrors the trimmed wire contract. Only an authored
+	// Featured value reaches a card; registry rows stay capability-free.
 	const cardView = (entry: CatalogServerDetail): CatalogServer => ({
 		name: entry.name,
 		...(entry.title ? { title: entry.title } : {}),
 		...(entry.description ? { description: entry.description } : {}),
-		...(entry.iconUrl ? { iconUrl: entry.iconUrl } : {})
+		...(entry.iconUrl ? { iconUrl: entry.iconUrl } : {}),
+		...(entry.oauthSupported !== undefined
+			? { oauthSupported: entry.oauthSupported }
+			: {})
 	})
 
 	// Wire view of one server row: key names only, the tool count
@@ -242,6 +251,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 	const serverView = (row: McpServerRow): McpServer => ({
 		id: row.id,
 		name: row.name,
+		authMode: 'manual',
 		transport: row.transport,
 		...(row.url ? { url: maskedUrl(row.url) } : {}),
 		...(row.command ? { command: row.command } : {}),
@@ -1276,6 +1286,44 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			return HttpResponse.json(template)
 		}),
+
+		http.post('*/api/mcp/oauth/prepare', async ({ request }) => {
+			const body = (await request.json()) as PrepareOAuthRequest
+			const targets = (body.catalogName ? 1 : 0) + (body.serverId ? 1 : 0)
+			if (targets !== 1) {
+				return HttpResponse.json(
+					{ message: 'Provide exactly one of catalogName or serverId' },
+					{ status: 400 }
+				)
+			}
+			if (body.serverId) {
+				const row = store.mcpServers.find(
+					(server) => server.id === body.serverId
+				)
+				if (!row) {
+					return HttpResponse.json(
+						{ message: 'That plugin or server was not found' },
+						{ status: 404 }
+					)
+				}
+				return HttpResponse.json<PrepareOAuthResponse>({
+					attemptId: `attempt-${row.id}`,
+					authorizeUrl: 'https://provider.example/authorize?state=mock',
+					name: row.name
+				})
+			}
+			return HttpResponse.json<PrepareOAuthResponse>({
+				attemptId: `attempt-${body.catalogName}`,
+				authorizeUrl: 'https://provider.example/authorize?state=mock',
+				name: body.catalogName ?? ''
+			})
+		}),
+
+		http.post('*/api/mcp/oauth/attempts/:id/start', ({ params }) =>
+			HttpResponse.json<StartOAuthResponse>({
+				authorizeUrl: `https://provider.example/authorize?state=${String(params.id)}`
+			})
+		),
 
 		http.post('*/api/mcp/servers', async ({ request }) => {
 			const body = (await request.json()) as CreateMcpServerRequest

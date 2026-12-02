@@ -19,8 +19,9 @@ import (
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
-// Refresh re-runs discovery for one enabled server.
-func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger) api.Handler {
+// Refresh re-runs discovery for one enabled server. grants resolves the
+// managed OAuth grant of an oauth row.
+func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger, grants mcpserver.GrantResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 
@@ -41,7 +42,7 @@ func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, querie
 		// vanished have their in-flight calls canceled.
 		before := toolIDs(r.Context(), queries, id)
 		discoverCtx, cancel := requestContext(r.Context())
-		listed, err := mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, row)
+		listed, err := mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, row, grants)
 		cancel()
 		if err != nil {
 			return api.WriteError(w, http.StatusBadGateway,

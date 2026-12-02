@@ -49,8 +49,9 @@ const bootDiscoveryParallel = 4
 
 // SyncEnabled runs discovery for every enabled server at boot, bounded
 // parallel. Only a broken catalog read fails the boot; per-server
-// failures land in the row's diagnostics.
-func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger) error {
+// failures land in the row's diagnostics. grants resolves managed OAuth
+// grants (at most one; absent leaves oauth rows unconnectable here).
+func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, grants ...GrantResolver) error {
 	servers, err := queries.ListMcpServers(ctx)
 	if err != nil {
 		return fmt.Errorf("list mcp servers: %w", err)
@@ -68,7 +69,7 @@ func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manage
 			// every protocol exchange share the discovery budget.
 			discoverCtx, cancel := context.WithTimeout(ctx, mcp.DiscoveryTimeout)
 			defer cancel()
-			if _, err := Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, server); err != nil {
+			if _, err := Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, server, grants...); err != nil {
 				logger.Warn().Err(err).Str("server", server.ID).Msg("mcp discovery failed")
 			}
 			return nil
@@ -86,9 +87,17 @@ func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manage
 // previous tool rows stay inspectable, new calls resolve nothing, and a
 // valid refresh unpauses. A transient failure leaves the
 // last validated generation active.
-func Discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, server db.McpServer) ([]mcp.ListedTool, error) {
+//
+// grants resolves managed OAuth grants (at most one).
+func Discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, server db.McpServer, grants ...GrantResolver) ([]mcp.ListedTool, error) {
 	defer pubLocks.Lock(server.ID)()
-	listed, err := discover(ctx, sqlDB, queries, manager, vaultStore, server)
+	return DiscoverHeld(ctx, sqlDB, queries, manager, vaultStore, logger, server, firstGrant(grants))
+}
+
+// DiscoverHeld is Discover for a caller that already holds the server's
+// publication lock (Lock).
+func DiscoverHeld(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, server db.McpServer, grants GrantResolver) ([]mcp.ListedTool, error) {
+	listed, err := discover(ctx, sqlDB, queries, manager, vaultStore, server, grants)
 	if err != nil {
 		return nil, RecordPublishFailure(ctx, queries, server.ID, err)
 	}
@@ -100,6 +109,14 @@ func Discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 			Msg("mcp diagnostics write failed after a committed publish")
 	}
 	return listed, nil
+}
+
+// firstGrant reads the optional grant resolver.
+func firstGrant(grants []GrantResolver) GrantResolver {
+	if len(grants) == 0 {
+		return nil
+	}
+	return grants[0]
 }
 
 // isCatalogRejection reports whether err rejects the generation itself
@@ -135,8 +152,8 @@ var errStaging = errors.New("mcp listing unavailable")
 // the remote no longer knows is replaced by one freshly validated
 // connection and published: a restarted server must recover on the next
 // refresh rather than explain itself forever.
-func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, server db.McpServer) ([]mcp.ListedTool, error) {
-	cfg, err := Config(ctx, server, vaultStore)
+func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, server db.McpServer, grants GrantResolver) ([]mcp.ListedTool, error) {
+	cfg, err := Config(ctx, server, vaultStore, grants)
 	if err != nil {
 		return nil, err
 	}
@@ -190,15 +207,16 @@ func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 // approved definition. The client's config is the authority the write
 // fence re-checks, values included (vaultStore unseals the stored set).
 func Publish(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, error) {
-	return publishStaged(ctx, sqlDB, vaultStore, server.ID, client, false)
+	return publishStaged(ctx, sqlDB, vaultStore, server.ID, client, false, listingCommit{})
 }
 
 // publishStaged stages the client's listing when it carries none, commits
 // the catalog generation, and only then makes it live. A rejected
 // generation discards the staging and leaves the previous one serving:
 // nothing is live that the catalog did not accept. The client's own
-// config is the single authority the fence validates.
-func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, client *mcp.Client, enableNewTools bool) ([]mcp.ListedTool, error) {
+// config is the single authority the fence validates; commit carries
+// the row write and credential cutover that share the transaction.
+func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, client *mcp.Client, enableNewTools bool, commit listingCommit) ([]mcp.ListedTool, error) {
 	listed, staged := client.StagedListing()
 	if !staged {
 		var err error
@@ -207,7 +225,7 @@ func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 			return nil, fmt.Errorf("%w: %w", errStaging, err)
 		}
 	}
-	if err := UpsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed, enableNewTools); err != nil {
+	if err := upsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed, enableNewTools, commit); err != nil {
 		// Nothing was committed: the live generation keeps serving.
 		client.Discard()
 		return nil, err
@@ -256,7 +274,13 @@ func (k *keyedMutex) Lock(key string) func() {
 // globally disabled without changing any existing switch or agent state.
 func PublishVerified(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, manager *mcp.Manager, server db.McpServer, client *mcp.Client, enableNewTools bool) ([]mcp.ListedTool, error) {
 	defer pubLocks.Lock(server.ID)()
-	listed, err := publishStaged(ctx, sqlDB, vaultStore, server.ID, client, enableNewTools)
+	return PublishVerifiedHeld(ctx, sqlDB, vaultStore, manager, server.ID, client, enableNewTools)
+}
+
+// PublishVerifiedHeld is PublishVerified for a caller that already holds
+// the server's publication lock (Lock): an edit's commit section.
+func PublishVerifiedHeld(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, manager *mcp.Manager, serverID string, client *mcp.Client, enableNewTools bool) ([]mcp.ListedTool, error) {
+	listed, err := publishStaged(ctx, sqlDB, vaultStore, serverID, client, enableNewTools, listingCommit{})
 	if err != nil {
 		// Nothing committed, nothing installed: the candidate's staged
 		// generation is dropped and the live one keeps serving.
@@ -281,13 +305,49 @@ const (
 // catalog active — one transaction, so readers (the catalog page, a
 // turn's tool resolution) never see a torn or half-published listing.
 func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool) error {
+	return upsertListing(ctx, sqlDB, vaultStore, serverID, cfg, listed, enableNewTools, listingCommit{})
+}
+
+// listingCommit is what a publication transaction does around the
+// catalog write, before any fence reads the row.
+type listingCommit struct {
+	// before writes the row itself: the insert of a first installation
+	// or an edit's whole-config replace. Nil leaves the row as stored.
+	before func(ctx context.Context, queries *db.Queries) error
+	// auth moves the row's credential owner; nil leaves it unchanged.
+	auth *AuthCutover
+}
+
+// upsertListing is UpsertListing with the commit's row write and
+// credential cutover inside the same transaction.
+func upsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool, commit listingCommit) error {
 	tx, err := sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin listing sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	queries := db.New(tx)
+	if err := upsertListingTx(ctx, tx, vaultStore, serverID, cfg, listed, enableNewTools, commit); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+// upsertListingTx is the publication inside the caller's open
+// transaction: the row write and the credential cutover land first, so
+// the fence below reads exactly the state the client was verified
+// against.
+func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool, commit listingCommit) error {
+	queries := db.New(tx)
+	if commit.before != nil {
+		if err := commit.before(ctx, queries); err != nil {
+			return err
+		}
+	}
+	if commit.auth != nil {
+		if err := commit.auth.apply(ctx, queries, serverID); err != nil {
+			return err
+		}
+	}
 	row, err := queries.GetMcpServer(ctx, serverID)
 	if err != nil {
 		return fmt.Errorf("re-read server %q for publish: %w", serverID, err)
@@ -395,14 +455,14 @@ func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 	}); err != nil {
 		return fmt.Errorf("activate catalog %q: %w", serverID, err)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit listing sync: %w", err)
-	}
 	return nil
 }
 
-// errStaleGeneration is the fence's rejection: the row moved under the
-// discovery pass, so nothing is published.
+// ErrStaleGeneration is the fence's rejection: the row moved under the
+// pass that staged a client, so nothing is published.
+var ErrStaleGeneration = errors.New("stale discovery generation")
+
+// errStaleGeneration explains which fence arm rejected the publish.
 type errStaleGeneration struct {
 	serverID string
 	reason   string
@@ -413,12 +473,23 @@ func (e errStaleGeneration) Error() string {
 	return "mcp server " + e.serverID + ": stale discovery generation (" + e.reason + ")"
 }
 
+// Unwrap makes every stale generation answer to ErrStaleGeneration.
+func (e errStaleGeneration) Unwrap() error { return ErrStaleGeneration }
+
 // sameAuthority reports whether the row still describes the connection the
 // discovery pass actually talked to: transport, endpoint or process shape,
-// approvals, environment inheritance and effective timeout. Credential
-// values are fenced separately, inside the write transaction, against the
-// unsealed stored set.
+// approvals, environment inheritance, effective timeout and the
+// credential owner with its generation. Credential values are fenced
+// separately, inside the write transaction, against the unsealed
+// stored set.
+//
+// The auth binding is the OAuth generation fence: a client staged for
+// one credential generation cannot publish once the row carries another.
 func sameAuthority(row db.McpServer, cfg mcp.ServerConfig) bool {
+	if (row.AuthMode == mcp.AuthModeOAuth) != (cfg.AuthMode == mcp.AuthModeOAuth) ||
+		row.OauthGeneration != cfg.OAuthGeneration {
+		return false
+	}
 	if row.Transport != cfg.Transport {
 		return false
 	}
@@ -528,8 +599,22 @@ func SetCatalogState(ctx context.Context, queries *db.Queries, id, state string)
 
 // Config resolves one server row into a connection config, unsealing
 // the secrets blob. A missing blob is an honestly empty config, not an
-// error: servers without secrets never seal one.
-func Config(ctx context.Context, server db.McpServer, vaultStore *vault.Store) (mcp.ServerConfig, error) {
+// error: servers without secrets never seal one. An oauth row also
+// resolves its managed grant, so every path that connects — boot,
+// verification, discovery, invocation — uses the same credentials.
+func Config(ctx context.Context, server db.McpServer, vaultStore *vault.Store, grants GrantResolver) (mcp.ServerConfig, error) {
+	return config(ctx, server, vaultStore, grants, false)
+}
+
+// ConfigStatic resolves a row without its managed grant, for callers
+// that deliberately need the static credentials alone: a cutover edit's
+// verification, or a sign-in's base snapshot. An oauth row's grant is
+// never attached, and the manual configuration is what comes back.
+func ConfigStatic(ctx context.Context, server db.McpServer, vaultStore *vault.Store) (mcp.ServerConfig, error) {
+	return config(ctx, server, vaultStore, nil, true)
+}
+
+func config(ctx context.Context, server db.McpServer, vaultStore *vault.Store, grants GrantResolver, static bool) (mcp.ServerConfig, error) {
 	cfg := mcp.ServerConfig{
 		ID:                  server.ID,
 		Transport:           server.Transport,
@@ -554,7 +639,7 @@ func Config(ctx context.Context, server db.McpServer, vaultStore *vault.Store) (
 
 	blob, _, err := vaultStore.Get(ctx, vault.NameRuntime, EntryName(server.ID))
 	if errors.Is(err, vault.ErrNotFound) {
-		return cfg, nil
+		return attachGrant(ctx, cfg, server, grants, static)
 	}
 	if err != nil {
 		return mcp.ServerConfig{}, fmt.Errorf("unseal secrets: %w", err)
@@ -565,6 +650,26 @@ func Config(ctx context.Context, server db.McpServer, vaultStore *vault.Store) (
 	}
 	cfg.Headers = secrets.Headers
 	cfg.Env = secrets.Env
+	return attachGrant(ctx, cfg, server, grants, static)
+}
+
+// attachGrant resolves the managed OAuth grant of an oauth row onto the
+// config. A resolution error is returned, never skipped: a row that
+// claims a grant it cannot produce must not connect as manual. Only
+// ConfigStatic may skip the grant, and only explicitly.
+func attachGrant(ctx context.Context, cfg mcp.ServerConfig, server db.McpServer, grants GrantResolver, static bool) (mcp.ServerConfig, error) {
+	if server.AuthMode != mcp.AuthModeOAuth || static {
+		return cfg, nil
+	}
+	if grants == nil {
+		return mcp.ServerConfig{}, errors.New("managed oauth grant resolver is not wired")
+	}
+	source, live, err := grants.Resolve(ctx, server)
+	if err != nil {
+		return mcp.ServerConfig{}, fmt.Errorf("resolve oauth grant: %w", err)
+	}
+	cfg.AuthMode, cfg.OAuthGeneration = mcp.AuthModeOAuth, server.OauthGeneration
+	cfg.Tokens, cfg.TokenSecrets = source, live
 	return cfg, nil
 }
 

@@ -52,6 +52,6 @@ describe('plugins +error', () => {
 			.toBeVisible()
 		expect(page.getByRole('button', { name: 'Retry' }).query()).toBeNull()
 		const back = page.getByRole('link', { name: 'Back to plugins' })
-		await expect.element(back).toHaveAttribute('href', '/plugins')
+		await expect.element(back).toHaveAttribute('href', '/plugins/catalog')
 	})
 })

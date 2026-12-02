@@ -5,8 +5,9 @@ import { getCatalogInstall, getCatalogServers } from '#lib/services/catalog'
 import { createMcpServer } from '#lib/services/mcp'
 import type { CatalogInstallTemplate, CatalogServer } from '#lib/types/catalog'
 import type { McpServerWithToolsResponse } from '#lib/types/mcp'
-import PluginsPage from '#routes/plugins/+page.svelte'
+import PluginsPage from '#routes/plugins/catalog/+page.svelte'
 import { invalidate, snapshot } from '$app/navigation'
+import GridHost from './GridHost.svelte'
 
 // The page never hits the network: both service layers are spies.
 vi.mock('#lib/services/mcp', () => ({
@@ -22,7 +23,12 @@ vi.mock('#lib/services/catalog', () => ({
 
 vi.mock('$app/navigation', () => ({
 	invalidate: vi.fn(),
-	snapshot: vi.fn()
+	snapshot: vi.fn(),
+	goto: vi.fn()
+}))
+
+vi.mock('$app/paths', () => ({
+	resolve: (path: string) => path.replace(/^\/\(app\)/, '')
 }))
 
 const page1: CatalogServer[] = [
@@ -91,6 +97,7 @@ function mockSaved(): McpServerWithToolsResponse {
 		server: {
 			id: 'saved-1',
 			name: 'Alpha',
+			authMode: 'manual',
 			transport: 'http',
 			url: 'https://alpha.example/mcp',
 			enabled: true,
@@ -507,5 +514,91 @@ describe('plugins catalog page', () => {
 			.element(page.getByRole('button', { name: 'MCP Registry' }))
 			.toHaveAttribute('aria-pressed', 'true')
 		expect(getCatalogServers).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe('catalog sign-in actions', () => {
+	it('offers Connect only when the entry proves sign-in support', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				},
+				{ name: 'io.demo/beta', title: 'Beta', description: 'B.' }
+			],
+			nextCursor: ''
+		})
+		render(GridHost, { connect: vi.fn() })
+
+		await expect
+			.element(page.getByRole('button', { name: 'Connect Alpha' }))
+			.toBeVisible()
+		expect(
+			page.getByRole('button', { name: 'Connect Beta' }).query()
+		).toBeNull()
+	})
+
+	it('disables both actions while the sign-in starts', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				}
+			],
+			nextCursor: ''
+		})
+		let resolveConnect: () => void = () => {}
+		const connect = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					resolveConnect = resolve
+				})
+		)
+		render(GridHost, { connect })
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+
+		await expect
+			.element(page.getByRole('button', { name: 'Add Alpha' }))
+			.toBeDisabled()
+		await expect
+			.element(page.getByRole('button', { name: 'Connect Alpha' }))
+			.toBeDisabled()
+		resolveConnect()
+		await expect
+			.element(page.getByRole('button', { name: 'Connect Alpha' }))
+			.toBeEnabled()
+	})
+
+	it('starts the shared flow with the entry and the catalog return path', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				}
+			],
+			nextCursor: ''
+		})
+		const connect = vi.fn()
+		render(GridHost, { connect })
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+
+		await vi.waitFor(() =>
+			expect(connect).toHaveBeenCalledWith(
+				{ catalogName: 'io.demo/alpha' },
+				'Alpha',
+				'/plugins/catalog'
+			)
+		)
 	})
 })

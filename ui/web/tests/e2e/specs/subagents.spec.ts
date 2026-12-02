@@ -122,8 +122,8 @@ test.describe('subagent management', () => {
 		await expect(collapse.first()).toBeVisible()
 
 		// Enter plugins: the app sidebar makes room for the view's own one.
-		await page.locator('a[href="/plugins"]').click()
-		await expect(page).toHaveURL(/\/plugins$/)
+		await page.locator('a[href="/plugins/catalog"]').click()
+		await expect(page).toHaveURL(/\/plugins\/catalog$/)
 		await expect(expand.first()).toBeVisible()
 
 		// Switch straight to subagents: it must stay collapsed. The old
@@ -135,8 +135,8 @@ test.describe('subagent management', () => {
 		// A manual expand is the user's call and survives the next switch.
 		await expand.first().click()
 		await expect(collapse.first()).toBeVisible()
-		await page.locator('a[href="/plugins"]').click()
-		await expect(page).toHaveURL(/\/plugins$/)
+		await page.locator('a[href="/plugins/catalog"]').click()
+		await expect(page).toHaveURL(/\/plugins\/catalog$/)
 		await expect(collapse.first()).toBeVisible()
 
 		// Leaving for a normal page restores the persisted preference.

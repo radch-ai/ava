@@ -45,7 +45,7 @@ type stubCatalog struct {
 	err    error
 }
 
-func (s stubCatalog) Detail(context.Context, string) (apitypes.CatalogServerDetail, error) {
+func (s stubCatalog) Metadata(context.Context, string) (apitypes.CatalogServerDetail, error) {
 	return s.detail, s.err
 }
 
@@ -109,9 +109,9 @@ func doWithResolver(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler 
 	mux := http.NewServeMux()
 	mux.Handle("GET /mcp/servers/{id}", api.Log(zerolog.Nop(), Get(queries)))
 	mux.Handle("POST /mcp/servers", api.Log(zerolog.Nop(), Create(manager, sqlDB, queries, vaultStore, resolver)))
-	mux.Handle("PATCH /mcp/servers/{id}", api.Log(zerolog.Nop(), Update(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop())))
-	mux.Handle("DELETE /mcp/servers/{id}", api.Log(zerolog.Nop(), Delete(throttle, manager, queries, vaultStore, nil)))
-	mux.Handle("POST /mcp/servers/{id}/refresh", api.Log(zerolog.Nop(), Refresh(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop())))
+	mux.Handle("PATCH /mcp/servers/{id}", api.Log(zerolog.Nop(), Update(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil)))
+	mux.Handle("DELETE /mcp/servers/{id}", api.Log(zerolog.Nop(), Delete(throttle, manager, queries, vaultStore, nil, nil)))
+	mux.Handle("POST /mcp/servers/{id}/refresh", api.Log(zerolog.Nop(), Refresh(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil)))
 	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition", api.Log(zerolog.Nop(), ToolDefinition(queries)))
 	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed", api.Log(zerolog.Nop(), ToolDefinitionViewed(throttle, queries)))
 	rec := httptest.NewRecorder()
@@ -1766,7 +1766,7 @@ func TestPatchDisconnectMidCheckWithdrawsApprovals(t *testing.T) {
 	throttle := api.NewThrottle(time.Nanosecond)
 	mux := http.NewServeMux()
 	mux.Handle("PATCH /mcp/servers/{id}", api.Log(zerolog.Nop(),
-		Update(throttle, manager, sqlDB, queries, vaultStore, nil, zerolog.Nop())))
+		Update(throttle, manager, sqlDB, queries, vaultStore, nil, zerolog.Nop(), nil)))
 
 	reasonCount := func(reason string) int {
 		t.Helper()
@@ -1887,7 +1887,7 @@ func managerConnect(t *testing.T, sqlDB *sql.DB) (*mcp.Client, error) {
 	if err != nil {
 		t.Fatalf("read userinfo row: %v", err)
 	}
-	cfg, err := mcpserver.Config(t.Context(), row, newTestStore(t, sqlDB))
+	cfg, err := mcpserver.Config(t.Context(), row, newTestStore(t, sqlDB), nil)
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}

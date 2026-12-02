@@ -27,7 +27,7 @@
 				>Retry</Button
 			>
 		{/if}
-		<Button variant="outline" href={resolve('/(app)/plugins')}
+		<Button variant="outline" href={resolve('/(app)/plugins/catalog')}
 			>Back to plugins</Button
 		>
 	</div>

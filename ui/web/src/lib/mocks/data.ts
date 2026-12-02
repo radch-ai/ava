@@ -404,7 +404,9 @@ const CATALOG_FEATURED_SEEDS: CatalogServerDetail[] = Array.from(
 		...(i % 4 === 0
 			? { repositoryUrl: `https://github.com/curated/repo-${i + 1}` }
 			: {}),
-		...(i % 6 === 0 ? { websiteUrl: `https://curated.example/${i + 1}` } : {})
+		...(i % 6 === 0 ? { websiteUrl: `https://curated.example/${i + 1}` } : {}),
+		// Capability rides HTTP rows only, and is explicit everywhere.
+		oauthSupported: i % 10 === 0
 	})
 )
 

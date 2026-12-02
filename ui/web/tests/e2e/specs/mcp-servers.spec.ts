@@ -63,7 +63,7 @@ function sidebarLink(page: Page, name: string): Locator {
 
 /** Open the server's detail page from the sidebar row. */
 async function openServerDetail(page: Page, name = SERVER_NAME): Promise<void> {
-	await page.goto('/plugins')
+	await page.goto('/plugins/catalog')
 	await sidebarLink(page, name).click()
 	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
 	await expect(page.getByRole('heading', { name, exact: true })).toBeVisible()
@@ -104,14 +104,14 @@ async function setEchoEnabled(page: Page, enabled: boolean): Promise<void> {
 }
 
 test('the http create form opens on the endpoint field', async ({ page }) => {
-	await page.goto('/plugins')
+	await page.goto('/plugins/catalog')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
 
 	await expect(page.getByLabel('URL')).toBeVisible()
 })
 
 test('a create that cannot connect writes nothing', async ({ page }) => {
-	await page.goto('/plugins')
+	await page.goto('/plugins/catalog')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
 
 	await page.getByLabel('Name').fill(SERVER_NAME)
@@ -125,7 +125,7 @@ test('a create that cannot connect writes nothing', async ({ page }) => {
 test('a healthy create lands a sidebar row with its tools enabled', async ({
 	page
 }) => {
-	await page.goto('/plugins')
+	await page.goto('/plugins/catalog')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
 
 	await page.getByLabel('Name').fill(SERVER_NAME)
@@ -161,7 +161,7 @@ test('a healthy create lands a sidebar row with its tools enabled', async ({
 // Runs after the create: in real mode the suite's own server is the
 // only installed row; mock mode also carries the seeded Notes MCP.
 test('the installed page states the inheritance rule', async ({ page }) => {
-	await page.goto('/plugins')
+	await page.goto('/plugins/catalog')
 	await page.getByRole('link', { name: SERVER_NAME }).click()
 	await expect(page).toHaveURL(/\/plugins\/installed\/mcp\//)
 	await expect(
@@ -433,8 +433,8 @@ test('deleting the server cascades it out of the agent panel', async ({
 	})
 	await expect(dialog).toBeVisible()
 	await dialog.getByRole('button', { name: 'Delete server' }).click()
-	// The page leaves for the index and the row is gone from the sidebar.
-	await expect(page).toHaveURL(/\/plugins$/)
+	// The page leaves for the catalog grid and the row is gone from the sidebar.
+	await expect(page).toHaveURL(/\/plugins\/catalog$/)
 	await expect(sidebarLink(page, SERVER_NAME)).toHaveCount(0)
 	await expect(
 		page.getByRole('switch', { name: 'Enable echo globally' })

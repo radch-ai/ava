@@ -96,7 +96,9 @@ export default defineConfig(({ mode }) => {
 	const avaAddr = env.AVA_ADDR || ':8080'
 	const backendOrigin = `http://${avaAddr.startsWith(':') ? `localhost${avaAddr}` : avaAddr}`
 	const backendProxy = {
-		'/api': { target: backendOrigin, changeOrigin: true },
+		// The API keeps the browser's Host: OAuth callbacks are chosen
+		// from the page a sign-in starts at, not from the listen address.
+		'/api': { target: backendOrigin },
 		'/ws': { target: backendOrigin, ws: true }
 	}
 	const useMocks = env.VITE_USE_MOCKS === 'true'

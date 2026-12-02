@@ -29,9 +29,9 @@ vi.mock('$app/navigation', () => ({
 }))
 
 const { routeState, paramsState, urlState } = vi.hoisted(() => ({
-	routeState: { id: '/(app)/plugins' } as { id: string },
+	routeState: { id: '/(app)/plugins/catalog' } as { id: string },
 	paramsState: {} as Record<string, string>,
-	urlState: { pathname: '/plugins' }
+	urlState: { pathname: '/plugins/catalog' }
 }))
 
 vi.mock('$app/state', () => ({
@@ -88,12 +88,12 @@ afterEach(() => {
 })
 
 describe('plugins layout sidebar structure', () => {
-	it('links the Plugins item back to the plugins index', async () => {
+	it('links the Plugins item back to the catalog', async () => {
 		render(LayoutHost, { installed: listing() })
 
 		const link = page.getByRole('link', { name: 'Plugins' })
 		await expect.element(link).toBeVisible()
-		await expect.element(link).toHaveAttribute('href', '/plugins')
+		await expect.element(link).toHaveAttribute('href', '/plugins/catalog')
 	})
 
 	it('opens the add dialog from the footer button', async () => {
@@ -216,8 +216,8 @@ describe('plugins layout sidebar row actions', () => {
 				expect(invalidate).toHaveBeenCalledWith('plugins:page')
 			)
 		} finally {
-			routeState.id = '/(app)/plugins'
-			urlState.pathname = '/plugins'
+			routeState.id = '/(app)/plugins/catalog'
+			urlState.pathname = '/plugins/catalog'
 			delete paramsState.kind
 			delete paramsState.id
 		}
@@ -267,13 +267,15 @@ describe('plugins layout sidebar row actions', () => {
 			await vi.waitFor(() =>
 				expect(mcpService.deleteMcpServer).toHaveBeenCalledWith('notes-mcp')
 			)
-			await vi.waitFor(() => expect(goto).toHaveBeenCalledWith('/plugins'))
+			await vi.waitFor(() =>
+				expect(goto).toHaveBeenCalledWith('/plugins/catalog')
+			)
 		} finally {
 			// The urlState/routeState/paramsState mocks are shared across
 			// the file: restore the defaults so later tests start from
 			// the index.
-			routeState.id = '/(app)/plugins'
-			urlState.pathname = '/plugins'
+			routeState.id = '/(app)/plugins/catalog'
+			urlState.pathname = '/plugins/catalog'
 			delete paramsState.kind
 			delete paramsState.id
 		}

@@ -29,7 +29,7 @@ func newAuthStack(t *testing.T) http.Handler {
 	t.Helper()
 
 	apiHandler, authSessions, _, err := backend.New(testdb.Open(t, true), zerolog.Nop(),
-		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil)
+		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -37,7 +37,7 @@ func newAuthStack(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatalf("auth.NewMiddleware: %v", err)
 	}
-	return middleware.Authenticate(apiHandler)
+	return middleware.Authenticate(apiHandler, "")
 }
 
 // do runs one request, optionally carrying a session cookie.

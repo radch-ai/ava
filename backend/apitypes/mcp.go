@@ -28,9 +28,14 @@ type McpServer struct {
 	// AllowPrivateNetwork approves loopback/LAN destinations for this
 	// endpoint; AllowPlaintext approves sending credentials to it over
 	// plaintext HTTP.
-	AllowPrivateNetwork bool    `json:"allowPrivateNetwork"`
-	AllowPlaintext      bool    `json:"allowPlaintext"`
-	LastError           *string `json:"lastError,omitempty"`
+	AllowPrivateNetwork bool `json:"allowPrivateNetwork"`
+	AllowPlaintext      bool `json:"allowPlaintext"`
+	// AuthMode names the owner of the connection's Authorization
+	// header: "manual" (the sealed static headers) or "oauth" (the
+	// managed grant a sign-in installed). It describes credential
+	// ownership, never connection health.
+	AuthMode  string  `json:"authMode"`
+	LastError *string `json:"lastError,omitempty"`
 	// Catalog is the display metadata of the catalog entry this server
 	// was installed from; absent for manual or legacy installs.
 	Catalog *CatalogServerDetail `json:"catalog,omitempty"`
@@ -79,6 +84,12 @@ type CreateMcpServerRequest struct {
 // (a destination change invalidates its approval). A transport change is
 // a connection edit; a changed command or args clears the process
 // acknowledgment unless the same patch acknowledges again.
+// On an oauth server, a destination, transport or Authorization-header
+// edit is verified with static credentials alone and switches it to
+// manual when that check succeeds; an explicit authMode="manual" is the
+// same cutover without moving the connection; other edits keep the
+// grant. A failed check leaves the grant and the stored configuration
+// intact.
 type UpdateMcpServerRequest struct {
 	Name           *string           `json:"name,omitempty"`
 	Transport      *string           `json:"transport,omitempty"`
@@ -102,6 +113,12 @@ type UpdateMcpServerRequest struct {
 	// cancels its admitted calls; enabling reconnects best-effort
 	// (degrade, never fail).
 	Enabled *bool `json:"enabled,omitempty"`
+	// AuthMode carries the explicit reverse cutover: "manual" hands the
+	// Authorization header back to the patch's static credentials (or
+	// none), verified without the managed token source, and removes the
+	// managed grant in the same successful commit. Absence keeps the
+	// current owner; "oauth" is rejected — activation is a sign-in.
+	AuthMode *string `json:"authMode,omitempty"`
 }
 
 // McpServerWithToolsResponse is the body of every write that answers a

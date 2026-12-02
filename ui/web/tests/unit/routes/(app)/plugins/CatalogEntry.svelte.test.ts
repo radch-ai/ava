@@ -95,6 +95,15 @@ describe('CatalogEntry', () => {
 		expect(onadd).toHaveBeenCalledTimes(1)
 	})
 
+	it('never offers Connect without a handler', async () => {
+		render(CatalogEntry, {
+			server: { ...entry, oauthSupported: true },
+			onadd: vi.fn()
+		})
+
+		expect(page.getByRole('button', { name: /^Connect / }).query()).toBeNull()
+	})
+
 	it('disables the add button while the template resolves', async () => {
 		render(CatalogEntry, { server: entry, onadd: vi.fn(), busy: true })
 

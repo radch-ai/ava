@@ -79,6 +79,15 @@ type config struct {
 	// blockEcho holds every echo call open until ReleaseEcho runs: a
 	// call that is provably mid-flight while the test acts.
 	blockEcho bool
+	// oauth guards the endpoint behind Bearer authorization.
+	oauth *oauthFixture
+}
+
+// oauthFixture is the WithOAuth configuration: which authorization
+// server the challenge names, and which tokens unlock the endpoint.
+type oauthFixture struct {
+	authorizationServerURL string
+	valid                  func(token string) bool
 }
 
 // Option customizes the fixture.
@@ -195,6 +204,19 @@ func (s *Server) ExpireSession() {
 	}
 }
 
+// WithOAuth guards the fixture behind Bearer authorization: a request
+// whose `Authorization: Bearer <token>` header carries no token valid
+// accepts is answered with a 401 whose Bearer challenge points at
+// authorizationServerURL, and the fixture serves its own RFC 9728
+// protected-resource metadata at the standard well-known path. Combined
+// with an oauthtest server it gives OAuth flow tests a protected MCP
+// resource that really checks issued tokens.
+func WithOAuth(authorizationServerURL string, valid func(token string) bool) Option {
+	return func(c *config) {
+		c.oauth = &oauthFixture{authorizationServerURL: authorizationServerURL, valid: valid}
+	}
+}
+
 // PatternCanary is the pattern-shaped credential the fixture reflects
 // into hostile error bodies — one spelling every leak assertion checks.
 const PatternCanary = "sk-abcdefghijklmnop1234"
@@ -232,6 +254,11 @@ func (s *Server) serve(next http.Handler) http.HandlerFunc {
 		s.mu.Lock()
 		s.headers = r.Header.Clone()
 		s.mu.Unlock()
+		if s.config.oauth != nil {
+			if s.serveOAuth(w, r) {
+				return
+			}
+		}
 		if s.config.delay > 0 {
 			select {
 			case <-time.After(s.config.delay):
@@ -300,6 +327,38 @@ func (s *Server) serve(next http.Handler) http.HandlerFunc {
 		}
 		next.ServeHTTP(w, r)
 	}
+}
+
+// serveOAuth answers the two authorization-guarded paths: the
+// RFC 9728 well-known protected-resource document, and the 401
+// challenge for requests whose Bearer token is not accepted. It
+// reports whether it wrote the response.
+func (s *Server) serveOAuth(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet && r.URL.Path == "/.well-known/oauth-protected-resource" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"resource":"` + s.URL + `","authorization_servers":["` +
+			s.config.oauth.authorizationServerURL + `"],"scopes_supported":["mcp:tools"]}`))
+		return true
+	}
+	if s.config.oauth.validBearer(r.Header.Get("Authorization")) {
+		return false
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+
+		s.URL+`/.well-known/oauth-protected-resource", scope="mcp:tools"`)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	return true
+}
+
+// validBearer reports whether one Authorization header carries a
+// Bearer token the fixture accepts.
+func (o *oauthFixture) validBearer(header string) bool {
+	scheme, token, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "bearer") {
+		return false
+	}
+	return o.valid != nil && o.valid(strings.TrimSpace(token))
 }
 
 // mustJSON renders one string as a JSON literal.

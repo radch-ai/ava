@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
@@ -17,6 +18,10 @@ type Sessions interface {
 	// Verify reports whether id is a live session. A tampered or
 	// copied envelope fails here, sealed-entry AEAD being the check.
 	Verify(ctx context.Context, id string) error
+	// VerifyIn is Verify through caller-supplied queries — the caller's
+	// open transaction — so a decision that depends on the session
+	// being live commits atomically with whatever revokes it.
+	VerifyIn(ctx context.Context, queries *db.Queries, id string) error
 	// Revoke deletes the session; revoking an unknown id is not an
 	// error.
 	Revoke(ctx context.Context, id string) error
@@ -43,6 +48,11 @@ func (s vaultSessions) Create(ctx context.Context, id string, meta []byte) error
 
 func (s vaultSessions) Verify(ctx context.Context, id string) error {
 	_, _, err := s.store.Get(ctx, vault.NameRuntime, sessionEntryPrefix+id)
+	return err
+}
+
+func (s vaultSessions) VerifyIn(ctx context.Context, queries *db.Queries, id string) error {
+	_, _, err := s.store.GetThrough(ctx, queries, vault.NameRuntime, sessionEntryPrefix+id)
 	return err
 }
 

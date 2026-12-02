@@ -33,6 +33,8 @@ test.describe('plugins catalog', () => {
 	}) => {
 		await page.goto('/plugins')
 
+		await expect(page).toHaveURL(/\/plugins\/catalog$/)
+
 		await expect(
 			page.getByRole('heading', { name: 'Featured', exact: true })
 		).toBeVisible()
@@ -43,8 +45,8 @@ test.describe('plugins catalog', () => {
 		await page.getByRole('button', { name: 'Next' }).click()
 		await expect(page.getByText('Page 2')).toBeVisible()
 		// Page two's count pins the whole snapshot: the embedded
-		// curated 27 (7 here) in real runs, 45 seeds (20) in mocks.
-		await expect(entries).toHaveCount(useMocks ? 20 : 7)
+		// curated 26 (6 here) in real runs, 45 seeds (20) in mocks.
+		await expect(entries).toHaveCount(useMocks ? 20 : 6)
 		// The pager's disabled-at-the-end rules are unit-covered; here the
 		// back edge proves cursor history survived the forward step.
 		await expect(page.getByRole('button', { name: 'Previous' })).toBeEnabled()
@@ -54,7 +56,7 @@ test.describe('plugins catalog', () => {
 	})
 
 	test('searches the catalog independently of installed', async ({ page }) => {
-		await page.goto('/plugins')
+		await page.goto('/plugins/catalog')
 		const entries = page.locator('[data-catalog-entry]')
 		await expect(entries).toHaveCount(20)
 
@@ -71,14 +73,14 @@ test.describe('plugins catalog', () => {
 	test('links each entry to its detail page and keeps + independent', async ({
 		page
 	}) => {
-		await page.goto('/plugins')
+		await page.goto('/plugins/catalog')
 		const first = page.locator('[data-catalog-entry]').first()
 		await expect(first).toBeVisible()
 
 		// The identity block is a link; the trailing + is a sibling
 		// control, so adding never navigates.
 		await expect(first.getByRole('link')).toHaveCount(1)
-		await expect(first.getByRole('button')).toHaveCount(1)
+		await expect(first.getByRole('button', { name: /^Add / })).toHaveCount(1)
 		await expect(first.getByRole('link')).toHaveAttribute(
 			'href',
 			/\/plugins\/catalog\/[A-Za-z0-9_-]+$/
@@ -90,14 +92,15 @@ test.describe('plugins catalog', () => {
 	}) => {
 		requireRegistryStub()
 
-		await page.goto('/plugins')
+		await page.goto('/plugins/catalog')
 		const entries = page.locator('[data-catalog-entry]')
 		await expect(entries).toHaveCount(20)
 
 		// The first row's + prefills the shared setup dialog from the
 		// entry's install template: the mock's Featured 1, the curated
-		// GitHub entry against the stub.
-		await entries.first().getByRole('button').click()
+		// GitHub entry against the stub. A Featured row may also offer
+		// Connect, so the Add action is named.
+		await entries.first().getByRole('button', { name: /^Add / }).click()
 		await expect(page.getByLabel('Name')).toHaveValue(
 			useMocks ? 'Featured 1' : 'GitHub'
 		)
@@ -114,7 +117,7 @@ test.describe('plugins catalog', () => {
 	test('switches to the registry listing', async ({ page }) => {
 		requireRegistryStub()
 
-		await page.goto('/plugins')
+		await page.goto('/plugins/catalog')
 		await expect(page.locator('[data-catalog-entry]')).toHaveCount(20)
 
 		await page.getByRole('button', { name: 'MCP Registry' }).click()
@@ -140,7 +143,7 @@ test.describe('catalog plugin detail', () => {
 	test.beforeEach(() => requireRegistryStub())
 
 	test('links from a row and restores browsing on Back', async ({ page }) => {
-		await page.goto('/plugins')
+		await page.goto('/plugins/catalog')
 		await expect(page.locator('[data-catalog-entry]')).toHaveCount(20)
 		await page.getByRole('button', { name: 'Next' }).click()
 		await expect(page.getByText('Page 2')).toBeVisible()
@@ -170,12 +173,12 @@ test.describe('catalog plugin detail', () => {
 		await page.goBack()
 		await expect(page.getByText('Page 2')).toBeVisible()
 		await expect(page.locator('[data-catalog-entry]')).toHaveCount(
-			useMocks ? 20 : 7
+			useMocks ? 20 : 6
 		)
 	})
 
 	test('loads a detail URL directly', async ({ page }) => {
-		await page.goto('/plugins')
+		await page.goto('/plugins/catalog')
 		const link = page.locator('[data-catalog-entry]').first().getByRole('link')
 		const title = ((await link.getAttribute('aria-label')) ?? '').trim()
 		const href = await link.getAttribute('href')
@@ -201,7 +204,7 @@ test.describe('catalog plugin detail', () => {
 			mcp = await startMcpFixture('127.0.0.1', 3520)
 		}
 		try {
-			await page.goto('/plugins')
+			await page.goto('/plugins/catalog')
 			await page
 				.getByRole('link', {
 					name: useMocks ? 'Featured 1' : 'GitHub',
@@ -247,7 +250,7 @@ test.describe('catalog plugin detail', () => {
 				await page.getByRole('button', { name: 'Remove' }).click()
 				const dialog = page.getByRole('alertdialog')
 				await dialog.getByRole('button', { name: 'Delete server' }).click()
-				await expect(page).toHaveURL(/\/plugins$/)
+				await expect(page).toHaveURL(/\/plugins\/catalog$/)
 			}
 		} finally {
 			await mcp?.close()

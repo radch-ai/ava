@@ -231,7 +231,7 @@
 					isActive={(page.route.id ?? '').startsWith('/(app)/plugins')}
 				>
 					{#snippet child({ props })}
-						<a href={resolve('/(app)/plugins')} {...props}>
+						<a href={resolve('/(app)/plugins/catalog')} {...props}>
 							<Puzzle class="size-4" />
 							<span class="font-medium group-data-[collapsible=icon]:hidden"
 								>Plugins</span

@@ -61,6 +61,22 @@ const (
 	TransportHTTP  = "http"
 )
 
+// Owners of an http connection's Authorization header. The empty value
+// means manual, the pre-OAuth default.
+const (
+	AuthModeManual = "manual"
+	AuthModeOAuth  = "oauth"
+)
+
+// TokenSource supplies a valid access token for the bound MCP resource,
+// refreshing it when needed. Implementations are safe for concurrent
+// use and bound each caller's context for any network work. An error is
+// an ordinary transport failure: the request is not dispatched and
+// nothing is retried.
+type TokenSource interface {
+	Token(ctx context.Context) (string, error)
+}
+
 // ServerConfig is one mcp_servers row resolved for connection. Header and
 // env values are already unsealed by the caller; this package never
 // touches the vault. The two policy flags are administrator approvals
@@ -85,6 +101,19 @@ type ServerConfig struct {
 	// loopback/LAN endpoint. Credential-free HTTP needs no approval;
 	// public HTTP stays credential-free.
 	AllowPlaintext bool
+	// AuthMode names the owner of the Authorization header: manual (or
+	// empty, the default — the sealed headers) or oauth (Tokens). The
+	// two never share the header; a stdio server has neither.
+	AuthMode string
+	// OAuthGeneration is the opaque credential generation the managed
+	// grant was activated under; part of a connection's identity.
+	OAuthGeneration string
+	// Tokens supplies the managed access token; required for oauth.
+	Tokens TokenSource
+	// TokenSecrets holds the managed grant's live secret values, so
+	// every redaction view built around this connection follows a
+	// rotation. Nil for manual connections.
+	TokenSecrets *security.SecretSet
 }
 
 // CatalogID is the DB-only catalog id: "{slug}:{remoteName}".
@@ -154,6 +183,9 @@ func (c ServerConfig) validate() error {
 		if c.AllowPrivateNetwork || c.AllowPlaintext {
 			return errors.New("stdio transport has no destination approvals")
 		}
+		if c.AuthMode != "" && c.AuthMode != AuthModeManual {
+			return errors.New("stdio transport takes no managed oauth grant")
+		}
 		return nil
 	case TransportHTTP:
 		if c.Command != "" || len(c.Args) > 0 || len(c.Env) > 0 || c.InheritEnv {
@@ -168,6 +200,23 @@ func (c ServerConfig) validate() error {
 		}
 		if u.User != nil {
 			return errURLCredentials
+		}
+		switch c.AuthMode {
+		case "", AuthModeManual:
+			if c.Tokens != nil || c.OAuthGeneration != "" {
+				return errors.New("manual transport carries no managed oauth grant")
+			}
+		case AuthModeOAuth:
+			if c.Tokens == nil || c.OAuthGeneration == "" {
+				return errors.New("oauth transport needs a token source and a credential generation")
+			}
+			for key := range c.Headers {
+				if strings.EqualFold(key, "Authorization") {
+					return errAuthorizationOwned
+				}
+			}
+		default:
+			return fmt.Errorf("unsupported auth mode %q", c.AuthMode)
 		}
 		return nil
 	default:
@@ -185,6 +234,11 @@ func (c ServerConfig) Validate() error { return c.validate() }
 var errURLCredentials = errors.New(
 	"credential-bearing URL userinfo is not allowed: pass credentials via sealed headers")
 
+// errAuthorizationOwned: the managed grant owns the Authorization
+// header of an oauth connection; a static one would compete with it.
+var errAuthorizationOwned = errors.New(
+	"a static Authorization header and the managed oauth grant cannot both own the header")
+
 // sameConfig reports whether a cached client already serves cfg. Secret
 // maps and args are compared by value; Timeout compares the effective
 // value and the policy flags are part of a connection's identity.
@@ -198,7 +252,9 @@ func sameConfig(a, b ServerConfig) bool {
 		maps.Equal(a.Headers, b.Headers) &&
 		a.timeout() == b.timeout() &&
 		a.AllowPrivateNetwork == b.AllowPrivateNetwork &&
-		a.AllowPlaintext == b.AllowPlaintext
+		a.AllowPlaintext == b.AllowPlaintext &&
+		a.AuthMode == b.AuthMode &&
+		a.OAuthGeneration == b.OAuthGeneration
 }
 
 // Manager owns the live clients, one per server id.

@@ -18,11 +18,19 @@
 	} = $props()
 </script>
 
+<!-- The name block takes whatever the actions leave and truncates
+     inside it; the actions keep their size and only wrap on a screen
+     narrower than they are. -->
 <header class="flex flex-wrap items-center justify-between gap-4">
-	<div class="flex min-w-0 items-center gap-4">
-		<PluginIcon url={iconUrl ?? ''} class="bg-muted/40 size-12 rounded-xl" />
+	<div class="flex min-w-0 flex-1 items-center gap-4">
+		<PluginIcon
+			url={iconUrl ?? ''}
+			class="bg-muted/40 size-12 shrink-0 rounded-xl"
+		/>
 		<div class="min-w-0">
-			<h1 class="truncate text-2xl font-semibold tracking-tight">{name}</h1>
+			<h1 class="truncate text-2xl font-semibold tracking-tight" title={name}>
+				{name}
+			</h1>
 			{#if canonicalName}
 				<p class="text-muted-foreground truncate font-mono text-xs">
 					{canonicalName}

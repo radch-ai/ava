@@ -59,11 +59,17 @@ func NewStore(sqlDB *sql.DB, master tink.AEAD) (*Store, error) {
 // Put seals plaintext and inserts the entry, overwriting any existing
 // entry at the same (vault, name).
 func (s *Store) Put(ctx context.Context, vaultName, name, kind string, plaintext, meta []byte) error {
+	return s.PutThrough(ctx, s.q, vaultName, name, kind, plaintext, meta)
+}
+
+// PutThrough is Put through caller-supplied queries — the caller's open
+// transaction — so an entry and the row it belongs to commit together.
+func (s *Store) PutThrough(ctx context.Context, queries *db.Queries, vaultName, name, kind string, plaintext, meta []byte) error {
 	envelope, err := seal(s.aead, vaultName, name, plaintext)
 	if err != nil {
 		return err
 	}
-	err = s.q.PutVaultEntry(ctx, db.PutVaultEntryParams{
+	err = queries.PutVaultEntry(ctx, db.PutVaultEntryParams{
 		Vault:     vaultName,
 		Name:      name,
 		Kind:      kind,
@@ -121,11 +127,17 @@ func (s *Store) Has(ctx context.Context, vaultName, name string) (bool, error) {
 // Replace seals plaintext over an existing entry; a missing entry is
 // ErrNotFound — change means replace, not silently create.
 func (s *Store) Replace(ctx context.Context, vaultName, name string, plaintext, meta []byte) error {
+	return s.ReplaceThrough(ctx, s.q, vaultName, name, plaintext, meta)
+}
+
+// ReplaceThrough is Replace through caller-supplied queries — the
+// caller's open transaction, like PutThrough.
+func (s *Store) ReplaceThrough(ctx context.Context, queries *db.Queries, vaultName, name string, plaintext, meta []byte) error {
 	envelope, err := seal(s.aead, vaultName, name, plaintext)
 	if err != nil {
 		return err
 	}
-	n, err := s.q.ReplaceVaultEntry(ctx, db.ReplaceVaultEntryParams{
+	n, err := queries.ReplaceVaultEntry(ctx, db.ReplaceVaultEntryParams{
 		Envelope:  envelope,
 		Meta:      string(meta),
 		UpdatedAt: time.Now().UnixMilli(),
@@ -143,7 +155,13 @@ func (s *Store) Replace(ctx context.Context, vaultName, name string, plaintext, 
 
 // Delete removes the entry; deleting a missing entry returns ErrNotFound.
 func (s *Store) Delete(ctx context.Context, vaultName, name string) error {
-	n, err := s.q.DeleteVaultEntry(ctx, db.DeleteVaultEntryParams{Vault: vaultName, Name: name})
+	return s.DeleteThrough(ctx, s.q, vaultName, name)
+}
+
+// DeleteThrough is Delete through caller-supplied queries — the
+// caller's open transaction, like PutThrough.
+func (s *Store) DeleteThrough(ctx context.Context, queries *db.Queries, vaultName, name string) error {
+	n, err := queries.DeleteVaultEntry(ctx, db.DeleteVaultEntryParams{Vault: vaultName, Name: name})
 	if err != nil {
 		return fmt.Errorf("delete vault entry %s/%s: %w", vaultName, name, err)
 	}

@@ -1,27 +1,32 @@
 <script lang="ts">
-	import { LoaderCircle, Plus } from '@lucide/svelte'
-	import { Button } from '#components/ui/button'
 	import type { CatalogServer } from '#lib/types/catalog'
 	import { encodeCatalogSlug } from '#lib/utils/catalog-slug'
 	import { resolve } from '$app/paths'
+	import CatalogActions from './CatalogActions.svelte'
 	import PluginIcon from './PluginIcon.svelte'
 
 	let {
 		server,
 		busy = false,
-		onadd
+		busyConnect = false,
+		onadd,
+		onconnect
 	}: {
 		server: CatalogServer
 		/** True while this entry's install template resolves. */
 		busy?: boolean
+		/** True while this entry's sign-in attempt starts. */
+		busyConnect?: boolean
 		/** Opens the prefilled setup dialog for this entry. */
 		onadd?: () => void
+		/** Opens the sign-in flow for this entry. */
+		onconnect?: () => void
 	} = $props()
 
 	// The published title is an offer; the canonical name is the truth.
 	let label = $derived(server.title || server.name)
-	// The row's identity block opens the entry's page; + stays a
-	// sibling action, so adding never navigates.
+	// The row's identity block opens the entry's page; the actions stay
+	// siblings, so adding or connecting never navigates.
 	let href = $derived(
 		resolve('/(app)/plugins/catalog/[slugid]', {
 			slugid: encodeCatalogSlug(server.name)
@@ -51,20 +56,13 @@
 		</div>
 	</a>
 	{#if onadd}
-		<Button
+		<CatalogActions
+			entry={onconnect ? server : { ...server, oauthSupported: false }}
 			size="icon"
-			variant="ghost"
-			class="size-8 shrink-0"
-			aria-label={`Add ${label}`}
-			title="Add"
-			onclick={() => onadd?.()}
-			disabled={busy}
-		>
-			{#if busy}
-				<LoaderCircle class="size-4 animate-spin" />
-			{:else}
-				<Plus class="size-4" />
-			{/if}
-		</Button>
+			busyAdd={busy}
+			{busyConnect}
+			onadd={() => onadd?.()}
+			onconnect={() => onconnect?.()}
+		/>
 	{/if}
 </div>

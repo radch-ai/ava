@@ -7,6 +7,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/mcpserver"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	"github.com/radch-ai/ava/backend/internal/tools"
@@ -25,6 +26,9 @@ type TurnService struct {
 	registry   *tools.Registry
 	logger     zerolog.Logger
 	admitter   *tooladmission.Admitter
+	// grants resolves the managed OAuth grants of oauth-mode server
+	// rows; backend.New shares the same store with the MCP routes.
+	grants mcpserver.GrantResolver
 	// catalog is the last tier of context-window resolution: the
 	// vendored models.dev snapshot. nil knows nothing.
 	catalog *modelcatalog.Catalog

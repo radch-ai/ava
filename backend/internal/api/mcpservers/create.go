@@ -60,7 +60,7 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 				_ = api.WriteError(w, http.StatusBadRequest, "Catalog name too long")
 				return nil // handled client error
 			}
-			detail, err := resolver.Detail(r.Context(), catalogName)
+			detail, err := resolver.Metadata(r.Context(), catalogName)
 			if err != nil {
 				if errors.Is(err, catalog.ErrNotExist) {
 					_ = api.WriteError(w, http.StatusBadRequest,

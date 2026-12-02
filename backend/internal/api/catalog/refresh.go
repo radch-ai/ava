@@ -22,29 +22,48 @@ import (
 // upstream from streaming the refresh to death.
 const maxRefreshBody = 2 << 20 // 2 MiB
 
+// ManifestEntry is one curated Featured reference: the registry identity
+// plus the sign-in capability ava records for it. The authored value is
+// copied verbatim into the snapshot; refresh never probes it.
+type ManifestEntry struct {
+	Name           string
+	OAuthSupported bool
+}
+
 // ParseManifest decodes the curated reference list: an ordered JSON
-// array of canonical registry names. It rejects anything the runtime
-// could not resolve exactly — empty, padded, or duplicated identities —
-// before any network traffic happens.
-func ParseManifest(data []byte) ([]string, error) {
-	var names []string
-	if err := json.Unmarshal(data, &names); err != nil {
-		return nil, fmt.Errorf("manifest must be a JSON array of names: %w", err)
+// array of {name, oauthSupported} objects. It rejects anything the
+// runtime could not resolve exactly — empty or padded identities,
+// duplicates, a missing capability — before any network traffic.
+func ParseManifest(data []byte) ([]ManifestEntry, error) {
+	var raw []struct {
+		Name           string `json:"name"`
+		OAuthSupported *bool  `json:"oauthSupported"`
 	}
-	seen := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		if name == "" {
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("manifest must be a JSON array of {name, oauthSupported} objects: %w", err)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	entries := make([]ManifestEntry, 0, len(raw))
+	for _, entry := range raw {
+		if entry.Name == "" {
 			return nil, fmt.Errorf("manifest contains an empty name")
 		}
-		if strings.TrimSpace(name) != name || strings.ContainsFunc(name, unicode.IsSpace) {
-			return nil, fmt.Errorf("manifest name %q has stray whitespace", name)
+		if strings.TrimSpace(entry.Name) != entry.Name || strings.ContainsFunc(entry.Name, unicode.IsSpace) {
+			return nil, fmt.Errorf("manifest name %q has stray whitespace", entry.Name)
 		}
-		if _, dup := seen[name]; dup {
-			return nil, fmt.Errorf("manifest contains duplicate name %q", name)
+		if entry.OAuthSupported == nil {
+			return nil, fmt.Errorf("manifest entry %q must set oauthSupported explicitly", entry.Name)
 		}
-		seen[name] = struct{}{}
+		if _, dup := seen[entry.Name]; dup {
+			return nil, fmt.Errorf("manifest contains duplicate name %q", entry.Name)
+		}
+		seen[entry.Name] = struct{}{}
+		entries = append(entries, ManifestEntry{
+			Name:           entry.Name,
+			OAuthSupported: *entry.OAuthSupported,
+		})
 	}
-	return names, nil
+	return entries, nil
 }
 
 // ParseSnapshot decodes and validates the committed display snapshot.
@@ -64,6 +83,9 @@ func ParseSnapshot(data []byte) ([]apitypes.CatalogServer, error) {
 			return nil, fmt.Errorf("snapshot contains duplicate name %q", entry.Name)
 		}
 		seen[entry.Name] = struct{}{}
+		if entry.OAuthSupported == nil {
+			return nil, fmt.Errorf("snapshot entry %q missing oauthSupported", entry.Name)
+		}
 		if bad := unsafeStoredURL(entry.IconURL); bad != "" {
 			return nil, fmt.Errorf("snapshot entry %q has unsafe iconUrl %q", entry.Name, bad)
 		}
@@ -108,7 +130,7 @@ func Refresh(ctx context.Context, opts RefreshOptions) error {
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
 	}
-	names, err := ParseManifest(manifestData)
+	refs, err := ParseManifest(manifestData)
 	if err != nil {
 		return fmt.Errorf("parse manifest %s: %w", opts.ManifestPath, err)
 	}
@@ -127,13 +149,16 @@ func Refresh(ctx context.Context, opts RefreshOptions) error {
 		},
 	}
 
-	entries := make([]apitypes.CatalogServer, 0, len(names))
-	for _, name := range names {
-		entry, err := resolveLatest(ctx, client, opts.BaseURL, name)
+	entries := make([]apitypes.CatalogServer, 0, len(refs))
+	for _, ref := range refs {
+		entry, err := resolveLatest(ctx, client, opts.BaseURL, ref.Name)
 		if err != nil {
-			return fmt.Errorf("refresh %q: %w", name, err)
+			return fmt.Errorf("refresh %q: %w", ref.Name, err)
 		}
-		entries = append(entries, cardView(normalizeEntry(entry)))
+		card := cardView(normalizeEntry(entry))
+		supported := ref.OAuthSupported
+		card.OAuthSupported = &supported
+		entries = append(entries, card)
 	}
 
 	// Validate the complete result, then serialize deterministically:

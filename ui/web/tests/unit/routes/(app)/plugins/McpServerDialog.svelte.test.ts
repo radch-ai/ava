@@ -24,6 +24,7 @@ vi.mock('#lib/services/mcp', () => ({
 // the state an operator reaches by editing the flags.
 const server: McpServer = {
 	id: 'notes-mcp',
+	authMode: 'manual',
 	name: 'Notes MCP',
 	transport: 'http',
 	url: 'http://127.0.0.1:3333/mcp',
@@ -321,6 +322,7 @@ describe('McpServerDialog create', () => {
 const stdioServer: McpServer = {
 	id: 'local-notes',
 	name: 'Local Notes',
+	authMode: 'manual',
 	transport: 'stdio',
 	command: 'npx',
 	args: ['-y', 'notes-server'],
@@ -514,6 +516,7 @@ function templateSaved(): McpServerWithToolsResponse {
 		server: {
 			id: 'saved-1',
 			name: 'Saved',
+			authMode: 'manual',
 			transport: 'http',
 			url: 'https://mcp.example/mcp',
 			enabled: true,

@@ -75,7 +75,10 @@ type Options struct {
 	ServerID     string // "" for built-ins
 	CatalogID    string // "{slug}:{remote}" or the built-in id
 	KnownSecrets []string
-	Timeout      time.Duration
+	// SecretSets are live value sets (a rotating OAuth grant) the
+	// scrubber follows for the whole life of the wrapped tool.
+	SecretSets []*security.SecretSet
+	Timeout    time.Duration
 }
 
 // Scrubber is the secret scrubber re-exported for backend's public
@@ -146,9 +149,11 @@ func (a *Admitter) Registry() *CancelRegistry { return a.registry }
 
 // Wrap rides one invokable on the admission chain.
 func (a *Admitter) Wrap(inner tool.InvokableTool, info *schema.ToolInfo, opts Options) tool.InvokableTool {
+	scrub := security.NewScrubber(opts.KnownSecrets)
+	scrub.Watch(opts.SecretSets...)
 	return &admittingTool{
 		admitter: a, inner: inner, info: info, opts: opts,
-		scrub: security.NewScrubber(opts.KnownSecrets),
+		scrub: scrub,
 	}
 }
 
@@ -158,9 +163,9 @@ type admittingTool struct {
 	inner    tool.InvokableTool
 	info     *schema.ToolInfo
 	opts     Options
-	// scrub is built once per wrapped tool — this configuration's
-	// known values never change — and reused by every invocation and
-	// every audit row through it.
+	// scrub is built once per wrapped tool — the exact values known at
+	// build time, plus the watched grant sets, which rotate in place —
+	// and reused by every invocation and every audit row through it.
 	scrub *security.Scrubber
 }
 

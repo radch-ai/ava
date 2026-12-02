@@ -409,7 +409,7 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	srv := mcptest.Start(t)
 	row := seedServer(t, sqlDB, "helper", srv.URL)
 
-	cfg, err := mcpserver.Config(t.Context(), row, store)
+	cfg, err := mcpserver.Config(t.Context(), row, store, nil)
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
@@ -481,7 +481,7 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read server: %v", err)
 	}
-	cfg, err := mcpserver.Config(t.Context(), row, store)
+	cfg, err := mcpserver.Config(t.Context(), row, store, nil)
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
@@ -751,7 +751,7 @@ func TestPublishReusesStagedListing(t *testing.T) {
 	srv := mcptest.Start(t)
 	row := seedServer(t, sqlDB, "helper", srv.URL)
 
-	cfg, err := mcpserver.Config(t.Context(), row, store)
+	cfg, err := mcpserver.Config(t.Context(), row, store, nil)
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
@@ -793,7 +793,7 @@ func TestPublishVerifiedRejectKeepsServingClient(t *testing.T) {
 		t.Fatal("discover did not install a client")
 	}
 
-	cfg, err := mcpserver.Config(t.Context(), row, store)
+	cfg, err := mcpserver.Config(t.Context(), row, store, nil)
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
@@ -843,7 +843,7 @@ func TestDefinitionDigests(t *testing.T) {
 	t.Cleanup(manager.CloseAll)
 	row := seedServer(t, sqlDB, "helper", mcptest.Start(t).URL)
 
-	cfg, err := mcpserver.Config(t.Context(), row, store)
+	cfg, err := mcpserver.Config(t.Context(), row, store, nil)
 	if err != nil {
 		t.Fatalf("config: %v", err)
 	}
@@ -885,5 +885,30 @@ func TestDefinitionDigests(t *testing.T) {
 	}
 	if changed.ReviewedDigest != baseline.DefinitionDigest {
 		t.Fatal("republish moved the reviewed baseline")
+	}
+}
+
+// An oauth row must never resolve as manual: a missing grant resolver
+// is an error, and only the explicit static read skips the grant.
+func TestConfigRequiresAGrantResolverForOAuthRows(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	testdb.SeedMcpServer(t, sqlDB, "helper", "http://127.0.0.1:1/mcp")
+	if n, err := queries.SetMcpServerAuth(t.Context(), db.SetMcpServerAuthParams{
+		AuthMode: mcp.AuthModeOAuth, OauthGeneration: "gen-1", HeaderKeys: "[]",
+		ID: "helper", ExpectAuthMode: mcp.AuthModeManual,
+	}); err != nil || n != 1 {
+		t.Fatalf("set auth: rows=%d err=%v", n, err)
+	}
+	row, err := queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mcpserver.Config(t.Context(), row, newStore(t, sqlDB), nil); err == nil {
+		t.Fatal("an oauth row resolved without a grant resolver")
+	}
+	cfg, err := mcpserver.ConfigStatic(t.Context(), row, newStore(t, sqlDB))
+	if err != nil || cfg.AuthMode == mcp.AuthModeOAuth || cfg.Tokens != nil {
+		t.Fatalf("static read of an oauth row = %+v, %v; want a manual config", cfg, err)
 	}
 }

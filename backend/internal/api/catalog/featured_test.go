@@ -146,7 +146,7 @@ func TestFeaturedServesEmbeddedSnapshotWithoutRegistry(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &rawSnapshot); err != nil {
 		t.Fatalf("decode raw body: %v", err)
 	}
-	allowed := map[string]bool{"name": true, "title": true, "description": true, "iconUrl": true}
+	allowed := map[string]bool{"name": true, "title": true, "description": true, "iconUrl": true, "oauthSupported": true}
 	for i, entry := range rawSnapshot.Servers {
 		for key := range entry {
 			if !allowed[key] {
@@ -247,7 +247,7 @@ func TestFeaturedSnapshotMatchesManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names, err := ParseManifest(manifestData)
+	refs, err := ParseManifest(manifestData)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,12 +255,15 @@ func TestFeaturedSnapshotMatchesManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != len(snapshot) {
-		t.Fatalf("manifest has %d names, snapshot %d entries", len(names), len(snapshot))
+	if len(refs) != len(snapshot) {
+		t.Fatalf("manifest has %d references, snapshot %d entries", len(refs), len(snapshot))
 	}
-	for i := range names {
-		if names[i] != snapshot[i].Name {
-			t.Fatalf("position %d: manifest %q vs snapshot %q", i, names[i], snapshot[i].Name)
+	for i := range refs {
+		if refs[i].Name != snapshot[i].Name {
+			t.Fatalf("position %d: manifest %q vs snapshot %q", i, refs[i].Name, snapshot[i].Name)
+		}
+		if snapshot[i].OAuthSupported == nil || *snapshot[i].OAuthSupported != refs[i].OAuthSupported {
+			t.Fatalf("position %d: manifest support %v vs snapshot %v", i, refs[i].OAuthSupported, snapshot[i].OAuthSupported)
 		}
 	}
 }

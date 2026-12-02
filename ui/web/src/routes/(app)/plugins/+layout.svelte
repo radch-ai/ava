@@ -141,7 +141,7 @@
 				page.route.id === '/(app)/plugins/installed/[kind]/[id]' &&
 				page.params.id === row.id
 			) {
-				void goto(resolve('/(app)/plugins'))
+				void goto(resolve('/(app)/plugins/catalog'))
 			}
 		} catch (e) {
 			actionError = errorMessage(e, 'Failed to delete server')
@@ -169,13 +169,15 @@
 				</Sidebar.Group>
 				<Sidebar.Group class="pb-0">
 					<Sidebar.Menu>
-						<!-- Plugins is wired to the plugins index: the back
-					     target from the detail pages. Skills waits for
-					     its own page. -->
+						<!-- Plugins is wired to the catalog: the back target
+					     from the detail pages. Skills waits for its own
+					     page. -->
 						<Sidebar.MenuItem>
-							<Sidebar.MenuButton isActive={page.route.id === '/(app)/plugins'}>
+							<Sidebar.MenuButton
+								isActive={page.route.id === '/(app)/plugins/catalog'}
+							>
 								{#snippet child({ props })}
-									<a href={resolve('/(app)/plugins')} {...props}>
+									<a href={resolve('/(app)/plugins/catalog')} {...props}>
 										<Puzzle class="size-4" />
 										<span class="font-medium">Plugins</span>
 									</a>

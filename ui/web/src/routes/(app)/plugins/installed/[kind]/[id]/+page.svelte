@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Pencil, RefreshCw, Trash2 } from '@lucide/svelte'
+	import { LoaderCircle, Pencil, RefreshCw, Trash2 } from '@lucide/svelte'
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 	import * as AlertDialog from '#components/ui/alert-dialog'
 	import { Button } from '#components/ui/button'
@@ -12,23 +12,32 @@
 		refreshMcpServer,
 		updateMcpServer
 	} from '#lib/services/mcp'
+	import {
+		type OAuthNotice as Notice,
+		oauthReturnNotice
+	} from '#lib/services/oauth'
 	import { toggleTool } from '#lib/services/tools'
 	import type {
 		McpServer,
 		McpServerWithToolsResponse,
 		McpToolDefinitionResponse
 	} from '#lib/types/mcp'
+	import type { OAuthClientSetup } from '#lib/types/oauth'
 	import type { Tool } from '#lib/types/tool'
 	import { errorMessage } from '#lib/utils/errors'
 	import { createToggleQueue } from '#lib/utils/toggle-queue.svelte'
 	import { goto, invalidate } from '$app/navigation'
 	import { resolve } from '$app/paths'
+	import { page } from '$app/state'
 	import DescriptionSection from '../../../detail/DescriptionSection.svelte'
 	import DetailShell from '../../../detail/DetailShell.svelte'
 	import InfoGrid from '../../../detail/InfoGrid.svelte'
 	import PluginHeader from '../../../detail/PluginHeader.svelte'
 	import ToolsSection from '../../../detail/ToolsSection.svelte'
 	import McpServerDialog from '../../../McpServerDialog.svelte'
+	import OAuthNotice from '../../../OAuthNotice.svelte'
+	import OAuthSetupDialog from '../../../OAuthSetupDialog.svelte'
+	import { connectOAuth } from '../../../oauth-flow'
 	import type { PageData } from './$types'
 
 	let { data }: { data: PageData } = $props()
@@ -62,8 +71,8 @@
 		onError: (message) => (toggleError = message)
 	})
 
-	// The server's own kill switch (MCP only): it gates the Tools
-	// heading and the sidebar row, so both scopes refresh.
+	// The server's own kill switch (MCP only): it has its own section
+	// above the tools and gates the sidebar row, so both scopes refresh.
 	let savedServers = new SvelteMap<string, boolean>()
 	let serverToggleError = $state<string | null>(null)
 	const serverQueue = createToggleQueue<McpServer>({
@@ -85,6 +94,66 @@
 	let actionError = $state<string | null>(null)
 	let confirmDelete = $state(false)
 	let editOpen = $state(false)
+
+	// Sign-in outcome: a callback return rides the URL (so any navigation
+	// drops it); a prepare/start failure that never left the page sets the
+	// local copy until the next attempt replaces it.
+	let localNotice = $state<Notice | null>(null)
+	let returned = $derived(oauthReturnNotice(page.url, mcpServer?.name ?? ''))
+	let notice = $derived(localNotice ?? returned)
+	let setup = $state<OAuthClientSetup | null>(null)
+	let setupAttempt = $state('')
+	let setupOpen = $state(false)
+	let connecting = $state(false)
+
+	// The route instance is reused across sibling installed pages: state
+	// from one plugin must never paint on the next (or on a built-in).
+	let pluginKey = $derived(
+		data.kind === 'mcp' ? `mcp:${data.server.id}` : `builtin:${data.tool.id}`
+	)
+	let lastPluginKey = ''
+	$effect.pre(() => {
+		const key = pluginKey
+		if (lastPluginKey && key !== lastPluginKey) {
+			localNotice = null
+			setup = null
+			setupAttempt = ''
+			setupOpen = false
+			connecting = false
+		}
+		lastPluginKey = key
+	})
+
+	async function connect(): Promise<void> {
+		if (!mcpServer || connecting) return
+		const serverId = mcpServer.id
+		// A resolution that lands after the user moved on belongs to the
+		// page that started it, never to the one now shown.
+		const current = () => mcpServer?.id === serverId
+		connecting = true
+		localNotice = null
+		try {
+			await connectOAuth(
+				{ serverId },
+				{
+					returnTo: page.url.pathname,
+					name: mcpServer.name,
+					onSetup: (next, attemptId) => {
+						if (!current()) return
+						setup = next
+						setupAttempt = attemptId
+						setupOpen = true
+					},
+					onNotice: (next) => {
+						if (current()) localNotice = next
+					},
+					mayProceed: current
+				}
+			)
+		} finally {
+			if (current()) connecting = false
+		}
+	}
 
 	// The installation-time catalog snapshot is MCP-only and optional: a
 	// manual or legacy server shows only facts it actually has, never
@@ -138,7 +207,7 @@
 			await deleteMcpServer(mcpServer.id)
 			confirmDelete = false
 			void invalidate('plugins:sidebar')
-			await goto(resolve('/(app)/plugins'))
+			await goto(resolve('/(app)/plugins/catalog'))
 		} catch (e) {
 			actionError = errorMessage(e, 'Failed to delete server')
 		}
@@ -270,6 +339,20 @@
 {/snippet}
 
 {#snippet mcpActions()}
+	{@const server = mcpServer}
+	{#if server && server.transport === 'http'}
+		<Button
+			size="sm"
+			variant={server.authMode === 'oauth' ? 'outline' : 'default'}
+			disabled={connecting}
+			onclick={() => void connect()}
+		>
+			{#if connecting}
+				<LoaderCircle class="size-4 animate-spin" />
+			{/if}
+			{server.authMode === 'oauth' ? 'Sign in again' : 'Connect OAuth'}
+		</Button>
+	{/if}
 	<Button
 		variant="ghost"
 		size="sm"
@@ -298,25 +381,10 @@
 	</Button>
 {/snippet}
 
-{#snippet serverGate()}
-	{#if mcpServer}
-		<Switch
-			aria-label={`Enable ${mcpServer.name} globally`}
-			checked={serverQueue.displayed(mcpServer)}
-			onCheckedChange={() => serverQueue.toggle(mcpServer)}
-		/>
-	{/if}
-{/snippet}
-
-{#snippet gateHint()}
-	<p class="text-muted-foreground text-xs">
-		Disabling the server blocks its tools for every agent; enabling makes them
-		available to every agent using that server, except agents that disabled
-		them.
-	</p>
-{/snippet}
-
 <DetailShell>
+	{#if mcpServer && notice}
+		<OAuthNotice {notice} />
+	{/if}
 	<PluginHeader
 		name={pageName}
 		{canonicalName}
@@ -329,11 +397,28 @@
 		</p>
 	{/if}
 	<DescriptionSection {description} />
+	<!-- The server's kill switch is its own section: the Tools heading
+	     below names the tool rows alone. -->
+	{#if mcpServer}
+		<section class="space-y-2">
+			<div class="flex items-center justify-between gap-4">
+				<h2 class="text-sm font-medium">Server availability</h2>
+				<Switch
+					aria-label={`Enable ${mcpServer.name} globally`}
+					checked={serverQueue.displayed(mcpServer)}
+					onCheckedChange={() => serverQueue.toggle(mcpServer)}
+				/>
+			</div>
+			<p class="text-muted-foreground text-xs">
+				Disabling the server blocks its tools for every agent; enabling makes
+				them available to every agent using that server, except agents that
+				disabled them.
+			</p>
+		</section>
+	{/if}
 	<ToolsSection
 		count={rows.length}
 		rows={rows.length > 0 ? toolRows : undefined}
-		gate={mcpServer ? serverGate : undefined}
-		hint={mcpServer ? gateHint : undefined}
 	/>
 	{#if mcpServer && rows.length === 0}
 		<p class="text-muted-foreground text-sm">
@@ -373,6 +458,15 @@
 	</AlertDialog.Root>
 
 	<McpServerDialog bind:open={editOpen} server={mcpServer} {onsaved} />
+
+	<OAuthSetupDialog
+		bind:open={setupOpen}
+		{setup}
+		attemptId={setupAttempt}
+		name={mcpServer.name}
+		onnotice={(next) => (localNotice = next)}
+		mayProceed={() => setupOpen}
+	/>
 {/if}
 
 <Dialog.Root

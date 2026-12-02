@@ -7,13 +7,12 @@
 package security
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"math/big"
-	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Redaction markers are static: a kind, never a prefix, suffix or any
@@ -29,18 +28,26 @@ type Finding struct {
 // Scrubber replaces known secret values and high-confidence credential
 // patterns with static markers.
 type Scrubber struct {
-	// known holds the registered spellings of every known value,
-	// longest first, so a longer secret is replaced before a shorter
-	// one it contains can split it.
-	known []string
-	// numericKnown holds the canonical form of every known value that
-	// is a JSON number, so alternate spellings of the same value
-	// (12345, 12345.0, 1.2345e4) match in the findings walk. It is a
-	// comparison set only — text scrubbing stays exact-spelling.
-	numericKnown map[string]struct{}
+	// base is the construction-time known set: registered spellings,
+	// longest first, and the JSON-number comparison set.
+	base *knownSet
 	// patterns run after known values: a recognized shape is a leak
 	// even when its value was never registered.
 	patterns []pattern
+	// watched are live value sets (rotating OAuth grants); fixed at
+	// build time, before first use.
+	watched []*SecretSet
+
+	// mu guards the merged view below.
+	mu sync.Mutex
+	// merged is one longest-first match list over base and every
+	// watched set: a longer watched token must redact before a shorter
+	// static value inside it can split it.
+	merged *knownSet
+	// mergedSrc records the watched snapshots merged was built from:
+	// Replace stores a new pointer, so identity alone tells whether the
+	// cached merge is still current. One atomic load per set per scrub.
+	mergedSrc []*knownSet
 }
 
 type pattern struct {
@@ -89,33 +96,46 @@ func NewPatternScrubber() *Scrubber {
 // shaped values, its Basic-auth base64 form — the representations that
 // actually reach the wire.
 func NewScrubber(knownValues []string) *Scrubber {
-	seen := make(map[string]struct{}, len(knownValues)*3)
-	var known []string
-	add := func(v string) {
-		if v == "" {
-			return
-		}
-		if _, dup := seen[v]; dup {
-			return
-		}
-		seen[v] = struct{}{}
-		known = append(known, v)
+	return &Scrubber{
+		base:     compileKnown(knownValues),
+		patterns: patternBattery,
 	}
-	for _, v := range knownValues {
-		add(v)
-		add(url.QueryEscape(v))
-		if user, pass, ok := strings.Cut(v, ":"); ok && user != "" && pass != "" {
-			add(base64.StdEncoding.EncodeToString([]byte(user + ":" + pass)))
+}
+
+// Watch makes the scrubber follow sets: their values redact exactly
+// like known ones, including values a Replace installs later, and a
+// changed set re-merges the match list. Call it while the scrubber is
+// still private to its builder — before the first concurrent use.
+func (s *Scrubber) Watch(sets ...*SecretSet) {
+	for _, set := range sets {
+		if set != nil {
+			s.watched = append(s.watched, set)
 		}
 	}
-	slices.SortStableFunc(known, func(a, b string) int { return len(b) - len(a) })
-	numeric := make(map[string]struct{})
-	for _, v := range knownValues {
-		if c := canonicalNumber(v); c != "" {
-			numeric[c] = struct{}{}
+}
+
+// matchSet returns the longest-first match list to scrub with: the
+// static values merged with every watched set. The merge is rebuilt
+// only when a watched set published a new snapshot, not per scrub.
+func (s *Scrubber) matchSet() *knownSet {
+	if len(s.watched) == 0 {
+		if s.base == nil {
+			return emptyKnownSet
 		}
+		return s.base
 	}
-	return &Scrubber{known: known, numericKnown: numeric, patterns: patternBattery}
+	sets := make([]*knownSet, len(s.watched))
+	for i, set := range s.watched {
+		sets[i] = set.snapshot()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.merged != nil && slices.Equal(s.mergedSrc, sets) {
+		return s.merged
+	}
+	s.mergedSrc = sets
+	s.merged = mergeKnown(s.base, sets)
+	return s.merged
 }
 
 // canonicalNumber returns one spelling for every JSON number literal
@@ -146,7 +166,7 @@ func (s *Scrubber) ScrubString(in string) (string, []Finding) {
 			findings = append(findings, Finding{Kind: kind})
 		}
 	}
-	for _, v := range s.known {
+	for _, v := range s.matchSet().known {
 		if !strings.Contains(out, v) {
 			continue
 		}
@@ -266,21 +286,27 @@ func (s *Scrubber) ScrubFindingsIn(value any) []Finding {
 			_, itemFindings := s.ScrubString(value)
 			findings = noteFindings(findings, itemFindings)
 		case json.Number:
-			for _, known := range s.known {
-				if value.String() == known {
-					findings = noteFindings(findings, []Finding{{Kind: KnownKind}})
-					break
-				}
-			}
-			if c := canonicalNumber(value.String()); c != "" {
-				if _, ok := s.numericKnown[c]; ok {
-					findings = noteFindings(findings, []Finding{{Kind: KnownKind}})
-				}
+			if s.knownNumber(value) {
+				findings = noteFindings(findings, []Finding{{Kind: KnownKind}})
 			}
 		}
 	}
 	walk(value)
 	return findings
+}
+
+// knownNumber reports whether one JSON number literal spells a known
+// value — exactly, or by canonical value — in the match set.
+func (s *Scrubber) knownNumber(value json.Number) bool {
+	set := s.matchSet()
+	for _, v := range set.known {
+		if value.String() == v {
+			return true
+		}
+	}
+	c := canonicalNumber(value.String())
+	_, ok := set.numericKnown[c]
+	return ok
 }
 
 // noteFindings appends the kinds not already recorded, so a document

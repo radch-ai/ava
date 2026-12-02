@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { tick } from 'svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
 import * as mcpService from '#lib/services/mcp'
@@ -6,6 +7,8 @@ import * as toolsService from '#lib/services/tools'
 import type { McpServer } from '#lib/types/mcp'
 import type { Tool } from '#lib/types/tool'
 import InstalledPage from '#routes/plugins/installed/[kind]/[id]/+page.svelte'
+import type { ConnectOptions } from '#routes/plugins/oauth-flow'
+import { connectOAuth } from '#routes/plugins/oauth-flow'
 import { goto, invalidate } from '$app/navigation'
 
 // One merged installed page, two kinds: the load fetched the row, this
@@ -30,9 +33,30 @@ vi.mock('$app/navigation', () => ({
 	invalidate: vi.fn()
 }))
 
+vi.mock('#routes/plugins/oauth-flow', async (importOriginal) => ({
+	...(await importOriginal()),
+	connectOAuth: vi.fn()
+}))
+
+const { urlState } = vi.hoisted(() => ({
+	urlState: {
+		pathname: '/plugins/installed/mcp/notes-mcp',
+		searchParams: new URLSearchParams()
+	}
+}))
+
+vi.mock('$app/state', () => ({
+	page: {
+		get url() {
+			return urlState
+		}
+	}
+}))
+
 const server: McpServer = {
 	id: 'notes-mcp',
 	name: 'Notes MCP',
+	authMode: 'manual',
 	transport: 'http',
 	url: 'http://127.0.0.1:3333/mcp',
 	headerKeys: ['Authorization'],
@@ -74,8 +98,8 @@ const builtin: Tool = {
 	kind: 'builtin'
 }
 
-function renderMcp(overrides: Record<string, unknown> = {}): void {
-	render(InstalledPage, {
+function renderMcp(overrides: Record<string, unknown> = {}) {
+	return render(InstalledPage, {
 		data: {
 			agents: [],
 			agentsError: null,
@@ -126,6 +150,29 @@ describe('installed MCP page', () => {
 		})
 		await expect.element(on).toBeVisible()
 		await expect.element(off).toBeVisible()
+	})
+
+	it('gives the server switch its own section, apart from the Tools heading', async () => {
+		renderMcp()
+
+		const gateHeading = await page
+			.getByRole('heading', { name: 'Server availability', level: 2 })
+			.element()
+		const serverSwitch = await page
+			.getByRole('switch', { name: 'Enable Notes MCP globally' })
+			.element()
+		const toolsHeadingRow = (
+			await page.getByRole('heading', { name: /^Tools\s*\(2\)$/ }).element()
+		).parentElement
+
+		// Heading, switch and its rule line read as one block.
+		const section = gateHeading.closest('section')
+		expect(section?.contains(serverSwitch)).toBe(true)
+		expect(section?.textContent).toContain(
+			'Disabling the server blocks its tools'
+		)
+		// The Tools heading names the tool rows alone.
+		expect(toolsHeadingRow?.contains(serverSwitch)).toBe(false)
 	})
 
 	it('opens the edit dialog prefilled from the server row', async () => {
@@ -472,5 +519,164 @@ describe('installed built-in page', () => {
 		await vi.waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
 		)
+	})
+})
+
+describe('installed sign-in action', () => {
+	beforeEach(() => {
+		urlState.searchParams = new URLSearchParams()
+	})
+
+	it('offers Connect OAuth for a manually configured HTTP server', async () => {
+		renderMcp()
+
+		await expect
+			.element(page.getByRole('button', { name: 'Connect OAuth' }))
+			.toBeVisible()
+	})
+
+	it('offers Sign in again once the server uses OAuth', async () => {
+		renderMcp({ server: { ...server, authMode: 'oauth' } })
+
+		await expect
+			.element(page.getByRole('button', { name: 'Sign in again' }))
+			.toBeVisible()
+	})
+
+	it('offers no sign-in action for stdio or a built-in', async () => {
+		renderMcp({ server: { ...server, transport: 'stdio' } })
+		expect(
+			page.getByRole('button', { name: /Connect OAuth|Sign in again/ }).query()
+		).toBeNull()
+		cleanup()
+
+		renderBuiltin()
+		expect(
+			page.getByRole('button', { name: /Connect OAuth|Sign in again/ }).query()
+		).toBeNull()
+	})
+
+	it('shows the connected confirmation the callback returned with', async () => {
+		urlState.searchParams = new URLSearchParams('oauth=connected')
+		renderMcp()
+
+		await expect
+			.element(page.getByRole('status'))
+			.toHaveTextContent('Connected successfully')
+	})
+
+	it('starts the sign-in with the installed server and its own return path', async () => {
+		renderMcp()
+
+		await page.getByRole('button', { name: 'Connect OAuth' }).click()
+
+		await vi.waitFor(() =>
+			expect(connectOAuth).toHaveBeenCalledWith(
+				{ serverId: 'notes-mcp' },
+				expect.objectContaining({
+					returnTo: '/plugins/installed/mcp/notes-mcp',
+					name: 'Notes MCP'
+				})
+			)
+		)
+	})
+
+	it('shows the named failure the callback returned with', async () => {
+		urlState.searchParams = new URLSearchParams('oauth_error=verify_failed')
+		renderMcp()
+
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent(
+				'Connecting Notes MCP failed: The MCP connection could not be verified with the new sign-in.'
+			)
+	})
+
+	it('drops a local failure when the page switches plugins', async () => {
+		let options: ConnectOptions | undefined
+		vi.mocked(connectOAuth).mockImplementation(async (_target, next) => {
+			options = next
+		})
+		const view = renderMcp()
+
+		await page.getByRole('button', { name: 'Connect OAuth' }).click()
+		options?.onNotice({
+			kind: 'error',
+			message: 'Connecting Notes MCP failed: Sign-in failed.'
+		})
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent('Connecting Notes MCP failed')
+
+		view.rerender({
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				kind: 'mcp',
+				server: { ...server, id: 'other-mcp', name: 'Other MCP' },
+				tools: []
+			}
+		})
+		await vi.waitFor(() => expect(page.getByRole('alert').query()).toBeNull())
+	})
+
+	it('ignores a setup that lands after the page left the plugin', async () => {
+		let options: ConnectOptions | undefined
+		vi.mocked(connectOAuth).mockImplementation(async (_target, next) => {
+			options = next
+		})
+		const view = renderMcp()
+
+		await page.getByRole('button', { name: 'Connect OAuth' }).click()
+		view.rerender({
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				kind: 'mcp',
+				server: { ...server, id: 'other-mcp', name: 'Other MCP' },
+				tools: []
+			}
+		})
+		options?.onSetup(
+			{
+				callbackUrl: 'https://ava.test/api/mcp/oauth/callback',
+				issuer: 'https://as.test'
+			},
+			'attempt-1'
+		)
+
+		await vi.waitFor(() => expect(page.getByRole('dialog').query()).toBeNull())
+	})
+
+	it('ignores a failure that lands after the page left the plugin', async () => {
+		let options: ConnectOptions | undefined
+		vi.mocked(connectOAuth).mockImplementation(async (_target, next) => {
+			options = next
+		})
+		const view = renderMcp()
+
+		await page.getByRole('button', { name: 'Connect OAuth' }).click()
+		await view.rerender({
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				kind: 'mcp',
+				server: { ...server, id: 'other-mcp', name: 'Other MCP' },
+				tools: []
+			}
+		})
+		options?.onNotice({
+			kind: 'error',
+			message: 'Connecting Notes MCP failed: Sign-in failed.'
+		})
+		await tick()
+
+		expect(page.getByRole('alert').query()).toBeNull()
 	})
 })

@@ -1,17 +1,19 @@
 <script lang="ts">
-	import { LoaderCircle, Plus } from '@lucide/svelte'
-	import { Button } from '#components/ui/button'
+	import { getContext } from 'svelte'
 	import { getCatalogInstall } from '#lib/services/catalog'
 	import type { CatalogInstallTemplate } from '#lib/types/catalog'
 	import type { McpServerWithToolsResponse } from '#lib/types/mcp'
 	import { errorMessage } from '#lib/utils/errors'
 	import { goto, invalidate } from '$app/navigation'
 	import { resolve } from '$app/paths'
+	import { page } from '$app/state'
+	import CatalogActions from '../../CatalogActions.svelte'
 	import DescriptionSection from '../../detail/DescriptionSection.svelte'
 	import DetailShell from '../../detail/DetailShell.svelte'
 	import InfoGrid from '../../detail/InfoGrid.svelte'
 	import PluginHeader from '../../detail/PluginHeader.svelte'
 	import McpServerDialog from '../../McpServerDialog.svelte'
+	import { CATALOG_OAUTH_KEY, type CatalogOAuthContext } from '../../oauth-flow'
 	import type { PageData } from './$types'
 
 	let { data }: { data: PageData } = $props()
@@ -45,6 +47,10 @@
 	let setupOpen = $state(false)
 	let setupTemplate = $state<CatalogInstallTemplate | undefined>(undefined)
 
+	// Connect is the layout's flow: the banner and setup dialog live there.
+	const oauth = getContext<CatalogOAuthContext | undefined>(CATALOG_OAUTH_KEY)
+	let connecting = $state(false)
+
 	async function add(): Promise<void> {
 		if (installing) return
 		installing = true
@@ -56,6 +62,20 @@
 			addError = errorMessage(e, 'Failed to load the catalog template')
 		} finally {
 			installing = false
+		}
+	}
+
+	async function connect(): Promise<void> {
+		if (connecting || installing) return
+		connecting = true
+		try {
+			await oauth?.connect(
+				{ catalogName: detail.name },
+				label,
+				page.url.pathname
+			)
+		} finally {
+			connecting = false
 		}
 	}
 
@@ -86,14 +106,14 @@
 		iconUrl={detail.iconUrl}
 	>
 		{#snippet actions()}
-			<Button size="sm" disabled={installing} onclick={() => void add()}>
-				{#if installing}
-					<LoaderCircle class="size-4 animate-spin" />
-				{:else}
-					<Plus class="size-4" />
-				{/if}
-				Add plugin
-			</Button>
+			<CatalogActions
+				entry={detail}
+				size="sm"
+				busyAdd={installing}
+				busyConnect={connecting}
+				onadd={() => void add()}
+				onconnect={() => void connect()}
+			/>
 		{/snippet}
 	</PluginHeader>
 

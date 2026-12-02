@@ -69,7 +69,9 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 	// values and the call deadline both come from the row.
 	configs := make(map[string]mcp.ServerConfig)
 	forms := make(map[string][]string)
+	sets := make(map[string]*security.SecretSet)
 	var values []string
+	var watched []*security.SecretSet
 	for _, row := range rows {
 		// A resolved row without an executable behind it is an
 		// intersection miss, not a failure: the registry returns what it
@@ -100,6 +102,11 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 				forms[serverID] = known
 				values = append(values, known...)
 			}
+			if _, seen := sets[serverID]; !seen {
+				sets[serverID] = cfg.TokenSecrets
+				watched = append(watched, cfg.TokenSecrets)
+			}
+			opts.SecretSets = []*security.SecretSet{cfg.TokenSecrets}
 			opts.KnownSecrets = known
 		}
 		encoded, err := json.Marshal(info)
@@ -116,6 +123,7 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 			total>>10, MaxAdvertisedToolsetBytes>>10, largestTools(sizes))
 	}
 	scrubber := security.NewScrubber(values)
+	scrubber.Watch(watched...)
 	internal.scrub = scrubber
 	return TurnTools{Impls: impls, Infos: infos, Scrubber: scrubber}, nil
 }
@@ -132,7 +140,7 @@ func (s *TurnService) serverConfig(ctx context.Context, serverID string, cache m
 	if err != nil {
 		return mcp.ServerConfig{}, fmt.Errorf("read mcp server %q: %w", serverID, err)
 	}
-	cfg, err := mcpserver.Config(ctx, row, s.vaultStore)
+	cfg, err := mcpserver.Config(ctx, row, s.vaultStore, s.grants)
 	if err != nil {
 		return mcp.ServerConfig{}, fmt.Errorf("resolve mcp server %q: %w", serverID, err)
 	}

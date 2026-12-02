@@ -36,7 +36,7 @@ func TestServerChain(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger,
-		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil)
+		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -45,7 +45,7 @@ func TestServerChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auth.NewMiddleware: %v", err)
 	}
-	apiHandler := authMiddleware.Authenticate(apiRouter)
+	apiHandler := authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute)
 
 	wsHandler, err := gateway.New(&gateway.Config{
 		Tools: turnSvc.AgentTools,
@@ -110,9 +110,12 @@ func TestServerChain(t *testing.T) {
 	check(http.MethodGet, "/ws", http.StatusUpgradeRequired, "")
 	check(http.MethodGet, "/", http.StatusNotFound, "")
 
-	// Unauthenticated, the guard owns everything under /api.
+	// Unauthenticated, the guard owns everything under /api, except the
+	// provider's return: that route arrives cross-site without the
+	// Strict cookie and answers its own failure page.
 	check(http.MethodGet, "/api/", http.StatusUnauthorized, "")
 	check(http.MethodGet, "/api/agents", http.StatusUnauthorized, "")
+	check(http.MethodGet, "/api/mcp/oauth/callback", http.StatusBadRequest, "")
 
 	// Exchange mints a session through the whole chain, and the session
 	// unlocks the backend — the stamp proves the request still reaches
@@ -128,6 +131,22 @@ func TestServerChain(t *testing.T) {
 	}
 	if got := resp.Header.Get("X-Chain"); got != "api" {
 		t.Errorf("authed agents header X-Chain = %q, want %q", got, "api")
+	}
+
+	// OAuth sign-in needs no origin configuration: a correctly addressed
+	// browser request reaches normal target validation, and an unknown
+	// target answers 404.
+	oauthReq, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/api/mcp/oauth/prepare",
+		strings.NewReader(`{"serverId":"missing","returnTo":"/plugins/catalog"}`))
+	oauthReq.AddCookie(&http.Cookie{Name: "ava_session", Value: session})
+	oauthReq.Header.Set("Origin", "http://"+addr)
+	oauthResp, err := http.DefaultClient.Do(oauthReq)
+	if err != nil {
+		t.Fatalf("oauth prepare: %v", err)
+	}
+	defer func() { _ = oauthResp.Body.Close() }()
+	if oauthResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("oauth prepare = %d; want 404 for the unknown target, not a configuration error", oauthResp.StatusCode)
 	}
 }
 
@@ -180,7 +199,7 @@ func TestWebMode(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger,
-		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil)
+		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -202,7 +221,7 @@ func TestWebMode(t *testing.T) {
 		t.Fatalf("web.NewHandler: %v", err)
 	}
 	addr, stop := startServer(t,
-		newRootMux(authMiddleware.Authenticate(apiRouter), authMiddleware.Guard(wsHandler), ui))
+		newRootMux(authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute), authMiddleware.Guard(wsHandler), ui))
 	defer stop()
 
 	cases := []struct {

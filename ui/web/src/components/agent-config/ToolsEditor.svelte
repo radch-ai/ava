@@ -373,7 +373,7 @@
 				</p>
 				<Button
 					variant="link"
-					href={resolve('/(app)/plugins')}
+					href={resolve('/(app)/plugins/catalog')}
 					class="h-auto shrink-0 p-0 text-sm"
 				>
 					Manage Plugins

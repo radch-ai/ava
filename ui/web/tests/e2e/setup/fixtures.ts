@@ -9,12 +9,14 @@
  * - Mock runs (`VITE_USE_MOCKS=true`): the seeded `ava-mock-token`.
  * - Real-backend runs: `AVA_UI_TOKEN` — the same var the backend itself
  *   reads, so one shell exporting it can run both `./bin/ava serve` and e2e.
+ *
+ * The exchange happens at the test's own `baseURL`, so a spec that opens
+ * the app through another loopback name gets a cookie for that origin.
  */
 
 import { test as base } from '@playwright/test'
 
 const useMocks = process.env.VITE_USE_MOCKS === 'true'
-const appBaseUrl = 'http://127.0.0.1:4173'
 const uiToken = useMocks ? 'ava-mock-token' : process.env.AVA_UI_TOKEN
 
 export const test = base.extend<{
@@ -22,13 +24,18 @@ export const test = base.extend<{
 	session: undefined
 }>({
 	session: [
-		async ({ context }, use) => {
+		async ({ context, baseURL }, use) => {
 			if (!uiToken) {
 				throw new Error(
 					'real-backend e2e needs AVA_UI_TOKEN (the token the backend was started with) — or run with VITE_USE_MOCKS=true'
 				)
 			}
-			await context.request.post(`${appBaseUrl}/api/auth/exchange`, {
+			if (!baseURL) {
+				throw new Error(
+					'e2e needs a baseURL to exchange the UI token at the page origin'
+				)
+			}
+			await context.request.post(`${baseURL}/api/auth/exchange`, {
 				data: { token: uiToken }
 			})
 			await use(undefined)

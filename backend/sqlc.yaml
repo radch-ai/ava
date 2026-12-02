@@ -49,6 +49,8 @@ sql:
             go_type: "database/sql.NullString"
           - column: "mcp_servers.catalog_version"
             go_type: "database/sql.NullString"
+          - column: "mcp_oauth_attempts.server_id"
+            go_type: "database/sql.NullString"
           - column: "tools.server_id"
             go_type: "database/sql.NullString"
           - column: "agent_effective_tools.server_id"

@@ -75,6 +75,7 @@ func Dial(ctx context.Context, cfg ServerConfig) (*Client, error) {
 	// One scrubber per connection build: transport, protocol logging
 	// and the client itself share it.
 	scrub := security.NewScrubber(cfg.KnownSecrets())
+	scrub.Watch(cfg.TokenSecrets)
 	var (
 		tr   transport.Interface
 		proc *stdioProc
@@ -350,8 +351,10 @@ func (c *Client) buildListing(raw []rawTool) ([]ListedTool, error) {
 		// generation: the name persists into the catalog and rides the
 		// model-visible alias — authority-bearing, never rewritten.
 		if len(scrub.ScrubFindingsIn(tool.Name)) > 0 {
+			// The name is never echoed: it may carry the very value
+			// the rejection is about.
 			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("tool name %q contains credential material", tool.Name)}
+				Err: errors.New("tool name contains credential material")}
 		}
 
 		description, _ := scrub.ScrubString(tool.Description)

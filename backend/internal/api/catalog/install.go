@@ -91,10 +91,7 @@ func installTemplate(entry registryEntry) apitypes.CatalogInstallTemplate {
 		Title:      boundText(server.Title, maxTemplateString),
 		Transports: transportsOf(server),
 	}
-	for _, remote := range server.Remotes {
-		if transportNames[remote.Type] != "http" || safeURL(remote.URL) == "" {
-			continue
-		}
+	if remote, ok := firstHTTPRemote(server); ok {
 		// A bulk wall of header names is omitted wholesale — the
 		// same rule as environment names — instead of truncating
 		// an arbitrary eight of dozens.
@@ -110,7 +107,6 @@ func installTemplate(entry registryEntry) apitypes.CatalogInstallTemplate {
 			URL:         safeURL(remote.URL),
 			HeaderNames: headerNames,
 		}
-		break
 	}
 	for _, pkg := range server.Packages {
 		if pkg.Transport.Type != "stdio" {

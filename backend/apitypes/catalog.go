@@ -9,6 +9,10 @@ type CatalogServer struct {
 	Title       string `json:"title,omitempty"`
 	Description string `json:"description,omitempty"`
 	IconURL     string `json:"iconUrl,omitempty"`
+	// OAuthSupported reports an HTTP endpoint's advertised OAuth sign-in:
+	// true/false when known, absent when unknown or not checked (registry
+	// listing rows). Featured cards carry the authored snapshot value.
+	OAuthSupported *bool `json:"oauthSupported,omitempty"`
 }
 
 // CatalogServerDetail is GET /api/catalog/server's body: one entry's
@@ -23,6 +27,10 @@ type CatalogServerDetail struct {
 	WebsiteURL    string   `json:"websiteUrl,omitempty"`
 	IconURL       string   `json:"iconUrl,omitempty"`
 	Version       string   `json:"version,omitempty"`
+	// OAuthSupported reports whether the selected HTTP endpoint advertises
+	// OAuth sign-in: true/false when known, absent when the check was
+	// inconclusive.
+	OAuthSupported *bool `json:"oauthSupported,omitempty"`
 }
 
 // CatalogInstallTemplate is GET /api/catalog/install's body: the

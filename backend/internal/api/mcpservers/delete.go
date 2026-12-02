@@ -16,8 +16,9 @@ import (
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
-// Delete removes one server and everything it owns.
-func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler) api.Handler {
+// Delete removes one server and everything it owns. grants retires the
+// server's managed OAuth source; nil when OAuth is not wired.
+func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, grants mcpserver.GrantResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 
@@ -29,6 +30,10 @@ func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, v
 				"Deleting too fast — try again in a moment")
 		}
 
+		// The commit section holds the publication lock: no verified
+		// publication can install a client for a row being deleted, and
+		// no credential cutover interleaves.
+		defer mcpserver.Lock(id)()
 		// The secrets entry goes first: a failed row delete then
 		// leaves a secrets-less server (re-enterable), never a stale
 		// sealed blob.
@@ -46,6 +51,9 @@ func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, v
 		manager.Close(id)
 		if canceler != nil {
 			canceler.CancelServerTools(id)
+		}
+		if grants != nil {
+			grants.Retire(id)
 		}
 		_ = auditApproval(r.Context(), queries, id, "revoke", "server_deleted")
 		return api.WriteJSON(w, http.StatusOK,
