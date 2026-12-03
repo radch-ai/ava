@@ -8,7 +8,7 @@
  *
  * - Mock runs (`VITE_USE_MOCKS=true`): the seeded `ava-mock-token`.
  * - Real-backend runs: `AVA_UI_TOKEN` — the same var the backend itself
- *   reads, so one shell exporting it can run both `just run ava` and e2e.
+ *   reads, so one shell exporting it can run both `./bin/ava serve` and e2e.
  */
 
 import { test as base } from '@playwright/test'

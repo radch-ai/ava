@@ -1,13 +1,17 @@
 set shell := ["/bin/bash", "-euo", "pipefail", "-c"]
 
+# Recipe arguments reach the shell as "$1", "$2", ... — never spliced into
+# the script text, so an argument cannot inject commands.
+set positional-arguments := true
+
 allowed_services := "ava"
 sqlc_services := "ava"
 
 # Validate that a service name is in allowed_services. Used by service-arg recipes.
 [private]
 validate_service name:
-    @test "{{ name }}" != "" || { echo "Error: service name required. Allowed: {{ allowed_services }}"; exit 1; }
-    @echo "{{ allowed_services }}" | grep -qw "{{ name }}" || { echo "Error: unknown service '{{ name }}'. Allowed: {{ allowed_services }}"; exit 1; }
+    @test -n "$1" || { echo "Error: service name required. Allowed: {{ allowed_services }}"; exit 1; }
+    @[[ " {{ allowed_services }} " == *" $1 "* ]] || { echo "Error: unknown service '$1'. Allowed: {{ allowed_services }}"; exit 1; }
 
 # Fail with a friendly pointer to install-tools when a required CLI is missing.
 [private]
@@ -42,8 +46,7 @@ sqlc-generate:
 # Run sqlc-generate, but only for services that use it (see sqlc_services).
 [private]
 sqlc-generate-for service:
-    @case " {{ sqlc_services }} " in *" {{ service }} "*) just sqlc-generate ;; esac
-
+    @case " {{ sqlc_services }} " in *" $1 "*) just sqlc-generate ;; esac
 
 # Regenerate the UI wire types from the Go contracts
 # (backend/apitypes, gateway/wstypes → ui/web/src/lib/types/gen/,
@@ -70,21 +73,62 @@ refresh-catalog:
 ## --- build / run ---
 
 # Build a service into ./bin. Usage: just build <service>
-build service:
-    @just validate_service {{ service }}
-    @just sqlc-generate-for {{ service }}
-    @mkdir -p bin
-    go build -o bin/{{ service }} ./cmd/{{ service }}
-
-# Build a service, then run its binary from bin/. Dev runs use the in-memory
-# database unless AVA_DB is set. The recipe shell forwards SIGTERM/SIGINT to
-# the binary and propagates its exit code (just does not relay signals).
-run service: (build service)
+build service: (validate_service service) (sqlc-generate-for service)
     #!/usr/bin/env bash
     set -euo pipefail
-    AVA_DB="${AVA_DB:-:memory:}" ./bin/{{ service }} &
+    mkdir -p bin
+    if [ "$1" != "ava" ]; then
+        go build -o "bin/$1" "./cmd/$1"
+        exit 0
+    fi
+    command -v bun >/dev/null || { echo "Error: bun not found on PATH"; exit 1; }
+    [ -d ui/web/node_modules ] || { echo "Error: ui/web/node_modules missing - run 'bun install' in ui/web"; exit 1; }
+    (cd ui/web && bun run build)
+    go build -tags ava_webui -o "bin/$1" "./cmd/$1"
+
+# Run a service in dev: `go run` (ava: `serve`, plus `bun run dev` in ui/web).
+# Usage: just run-dev <service>. Uses :memory: unless AVA_DB is set.
+run-dev service: (validate_service service) (sqlc-generate-for service)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Job control gives each job its own process group: go run and bun both
+    # spawn children, so signals must reach the group, not just the leader.
+    set -m
+    args=()
+    if [ "$1" = "ava" ]; then args=(serve); fi
+    AVA_DB="${AVA_DB:-:memory:}" go run "./cmd/$1" "${args[@]}" &
     pid=$!
-    trap 'kill -TERM "$pid" 2>/dev/null' TERM INT
+    ui_pid=""
+    if [ "$1" = "ava" ]; then
+        (cd ui/web && bun run dev) &
+        ui_pid=$!
+    fi
+    cleanup() {
+        kill -TERM -- "-$pid" 2>/dev/null || true
+        [ -z "$ui_pid" ] || kill -TERM -- "-$ui_pid" 2>/dev/null || true
+    }
+    trap cleanup TERM INT
+    code=0
+    if [ -z "$ui_pid" ]; then
+        wait "$pid" || code=$?
+    else
+        wait -n "$pid" "$ui_pid" || code=$?
+    fi
+    cleanup
+    wait "$pid" 2>/dev/null || true
+    [ -z "$ui_pid" ] || wait "$ui_pid" 2>/dev/null || true
+    exit "$code"
+
+# Build, then run a service: ava runs `web` with the packed UI, others plain.
+# Usage: just run-preview <service>. Uses :memory: unless AVA_DB is set.
+run-preview service: (build service)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    if [ "$1" = "ava" ]; then args=(web); fi
+    AVA_DB="${AVA_DB:-:memory:}" "./bin/$1" "${args[@]}" &
+    pid=$!
+    trap 'kill -TERM "$pid" 2>/dev/null || true' TERM INT
     code=0
     wait "$pid" || code=$?
     wait "$pid" 2>/dev/null || true
@@ -93,14 +137,12 @@ run service: (build service)
 ## --- test ---
 
 # Run unit tests with race + coverage. Usage: just test <service> [test_path]
-test service test_path="":
-    @just validate_service {{ service }}
-    @just sqlc-generate-for {{ service }}
+test service test_path="": (validate_service service) (sqlc-generate-for service)
     #!/usr/bin/env bash
-    path="{{ test_path }}"
-    CGO_ENABLED=1 go test -race -coverprofile=coverage.{{ service }}.out ${path:-./...}
-    go tool cover -html=coverage.{{ service }}.out -o coverage.{{ service }}.html
-    @echo "Coverage report: coverage.{{ service }}.html"
+    set -euo pipefail
+    CGO_ENABLED=1 go test -race -coverprofile="coverage.$1.out" ${2:-./...}
+    go tool cover -html="coverage.$1.out" -o "coverage.$1.html"
+    echo "Coverage report: coverage.$1.html"
 
 ## --- migrate ---
 
@@ -110,11 +152,11 @@ test service test_path="":
 # sqlite://$AVA_DB.
 migrate-cli direction n="":
     @just require_tool migrate
-    @test "{{ direction }}" = "up" -o "{{ direction }}" = "down" -o "{{ direction }}" = "version" || { echo "Error: direction must be one of: up down version (got: {{ direction }})"; exit 1; }
-    @test "{{ direction }}" != "down" -o "{{ n }}" != "" || { echo "Error: down needs a step count or 'all'. Usage: just migrate-cli down 1 | just migrate-cli down all"; exit 1; }
+    @test "$1" = "up" -o "$1" = "down" -o "$1" = "version" || { echo "Error: direction must be one of: up down version (got: $1)"; exit 1; }
+    @test "$1" != "down" -o "${2:-}" != "" || { echo "Error: down needs a step count or 'all'. Usage: just migrate-cli down 1 | just migrate-cli down all"; exit 1; }
     @test -n "${AVA_DB:-}" || { echo "Error: AVA_DB is required"; exit 1; }
     @mkdir -p "$(dirname "$AVA_DB")"
-    @migrate -database "sqlite://$AVA_DB" -path backend/internal/schema/migrations {{ direction }} {{ if n == "all" { "-all" } else { n } }}
+    @step=""; if [ "${2:-}" = "all" ]; then step=-all; elif [ -n "${2:-}" ]; then step="${2:-}"; fi; migrate -database "sqlite://$AVA_DB" -path backend/internal/schema/migrations "$1" $step
 
 ## --- validate ---
 

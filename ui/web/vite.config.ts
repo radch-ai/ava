@@ -90,7 +90,7 @@ export default defineConfig(({ mode }) => {
 
 	// Where the dev/preview servers proxy /api and /ws to (the client
 	// stays same-origin): derived from the ava binary's listen address —
-	// the same AVA_ADDR `just run ava` reads. An empty host (= all
+	// the same AVA_ADDR `just run-dev ava` reads. An empty host (= all
 	// interfaces) connects via localhost; the fallback mirrors the
 	// binary's default.
 	const avaAddr = env.AVA_ADDR || ':8080'
