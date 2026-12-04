@@ -326,7 +326,7 @@
 	}}
 >
 	<Dialog.Content
-		class="bg-background text-foreground max-h-[calc(100dvh-4rem)] grid-rows-[auto_auto_minmax(0,1fr)] overflow-hidden sm:max-w-lg"
+		class="max-h-[calc(100dvh-4rem)] grid-rows-[auto_auto_minmax(0,1fr)] overflow-hidden sm:max-w-lg"
 	>
 		<Dialog.Header>
 			<Dialog.Title

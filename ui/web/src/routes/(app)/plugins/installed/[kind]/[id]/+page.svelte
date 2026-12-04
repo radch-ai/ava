@@ -406,7 +406,7 @@
 				{/if}
 
 				<pre
-					class="bg-muted max-h-80 overflow-y-auto rounded-lg p-3 text-xs leading-relaxed break-all whitespace-pre-wrap"
+					class="dark:bg-input/40 max-h-80 overflow-y-auto rounded-lg p-3 text-xs leading-relaxed break-all whitespace-pre-wrap"
 				>{prettyDefinition(inspect.data.definitionJson)}</pre>
 			{/if}
 		</div>
