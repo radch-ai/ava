@@ -96,16 +96,16 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	}
 	catalog, err := backend.LoadModelCatalog(cfg.ModelCatalogURL, catalogCache, logger)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Model catalog bootstrap failed")
+		logger.Fatal().Err(err).Msg("Model catalog load failed")
 	}
 
 	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Vault bootstrap failed")
+		logger.Fatal().Err(err).Msg("Backend init failed")
 	}
 	authMiddleware, err := auth.NewMiddleware(cfg.Token, authSessions)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Auth bootstrap failed")
+		logger.Fatal().Err(err).Msg("Auth setup failed")
 	}
 	apiHandler := authMiddleware.Authenticate(apiRouter)
 
@@ -118,7 +118,7 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 		NoteDiscoveredWindow: turnSvc.RecordDiscoveredWindow,
 	}, logger)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Failed to create gateway handler")
+		logger.Fatal().Err(err).Msg("Gateway init failed")
 	}
 
 	if ui != nil {
