@@ -136,7 +136,9 @@ test('a healthy create lands a sidebar row with its tools enabled', async ({
 	await page
 		.getByRole('checkbox', { name: /Allow non-public destinations/ })
 		.click()
-	await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
+	await page
+		.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
+		.click()
 	await expect(page.locator('p', { hasText: 'cleartext' })).toBeVisible()
 	await page.getByRole('button', { name: 'Add server' }).click()
 
@@ -213,7 +215,9 @@ test('a rejected refresh pauses the catalog until a healthy one', async ({
 		await page
 			.getByRole('checkbox', { name: /Allow non-public destinations/ })
 			.click()
-		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
+		await page
+			.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
+			.click()
 		const saved = page.waitForResponse(
 			(r) =>
 				r.request().method() === 'PATCH' &&
@@ -276,7 +280,9 @@ test('a rejected refresh pauses the catalog until a healthy one', async ({
 		await page
 			.getByRole('checkbox', { name: /Allow non-public destinations/ })
 			.click()
-		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
+		await page
+			.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
+			.click()
 		const restored = page.waitForResponse(
 			(r) =>
 				r.request().method() === 'PATCH' &&

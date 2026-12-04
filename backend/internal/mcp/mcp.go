@@ -81,9 +81,9 @@ type ServerConfig struct {
 	// AllowPrivateNetwork approves loopback/LAN destinations for this
 	// endpoint. Link-local and metadata destinations stay denied.
 	AllowPrivateNetwork bool
-	// AllowPlaintext approves HTTP (not HTTPS) to a loopback/LAN
-	// endpoint, credentials included. Public HTTP stays
-	// credential-free.
+	// AllowPlaintext approves credentials over HTTP (not HTTPS) to a
+	// loopback/LAN endpoint. Credential-free HTTP needs no approval;
+	// public HTTP stays credential-free.
 	AllowPlaintext bool
 }
 

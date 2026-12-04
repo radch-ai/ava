@@ -1738,6 +1738,92 @@ func TestUpdateVerifyFailureCompensates(t *testing.T) {
 	}
 }
 
+// A client that disconnects while the connection check is in flight
+// still gets its approvals withdrawn: the not-activated records belong
+// to the audit trail, not to the request, so a cancelled request
+// context must not leave an approve row standing without its revoke.
+func TestPatchDisconnectMidCheckWithdrawsApprovals(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	id := createServer(t, sqlDB, "Slow Move", srv, "").Server.ID
+
+	// The new URL takes the connection and holds the handshake until
+	// released. Cleanup releases it before slow.Close, which waits for
+	// outstanding requests — a failed run must not hang there.
+	arrived, release := make(chan struct{}), make(chan struct{})
+	var arriveOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		arriveOnce.Do(func() { close(arrived) })
+		<-release
+	}))
+	t.Cleanup(slow.Close)
+	t.Cleanup(unblock)
+
+	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	throttle := api.NewThrottle(time.Nanosecond)
+	mux := http.NewServeMux()
+	mux.Handle("PATCH /mcp/servers/{id}", api.Log(zerolog.Nop(),
+		Update(throttle, manager, sqlDB, queries, vaultStore, nil, zerolog.Nop())))
+
+	reasonCount := func(reason string) int {
+		t.Helper()
+		var n int
+		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM tool_audit_events
+			WHERE server_id = ? AND reason_code = ?`, id, reason).Scan(&n); err != nil {
+			t.Fatalf("count %q records: %v", reason, err)
+		}
+		return n
+	}
+	// The install already recorded its own approvals: the patch adds
+	// one more pair before it dials.
+	approvedBefore := reasonCount("destination_approved")
+
+	// The request's context stands in for the client: cancelling it is
+	// the disconnect.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodPatch, "/mcp/servers/"+id, strings.NewReader(
+			`{"url":"`+slow.URL+`/mcp","allowPrivateNetwork":true,"allowPlaintext":true}`)).
+			WithContext(ctx)
+		mux.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	// The patch's approval is on record once the count grew by one; the
+	// handshake reaching the new URL pins the check in flight.
+	deadline := time.Now().Add(time.Second)
+	for reasonCount("destination_approved") != approvedBefore+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the patch left %d approvals on record, want %d within 1s",
+				reasonCount("destination_approved"), approvedBefore+1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-arrived:
+	case <-time.After(time.Second):
+		t.Fatal("the connection check did not reach the new URL within 1s")
+	}
+
+	cancel()
+	unblock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler did not return after the disconnect")
+	}
+	for _, want := range []string{"destination_not_activated", "plaintext_not_activated"} {
+		if got := reasonCount(want); got != 1 {
+			t.Fatalf("reason %q recorded %d times, want 1: the approval was left unpaired", want, got)
+		}
+	}
+}
+
 // A missing server answers exactly one body: the "already answered" signal
 // must stop the handler before a second write appends to the response.
 func TestMissingServerAnswersOneBody(t *testing.T) {

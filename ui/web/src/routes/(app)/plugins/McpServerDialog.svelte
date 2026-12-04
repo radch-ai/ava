@@ -409,7 +409,7 @@
 						<label class="flex items-start gap-2 text-xs">
 							<input type="checkbox" bind:checked={allowPlaintext}>
 							<span>
-								Allow insecure HTTP including credentials (loopback/LAN only).
+								Allow credentials over insecure HTTP (loopback/LAN only).
 							</span>
 						</label>
 						{#if allowPlaintext}

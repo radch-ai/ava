@@ -212,7 +212,9 @@ describe('McpServerDialog edit patch', () => {
 		vi.clearAllMocks()
 		cleanup()
 		renderDialog({ ...server, allowPlaintext: false })
-		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
+		await page
+			.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
+			.click()
 		await page
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
@@ -280,7 +282,9 @@ describe('McpServerDialog create', () => {
 			.getByLabelText('Headers — KEY: VALUE per line')
 			.fill('Authorization: Bearer abc')
 		await page.getByRole('checkbox', { name: /Allow non-public/ }).click()
-		await page.getByRole('checkbox', { name: /Allow insecure HTTP/ }).click()
+		await page
+			.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
+			.click()
 		await page
 			.getByRole('button', { name: 'Add server' })
 			.click({ force: true })

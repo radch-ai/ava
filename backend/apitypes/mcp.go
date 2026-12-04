@@ -26,8 +26,8 @@ type McpServer struct {
 	ToolCount    int64    `json:"toolCount"`
 	CatalogState string   `json:"catalogState"` // "active" | "paused"
 	// AllowPrivateNetwork approves loopback/LAN destinations for this
-	// endpoint; AllowPlaintext approves plaintext HTTP there,
-	// credentials included.
+	// endpoint; AllowPlaintext approves sending credentials to it over
+	// plaintext HTTP.
 	AllowPrivateNetwork bool    `json:"allowPrivateNetwork"`
 	AllowPlaintext      bool    `json:"allowPlaintext"`
 	LastError           *string `json:"lastError,omitempty"`

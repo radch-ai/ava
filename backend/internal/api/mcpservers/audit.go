@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
@@ -28,6 +29,10 @@ func auditPlaintext(ctx context.Context, queries *db.Queries, serverID, outcome,
 
 // auditDecision writes one point-in-time record.
 func auditDecision(ctx context.Context, queries *db.Queries, event, serverID, outcome, reason string) error {
+	// The record is part of the audit trail, not of the request: a
+	// disconnected client must not leave an approval without its revoke.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	return tooladmission.RecordDecision(ctx, queries, tooladmission.Decision{
 		Event:    event,
 		ServerID: serverID,

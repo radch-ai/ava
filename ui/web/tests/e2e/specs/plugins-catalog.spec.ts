@@ -227,7 +227,9 @@ test.describe('catalog plugin detail', () => {
 					.getByRole('checkbox', { name: /Allow non-public destinations/ })
 					.click()
 				await page
-					.getByRole('checkbox', { name: /Allow insecure HTTP/ })
+					.getByRole('checkbox', {
+						name: /Allow credentials over insecure HTTP/
+					})
 					.click()
 			}
 			await page.getByRole('button', { name: 'Add server' }).click()
