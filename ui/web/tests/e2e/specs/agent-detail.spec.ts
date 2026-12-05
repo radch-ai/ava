@@ -12,8 +12,7 @@ test.describe('agent detail page', () => {
 		await expect(header).toBeVisible()
 		const agentLabel = header.locator('span').first()
 		await expect(agentLabel).toBeVisible()
-		const expectedLabel = uniqueName.replace(/-/g, ' ')
-		await expect(agentLabel).toContainText(new RegExp(expectedLabel, 'i'))
+		await expect(agentLabel).toContainText(new RegExp(uniqueName, 'i'))
 	})
 
 	test('should show agent header with visible label text', async ({ page }) => {
@@ -24,8 +23,7 @@ test.describe('agent detail page', () => {
 		await expect(header).toBeVisible()
 		const agentLabel = header.locator('span').first()
 		await expect(agentLabel).toBeVisible()
-		const expectedLabel = agentName.replace(/-/g, ' ')
-		await expect(agentLabel).toContainText(new RegExp(expectedLabel, 'i'))
+		await expect(agentLabel).toContainText(new RegExp(agentName, 'i'))
 	})
 
 	test('should show configuration button with accessible name', async ({

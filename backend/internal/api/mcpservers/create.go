@@ -26,6 +26,7 @@ import (
 func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store,
 	resolver CatalogResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxMcpBodyBytes)
 		var req apitypes.CreateMcpServerRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
@@ -321,3 +322,7 @@ func rollbackInstall(ctx context.Context, queries *db.Queries, vaultStore *vault
 	}
 	return rollback
 }
+
+// maxMcpBodyBytes caps the write bodies the MCP server endpoints
+// decode — install and edit — at the providers' 1 MiB.
+const maxMcpBodyBytes = 1 << 20

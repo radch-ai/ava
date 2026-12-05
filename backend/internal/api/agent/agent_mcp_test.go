@@ -247,3 +247,13 @@ func TestReEnableAuditFailureBlocks(t *testing.T) {
 		t.Fatalf("effective tools after blocked re-enable = %v, want none", got)
 	}
 }
+
+// A write body over the cap is a client error, like the subagent endpoints.
+func TestAgentMcpBodyTooLarge(t *testing.T) {
+	queries, sqlDB := mcpStore(t)
+
+	big := overCapBody(`{"enabled":`, " ", `true}`)
+	rec, err := serve(t, "PATCH /agent/{id}/mcp/{serverId}", ToggleAgentMcp(api.NewThrottle(0), sqlDB, queries, nil),
+		http.MethodPatch, "/agent/research/mcp/github", big)
+	expectInvalidBody(t, rec, err)
+}

@@ -37,10 +37,8 @@ func GetAgentActivity(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 
-		if _, err := queries.GetAgentID(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
-			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
-		} else if err != nil {
-			return fmt.Errorf("get agent %q: %w", id, err)
+		if _, err := queries.GetAgentID(r.Context(), id); err != nil {
+			return agentLookupErr(w, id, err)
 		}
 
 		limit := parseLimit(r)

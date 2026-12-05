@@ -184,3 +184,14 @@ func TestGetActivityCrossAgentCursor(t *testing.T) {
 		t.Fatalf("code = %d, want 400 (cross-agent cursor)", rec.Code)
 	}
 }
+
+// A store failure in the agent-row read is the contract 500, never
+// net/http's implicit empty 200.
+func TestGetActivityStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	breakAgentStore(t, sqlDB)
+
+	rec, err := serve(t, "GET /agent/{id}/activity", GetAgentActivity(db.New(sqlDB)),
+		http.MethodGet, "/agent/research/activity", "")
+	expectInternalError(t, rec, err)
+}

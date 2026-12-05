@@ -117,3 +117,57 @@ func TestUpdateHeartbeatModelPair(t *testing.T) {
 		t.Errorf("model = %v, provider = %v, want NULL/NULL (cleared)", m, p)
 	}
 }
+
+// A store failure in the agent-row read is the contract 500, never
+// net/http's implicit empty 200.
+func TestUpdateHeartbeatStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	breakAgentStore(t, sqlDB)
+
+	rec, err := serve(t, "PATCH /agent/{id}/heartbeat", UpdateHeartbeat(db.New(sqlDB)),
+		http.MethodPatch, "/agent/research/heartbeat", `{"model":null,"enabled":false,"duration":"1hr","content":""}`)
+	expectInternalError(t, rec, err)
+}
+
+// A write body over the cap is a client error, like the subagent endpoints.
+func TestUpdateHeartbeatBodyTooLarge(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+	})
+
+	big := overCapBody(`{"model":null,"enabled":true,"duration":"1hr","content":"`, "x", `"}`)
+	rec, err := serve(t, "PATCH /agent/{id}/heartbeat", UpdateHeartbeat(db.New(sqlDB)),
+		http.MethodPatch, "/agent/research/heartbeat", big)
+	expectInvalidBody(t, rec, err)
+}
+
+// The read-back after the upsert fails: the answer is the contract
+// 500, and the heartbeat row keeps what the write sent.
+func TestUpdateHeartbeatReadBackStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+	})
+	// The agent read passes; the read-back after the upsert fails.
+	fault := &readBackFaultDB{DB: sqlDB, failAt: 2}
+
+	rec, err := serve(t, "PATCH /agent/{id}/heartbeat", UpdateHeartbeat(db.New(fault)),
+		http.MethodPatch, "/agent/research/heartbeat",
+		`{"model":null,"enabled":true,"duration":"1hr","content":"c"}`)
+	expectInternalError(t, rec, err)
+	if fault.reads != 2 {
+		t.Fatalf("single-row reads = %d, want 2: the agent read, then the read-back", fault.reads)
+	}
+	var enabled int
+	var duration, content string
+	if err := sqlDB.QueryRow(
+		`SELECT enabled, duration, content FROM heartbeat WHERE agent_id = 'research'`,
+	).Scan(&enabled, &duration, &content); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 1 || duration != "1hr" || content != "c" {
+		t.Errorf("stored heartbeat = (%d, %q, %q): the write must land before the read-back fails",
+			enabled, duration, content)
+	}
+}

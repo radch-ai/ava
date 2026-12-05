@@ -100,6 +100,9 @@ export interface MockStore {
 	activity: Map<string, AgentActivityItem[]>
 	/** The one token POST /auth/exchange accepts. */
 	token: string
+	/** Secrets saved through PUT /vault/{name}: name to kind, value and
+	 * meta. The value is never returned, as in the backend. */
+	vault: Map<string, { kind: string; value: string; meta?: unknown }>
 }
 
 // Fixed anchor for every seeded timestamp: 2026-10-23T12:00:00Z.
@@ -648,7 +651,8 @@ export function createSeedData(): MockStore {
 		),
 		threads,
 		activity: seedActivity(),
-		token: 'ava-mock-token'
+		token: 'ava-mock-token',
+		vault: new Map()
 	}
 
 	// One explicit opt-out: scribe disabled fetch_note, so enabling that

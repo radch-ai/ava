@@ -15,6 +15,7 @@ import (
 
 func PutSecret(vaultStore *vault.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxVaultBodyBytes)
 		var req apitypes.PutSecretRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
@@ -37,3 +38,7 @@ func PutSecret(vaultStore *vault.Store) api.Handler {
 		return api.WriteJSON(w, http.StatusOK, apitypes.PutSecretResponse{Message: "Secret saved"})
 	}
 }
+
+// maxVaultBodyBytes caps the write body the vault endpoint decodes —
+// one secret PUT — at the providers' 1 MiB.
+const maxVaultBodyBytes = 1 << 20

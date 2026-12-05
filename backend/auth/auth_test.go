@@ -108,6 +108,21 @@ func TestExchangeMalformedBody(t *testing.T) {
 	}
 }
 
+// The exchange runs before any authentication, so its body cap is the
+// first bound an unauthenticated caller meets: one byte over is a 400.
+func TestExchangeBodyTooLarge(t *testing.T) {
+	h := newAuthStack(t)
+
+	big := `{"token":"` + strings.Repeat("x", 64<<10+1-len(`{"token":""}`)) + `"}`
+	rec := do(h, http.MethodPost, "/auth/exchange", big, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("exchange oversized body = %d, want 400", rec.Code)
+	}
+	if want := `{"message":"Invalid request body"}`; strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("exchange oversized body = %q, want %s", rec.Body.String(), want)
+	}
+}
+
 func TestExchangeMintsVerifiableSession(t *testing.T) {
 	h := newAuthStack(t)
 

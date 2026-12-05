@@ -198,6 +198,24 @@ func TestToggleToolUnknownTool(t *testing.T) {
 	}
 }
 
+// A write body over the cap is a client error, like the agent
+// endpoints. The toggle carries one boolean, so the padding is
+// whitespace the decoder must read through before the value ends.
+func TestToggleToolBodyTooLarge(t *testing.T) {
+	sqlDB, queries := toolStore(t)
+
+	big := `{"enabled":` + strings.Repeat(" ", 1<<20+1-len(`{"enabled":true}`)) + `true}`
+	rec := serve(t, "PATCH /tools/{id}", tools.ToggleTool(api.NewThrottle(0), sqlDB, queries, nil),
+		http.MethodPatch, "/tools/ddg", big)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	want := `{"message":"Invalid request body"}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
 // false is a real value: an absent field is the only 400 here.
 func TestToggleToolRequiresEnabled(t *testing.T) {
 	sqlDB, queries := toolStore(t)

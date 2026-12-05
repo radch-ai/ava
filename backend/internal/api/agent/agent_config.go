@@ -25,6 +25,7 @@ func GetAgentConfig(queries *db.Queries) api.Handler {
 
 		bundle, found, err := loadBundle(r.Context(), queries, id)
 		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
 		}
 		if !found {
@@ -54,6 +55,7 @@ func UpdateAgentConfig(queries *db.Queries) api.Handler {
 		if errors.Is(err, sql.ErrNoRows) {
 			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
 		} else if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("get agent %q: %w", id, err)
 		}
 
@@ -109,6 +111,7 @@ func UpdateAgentConfig(queries *db.Queries) api.Handler {
 
 		bundle, found, err := loadBundle(r.Context(), queries, id)
 		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
 		}
 		if !found {

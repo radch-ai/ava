@@ -5,6 +5,7 @@ package agent
 // identity guard. Route mounting is pinned in backend's tests.
 
 import (
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,6 +34,56 @@ func serve(t *testing.T, pattern string, h api.Handler, method, path, body strin
 	}
 	rec := httptest.NewRecorder()
 	return rec, h(rec, req)
+}
+
+// breakAgentStore drops the agents table and every table referencing
+// it, referencing tables first so the drop stays valid under
+// foreign_keys=ON: the next agent-row read fails like a store fault.
+func breakAgentStore(t *testing.T, sqlDB *sql.DB) {
+	t.Helper()
+	for _, table := range []string{"thread_context_refs", "thread_messages", "agent_activity", "heartbeat", "cron_jobs", "agents", "threads"} {
+		if _, err := sqlDB.Exec(`DROP TABLE ` + table); err != nil {
+			t.Fatalf("drop %s: %v", table, err)
+		}
+	}
+}
+
+// expectInternalError pins the contract 500: the status, the body and
+// the error the handler returns for api.Log.
+func expectInternalError(t *testing.T, rec *httptest.ResponseRecorder, err error) {
+	t.Helper()
+	if err == nil {
+		t.Error("store failure: want error returned for logging")
+	}
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("status = %d, want 500", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"message":"Internal server error"}` {
+		t.Errorf("body = %s, want the contract error shape", got)
+	}
+}
+
+// expectInvalidBody pins the over-cap answer: a handled 400 with the
+// contract body.
+func expectInvalidBody(t *testing.T, rec *httptest.ResponseRecorder, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"message":"Invalid request body"}` {
+		t.Errorf("body = %s, want the contract error shape", got)
+	}
+}
+
+// overCapBody spreads head and tail apart with fill so the body comes
+// to exactly one byte over the 1 MiB body cap. The padding sits where
+// the decoder must read through it before the value ends: inside a
+// string ("x"), or between an object's key and its value (" ").
+func overCapBody(head, fill, tail string) string {
+	return head + strings.Repeat(fill, 1<<20+1-len(head)-len(tail)) + tail
 }
 
 // configStore opens a fresh store holding one regular agent.
@@ -274,5 +325,52 @@ func TestUpdateAgentConfigTooLongName(t *testing.T) {
 	}
 	if row.Name != "Research" {
 		t.Errorf("stored name = %q, want the patch rejected", row.Name)
+	}
+}
+
+// A store failure in the agent-row read is the contract 500, never
+// net/http's implicit empty 200.
+func TestUpdateAgentConfigStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	breakAgentStore(t, sqlDB)
+
+	rec, err := serve(t, "PATCH /agent/{id}/config", UpdateAgentConfig(db.New(sqlDB)),
+		http.MethodPatch, "/agent/research/config", `{"name":"Renamed"}`)
+	expectInternalError(t, rec, err)
+}
+
+// The GET's bundle read is a store read like any other: its failure
+// is the contract 500, never net/http's implicit empty 200.
+func TestGetAgentConfigStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	breakAgentStore(t, sqlDB)
+
+	rec, err := serve(t, "GET /agent/{id}/config", GetAgentConfig(db.New(sqlDB)),
+		http.MethodGet, "/agent/research/config", "")
+	expectInternalError(t, rec, err)
+}
+
+// The PATCH's read-back fails after the write lands: the answer is the
+// contract 500, and the row keeps the name the write sent.
+func TestUpdateAgentConfigReadBackStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+	})
+	// The pre-read passes; the read-back after the write fails.
+	fault := &readBackFaultDB{DB: sqlDB, failAt: 2}
+
+	rec, err := serve(t, "PATCH /agent/{id}/config", UpdateAgentConfig(db.New(fault)),
+		http.MethodPatch, "/agent/research/config", `{"name":"Researcher"}`)
+	expectInternalError(t, rec, err)
+	if fault.reads != 2 {
+		t.Fatalf("single-row reads = %d, want 2: the pre-read, then the read-back", fault.reads)
+	}
+	var name string
+	if err := sqlDB.QueryRow(`SELECT name FROM agents WHERE id = 'research'`).Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	if name != "Researcher" {
+		t.Errorf("stored name = %q, want Researcher: the write must land before the read-back fails", name)
 	}
 }

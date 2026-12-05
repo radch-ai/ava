@@ -226,6 +226,17 @@ func TestSetAgentToolRequiresEnabled(t *testing.T) {
 	}
 }
 
+// A write body over the cap is a client error, like the subagent endpoints.
+func TestAgentToolBodyTooLarge(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := seedAgentAndBuiltins(t, sqlDB)
+
+	big := overCapBody(`{"enabled":`, " ", `true}`)
+	rec, err := serve(t, "PATCH /agent/{id}/tools/{toolId}", ToggleAgentTool(api.NewThrottle(0), sqlDB, queries, nil),
+		http.MethodPatch, "/agent/research/tools/ddg", big)
+	expectInvalidBody(t, rec, err)
+}
+
 // A burst on one target draws a 429; the next toggle passes once the
 // window elapses.
 func TestSetAgentToolThrottlesBursts(t *testing.T) {

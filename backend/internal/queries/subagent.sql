@@ -20,6 +20,6 @@ SET name = ?, icon = ?, soul_personality = ?, soul_identity = ?,
     operating_instructions = ?, tools_context = ?
 WHERE id = ?;
 
--- name: DeleteSubagent :exec
+-- name: DeleteSubagent :execrows
 -- Removes one configuration; its team memberships cascade.
 DELETE FROM subagents WHERE id = ?;

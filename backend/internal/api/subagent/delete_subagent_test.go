@@ -56,7 +56,7 @@ func TestDeleteSubagentUnknown(t *testing.T) {
 	}
 }
 
-// A store failure in the pre-check must surface as the contract 500,
+// A store failure in the delete must surface as the contract 500,
 // not net/http's implicit empty 200.
 func TestDeleteSubagentStoreFailure(t *testing.T) {
 	sqlDB := testdb.Open(t, true)

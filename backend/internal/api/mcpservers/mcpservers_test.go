@@ -2733,3 +2733,28 @@ WHERE server_id = ? ORDER BY id DESC LIMIT 1`, id).Scan(&decision, &reason); err
 		t.Fatalf("enable record = %s/%s, want approve/server_enabled", decision, reason)
 	}
 }
+
+// overCapBody spreads head and tail apart so the body is exactly one
+// byte over the 1 MiB body cap; the padding sits inside a string the
+// decoder must read to the end.
+func overCapBody(head, tail string) string {
+	return head + strings.Repeat("x", 1<<20+1-len(head)-len(tail)) + tail
+}
+
+// A write body over the cap is a client error, like the agent
+// endpoints: the decode fails before the server is read, verified or
+// written.
+func TestMcpBodiesTooLarge(t *testing.T) {
+	big := overCapBody(`{"name":"`, `"}`)
+	for _, tc := range []struct{ name, method, target string }{
+		{"create", http.MethodPost, "/mcp/servers"},
+		{"update", http.MethodPatch, "/mcp/servers/github"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(t, testdb.Open(t, true), tc.method, tc.target, big)
+			if rec.Code != http.StatusBadRequest || body(rec) != `{"message":"Invalid request body"}` {
+				t.Errorf("status = %d body %s, want 400 Invalid request body", rec.Code, body(rec))
+			}
+		})
+	}
+}

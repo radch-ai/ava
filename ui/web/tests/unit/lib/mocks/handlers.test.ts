@@ -4,13 +4,22 @@ import { createSeedData } from '#lib/mocks/data'
 import { createHandlers } from '#lib/mocks/handlers'
 import type { ModelEntry } from '#lib/models'
 
-const server = setupServer(...createHandlers(createSeedData()))
+const store = createSeedData()
+const server = setupServer(...createHandlers(store))
 
 const BASE = 'http://localhost:8080/api'
 
 // The mock mints opaque ids; the create tests publish them for the
 // tests that follow against the same store.
 let createdSubagentId = ''
+
+// Send a JSON body the way the client does.
+const send = (method: string, path: string, body: string) =>
+	fetch(`${BASE}${path}`, {
+		method,
+		headers: { 'content-type': 'application/json' },
+		body
+	})
 
 beforeAll(() => {
 	server.listen({ onUnhandledFrame: 'error' })
@@ -1482,6 +1491,306 @@ describe('mock subagent endpoints', () => {
 		expect(((await created.json()) as { message: string }).message).toBe(
 			'Invalid request body'
 		)
+	})
+})
+
+// The backend decodes the body before it looks anything up. Where its
+// handler checks a field first, the mock keeps that order too. The
+// field-order table at the end targets unknown ids, so a mock that
+// checked existence first would answer 404.
+describe('mock request validation order', () => {
+	// Every mock route that takes a body.
+	const BODY_ROUTES: [string, string][] = [
+		['POST', '/auth/exchange'],
+		['POST', '/agent'],
+		['POST', '/agent/ghost/cron-jobs'],
+		['POST', '/mcp/servers'],
+		['POST', '/providers'],
+		['POST', '/subagent'],
+		['PATCH', '/agent/ghost/config'],
+		['PATCH', '/agent/ghost/cron-jobs/ghost'],
+		['PATCH', '/agent/ghost/heartbeat'],
+		['PATCH', '/agent/ghost/mcp/ghost'],
+		['PATCH', '/agent/ghost/subagents/ghost'],
+		['PATCH', '/agent/ghost/tools/ghost'],
+		['PATCH', '/mcp/servers/ghost'],
+		['PATCH', '/providers/ghost'],
+		['PATCH', '/subagent/ghost/config'],
+		['PATCH', '/tools/ghost']
+	]
+
+	it.each(BODY_ROUTES)('%s %s: malformed body', async (method, path) => {
+		const res = await send(method, path, 'not json')
+		expect(res.status).toBe(400)
+		expect(await res.json()).toEqual({ message: 'Invalid request body' })
+	})
+
+	// JSON that is not an object is not the shape the backend decodes
+	// into, so it is a malformed body there too.
+	it.each(BODY_ROUTES)(
+		'%s %s: body that is not an object',
+		async (method, path) => {
+			for (const body of ['"x"', '5', 'true', '[]']) {
+				const res = await send(method, path, body)
+				expect(res.status, body).toBe(400)
+				expect(await res.json(), body).toEqual({
+					message: 'Invalid request body'
+				})
+			}
+		}
+	)
+
+	// A null body leaves the backend's struct empty, so it reads as `{}`
+	// here. [method, path, status, message]: both are the backend's
+	// answer.
+	it.each<[string, string, number, string]>([
+		['POST', '/auth/exchange', 401, 'Invalid token'],
+		['POST', '/agent', 400, 'Agent name is required'],
+		['POST', '/agent/ghost/cron-jobs', 404, 'Agent "ghost" not found'],
+		[
+			'POST',
+			'/mcp/servers',
+			400,
+			'Invalid server name: use letters, digits and single spaces only'
+		],
+		['POST', '/providers', 400, 'Provider name is required'],
+		['POST', '/subagent', 400, 'Subagent name is required'],
+		['PATCH', '/agent/ghost/config', 404, 'Agent "ghost" not found'],
+		[
+			'PATCH',
+			'/agent/ghost/cron-jobs/ghost',
+			404,
+			'Cron job "ghost" not found'
+		],
+		['PATCH', '/agent/ghost/heartbeat', 404, 'Agent "ghost" not found'],
+		['PATCH', '/agent/ghost/mcp/ghost', 400, 'enabled is required'],
+		['PATCH', '/agent/ghost/subagents/ghost', 400, 'enabled is required'],
+		['PATCH', '/agent/ghost/tools/ghost', 400, 'enabled is required'],
+		['PATCH', '/mcp/servers/ghost', 404, 'MCP server "ghost" not found'],
+		['PATCH', '/providers/ghost', 404, 'Provider "ghost" not found'],
+		['PATCH', '/subagent/ghost/config', 404, 'Subagent "ghost" not found'],
+		['PATCH', '/tools/ghost', 400, 'enabled is required']
+	])(
+		'%s %s with a null body answers %d',
+		async (method, path, status, message) => {
+			const res = await send(method, path, 'null')
+			expect(res.status).toBe(status)
+			expect(await res.json()).toEqual({ message })
+		}
+	)
+
+	// [method, path, body, status]: the field rule runs before the
+	// lookup in the first four rows and after it in the last two.
+	it.each<[string, string, string, number]>([
+		['PATCH', '/agent/ghost/mcp/ghost', '{}', 400],
+		['PATCH', '/agent/ghost/tools/ghost', '{}', 400],
+		['PATCH', '/tools/ghost', '{}', 400],
+		['PATCH', '/providers/ghost', '{"name":""}', 400],
+		['PATCH', '/agent/ghost/config', '{"name":""}', 404],
+		['PATCH', '/mcp/servers/ghost', '{"name":"!"}', 404]
+	])('%s %s with %s answers %d', async (method, path, body, status) => {
+		const res = await send(method, path, body)
+		expect(res.status).toBe(status)
+	})
+})
+
+// Answers the backend gives that a mock written from memory would get
+// wrong. Each expectation was read off a server built from this tree.
+describe('mock parity with the backend', () => {
+	it.each<[string, string]>([
+		['PATCH', '/tools/ghost'],
+		['PATCH', '/agent/ghost/mcp/ghost'],
+		['PATCH', '/agent/ghost/tools/ghost'],
+		['PATCH', '/agent/ghost/subagents/ghost']
+	])('%s %s: enabled of the wrong type, then null', async (method, path) => {
+		// The backend decodes into *bool: the wrong type is a malformed
+		// body, null is an absent field.
+		for (const body of ['{"enabled":"yes"}', '{"enabled":1}']) {
+			const res = await send(method, path, body)
+			expect(res.status, body).toBe(400)
+			expect(await res.json(), body).toEqual({
+				message: 'Invalid request body'
+			})
+		}
+		const absent = await send(method, path, '{"enabled":null}')
+		expect(absent.status).toBe(400)
+		expect(await absent.json()).toEqual({ message: 'enabled is required' })
+	})
+
+	it('answers the timeout rule before the transport rule on MCP create', async () => {
+		const res = await send(
+			'POST',
+			'/mcp/servers',
+			'{"name":"Timeout Server","timeoutMs":0}'
+		)
+		expect(res.status).toBe(400)
+		expect(await res.json()).toEqual({
+			message: 'timeoutMs must be between 1 and 600000'
+		})
+	})
+
+	// Go's TrimSpace cuts U+0085 and keeps U+FEFF; JS trim() does the
+	// reverse. The kept BOM then fails the name rule.
+	it('trims names the way the backend does', async () => {
+		const bom = await send('POST', '/agent', '{"name":"Ava\\ufeff"}')
+		expect(bom.status).toBe(400)
+		expect(await bom.json()).toEqual({
+			message: 'Name cannot contain control or invisible characters'
+		})
+		const nel = await send('POST', '/agent', '{"name":"Ava\\u0085"}')
+		expect(nel.status).toBe(409)
+		expect(await nel.json()).toEqual({
+			message: 'An agent named "Ava" already exists'
+		})
+		const subagent = await send(
+			'POST',
+			'/subagent',
+			'{"name":"Librarian\\u0085"}'
+		)
+		expect(subagent.status).toBe(409)
+		expect(await subagent.json()).toEqual({
+			message: 'A subagent named "Librarian" already exists'
+		})
+	})
+
+	// Every field of these two patches is a pointer in Go, so a null
+	// field is an absent one and nothing stored changes.
+	it.each(['/agent/research/config', '/subagent/librarian/config'])(
+		'treats every null field as absent on PATCH %s',
+		async (path) => {
+			const before = await (await fetch(`${BASE}${path}`)).json()
+			const res = await send(
+				'PATCH',
+				path,
+				'{"icon":null,"soul":null,"operatingInstructions":null,"toolsContext":null}'
+			)
+			expect(res.status).toBe(200)
+			expect(await res.json()).toEqual(before)
+		}
+	)
+
+	it('keeps the four heartbeat fields and drops the rest', async () => {
+		const saved = await send(
+			'PATCH',
+			'/agent/research/heartbeat',
+			'{"enabled":true,"duration":"30m","content":"x","extra":"echoed"}'
+		)
+		expect(saved.status).toBe(200)
+		// The backend sends "model": null where there is none; the mock
+		// leaves the key out, which reads the same to the client.
+		expect(((await saved.json()) as { heartbeat: unknown }).heartbeat).toEqual({
+			enabled: true,
+			duration: '30m',
+			content: 'x'
+		})
+		expect(store.heartbeats.get('research')).toEqual({
+			enabled: true,
+			duration: '30m',
+			content: 'x'
+		})
+		const empty = await send('PATCH', '/agent/research/heartbeat', '{}')
+		expect(((await empty.json()) as { heartbeat: unknown }).heartbeat).toEqual({
+			enabled: false,
+			duration: '',
+			content: ''
+		})
+	})
+
+	it('answers 404 for a template name that is only inherited', async () => {
+		const res = await fetch(`${BASE}/catalog/install?name=__proto__`)
+		expect(res.status).toBe(404)
+		expect(await res.json()).toEqual({
+			message: 'Server not found in registry'
+		})
+	})
+
+	it('answers the backend 400 past the body cap', async () => {
+		// The backend's handlers read under 1 MiB: one byte more is a
+		// malformed body, and exactly the cap is read.
+		const head = '{"enabled":true,"pad":"'
+		const over = await send(
+			'PATCH',
+			'/tools/ghost',
+			`${head}${'x'.repeat((1 << 20) + 1 - head.length - 2)}"}`
+		)
+		expect(over.status).toBe(400)
+		expect(await over.json()).toEqual({ message: 'Invalid request body' })
+		const atCap = await send(
+			'PATCH',
+			'/tools/ghost',
+			`${head}${'x'.repeat((1 << 20) - head.length - 2)}"}`
+		)
+		expect(atCap.status).toBe(404)
+		// The login exchange reads under a sixteenth of that.
+		const login = await send(
+			'POST',
+			'/auth/exchange',
+			`{"token":"${'x'.repeat(64 << 10)}"}`
+		)
+		expect(login.status).toBe(400)
+		expect(await login.json()).toEqual({ message: 'Invalid request body' })
+	})
+
+	it('rejects an unknown transport on MCP create like the update route', async () => {
+		// The backend defaults an absent or empty transport to http and
+		// answers 400 for a value it does not know.
+		const res = await send(
+			'POST',
+			'/mcp/servers',
+			'{"name":"Grpc Server","transport":"grpc","url":"https://e.example/mcp"}'
+		)
+		expect(res.status).toBe(400)
+		expect(await res.json()).toEqual({
+			message: 'unsupported transport "grpc"'
+		})
+		const absent = await send(
+			'POST',
+			'/mcp/servers',
+			'{"name":"Defaulted Server","url":"https://e.example/mcp"}'
+		)
+		expect(absent.status).toBe(201)
+	})
+
+	it('treats a null timeoutMs as absent, like the backend pointer', async () => {
+		const res = await send(
+			'POST',
+			'/mcp/servers',
+			'{"name":"Null Timeout","timeoutMs":null,"url":"https://e.example/mcp"}'
+		)
+		expect(res.status).toBe(201)
+	})
+})
+
+describe('mock vault endpoint', () => {
+	it('validates like the backend and keeps the saved secret', async () => {
+		const malformed = await send('PUT', '/vault/github', 'not json')
+		expect(malformed.status).toBe(400)
+		expect(await malformed.json()).toEqual({
+			message: 'Invalid request body'
+		})
+
+		const noKind = await send('PUT', '/vault/github', '{"value":"v"}')
+		expect(noKind.status).toBe(400)
+		expect(await noKind.json()).toEqual({ message: 'Secret kind is required' })
+
+		const noValue = await send('PUT', '/vault/github', '{"kind":"api_key"}')
+		expect(noValue.status).toBe(400)
+		expect(await noValue.json()).toEqual({
+			message: 'Secret value is required'
+		})
+
+		const saved = await send(
+			'PUT',
+			'/vault/github',
+			'{"kind":"api_key","value":"v","meta":{"note":"probe"}}'
+		)
+		expect(saved.status).toBe(200)
+		expect(await saved.json()).toEqual({ message: 'Secret saved' })
+		expect(store.vault.get('github')).toEqual({
+			kind: 'api_key',
+			value: 'v',
+			meta: { note: 'probe' }
+		})
 	})
 })
 

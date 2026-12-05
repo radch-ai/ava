@@ -173,11 +173,13 @@ test.describe('navigation', () => {
 					page
 						.getByRole('dialog', { name: /agent configuration/i })
 						.getByLabel(/personality/i),
-				// Leaving tore the document down: fresh page has no sheet
+				// Leaving tore the document down: fresh page has no sheet.
+				// The sheet sits on Soul here, so the name input would be
+				// absent whether or not the sheet survived.
 				assertLeft: async (page: Page) => {
-					await expect(page.getByPlaceholder(/enter agent name/i)).toHaveCount(
-						0
-					)
+					await expect(
+						page.getByRole('dialog', { name: /agent configuration/i })
+					).toHaveCount(0)
 				}
 			}
 		]
