@@ -2,6 +2,7 @@
 package schema_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -26,5 +27,23 @@ func TestSubagentCreatedAtStampedByDatabase(t *testing.T) {
 	// the database clock, not the test.
 	if delta := createdAt - time.Now().UnixMicro(); delta < -10*time.Second.Microseconds() || delta > 10*time.Second.Microseconds() {
 		t.Errorf("created_at delta = %dµs, want within ±10s of now", delta)
+	}
+}
+
+// Subagent names are unique ignoring case.
+func TestSubagentNameUniqueIgnoringCase(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
+		ID: "librarian", Name: "Librarian", Icon: "globe",
+	})
+
+	for _, name := range []string{"Librarian", "librarian", "LIBRARIAN"} {
+		_, err := sqlDB.Exec(
+			`INSERT INTO subagents (id, name, icon, soul_personality,
+			                        soul_identity, operating_instructions, tools_context)
+			 VALUES (?, ?, 'globe', '', '', '', '')`, "u-"+name, name)
+		if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: subagents.name") {
+			t.Errorf("insert %q err = %v, want subagents.name UNIQUE rejection", name, err)
+		}
 	}
 }

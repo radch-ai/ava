@@ -22,6 +22,14 @@ SELECT * FROM mcp_servers ORDER BY created_at, id;
 -- Row for one server; sql.ErrNoRows = unknown id.
 SELECT * FROM mcp_servers WHERE id = ?;
 
+-- name: McpServerNameTaken :one
+-- The duplicate case ahead of the install's side effects: the insert
+-- that owns the rule is the last step, behind the catalog lookup, the
+-- approval records and the connection check.
+SELECT EXISTS (
+    SELECT 1 FROM mcp_servers WHERE id = ? OR name = ?
+) AS taken;
+
 -- name: UpdateMcpServer :exec
 -- Whole-config replace; connection-affecting edits are re-verified
 -- by the API before this runs. enabled is deliberately not here --

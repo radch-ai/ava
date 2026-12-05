@@ -96,6 +96,6 @@ func SetAgentSubagentEnabled(queries *db.Queries) api.Handler {
 	}
 }
 
-// maxAgentBodyBytes caps the membership PATCH body at the providers'
-// 1 MiB.
+// maxAgentBodyBytes caps the write bodies the agent endpoints decode —
+// create, config and the membership PATCH — at the providers' 1 MiB.
 const maxAgentBodyBytes = 1 << 20

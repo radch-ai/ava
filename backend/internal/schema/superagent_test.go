@@ -90,6 +90,11 @@ func TestSystemAgentIdentityCannotBeChanged(t *testing.T) {
 	for _, stmt := range []string{
 		`UPDATE agents SET id = 'ava' WHERE id = '_superagent'`,
 		`UPDATE agents SET name = 'Not Ava' WHERE id = '_superagent'`,
+		// The column folds case, so a case-only rename is still a
+		// rename; the comparison is byte-exact, so an embedded NUL
+		// cannot truncate it into an identical name either.
+		`UPDATE agents SET name = 'ava' WHERE id = '_superagent'`,
+		`UPDATE agents SET name = 'Ava' || char(0) || 'x' WHERE id = '_superagent'`,
 		`UPDATE agents SET icon = 'globe' WHERE id = '_superagent'`,
 		`UPDATE agents SET name = 'Not Ava', icon = 'globe' WHERE id = '_superagent'`,
 	} {
@@ -123,5 +128,63 @@ func TestSystemAgentIdentityCannotBeChanged(t *testing.T) {
 	if _, err := sqlDB.Exec(
 		`UPDATE agents SET name = 'Research II', icon = 'search' WHERE id = 'research'`); err != nil {
 		t.Fatalf("rename research: %v", err)
+	}
+}
+
+// The name comparison is byte-exact: metacharacters in a stored name are
+// text, not a pattern, so they neither let a rename through nor block an
+// identical write.
+func TestSystemAgentNameComparisonIsByteExact(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "_pattern", Name: "A[bc]x", Icon: "globe",
+	})
+
+	// Under a pattern comparison "Abx" matches "A[bc]x" and the rename
+	// would pass.
+	if _, err := sqlDB.Exec(
+		`UPDATE agents SET name = 'Abx' WHERE id = '_pattern'`); err == nil {
+		t.Error("rename to 'Abx' was allowed, want trigger abort")
+	}
+	// Under a pattern comparison the identical name does not match its
+	// own pattern ("[bc]" matches one character), so the row could never
+	// be saved again.
+	if _, err := sqlDB.Exec(
+		`UPDATE agents SET name = 'A[bc]x', icon = 'globe',
+		        soul_personality = 'edited' WHERE id = '_pattern'`); err != nil {
+		t.Fatalf("identical write: %v", err)
+	}
+	var name, personality string
+	if err := sqlDB.QueryRow(
+		`SELECT name, soul_personality FROM agents WHERE id = '_pattern'`,
+	).Scan(&name, &personality); err != nil {
+		t.Fatalf("read _pattern: %v", err)
+	}
+	if name != "A[bc]x" || personality != "edited" {
+		t.Errorf("after config edit = %q/%q, want A[bc]x/edited", name, personality)
+	}
+}
+
+// Agent names are unique ignoring case: no user row can take another's
+// spelling — the seeded system agent's name included.
+func TestAgentNameUniqueIgnoringCase(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+	})
+
+	for _, name := range []string{"Research", "research", "RESEARCH", "Ava", "ava"} {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		_, err = tx.Exec(
+			`INSERT INTO agents (id, name, icon, soul_personality, soul_identity,
+			                     operating_instructions, tools_context, active_thread_id)
+			 VALUES (?, ?, 'globe', '', '', '', '', ?)`, "u-"+name, name, "u-"+name)
+		_ = tx.Rollback()
+		if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: agents.name") {
+			t.Errorf("insert %q err = %v, want agents.name UNIQUE rejection", name, err)
+		}
 	}
 }

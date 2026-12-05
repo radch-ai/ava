@@ -164,19 +164,23 @@ describe('subagent detail page', () => {
 		})
 	})
 
-	it('surfaces an invalid name in the editor banner without patching', async () => {
+	it('patches a blank name and shows the server rejection', async () => {
+		vi.mocked(subagentService.updateSubagentConfig).mockRejectedValueOnce(
+			new Error('Subagent name is required')
+		)
 		renderPage()
 
-		await page.getByLabelText(/name/i).fill('Bad  Name')
+		await page.getByLabelText(/name/i).fill('   ')
 		await page.getByRole('button', { name: 'Save' }).click()
 
-		expect(subagentService.updateSubagentConfig).not.toHaveBeenCalled()
-		await expect
-			.element(
-				page.getByText(
-					'Invalid subagent name: use letters, digits and single spaces only'
-				)
+		await vi.waitFor(() => {
+			expect(subagentService.updateSubagentConfig).toHaveBeenCalledWith(
+				'librarian',
+				{ name: '' }
 			)
+		})
+		await expect
+			.element(page.getByText('Subagent name is required'))
 			.toBeVisible()
 	})
 

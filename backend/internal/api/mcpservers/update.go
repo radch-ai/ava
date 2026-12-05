@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -23,7 +24,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
-	"github.com/radch-ai/ava/backend/internal/names"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -173,14 +173,14 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		// writeRow seals the replaced secrets and persists the row. The
 		// row write is the commit point; a failure restores the blob it
 		// replaced (the single-entry rule) and reports both.
-		writeRow := func() error {
+		writeRow := func() (conflict bool, err error) {
 			if secretsReplaced {
 				if err := sealSecrets(r.Context(), vaultStore, id, secrets); err != nil {
-					return fmt.Errorf("seal secrets for %q: %w", id, err)
+					return false, fmt.Errorf("seal secrets for %q: %w", id, err)
 				}
 			}
 			if !configTouched {
-				return nil
+				return false, nil
 			}
 			snap := snapshotOfRow(row)
 			if catalogCleared {
@@ -211,13 +211,25 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			}); err != nil {
 				var rollback error
 				if secretsReplaced {
-					if rbErr := sealSecrets(r.Context(), vaultStore, id, storedSecrets); rbErr != nil {
+					// The restore is compensation, not part of the request:
+					// a client that already gave up must not leave the
+					// request's credentials sealed under the old URL.
+					restoreCtx, cancel := context.WithTimeout(
+						context.WithoutCancel(r.Context()), 5*time.Second)
+					defer cancel()
+					if rbErr := sealSecrets(restoreCtx, vaultStore, id, storedSecrets); rbErr != nil {
 						rollback = fmt.Errorf("restore sealed secrets for %q: %w", id, rbErr)
 					}
 				}
-				return errors.Join(fmt.Errorf("update mcp server %q: %w", id, err), rollback)
+				// The unique name column is the authority: the old name
+				// and the old sealed values both stand. A restore that
+				// failed is a server fault, not a conflict.
+				if api.IsUniqueConstraint(err) && rollback == nil {
+					return true, nil
+				}
+				return false, errors.Join(fmt.Errorf("update mcp server %q: %w", id, err), rollback)
 			}
-			return nil
+			return false, nil
 		}
 
 		// toggle applies the global switch through the shared grant/revoke
@@ -271,9 +283,14 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			// the failure degrades the trail, surfaced through the joined
 			// error, never the save.
 			before := toolIDs(r.Context(), queries, id)
-			if err := writeRow(); err != nil {
+			conflict, writeErr := writeRow()
+			if conflict {
+				return errors.Join(api.WriteError(w, http.StatusConflict,
+					fmt.Sprintf("An MCP server named %q already exists", next.name)), writeErr)
+			}
+			if writeErr != nil {
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-				return err
+				return writeErr
 			}
 			if req.Enabled == nil {
 				// A pure flag withdrawal carries no switch toggle.
@@ -362,9 +379,17 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		}
 
 		before := toolIDs(r.Context(), queries, id)
-		if err := writeRow(); err != nil {
+		conflict, writeErr := writeRow()
+		if conflict {
+			// Nothing this patch promised activated: the approvals it
+			// recorded are withdrawn with the rejected write.
+			return errors.Join(api.WriteError(w, http.StatusConflict,
+				fmt.Sprintf("An MCP server named %q already exists", next.name)),
+				writeErr, withdraw())
+		}
+		if writeErr != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return errors.Join(err, withdraw())
+			return errors.Join(writeErr, withdraw())
 		}
 		toggleAudit, err := toggle()
 		if err != nil {
@@ -440,7 +465,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		// a URL move's revocation included: a failed verify leaves the old
 		// endpoint's approvals in force, so the trail must not claim
 		// otherwise.
-		writeErr := respond(http.StatusOK, listed)
+		writeErr = respond(http.StatusOK, listed)
 		return errors.Join(writeErr, toggleAudit,
 			revokeAuthority(r.Context(), queries, id,
 				privateRemoved || (urlMoved && row.AllowPrivateNetwork != 0),
@@ -504,7 +529,7 @@ func applyPatch(row db.McpServer, req apitypes.UpdateMcpServerRequest) (serverPa
 	}
 
 	if req.Name != nil {
-		if !names.Valid(*req.Name) {
+		if !validServerName(*req.Name) {
 			return next, "Invalid server name: use letters, digits and single spaces only"
 		}
 		next.name = strings.TrimSpace(*req.Name)

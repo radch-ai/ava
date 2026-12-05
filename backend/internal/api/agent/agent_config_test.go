@@ -151,26 +151,58 @@ func TestUpdateAgentConfigSoulReplacesWhole(t *testing.T) {
 	}
 }
 
-func TestUpdateAgentConfigSkipsSystemIdentity(t *testing.T) {
-	queries := db.New(testdb.Open(t, true))
+func TestUpdateAgentConfigRenameToTakenName(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	for _, p := range []db.CreateAgentParams{
+		{ID: "research", Name: "Research", Icon: "globe"},
+		{ID: "scribe", Name: "Scribe", Icon: "pencil"},
+	} {
+		testdb.SeedAgent(t, sqlDB, p)
+	}
+	queries := db.New(sqlDB)
 
 	rec, err := serve(t, "PATCH /agent/{id}/config", UpdateAgentConfig(queries),
-		http.MethodPatch, "/agent/_superagent/config", `{
-			"name": "Nope", "icon": "bot",
-			"soul": {"personality": "patched", "identity": "patched"}
-		}`)
+		http.MethodPatch, "/agent/scribe/config", `{"name":"research"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
 	}
-	body := rec.Body.String()
-	if !strings.Contains(body, `"name":"Ava"`) {
-		t.Errorf("system row renamed: %s", body)
+	want := `{"message":"An agent named \"research\" already exists"}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
 	}
-	if !strings.Contains(body, `"personality":"patched"`) {
-		t.Errorf("config patch not applied: %s", body)
+	row, err := queries.GetAgentConfig(t.Context(), "scribe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Name != "Scribe" {
+		t.Errorf("stored name = %q, want the rename rejected", row.Name)
+	}
+}
+
+func TestUpdateAgentConfigBlankName(t *testing.T) {
+	queries := configStore(t)
+
+	rec, err := serve(t, "PATCH /agent/{id}/config", UpdateAgentConfig(queries),
+		http.MethodPatch, "/agent/research/config", `{"name":"   "}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	want := `{"message":"Agent name is required"}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	row, err := queries.GetAgentConfig(t.Context(), "research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Name != "Research" {
+		t.Errorf("stored name = %q, want the patch rejected", row.Name)
 	}
 }
 
@@ -217,5 +249,30 @@ func TestUpdateAgentConfigMalformedBody(t *testing.T) {
 	want := `{"message":"Invalid request body"}`
 	if got := strings.TrimSpace(rec.Body.String()); got != want {
 		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+func TestUpdateAgentConfigTooLongName(t *testing.T) {
+	queries := configStore(t)
+	long := strings.Repeat("a", 101)
+
+	rec, err := serve(t, "PATCH /agent/{id}/config", UpdateAgentConfig(queries),
+		http.MethodPatch, "/agent/research/config", `{"name":"`+long+`"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	want := `{"message":"Name is limited to 100 characters"}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	row, err := queries.GetAgentConfig(t.Context(), "research")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Name != "Research" {
+		t.Errorf("stored name = %q, want the patch rejected", row.Name)
 	}
 }

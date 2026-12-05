@@ -44,10 +44,10 @@
 ## Main Logic Areas Covered
 
 - Auth logic: session restore, token exchange, logout, and session-expiry clearing.
-- Service logic: correct API path usage (`agent/{id}` addressing, `agent/{id}/thread`), id derivation and name validation rules, create-response handling, error propagation, and shape handling for agent configuration responses.
+- Service logic: correct API path usage (`agent/{id}` addressing, `agent/{id}/thread`), name validation and create-response handling, error propagation, and shape handling for agent configuration responses.
 - Mock API logic: pagination, persistence, and error semantics of the handlers in `src/lib/mocks` (navigation list filters the `_` system prefix while seeded identities stay stored, POST collection with 400/409, per-agent thread).
 - Route/component logic: rendering the new-agent experience, the merged agent page layout, the `/` redirect, and config editor interactions.
-- Helper logic: cursor-based pagination, agent id derivation, and date formatting.
+- Helper logic: cursor-based pagination and date formatting.
 
 ## What It Is Best For
 

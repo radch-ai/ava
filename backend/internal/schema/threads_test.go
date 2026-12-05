@@ -104,8 +104,8 @@ func TestSuperagentSeedOwnsActiveThread(t *testing.T) {
 		`SELECT active_thread_id FROM agents WHERE id = '_superagent'`).Scan(&active); err != nil {
 		t.Fatalf("read superagent pointer: %v", err)
 	}
-	if active != "_superagent-thread-1" {
-		t.Errorf("superagent active thread = %q, want _superagent-thread-1", active)
+	if active != "8198f7a6-6791-4cb4-8a32-f4834a775a05" {
+		t.Errorf("superagent active thread = %q, want the seeded UUID", active)
 	}
 	var n int
 	if err := sqlDB.QueryRow(
@@ -168,7 +168,7 @@ func TestInitialThreadHasNoPredecessor(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedAgentRow(t, sqlDB, "a")
 
-	for _, id := range []string{"a-t1", "_superagent-thread-1"} {
+	for _, id := range []string{"a-t1", "8198f7a6-6791-4cb4-8a32-f4834a775a05"} {
 		var previous sql.NullString
 		if err := sqlDB.QueryRow(
 			`SELECT previous_thread_id FROM threads WHERE id = ?`, id).Scan(&previous); err != nil {

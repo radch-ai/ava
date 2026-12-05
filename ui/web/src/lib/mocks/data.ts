@@ -614,7 +614,7 @@ export function createSeedData(): MockStore {
 				agent.id,
 				[
 					{
-						id: `${agent.id}-t1`,
+						id: crypto.randomUUID(),
 						previousId: null,
 						createdAt: minutesAgo(0),
 						messages: []

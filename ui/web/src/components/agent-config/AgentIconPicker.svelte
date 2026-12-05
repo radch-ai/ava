@@ -15,9 +15,11 @@
 		value: AgentIconName
 		onselect: (icon: AgentIconName) => void
 		id?: string
+		/** System agents keep their icon: the picker is inert. */
+		disabled?: boolean
 	}
 
-	let { value, onselect, id }: Props = $props()
+	let { value, onselect, id, disabled = false }: Props = $props()
 
 	// Close the menu after a selection.
 	let isOpen = $state(false)
@@ -32,6 +34,7 @@
 	<DropdownMenuTrigger
 		class={buttonVariants({ variant: 'outline', size: 'icon' })}
 		{id}
+		{disabled}
 		aria-label={`Icon: ${value}. Change icon.`}
 	>
 		<AgentIcon name={value} size={20} />

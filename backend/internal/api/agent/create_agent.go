@@ -4,52 +4,47 @@ package agent
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
-	"github.com/radch-ai/ava/backend/internal/names"
 )
 
-// Identity follows internal/names (the UI mock mirrors it): the client
-// never derives ids — it sends a name, the server owns the mapping.
-
-// CreateAgent answers the UI's createAgent(): derive the id from the
-// display name, reject invalid names (400) and colliding ids (409) —
-// never auto-suffixed — then insert the agent and its initial thread
-// in one transaction, the agent row first (the pointer FK is
-// deferred). A half-created agent is never visible.
+// CreateAgent answers the UI's createAgent(): mint an id, trim and
+// require a display name, then insert the agent and its initial thread
+// in one transaction, the agent row first (the pointer FK is deferred).
+// A taken name answers 409; a half-created agent is never visible.
 func CreateAgent(sqlDB *sql.DB, queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		// The same cap the subagent endpoints use: a write body is bounded.
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBodyBytes)
 		var req apitypes.CreateAgentRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		}
 
-		if !names.Valid(req.Name) {
-			return api.WriteError(w, http.StatusBadRequest,
-				"Invalid agent name: use letters, digits and single spaces only")
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			return api.WriteError(w, http.StatusBadRequest, "Agent name is required")
 		}
-		id := names.Slug(req.Name)
+		name, problem := api.CheckName(name)
+		if problem != "" {
+			return api.WriteError(w, http.StatusBadRequest, problem)
+		}
+		id := uuid.NewString()
 
-		if _, err := queries.GetAgentID(r.Context(), id); err == nil {
-			return api.WriteError(w, http.StatusConflict,
-				fmt.Sprintf("An agent named \"%s\" already exists", req.Name))
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return fmt.Errorf("agent id collision check: %w", err)
-		}
 		// Absent userContext stores NULL; the create form sends the
 		// field only when set.
 		userContext := sql.NullString{}
 		if req.UserContext != nil {
 			userContext = sql.NullString{String: *req.UserContext, Valid: true}
 		}
-		threadID := id + "-t1"
+		threadID := uuid.NewString()
 		tx, err := sqlDB.BeginTx(r.Context(), nil)
 		if err != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
@@ -58,7 +53,7 @@ func CreateAgent(sqlDB *sql.DB, queries *db.Queries) api.Handler {
 		qtx := queries.WithTx(tx)
 		if err := qtx.CreateAgent(r.Context(), db.CreateAgentParams{
 			ID:                    id,
-			Name:                  req.Name,
+			Name:                  name,
 			Icon:                  req.Icon,
 			SoulPersonality:       req.Soul.Personality,
 			SoulIdentity:          req.Soul.Identity,
@@ -68,11 +63,11 @@ func CreateAgent(sqlDB *sql.DB, queries *db.Queries) api.Handler {
 			ActiveThreadID:        threadID,
 		}); err != nil {
 			_ = tx.Rollback()
-			// The pre-check races other writers; the constraint is the
-			// authority and answers the same 409 body.
-			if isAgentIDConflict(err) {
+			// The unique index on the name is the authority; the
+			// driver's constraint code is the only thing read.
+			if api.IsUniqueConstraint(err) {
 				return api.WriteError(w, http.StatusConflict,
-					fmt.Sprintf("An agent named \"%s\" already exists", req.Name))
+					fmt.Sprintf("An agent named \"%s\" already exists", name))
 			}
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("insert agent: %w", err)
@@ -96,11 +91,4 @@ func CreateAgent(sqlDB *sql.DB, queries *db.Queries) api.Handler {
 
 		return api.WriteJSON(w, http.StatusCreated, apitypes.CreateAgentResponse{ID: id})
 	}
-}
-
-// isAgentIDConflict reports whether a contended insert lost the id
-// race: no typed sqlite error exists in the driver surface, so the
-// constraint's message is what distinguishes it.
-func isAgentIDConflict(err error) bool {
-	return strings.Contains(err.Error(), "UNIQUE constraint failed: agents.id")
 }

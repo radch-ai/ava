@@ -333,7 +333,7 @@ describe('agent/config service', () => {
 			expect(result).toEqual(response)
 		})
 
-		it('returns the server-derived id for display names with spaces', async () => {
+		it('returns the server-minted id for display names with spaces', async () => {
 			const mockConfig = createTestConfig({ name: 'Research Team 2' })
 			const response = { id: 'research-team-2' }
 
@@ -359,18 +359,16 @@ describe('agent/config service', () => {
 			)
 		})
 
-		it('propagates invalid-name errors from the server', async () => {
-			const mockConfig = createTestConfig({ name: 'bad_name' })
-			const error = new Error(
-				'Invalid agent name: use letters, digits and spaces only'
-			)
+		it('propagates blank-name errors from the server', async () => {
+			const mockConfig = createTestConfig({ name: '' })
+			const error = new Error('Agent name is required')
 
 			vi.mocked(api.post).mockReturnValue({
 				json: async () => Promise.reject(error)
 			} as ApiResponsePromise)
 
 			await expect(createAgent(mockConfig)).rejects.toThrow(
-				'Invalid agent name: use letters, digits and spaces only'
+				'Agent name is required'
 			)
 		})
 	})

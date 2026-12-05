@@ -298,6 +298,8 @@ describe('New Agent Page', () => {
 	})
 
 	describe('Form Actions', () => {
+		const createdId = '3f2b9c1e-8a4d-4c7e-9f1a-2b5d8e6c0a3f'
+
 		it('shows Create Agent button', async () => {
 			render(NewAgentPage)
 
@@ -316,7 +318,7 @@ describe('New Agent Page', () => {
 
 		it('creates the agent and navigates to its id page', async () => {
 			const mockCreateAgent = vi.mocked(agentConfig.createAgent)
-			mockCreateAgent.mockResolvedValueOnce({ id: 'test-agent-name' })
+			mockCreateAgent.mockResolvedValueOnce({ id: createdId })
 
 			render(NewAgentPage)
 
@@ -331,7 +333,7 @@ describe('New Agent Page', () => {
 			const createButton = page.getByRole('button', { name: /create agent/i })
 			await createButton.click()
 
-			// The whole configuration is posted; the server derives the id
+			// The whole configuration is posted; the server mints the id
 			expect(mockCreateAgent).toHaveBeenCalledWith(
 				expect.objectContaining({
 					name: 'Test Agent Name'
@@ -342,19 +344,8 @@ describe('New Agent Page', () => {
 				vi.mocked(goto).mock.invocationCallOrder[0]
 			)
 			await vi.waitFor(() => {
-				expect(goto).toHaveBeenCalledWith('/agent/test-agent-name')
+				expect(goto).toHaveBeenCalledWith(`/agent/${createdId}`)
 			})
-		})
-
-		it('does not create agent when name is empty', async () => {
-			const mockCreateAgent = vi.mocked(agentConfig.createAgent)
-
-			render(NewAgentPage)
-
-			const createButton = page.getByRole('button', { name: /create agent/i })
-			await createButton.click()
-
-			expect(mockCreateAgent).not.toHaveBeenCalled()
 		})
 
 		it('handles API failure gracefully when createAgent rejects', async () => {
@@ -420,8 +411,9 @@ describe('New Agent Page', () => {
 			expect(mockInvalidate).not.toHaveBeenCalled()
 		})
 
-		it('blocks invalid names client-side with a hint', async () => {
+		it('posts a blank name and shows the server rejection', async () => {
 			const mockCreateAgent = vi.mocked(agentConfig.createAgent)
+			mockCreateAgent.mockRejectedValueOnce(new Error('Agent name is required'))
 
 			render(NewAgentPage)
 
@@ -429,15 +421,18 @@ describe('New Agent Page', () => {
 			await nameButton.click()
 
 			const nameInput = page.getByPlaceholder(/enter agent name/i)
-			await nameInput.fill('bad_name')
+			await nameInput.fill('   ')
 
 			const createButton = page.getByRole('button', { name: /create agent/i })
 			await createButton.click()
 
-			expect(mockCreateAgent).not.toHaveBeenCalled()
+			expect(mockCreateAgent).toHaveBeenCalledWith(
+				expect.objectContaining({ name: '' })
+			)
 			await expect
-				.element(page.getByText(/letters, digits and single spaces only/i))
+				.element(page.getByText('Agent name is required'))
 				.toBeVisible()
+			expect(mockInvalidate).not.toHaveBeenCalled()
 		})
 
 		it('surfaces the duplicate-name error from the server', async () => {

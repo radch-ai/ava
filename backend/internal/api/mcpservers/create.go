@@ -18,7 +18,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
-	"github.com/radch-ai/ava/backend/internal/names"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
@@ -31,11 +30,11 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		}
-		if !names.Valid(req.Name) {
+		if !validServerName(req.Name) {
 			return api.WriteError(w, http.StatusBadRequest,
 				"Invalid server name: use letters, digits and single spaces only")
 		}
-		slug := names.Slug(req.Name)
+		slug := serverSlug(req.Name)
 		if msg := timeoutProblem(req.TimeoutMs); msg != "" {
 			return api.WriteError(w, http.StatusBadRequest, msg)
 		}
@@ -43,12 +42,25 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		if problem != "" {
 			return api.WriteError(w, http.StatusBadRequest, problem)
 		}
-		if _, err := queries.GetMcpServer(r.Context(), slug); err == nil {
-			return api.WriteError(w, http.StatusConflict,
-				fmt.Sprintf("An MCP server named %q already exists", req.Name))
-		} else if !errors.Is(err, sql.ErrNoRows) {
+
+		// The name is checked once, before the work this handler does on
+		// the way to the insert: a duplicate may not trigger the catalog
+		// lookup, the approval records or the connection check (the audit
+		// rows are keyed by the slug, which for a duplicate belongs to the
+		// live server). The insert's constraints stay the authority for a
+		// concurrent install.
+		name := strings.TrimSpace(req.Name)
+		taken, err := queries.McpServerNameTaken(r.Context(), db.McpServerNameTakenParams{
+			ID:   slug,
+			Name: name,
+		})
+		if err != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return fmt.Errorf("server id collision check: %w", err)
+			return fmt.Errorf("name check for %q: %w", slug, err)
+		}
+		if taken {
+			return api.WriteError(w, http.StatusConflict,
+				fmt.Sprintf("An MCP server named %q already exists", name))
 		}
 
 		// A catalog-origin install records the entry's display snapshot
@@ -134,7 +146,7 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 		txq := db.New(tx)
 		if err := txq.CreateMcpServer(r.Context(), db.CreateMcpServerParams{
 			ID:                   slug,
-			Name:                 strings.TrimSpace(req.Name),
+			Name:                 name,
 			Transport:            cfg.Transport,
 			Command:              storedCommand(cfg.Transport, cfg.Command),
 			Args:                 mcpserver.EncodeStrings(cfg.Args),
@@ -159,13 +171,14 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 			// and rollbackInstall() use the connection pool, which a
 			// still-open transaction holds.
 			_ = tx.Rollback()
-			// Two installs of the same name race past the pre-check; the
-			// loser's insert hits the primary-key constraint and must read
-			// as the same 409, never a 500. Nothing activated on any
-			// arm here, so the approvals written above are withdrawn.
-			if isDuplicateSlug(err) {
+			// Two installs of the same name race past the name check; the
+			// loser's insert hits the primary-key or unique-name
+			// constraint and must read as the same 409, never a 500.
+			// Nothing activated on any arm here, so the approvals written
+			// above are withdrawn.
+			if isServerConflict(err) {
 				return errors.Join(api.WriteError(w, http.StatusConflict,
-					fmt.Sprintf("An MCP server named %q already exists", req.Name)), withdraw())
+					fmt.Sprintf("An MCP server named %q already exists", name)), withdraw())
 			}
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return errors.Join(fmt.Errorf("insert mcp server %q: %w", slug, err), withdraw())

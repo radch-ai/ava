@@ -19,7 +19,12 @@ BEFORE UPDATE ON agents
 FOR EACH ROW
 WHEN substr(OLD.id, 1, 1) = '_'
      AND (NEW.id != OLD.id
-          OR NEW.name != OLD.name
+          -- Byte-exact: COLLATE BINARY overrides the column's case
+          -- folding for this one comparison and compares lengths and
+          -- bytes, so a rename is any change and an identical write
+          -- passes. (GLOB would stop at an embedded NUL and read the
+          -- stored name as a pattern.)
+          OR NEW.name <> OLD.name COLLATE BINARY
           OR NEW.icon != OLD.icon)
 BEGIN
     SELECT RAISE(ABORT, 'system agents cannot change id, name, or icon');

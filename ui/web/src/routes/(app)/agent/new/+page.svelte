@@ -5,7 +5,6 @@
 		UnsavedChangesGuards,
 		type UnsavedChangesGuardsExports
 	} from '#components/unsaved-changes'
-	import { isValidAgentName } from '#lib/agent-id'
 	import { createAgent, updateHeartbeat } from '#lib/services/agent'
 	import {
 		type AgentConfig,
@@ -36,16 +35,9 @@
 		config: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>
 	) {
 		const name = config.name.trim()
-		if (!name) return
 
-		if (!isValidAgentName(name)) {
-			throw new Error(
-				'Invalid agent name: use letters, digits and single spaces only'
-			)
-		}
-
-		// The server derives the id from the display name and rejects
-		// invalid or duplicate names; the client never invents an id.
+		// The server mints the id and rejects blank or duplicate names;
+		// the client never invents an id.
 		// An unset user context is omitted, not sent as '': the backend
 		// stores NULL for an absent field, like the seeded agent.
 		const createdAgent = await createAgent({

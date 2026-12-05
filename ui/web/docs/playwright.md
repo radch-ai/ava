@@ -17,7 +17,7 @@
 
 ## What It Covers
 
-- `tests/e2e/specs/agent-create.spec.ts`: covers the create-agent journey from opening the page through name entry, section editing, submission, id derivation from the display name, duplicate-name rejection without auto-suffixing, invalid-name rejection, whitespace trimming, and failure handling when creation requests break.
+- `tests/e2e/specs/agent-create.spec.ts`: covers the create-agent journey from opening the page through name entry, section editing, submission, landing on `/agent/{id}` with the server-minted id, duplicate-name rejection, blank-name rejection, whitespace trimming, and failure handling when creation requests break.
 - `tests/e2e/specs/agent-list.spec.ts`: checks that the sidebar reflects the current user agent list, shows newly created agents, supports navigation into agent detail pages, and tolerates empty or refreshed list states.
 - `tests/e2e/specs/agent-detail.spec.ts`: covers user-created agent detail rendering, accessible header/config actions, the same conversation composer as every agent, the lazily opened activity-feed empty state, the removed hand-off CTA, icon rendering, and 404 behavior for missing agents.
 - `tests/e2e/specs/agent-config.spec.ts`: exercises opening the configuration sheet, selecting editable sections, changing persisted fields, saving updates, and confirming saved values survive reload/navigation.
@@ -30,7 +30,7 @@
 
 ## Main User Flows Covered
 
-- Agent creation: open new agent page -> fill required or extended config -> submit -> land on `/agent/{id}` using the server-derived id (`name.toLowerCase()` with spaces as hyphens).
+- Agent creation: open new agent page -> fill required or extended config -> submit -> land on `/agent/{id}` using the id the server minted (read from the create response).
 - Agent editing: open config sheet from detail page -> edit fields -> save -> reload or revisit -> confirm persisted state.
 - Agent navigation: move between sidebar, agent pages, the superagent page, and deep links while preserving correct route behavior.
 - Failure recovery: broken or unreachable API responses keep the app understandable instead of silently failing.

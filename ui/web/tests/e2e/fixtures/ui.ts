@@ -7,17 +7,22 @@
 import type { Locator, Page } from '@playwright/test'
 import { expect } from '../setup/fixtures'
 
-/** Create an agent through the UI; answers the id the app derived. */
+/** Create an agent through the UI; answers the id the server minted. */
 export async function createAgentViaUi(
 	page: Page,
 	name: string
 ): Promise<string> {
-	const agentId = name.toLowerCase().replace(/ +/g, '-')
 	await page.goto('/agent/new')
 	await page.getByLabel(/name/i).fill(name)
+	const created = page.waitForResponse(
+		(response) =>
+			response.url().endsWith('/api/agent') &&
+			response.request().method() === 'POST'
+	)
 	await page.getByRole('button', { name: 'Create Agent' }).click()
-	await expect(page).toHaveURL(new RegExp(`/agent/${agentId}$`))
-	return agentId
+	const { id } = (await (await created).json()) as { id: string }
+	await expect(page).toHaveURL(new RegExp(`/agent/${id}$`))
+	return id
 }
 
 /** Open the agent config sheet on its Tools tab. */

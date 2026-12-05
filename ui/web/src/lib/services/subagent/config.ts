@@ -40,9 +40,8 @@ export async function deleteSubagent(id: string) {
 }
 
 /**
- * Create a subagent configuration. The server derives the id from the
- * display name and rejects invalid or duplicate names; fields that
- * aren't columns are ignored.
+ * Create a subagent configuration. The server mints the id and rejects
+ * blank or duplicate names; fields that aren't columns are ignored.
  */
 export async function createSubagent(
 	configuration: SubagentConfig & Pick<SubagentIdentity, 'name' | 'icon'>

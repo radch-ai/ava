@@ -99,7 +99,7 @@ describe('subagent/config service', () => {
 	})
 
 	describe('createSubagent', () => {
-		it('posts the configuration and returns the derived id', async () => {
+		it('posts the configuration and returns the server-minted id', async () => {
 			vi.mocked(api.post).mockReturnValue({
 				json: async () => ({ id: 'librarian' })
 			} as ApiResponsePromise)

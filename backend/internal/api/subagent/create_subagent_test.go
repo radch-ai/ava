@@ -6,10 +6,13 @@ package subagent
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
@@ -26,6 +29,21 @@ func create(t *testing.T, sqlDB *sql.DB, body string) (*httptest.ResponseRecorde
 	return rec, err
 }
 
+// createdID decodes the 201 body's id and pins it to the UUID shape.
+func createdID(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if _, err := uuid.Parse(out.ID); err != nil {
+		t.Fatalf("id %q is not a UUID: %v", out.ID, err)
+	}
+	return out.ID
+}
+
 func TestCreateSubagent(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	rec, err := create(t, sqlDB, `{"name":"Research Bot","icon":"globe","soul":{"personality":"curious"}}`)
@@ -35,18 +53,15 @@ func TestCreateSubagent(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201", rec.Code)
 	}
-	// The 201 body is {id}; the id is the derived one.
-	want := `{"id":"research-bot"}`
-	if got := strings.TrimSpace(rec.Body.String()); got != want {
-		t.Errorf("body = %s, want %s", got, want)
-	}
+	createdID(t, rec)
 }
 
 func TestCreateSubagentConfigStoredAsColumns(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	if rec, err := create(t, sqlDB,
+	rec, err := create(t, sqlDB,
 		`{"name":"Research Bot","icon":"globe","soul":{"personality":"curious","identity":"the lab researcher"},"operatingInstructions":"cite sources","toolsContext":"library card"}`,
-	); err != nil || rec.Code != http.StatusCreated {
+	)
+	if err != nil || rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d (%v), want 201", rec.Code, err)
 	}
 	// The prompt texts land in their columns verbatim; no thread or
@@ -54,7 +69,7 @@ func TestCreateSubagentConfigStoredAsColumns(t *testing.T) {
 	var personality, identity, operating, toolsContext string
 	if err := sqlDB.QueryRow(
 		`SELECT soul_personality, soul_identity, operating_instructions, tools_context
-		 FROM subagents WHERE id = 'research-bot'`,
+		 FROM subagents WHERE id = ?`, createdID(t, rec),
 	).Scan(&personality, &identity, &operating, &toolsContext); err != nil {
 		t.Fatalf("read config columns: %v", err)
 	}
@@ -65,15 +80,9 @@ func TestCreateSubagentConfigStoredAsColumns(t *testing.T) {
 	}
 }
 
-func TestCreateSubagentInvalidName(t *testing.T) {
+func TestCreateSubagentBlankName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	for _, name := range []string{
-		"",      // empty
-		"A  B",  // double space
-		"Bob-1", // hyphen — letters, digits and single spaces only
-		"_x",    // underscore (the system prefix)
-		"Bob!",  // punctuation
-	} {
+	for _, name := range []string{"", "   "} {
 		rec, err := create(t, sqlDB, `{"name":"`+name+`"}`)
 		if err != nil {
 			t.Fatal(err)
@@ -82,7 +91,7 @@ func TestCreateSubagentInvalidName(t *testing.T) {
 			t.Errorf("create %q status = %d, want 400", name, rec.Code)
 		}
 		// Message is contract — the UI surfaces it verbatim.
-		want := `{"message":"Invalid subagent name: use letters, digits and single spaces only"}`
+		want := `{"message":"Subagent name is required"}`
 		if got := strings.TrimSpace(rec.Body.String()); got != want {
 			t.Errorf("create %q body = %s, want %s", name, got, want)
 		}
@@ -107,8 +116,8 @@ func TestCreateSubagentDuplicateName(t *testing.T) {
 		t.Errorf("body = %s, want %s", got, want)
 	}
 
-	// Derivation lowercases, so differently-cased names collide on the
-	// same id — and the 409 carries the name as sent.
+	// The column folds case, so differently-cased names collide — and
+	// the 409 carries the name as sent.
 	rec, err = create(t, sqlDB, `{"name":"RESEARCH"}`)
 	if err != nil {
 		t.Fatal(err)

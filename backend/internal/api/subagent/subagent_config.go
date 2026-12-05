@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
-	"github.com/radch-ai/ava/backend/internal/names"
 )
 
 // GetSubagentConfig answers the UI's getSubagentConfig(): the
@@ -36,11 +36,10 @@ func GetSubagentConfig(queries *db.Queries) api.Handler {
 }
 
 // UpdateSubagentConfig answers the UI's updateSubagentConfig(): read
-// the row, replace the columns the patch carries, rewrite the row. A
-// rename must pass the create endpoint's name convention, and its
-// derived id may not belong to another subagent; the stored id itself
-// never changes. Subagents carry no heartbeat, cron jobs, or user
-// context: those fields do not exist here.
+// the row, replace the columns the patch carries, rewrite the row. The
+// unique index on the name answers a rename onto a taken name; the
+// stored id itself never changes. Subagents carry no heartbeat, cron
+// jobs, or user context: those fields do not exist here.
 func UpdateSubagentConfig(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		r.Body = http.MaxBytesReader(w, r.Body, maxSubagentBodyBytes)
@@ -59,24 +58,18 @@ func UpdateSubagentConfig(queries *db.Queries) api.Handler {
 		}
 
 		// Shallow merge onto the read row; soul replaces both columns
-		// as one unit. A rename keeps the stored id, so its pre-check
-		// mirrors create's: the derived id must be free (or the row's
-		// own).
+		// as one unit. A rename is a plain column write: the unique
+		// index answers a taken name.
 		if req.Name != nil {
-			if !names.Valid(*req.Name) {
-				return api.WriteError(w, http.StatusBadRequest,
-					"Invalid subagent name: use letters, digits and single spaces only")
+			name := strings.TrimSpace(*req.Name)
+			if name == "" {
+				return api.WriteError(w, http.StatusBadRequest, "Subagent name is required")
 			}
-			if newID := names.Slug(*req.Name); newID != id {
-				if _, err := queries.GetSubagentID(r.Context(), newID); err == nil {
-					return api.WriteError(w, http.StatusConflict,
-						fmt.Sprintf("A subagent named \"%s\" already exists", *req.Name))
-				} else if !errors.Is(err, sql.ErrNoRows) {
-					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-					return fmt.Errorf("subagent id collision check: %w", err)
-				}
+			name, problem := api.CheckName(name)
+			if problem != "" {
+				return api.WriteError(w, http.StatusBadRequest, problem)
 			}
-			row.Name = *req.Name
+			row.Name = name
 		}
 		if req.Icon != nil {
 			row.Icon = *req.Icon
@@ -101,6 +94,10 @@ func UpdateSubagentConfig(queries *db.Queries) api.Handler {
 			ToolsContext:          row.ToolsContext,
 			ID:                    id,
 		}); err != nil {
+			if api.IsUniqueConstraint(err) {
+				return api.WriteError(w, http.StatusConflict,
+					fmt.Sprintf("A subagent named \"%s\" already exists", row.Name))
+			}
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("update subagent %q: %w", id, err)
 		}

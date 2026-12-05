@@ -23,15 +23,16 @@ test.describe('agent list', () => {
 		const agentName = `List Test ${Date.now()}`
 
 		// Create agent using helper; lands on the agent's own page
-		const agentId = await createAgentViaUi(page, agentName)
+		await createAgentViaUi(page, agentName)
 
 		// The sidebar on the current page must already list the new agent —
 		// invalidation refreshes it without a full navigation/reload.
 		const sidebar = page.locator('[data-slot="sidebar"]')
 		await expect(sidebar).toBeVisible()
+		// The sidebar matches the display name, not the id.
 		await expect(
 			sidebar.getByRole('link', {
-				name: new RegExp(agentId.replace(/-/g, ' '), 'i')
+				name: new RegExp(agentName, 'i')
 			})
 		).toBeVisible()
 	})

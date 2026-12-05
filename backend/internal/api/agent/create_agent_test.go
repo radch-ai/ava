@@ -6,10 +6,13 @@ package agent
 
 import (
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
@@ -26,6 +29,21 @@ func create(t *testing.T, sqlDB *sql.DB, body string) (*httptest.ResponseRecorde
 	return rec, err
 }
 
+// createdID decodes the 201 body's id and pins it to the UUID shape.
+func createdID(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if _, err := uuid.Parse(out.ID); err != nil {
+		t.Fatalf("id %q is not a UUID: %v", out.ID, err)
+	}
+	return out.ID
+}
+
 func TestCreateAgent(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	rec, err := create(t, sqlDB, `{"name":"Research Bot","icon":"globe","soul":{"personality":"curious"}}`)
@@ -35,26 +53,25 @@ func TestCreateAgent(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201", rec.Code)
 	}
-	// The 201 body is {id}; the id is the derived one.
-	want := `{"id":"research-bot"}`
-	if got := strings.TrimSpace(rec.Body.String()); got != want {
-		t.Errorf("body = %s, want %s", got, want)
-	}
+	createdID(t, rec)
 }
 
 func TestCreateAgentConfigStoredAsColumns(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	if rec, err := create(t, sqlDB,
+	rec, err := create(t, sqlDB,
 		`{"name":"Research Bot","icon":"globe","soul":{"personality":"curious","identity":"the lab researcher"},"userContext":"morning person","operatingInstructions":"cite sources","toolsContext":""}`,
-	); err != nil || rec.Code != http.StatusCreated {
+	)
+	if err != nil || rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201", rec.Code)
 	}
+	id := createdID(t, rec)
+
 	// The five prompt texts land in their columns verbatim.
 	var personality, identity, userContext, operating, toolsContext string
 	if err := sqlDB.QueryRow(
 		`SELECT soul_personality, soul_identity, user_context,
 		        operating_instructions, tools_context
-		 FROM agents WHERE id = 'research-bot'`,
+		 FROM agents WHERE id = ?`, id,
 	).Scan(&personality, &identity, &userContext, &operating, &toolsContext); err != nil {
 		t.Fatalf("read config columns: %v", err)
 	}
@@ -65,15 +82,9 @@ func TestCreateAgentConfigStoredAsColumns(t *testing.T) {
 	}
 }
 
-func TestCreateAgentInvalidName(t *testing.T) {
+func TestCreateAgentBlankName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	for _, name := range []string{
-		"",      // empty
-		"A  B",  // double space
-		"Bob-1", // hyphen — letters, digits and single spaces only
-		"_x",    // underscore (would collide with the system prefix)
-		"Bob!",  // punctuation
-	} {
+	for _, name := range []string{"", "   "} {
 		rec, err := create(t, sqlDB, `{"name":"`+name+`"}`)
 		if err != nil {
 			t.Fatal(err)
@@ -82,10 +93,27 @@ func TestCreateAgentInvalidName(t *testing.T) {
 			t.Errorf("create %q status = %d, want 400", name, rec.Code)
 		}
 		// Message is contract — the UI surfaces it verbatim.
-		want := `{"message":"Invalid agent name: use letters, digits and single spaces only"}`
+		want := `{"message":"Agent name is required"}`
 		if got := strings.TrimSpace(rec.Body.String()); got != want {
 			t.Errorf("create %q body = %s, want %s", name, got, want)
 		}
+	}
+}
+
+// Any non-blank name is legal: punctuation, double spaces and
+// underscores all store as typed (trimmed).
+func TestCreateAgentFreeFormName(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	rec, err := create(t, sqlDB, `{"name":"  Bob_1!  ","icon":"globe"}`)
+	if err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d (%v), want 201", rec.Code, err)
+	}
+	var name string
+	if err := sqlDB.QueryRow(`SELECT name FROM agents WHERE id = ?`, createdID(t, rec)).Scan(&name); err != nil {
+		t.Fatalf("read name: %v", err)
+	}
+	if name != "Bob_1!" {
+		t.Errorf("stored name = %q, want the trimmed spelling", name)
 	}
 }
 
@@ -107,8 +135,8 @@ func TestCreateAgentDuplicateName(t *testing.T) {
 		t.Errorf("body = %s, want %s", got, want)
 	}
 
-	// Derivation lowercases, so differently-cased names collide on the
-	// same id — and the 409 carries the name as sent.
+	// The column folds case, so differently-cased names collide — and
+	// the 409 carries the name as sent.
 	rec, err = create(t, sqlDB, `{"name":"RESEARCH"}`)
 	if err != nil {
 		t.Fatal(err)
@@ -145,13 +173,14 @@ func TestCreateAgentConfigOptional(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	// Config fields are optional; omitted texts insert as '' and
 	// user_context as NULL.
-	if rec, err := create(t, sqlDB, `{"name":"Minimal","icon":"bot"}`); err != nil || rec.Code != http.StatusCreated {
+	rec, err := create(t, sqlDB, `{"name":"Minimal","icon":"bot"}`)
+	if err != nil || rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d (%v), want 201", rec.Code, err)
 	}
 	var personality string
 	var userContext sql.NullString
 	if err := sqlDB.QueryRow(
-		`SELECT soul_personality, user_context FROM agents WHERE id = 'minimal'`,
+		`SELECT soul_personality, user_context FROM agents WHERE id = ?`, createdID(t, rec),
 	).Scan(&personality, &userContext); err != nil {
 		t.Fatalf("read column: %v", err)
 	}
@@ -191,20 +220,25 @@ func TestCreateAgentStoreFailure(t *testing.T) {
 // and the pointer names that thread.
 func TestCreateAgentSeedsInitialThread(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	if rec, err := create(t, sqlDB, `{"name":"Research Bot","icon":"globe"}`); err != nil || rec.Code != http.StatusCreated {
+	rec, err := create(t, sqlDB, `{"name":"Research Bot","icon":"globe"}`)
+	if err != nil || rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d (%v), want 201", rec.Code, err)
 	}
+	id := createdID(t, rec)
 
-	active, err := db.New(sqlDB).GetActiveThreadID(t.Context(), "research-bot")
+	active, err := db.New(sqlDB).GetActiveThreadID(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read active thread: %v", err)
 	}
-	if active != "research-bot-t1" {
-		t.Errorf("active thread = %q, want research-bot-t1", active)
+	if _, err := uuid.Parse(active); err != nil {
+		t.Errorf("active thread %q is not a UUID: %v", active, err)
+	}
+	if active == id {
+		t.Errorf("thread id = agent id %q, want a distinct UUID", id)
 	}
 	var n int
 	if err := sqlDB.QueryRow(
-		`SELECT COUNT(*) FROM threads WHERE id = 'research-bot-t1' AND agent_id = 'research-bot'`,
+		`SELECT COUNT(*) FROM threads WHERE id = ? AND agent_id = ?`, active, id,
 	).Scan(&n); err != nil {
 		t.Fatalf("count threads: %v", err)
 	}
@@ -229,7 +263,7 @@ func TestCreateAgentThreadFailureLeavesNoAgent(t *testing.T) {
 	}
 	var n int
 	if err := sqlDB.QueryRow(
-		`SELECT COUNT(*) FROM agents WHERE id = 'scribe'`).Scan(&n); err != nil {
+		`SELECT COUNT(*) FROM agents WHERE name = 'Scribe'`).Scan(&n); err != nil {
 		t.Fatalf("count agents: %v", err)
 	}
 	if n != 0 {
@@ -259,32 +293,65 @@ func TestCreateAgentInsertThreadFailureAnswers500(t *testing.T) {
 	}
 }
 
-// The id-collision classifier reads the constraint's own message: the
-// pre-check races other writers, so the insert must recognize the
-// duplicate it loses to.
-func TestIsAgentIDConflict(t *testing.T) {
+func TestCreateAgentUnsafeName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "taken", Name: "Taken", Icon: "globe"})
-
-	_, err := sqlDB.Exec(
-		`INSERT INTO agents (id, name, icon, soul_personality, soul_identity, operating_instructions, tools_context, active_thread_id)
-		 VALUES ('taken', 'Again', 'globe', '', '', '', '', 'taken-t1')`)
-	if err == nil {
-		t.Fatal("duplicate agent insert succeeded, want a constraint error")
+	for _, tc := range []struct{ name, body, want string }{
+		{"newline", `{"name":"A\nB"}`, "Name cannot contain control or invisible characters"},
+		{"zero width", `{"name":"Ava\u200B"}`, "Name cannot contain control or invisible characters"},
+		{"too long", `{"name":"` + strings.Repeat("a", 101) + `"}`, "Name is limited to 100 characters"},
+	} {
+		rec, err := create(t, sqlDB, tc.body)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", tc.name, rec.Code)
+		}
+		want := `{"message":"` + tc.want + `"}`
+		if got := strings.TrimSpace(rec.Body.String()); got != want {
+			t.Errorf("%s: body = %s, want %s", tc.name, got, want)
+		}
 	}
-	if !isAgentIDConflict(err) {
-		t.Errorf("isAgentIDConflict(%v) = false, want true", err)
+}
+
+// A write body over the cap is a client error, like the subagent endpoints.
+func TestCreateAgentBodyTooLarge(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	big := `{"name":"` + strings.Repeat("x", 1<<20) + `"}`
+	rec, err := create(t, sqlDB, big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"message":"Invalid request body"}` {
+		t.Errorf("body = %s, want the contract error shape", got)
+	}
+}
+
+// The stored spelling is canonical: two spellings of one name collide.
+func TestCreateAgentStoresNormalizedName(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	rec, err := create(t, sqlDB, `{"name":"Cafe\u0301"}`)
+	if err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d (%v), want 201", rec.Code, err)
+	}
+	var stored string
+	if err := sqlDB.QueryRow(
+		`SELECT name FROM agents WHERE id = ?`, createdID(t, rec),
+	).Scan(&stored); err != nil {
+		t.Fatalf("read name: %v", err)
+	}
+	if stored != "Caf\u00E9" {
+		t.Errorf("stored name = %q, want the NFC spelling", stored)
 	}
 
-	// A different uniqueness rule is not an agent-id collision.
-	if _, err := sqlDB.Exec(
-		`INSERT INTO threads (id, agent_id) VALUES ('taken-t1', 'taken')`); err == nil {
-		t.Fatal("duplicate thread insert succeeded, want a constraint error")
-	} else if isAgentIDConflict(err) {
-		t.Errorf("isAgentIDConflict(%v) = true for a thread violation, want false", err)
+	rec, err = create(t, sqlDB, `{"name":"Caf\u00E9"}`)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	if isAgentIDConflict(sql.ErrNoRows) {
-		t.Error("isAgentIDConflict(sql.ErrNoRows) = true, want false")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("composed duplicate: status = %d, want 409", rec.Code)
 	}
 }

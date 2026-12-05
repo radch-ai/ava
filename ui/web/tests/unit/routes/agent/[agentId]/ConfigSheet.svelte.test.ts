@@ -54,8 +54,8 @@ function createProps(
 	return {
 		isSheetOpened: false,
 		closeSheet: vi.fn(),
-		configuration: createDefaultSuperagentConfig(),
-		agentId: '_superagent',
+		configuration: createDefaultAgentConfig(),
+		agentId: 'support',
 		onSaved: vi.fn(),
 		...overrides
 	}
@@ -252,7 +252,7 @@ describe('ConfigSheet', () => {
 
 			// Should call API with partial update
 			expect(mockUpdateAgentConfig).toHaveBeenCalledWith(
-				'_superagent',
+				'support',
 				expect.objectContaining({
 					name: 'Updated'
 				})
@@ -279,7 +279,7 @@ describe('ConfigSheet', () => {
 
 			// The patch must carry the icon, not silently drop it
 			expect(mockUpdateAgentConfig).toHaveBeenCalledWith(
-				'_superagent',
+				'support',
 				expect.objectContaining({ icon: 'sparkles' })
 			)
 		})
@@ -358,7 +358,7 @@ describe('ConfigSheet', () => {
 		await page.getByRole('button', { name: /save/i }).click()
 
 		await vi.waitFor(() => {
-			expect(mockUpdateHeartbeat).toHaveBeenCalledWith('_superagent', {
+			expect(mockUpdateHeartbeat).toHaveBeenCalledWith('support', {
 				enabled: true,
 				duration: '1hr',
 				content: '',

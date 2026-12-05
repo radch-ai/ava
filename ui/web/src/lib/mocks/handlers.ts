@@ -7,7 +7,6 @@
  */
 
 import { type HttpHandler, HttpResponse, http } from 'msw'
-import { deriveAgentId, isValidAgentName } from '#lib/agent-id.ts'
 import type { AgentIconName } from '../../components/agent-icons/index.ts'
 import type { CursorPage } from '../services/utils/cursor.ts'
 import {
@@ -89,6 +88,46 @@ function normalizeCronJob(job: CronJob): CronJob {
 	}
 }
 
+/**
+ * MCP server names: ASCII letters and digits with single spaces — the
+ * rule the backend's mcpservers package enforces. MCP servers are the
+ * only entity whose id still derives from the name.
+ */
+function isValidServerName(name: string): boolean {
+	return /^[A-Za-z0-9]+(?: [A-Za-z0-9]+)*$/.test(name.trim())
+}
+
+function serverSlug(name: string): string {
+	return name.trim().toLowerCase().replaceAll(' ', '-')
+}
+
+/** Display-name cap the backend's api package enforces, in characters. */
+const MAX_DISPLAY_NAME_LENGTH = 100
+
+/**
+ * The display-name rule the backend's api package enforces: stored in
+ * NFC, at most MAX_DISPLAY_NAME_LENGTH characters, no control or
+ * invisible character. Two names may differ only in a way a reader can
+ * see — a subagent name is listed to the model on one line and must be
+ * copied back exactly.
+ */
+function checkName(name: string): { name: string; problem: string } {
+	const normalized = name.normalize('NFC')
+	if ([...normalized].length > MAX_DISPLAY_NAME_LENGTH) {
+		return {
+			name: normalized,
+			problem: `Name is limited to ${MAX_DISPLAY_NAME_LENGTH} characters`
+		}
+	}
+	if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(normalized)) {
+		return {
+			name: normalized,
+			problem: 'Name cannot contain control or invisible characters'
+		}
+	}
+	return { name: normalized, problem: '' }
+}
+
 /** Install templates the mock catalog answers, keyed by canonical name:
  * the published connection definition behind a catalog entry's +. */
 const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
@@ -133,10 +172,30 @@ const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
 }
 
 /**
+ * The case fold of the schema's UNIQUE COLLATE NOCASE: ASCII letters only,
+ * so 'Éclair' and 'éclair' are two names and 'Eclair' and 'eclair' one.
+ */
+function foldCase(name: string): string {
+	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+}
+
+/**
  * Build handlers over the given store. Handlers close over the store, so
  * each consumer gets isolated state.
  */
 export function createHandlers(store: MockStore): HttpHandler[] {
+	// Names are unique per table, ignoring case as the schema's
+	// UNIQUE COLLATE NOCASE columns do.
+	const nameTaken = <T extends { id: string; name: string }>(
+		rows: T[],
+		name: string,
+		exceptId?: string
+	): boolean =>
+		rows.some(
+			(row) =>
+				row.id !== exceptId && foldCase(row.name) === foldCase(name.trim())
+		)
+
 	// AgentConfigWithIdentity. heartbeat is the saved row or the
 	// disabled default; name/icon come from the stored identity.
 	const buildDetail = (id: string): AgentConfigWithIdentity | null => {
@@ -537,13 +596,20 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				}
 			}
 			if (!thread) {
-				// Every agent owns a thread from creation, so a known
-				// agent without a stored row still answers under that
-				// agent's own thread identity — never an empty id.
+				// Every agent owns a thread from creation; a known agent
+				// without a stored row gets one minted now, so the id it
+				// answers is stable across reads.
+				const seeded = {
+					id: crypto.randomUUID(),
+					previousId: null,
+					createdAt: new Date().toISOString(),
+					messages: []
+				}
+				store.threads.set(id, [seeded])
 				return HttpResponse.json({
 					items: [],
 					nextCursor: null,
-					threadId: `${id}-t1`
+					threadId: seeded.id
 				})
 			}
 
@@ -631,6 +697,33 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				...configText
 			} = (await request.json()) as Partial<AgentConfig> &
 				Partial<Pick<AgentIdentity, 'name' | 'icon'>>
+			// Null is not a name: the backend treats JSON null as an absent
+			// field, so the mock does too. The name is normalised before
+			// every rule runs, and the normalised value is what is stored.
+			let nextName: string | undefined
+			if (typeof name === 'string') {
+				const trimmed = name.trim()
+				if (!trimmed) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Agent name is required' },
+						{ status: 400 }
+					)
+				}
+				const checked = checkName(trimmed)
+				if (checked.problem) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: checked.problem },
+						{ status: 400 }
+					)
+				}
+				nextName = checked.name
+				if (nameTaken(store.agents, nextName, id)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `An agent named "${nextName}" already exists` },
+						{ status: 409 }
+					)
+				}
+			}
 			const next: Omit<AgentConfig, 'heartbeat'> = {
 				...current,
 				...configText,
@@ -638,16 +731,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			store.configurations.set(id, next)
 			// Keep the stored identity in sync so refetches reflect
-			// renames/icon changes. System identity stays frozen, exactly
-			// like the backend's protection.
-			const isSystem = id.startsWith('_')
+			// renames/icon changes.
 			store.agents = store.agents.map((agent) =>
 				agent.id === id
 					? {
 							...agent,
-							...(!isSystem && name !== undefined && { name }),
-							...(!isSystem &&
-								icon !== undefined && { icon: icon as AgentIconName })
+							...(nextName !== undefined && { name: nextName }),
+							...(icon !== undefined && { icon: icon as AgentIconName })
 						}
 					: agent
 			)
@@ -749,34 +839,36 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			return new HttpResponse(null, { status: 204 })
 		}),
 
-		// Create: the server owns id derivation. Invalid names are rejected
-		// with 400, colliding derived ids with 409 — never auto-suffixed.
+		// Create: the server mints the id; the name must be non-blank
+		// and free (ignoring case).
 		http.post('*/api/agent', async ({ request }) => {
 			const body = (await request.json()) as Partial<
 				Pick<AgentIdentity, 'name' | 'icon'>
 			> &
 				AgentConfig
-			const name = body.name ?? ''
-			if (!isValidAgentName(name)) {
+			const name = (body.name ?? '').trim()
+			if (!name) {
 				return HttpResponse.json<ErrorResponse>(
-					{
-						message:
-							'Invalid agent name: use letters, digits and single spaces only'
-					},
+					{ message: 'Agent name is required' },
 					{ status: 400 }
 				)
 			}
-
-			const id = deriveAgentId(name)
-			if (
-				store.configurations.has(id) ||
-				store.agents.some((agent) => agent.id === id)
-			) {
+			const checked = checkName(name)
+			if (checked.problem) {
 				return HttpResponse.json<ErrorResponse>(
-					{ message: `An agent named "${name}" already exists` },
+					{ message: checked.problem },
+					{ status: 400 }
+				)
+			}
+			const storedName = checked.name
+			if (nameTaken(store.agents, storedName)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `An agent named "${storedName}" already exists` },
 					{ status: 409 }
 				)
 			}
+
+			const id = crypto.randomUUID()
 
 			// Create ignores heartbeat/cronJobs like the backend (they
 			// have their own endpoints); userContext persists with the
@@ -789,7 +881,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			})
 			const agent: AgentIdentity = {
 				id,
-				name,
+				name: storedName,
 				icon: body.icon as AgentIconName
 			}
 			store.agents.push(agent)
@@ -799,7 +891,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			store.agentDisabledTools.set(id, new Set())
 			store.threads.set(id, [
 				{
-					id: `${id}-t1`,
+					id: crypto.randomUUID(),
 					previousId: null,
 					createdAt: new Date().toISOString(),
 					messages: []
@@ -846,6 +938,33 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
+			// Null is not a name: the backend treats JSON null as an absent
+			// field, so the mock does too. The name is normalised before
+			// every rule runs, and the normalised value is what is stored.
+			let nextName: string | undefined
+			if (typeof body.name === 'string') {
+				const trimmed = body.name.trim()
+				if (!trimmed) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Subagent name is required' },
+						{ status: 400 }
+					)
+				}
+				const checked = checkName(trimmed)
+				if (checked.problem) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: checked.problem },
+						{ status: 400 }
+					)
+				}
+				nextName = checked.name
+				if (nameTaken(store.subagents, nextName, id)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `A subagent named "${nextName}" already exists` },
+						{ status: 409 }
+					)
+				}
+			}
 			// Present fields overwrite; absent fields keep their stored
 			// value. soul replaces both columns as a unit.
 			store.subagentConfigurations.set(id, {
@@ -864,7 +983,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				subagent.id === id
 					? {
 							...subagent,
-							...(body.name !== undefined && { name: body.name }),
+							...(nextName !== undefined && { name: nextName }),
 							...(body.icon !== undefined && {
 								icon: body.icon as AgentIconName
 							})
@@ -981,9 +1100,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 		),
 
-		// Create: the server owns id derivation. Invalid names are
-		// rejected with 400, colliding derived ids with 409 — never
-		// auto-suffixed.
+		// Create: the server mints the id; the name must be non-blank
+		// and free (ignoring case).
 		http.post('*/api/subagent', async ({ request }) => {
 			let body: Partial<Pick<SubagentIdentity, 'name' | 'icon'>> &
 				Partial<SubagentConfig>
@@ -998,27 +1116,29 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 400 }
 				)
 			}
-			const name = body.name ?? ''
-			if (!isValidAgentName(name)) {
+			const name = (body.name ?? '').trim()
+			if (!name) {
 				return HttpResponse.json<ErrorResponse>(
-					{
-						message:
-							'Invalid subagent name: use letters, digits and single spaces only'
-					},
+					{ message: 'Subagent name is required' },
 					{ status: 400 }
 				)
 			}
-
-			const id = deriveAgentId(name)
-			if (
-				store.subagentConfigurations.has(id) ||
-				store.subagents.some((subagent) => subagent.id === id)
-			) {
+			const checked = checkName(name)
+			if (checked.problem) {
 				return HttpResponse.json<ErrorResponse>(
-					{ message: `A subagent named "${name}" already exists` },
+					{ message: checked.problem },
+					{ status: 400 }
+				)
+			}
+			const storedName = checked.name
+			if (nameTaken(store.subagents, storedName)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `A subagent named "${storedName}" already exists` },
 					{ status: 409 }
 				)
 			}
+
+			const id = crypto.randomUUID()
 
 			store.subagentConfigurations.set(id, {
 				soul: body.soul ?? { personality: '', identity: '' },
@@ -1027,7 +1147,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			})
 			store.subagents.push({
 				id,
-				name,
+				name: storedName,
 				icon: (body.icon ?? 'bot') as AgentIconName
 			})
 			return HttpResponse.json({ id }, { status: 201 })
@@ -1279,7 +1399,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.post('*/api/mcp/servers', async ({ request }) => {
 			const body = (await request.json()) as CreateMcpServerRequest
-			if (!isValidAgentName(body.name ?? '')) {
+			if (!isValidServerName(body.name ?? '')) {
 				return HttpResponse.json(
 					{
 						message:
@@ -1323,10 +1443,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 400 }
 				)
 			}
-			const slug = deriveAgentId(body.name)
-			if (store.mcpServers.some((row) => row.id === slug)) {
+			const slug = serverSlug(body.name)
+			const name = body.name.trim()
+			if (
+				store.mcpServers.some((row) => row.id === slug) ||
+				nameTaken(store.mcpServers, name)
+			) {
 				return HttpResponse.json(
-					{ message: `An MCP server named "${body.name}" already exists` },
+					{ message: `An MCP server named "${name}" already exists` },
 					{ status: 409 }
 				)
 			}
@@ -1381,7 +1505,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				)
 			}
 			const body = (await request.json()) as UpdateMcpServerRequest
-			if (body.name !== undefined && !isValidAgentName(body.name)) {
+			if (body.name !== undefined && !isValidServerName(body.name)) {
 				return HttpResponse.json(
 					{
 						message:
@@ -1490,6 +1614,20 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				urlChanged ||
 				command !== (row.command ?? '') ||
 				JSON.stringify(args) !== JSON.stringify(row.args ?? [])
+
+			// The name conflict lands after every validation and just
+			// before the row write, exactly like the backend.
+			if (
+				body.name !== undefined &&
+				nameTaken(store.mcpServers, body.name, id)
+			) {
+				return HttpResponse.json(
+					{
+						message: `An MCP server named "${body.name.trim()}" already exists`
+					},
+					{ status: 409 }
+				)
+			}
 
 			// The global switch is a pure state flip: no connection
 			// check, no config rewrite (mirrors the backend) — and it

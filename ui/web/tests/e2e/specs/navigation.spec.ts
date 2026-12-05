@@ -66,7 +66,7 @@ test.describe('navigation', () => {
 			// SPA history for the back button: hard loads create document
 			// entries (back = unload, the beforeunload guard's domain), so
 			// seed one client-side navigation before dirtying the sheet.
-			await page.goto('/agent/research')
+			const agentId = await createAgentViaUi(page, `Nav Away ${Date.now()}`)
 			await page.locator('a[href="/agent/_superagent"]').first().click()
 			await expect(page).toHaveURL(/\/agent\/_superagent$/)
 			await page
@@ -76,9 +76,10 @@ test.describe('navigation', () => {
 				name: /agent configuration/i
 			})
 			await expect(sheet).toBeVisible({ timeout: 10000 })
-			const name = sheet.getByPlaceholder(/enter agent name/i)
-			await name.fill('')
-			await name.pressSequentially('nav-away-test')
+			// The system agent's name is locked, so the sheet is dirtied
+			// through an editable field.
+			await sheet.getByRole('button', { name: 'Soul' }).click()
+			await sheet.getByLabel(/personality/i).fill('nav-away-test')
 
 			// The sheet overlay covers the sidebar, so back is the realistic
 			// in-app navigation away from a dirty sheet (popstate route).
@@ -88,8 +89,10 @@ test.describe('navigation', () => {
 			await expect(page.getByRole('alertdialog')).toBeVisible()
 			await page.getByRole('button', { name: 'Discard' }).click()
 
-			await expect(page).toHaveURL(/\/agent\/research$/)
-			await expect(page.getByPlaceholder(/enter agent name/i)).toHaveCount(0)
+			await expect(page).toHaveURL(new RegExp(`/agent/${agentId}$`))
+			await expect(
+				page.getByRole('dialog', { name: /agent configuration/i })
+			).toHaveCount(0)
 		})
 
 		test('should warn on a real outside mouse click (backdrop) with a dirty edit sheet and discard closes', async ({
@@ -161,14 +164,15 @@ test.describe('navigation', () => {
 						name: /agent configuration/i
 					})
 					await expect(sheet).toBeVisible({ timeout: 10000 })
-					const name = sheet.getByPlaceholder(/enter agent name/i)
-					await name.fill('')
-					await name.pressSequentially('guard-test')
+					// The system agent's name is locked; Personality is
+					// the editable field that dirties the sheet.
+					await sheet.getByRole('button', { name: 'Soul' }).click()
+					await sheet.getByLabel(/personality/i).fill('guard-test')
 				},
 				dirtyInput: (page: Page) =>
 					page
 						.getByRole('dialog', { name: /agent configuration/i })
-						.getByPlaceholder(/enter agent name/i),
+						.getByLabel(/personality/i),
 				// Leaving tore the document down: fresh page has no sheet
 				assertLeft: async (page: Page) => {
 					await expect(page.getByPlaceholder(/enter agent name/i)).toHaveCount(
@@ -218,7 +222,7 @@ test.describe('navigation', () => {
 			// Cancel runs history.back(); hard-loaded entries make that a
 			// document unload, so a leaky bypass would surface here as a
 			// beforeunload dialog after the user already confirmed Discard.
-			await page.goto('/agent/research')
+			await page.goto('/')
 			await page.goto('/agent/new')
 			const name = page.getByLabel(/name/i)
 			await name.click()
@@ -235,7 +239,7 @@ test.describe('navigation', () => {
 
 			// The bypass covers the leave: no native dialog, back lands
 			expect(dialogs).toEqual([])
-			await expect(page).toHaveURL(/\/agent\/research$/)
+			await expect(page).toHaveURL(/\/agent\/_superagent$/)
 		})
 	})
 
@@ -260,12 +264,8 @@ test.describe('navigation', () => {
 	test.describe('deep linking', () => {
 		test('should load agent detail directly via URL', async ({ page }) => {
 			// First create an agent
-			await page.goto('/agent/new')
 			const agentName = `Deep Link ${Date.now()}`
-			const agentId = agentName.toLowerCase().replace(/ +/g, '-')
-			await page.getByLabel(/name/i).fill(agentName)
-			await page.getByRole('button', { name: 'Create Agent' }).click()
-			await expect(page).toHaveURL(new RegExp(`/agent/${agentId}$`))
+			const agentId = await createAgentViaUi(page, agentName)
 
 			// Now reload the page directly
 			await page.reload()

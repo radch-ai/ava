@@ -1,6 +1,6 @@
 -- name: GetSubagentID :one
--- Collision check for CreateSubagent's 409 response and the 404
--- check on read/update/delete; sql.ErrNoRows means the id is free.
+-- Existence check for the 404s on subagent endpoints; sql.ErrNoRows
+-- means the subagent does not exist.
 SELECT id FROM subagents WHERE id = ?;
 
 -- name: CreateSubagent :exec

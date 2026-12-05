@@ -7,7 +7,6 @@ import { expect, test } from '../setup/fixtures'
 test.describe('subagent management', () => {
 	test('manages a subagent end to end', async ({ page }) => {
 		const name = `Subagent ${Date.now()}`
-		const id = name.toLowerCase().replace(/ +/g, '-')
 
 		// The app sidebar entry sits below New Agent.
 		await page.goto('/')
@@ -39,7 +38,13 @@ test.describe('subagent management', () => {
 		).toHaveCount(0)
 
 		await page.getByLabel('Name', { exact: true }).fill(name)
+		const created = page.waitForResponse(
+			(response) =>
+				response.url().endsWith('/api/subagent') &&
+				response.request().method() === 'POST'
+		)
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
+		const { id } = (await (await created).json()) as { id: string }
 
 		await expect(page).toHaveURL(new RegExp(`/subagents/${id}$`))
 		await expect(page.getByRole('heading', { name })).toBeVisible()
@@ -145,17 +150,31 @@ test.describe('subagent management', () => {
 		await expect(collapse.first()).toBeVisible()
 	})
 
-	test('rejects an invalid subagent name in the form', async ({ page }) => {
+	test('surfaces the blank-name rejection from the server', async ({
+		page
+	}) => {
 		await page.goto('/subagents/new')
 
-		await page.getByLabel(/name/i).fill('Bad  Name')
+		await page.getByLabel(/name/i).fill('   ')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 
-		await expect(
-			page.getByText(
-				'Invalid subagent name: use letters, digits and single spaces only'
-			)
-		).toBeVisible()
 		await expect(page).toHaveURL(/\/subagents\/new$/)
+		await expect(page.getByText('Subagent name is required')).toBeVisible()
+	})
+
+	test('rejects a duplicate subagent name', async ({ page }) => {
+		const name = `Duplicate Subagent ${Date.now()}`
+
+		await page.goto('/subagents/new')
+		await page.getByLabel(/name/i).fill(name)
+		await page.getByRole('button', { name: 'Create Subagent' }).click()
+		await expect(page).toHaveURL(/\/subagents\/[0-9a-f-]{36}$/)
+
+		await page.goto('/subagents/new')
+		await page.getByLabel(/name/i).fill(name)
+		await page.getByRole('button', { name: 'Create Subagent' }).click()
+
+		await expect(page).toHaveURL(/\/subagents\/new$/)
+		await expect(page.getByText(/already exists/i)).toBeVisible()
 	})
 })
