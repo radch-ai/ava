@@ -18,37 +18,37 @@ import (
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 )
 
-// MaxAdvertisedToolsetBytes bounds the definitions advertised in one turn,
+// MaxAdvertisedToolsetBytes bounds the definitions advertised in one run,
 // across servers and built-ins. Exceeding it fails visibly so the
 // operator can narrow the selection or raise the limit — never by silently
 // hiding tools.
 const MaxAdvertisedToolsetBytes = 128 << 10
 
-// AgentTools answers a lane's per-turn tool set: the effective ids —
+// AgentTools answers a lane's per-run tool set: the effective ids —
 // global switches, per-agent opt-outs and MCP gates applied — matched
 // against the registry's executables, each wrapped in the admission
 // chain, with the internal read_tool_output always beside them. An
-// error fails the turn; the bound seam never resolves to zero tools.
-// TurnTools carries the whole resolution: the admitted invokables, each
+// error fails the run; the bound seam never resolves to zero tools.
+// RunTools carries the whole resolution: the admitted invokables, each
 // tool's metadata, and the scrubber for every observable copy of the
-// turn's traffic (the agent's servers' known values plus the pattern
-// battery). One resolution pass per turn — the gateway never re-reads
+// run's traffic (the agent's servers' known values plus the pattern
+// battery). One resolution pass per run — the gateway never re-reads
 // metadata or credentials.
-type TurnTools struct {
+type RunTools struct {
 	Impls    []tool.InvokableTool
 	Infos    []*schema.ToolInfo
 	Scrubber *Scrubber
 }
 
 // Scrubber is the secret scrubber re-exported for the public surface:
-// TurnTools.Scrubber's type, so the gateway can name it without
+// RunTools.Scrubber's type, so the gateway can name it without
 // reaching into the backend's internals.
 type Scrubber = tooladmission.Scrubber
 
-func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools, error) {
+func (s *RunService) AgentTools(ctx context.Context, agentID string) (RunTools, error) {
 	rows, err := s.queries.ResolveAgentToolsDetailed(ctx, agentID)
 	if err != nil {
-		return TurnTools{}, fmt.Errorf("resolve tools for %q: %w", agentID, err)
+		return RunTools{}, fmt.Errorf("resolve tools for %q: %w", agentID, err)
 	}
 
 	impls := make([]tool.InvokableTool, 0, len(rows)+1)
@@ -56,7 +56,7 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 	// read_tool_output is internal, never catalog-managed: it rides
 	// beside the effective ids so a shaken context always keeps its
 	// restore path, even when the catalog resolves nothing. Its scrubber
-	// is set once the turn's known values are collected below.
+	// is set once the run's known values are collected below.
 	internal := &readToolOutputTool{svc: s, agentID: agentID}
 	impls = append(impls, internal)
 	infos = append(infos, readToolOutputInfo)
@@ -65,7 +65,7 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 	// The internal definition is advertised beside them: its fixed
 	// cost rides the same budget the catalog rows are measured against.
 	total := len(readToolOutputInfoJSON)
-	// One credential read per server per turn: the scrubber's known
+	// One credential read per server per run: the scrubber's known
 	// values and the call deadline both come from the row.
 	configs := make(map[string]mcp.ServerConfig)
 	forms := make(map[string][]string)
@@ -82,7 +82,7 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 		}
 		info, err := impl.Info(ctx)
 		if err != nil {
-			return TurnTools{}, fmt.Errorf("tool metadata for %q: %w", row.ID, err)
+			return RunTools{}, fmt.Errorf("tool metadata for %q: %w", row.ID, err)
 		}
 		opts := tooladmission.Options{
 			AgentID:   agentID,
@@ -92,7 +92,7 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 			serverID := row.ServerID.String
 			cfg, err := s.serverConfig(ctx, serverID, configs)
 			if err != nil {
-				return TurnTools{}, err
+				return RunTools{}, err
 			}
 			opts.ServerID = serverID
 			opts.Timeout = tooladmission.ResolveTimeout(cfg.Timeout)
@@ -111,7 +111,7 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 		}
 		encoded, err := json.Marshal(info)
 		if err != nil {
-			return TurnTools{}, fmt.Errorf("encode tool metadata for %q: %w", row.ID, err)
+			return RunTools{}, fmt.Errorf("encode tool metadata for %q: %w", row.ID, err)
 		}
 		sizes[row.ID] = len(encoded)
 		total += len(encoded)
@@ -119,20 +119,20 @@ func (s *TurnService) AgentTools(ctx context.Context, agentID string) (TurnTools
 		impls = append(impls, s.admitter.Wrap(impl, info, opts))
 	}
 	if total > MaxAdvertisedToolsetBytes {
-		return TurnTools{}, fmt.Errorf("toolset budget exceeded (%d KiB > %d KiB): %s",
+		return RunTools{}, fmt.Errorf("toolset budget exceeded (%d KiB > %d KiB): %s",
 			total>>10, MaxAdvertisedToolsetBytes>>10, largestTools(sizes))
 	}
 	scrubber := security.NewScrubber(values)
 	scrubber.Watch(watched...)
 	internal.scrub = scrubber
-	return TurnTools{Impls: impls, Infos: infos, Scrubber: scrubber}, nil
+	return RunTools{Impls: impls, Infos: infos, Scrubber: scrubber}, nil
 }
 
-// serverConfig resolves (once per turn) one server's connection config:
+// serverConfig resolves (once per run) one server's connection config:
 // endpoint, approvals, credential values and the call deadline. Only
 // successes are memoized — a resolution failure is re-attempted and
 // surfaced per tool, never replayed from the cache.
-func (s *TurnService) serverConfig(ctx context.Context, serverID string, cache map[string]mcp.ServerConfig) (mcp.ServerConfig, error) {
+func (s *RunService) serverConfig(ctx context.Context, serverID string, cache map[string]mcp.ServerConfig) (mcp.ServerConfig, error) {
 	if cached, ok := cache[serverID]; ok {
 		return cached, nil
 	}
@@ -176,32 +176,32 @@ func largestTools(sizes map[string]int) string {
 // CancelServerTools cancels every in-flight call against one server: the
 // revocation path the API triggers when a server is disabled or deleted.
 // Cancellation is best-effort; the remote outcome stays unknown.
-func (s *TurnService) CancelServerTools(serverID string) int {
+func (s *RunService) CancelServerTools(serverID string) int {
 	return s.admitter.Registry().CancelServer(serverID)
 }
 
 // CancelToolCalls cancels the in-flight calls for one catalog tool — the
 // global-disable path.
-func (s *TurnService) CancelToolCalls(serverID, toolID string) int {
+func (s *RunService) CancelToolCalls(serverID, toolID string) int {
 	return s.admitter.Registry().CancelTool(serverID, toolID)
 }
 
 // CancelAgentServerTools cancels one agent's in-flight calls against one
 // server: an agent-local withdrawal must not touch another agent.
 // A serverID of "" matches builtins, which have no server row.
-func (s *TurnService) CancelAgentServerTools(agentID, serverID string) int {
+func (s *RunService) CancelAgentServerTools(agentID, serverID string) int {
 	return s.admitter.Registry().CancelAgentServer(agentID, serverID)
 }
 
 // CancelAgentToolCalls cancels one agent's in-flight calls for one
 // catalog tool.
-func (s *TurnService) CancelAgentToolCalls(agentID, serverID, toolID string) int {
+func (s *RunService) CancelAgentToolCalls(agentID, serverID, toolID string) int {
 	return s.admitter.Registry().CancelAgentTool(agentID, serverID, toolID)
 }
 
 // CloseTools tears down the MCP client manager and the audit retention
 // ticker on shutdown.
-func (s *TurnService) CloseTools() {
+func (s *RunService) CloseTools() {
 	if s.stopPrune != nil {
 		s.stopPrune()
 		s.stopPrune = nil

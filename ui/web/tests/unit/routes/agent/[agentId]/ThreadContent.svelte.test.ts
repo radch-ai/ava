@@ -166,7 +166,7 @@ describe('ThreadContent', () => {
 		})
 	})
 
-	describe('Live turn rendering', () => {
+	describe('Live run rendering', () => {
 		it('renders an error message with destructive styling', async () => {
 			render(ThreadContent, {
 				threadItems: [

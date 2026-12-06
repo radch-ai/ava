@@ -102,7 +102,7 @@ func TestEmptyQueueFailureNeverPausesAndStateSurvivesEviction(t *testing.T) {
 	readUntilError(t, c)
 	snapshot := readQueueState(t, c)
 	require.False(t, snapshot.Paused, "an empty queue never pauses")
-	// The worker exits as soon as the failed turn leaves nothing
+	// The worker exits as soon as the failed run leaves nothing
 	// runnable; the attached connection keeps the manager-owned
 	// state alive past the exit.
 	require.Eventually(t, func() bool {
@@ -117,7 +117,7 @@ func TestEmptyQueueFailureNeverPausesAndStateSurvivesEviction(t *testing.T) {
 	require.NoError(t, err)
 	readUntilError(t, c)
 	// Two resolves per prompt: the checker's measurement (degraded by
-	// the resolver error) and the turn's own.
+	// the resolver error) and the run's own.
 	require.Equal(t, int32(4), resolverCalls.Load(), "each prompt ran without an explicit selection")
 	snapshot = readQueueState(t, c)
 	require.False(t, snapshot.Paused)
@@ -155,14 +155,14 @@ func TestStopInterruptsAndHoldsQueue(t *testing.T) {
 	}
 
 	// Stop: the gate arms first — the paused snapshot is on the wire
-	// before the interrupted turn settles.
+	// before the interrupted run settles.
 	mgr.Interrupt("agent-stop")
 	snapshot := readQueueState(t, c)
 	require.True(t, snapshot.Paused)
 	require.Len(t, snapshot.Items, 1)
 	require.Equal(t, bID, snapshot.Items[0].ID)
 
-	// The parked turn settles its partial — a stop, not a failure —
+	// The parked run settles its partial — a stop, not a failure —
 	// and B does not run behind it.
 	_, settled := readUntilSettled(t, c)
 	require.Equal(t, "slow ", settled.Content)

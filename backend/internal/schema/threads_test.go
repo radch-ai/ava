@@ -55,7 +55,7 @@ func TestThreadMessageMustBelongToAgent(t *testing.T) {
 
 	// A row can never name another agent's thread.
 	_, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, run_id, thread_id)
 		 VALUES ('x', 'a', 'user', 'leak', '', 'b-t1')`)
 	if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
 		t.Fatalf("cross-owner message err = %v, want foreign key rejection", err)
@@ -123,7 +123,7 @@ func TestThreadsCascadeWithAgent(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedAgentRow(t, sqlDB, "gone")
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, run_id, thread_id)
 		 VALUES ('m1', 'gone', 'user', 'hello', '', 'gone-t1')`); err != nil {
 		t.Fatalf("seed message: %v", err)
 	}

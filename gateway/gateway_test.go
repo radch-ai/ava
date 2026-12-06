@@ -199,13 +199,13 @@ func sendPrompt(t *testing.T, conn *coderws.Conn, agentID, requestID, content st
 	return res.ItemID
 }
 
-// runTurn submits one prompt and waits for its committed answer.
-func runTurn(t *testing.T, conn *coderws.Conn, agentID, requestID, content string) apitypes.LifecycleEvent {
+// driveRun submits one prompt and waits for its committed answer.
+func driveRun(t *testing.T, conn *coderws.Conn, agentID, requestID, content string) apitypes.LifecycleEvent {
 	t.Helper()
 	itemID := sendPrompt(t, conn, agentID, requestID, content, nil)
 	terminal := readTerminal(t, conn, itemID)
 	if terminal.Outcome != apitypes.ItemCompleted {
-		t.Fatalf("turn %s did not complete: outcome %q, rows %+v", requestID, terminal.Outcome, terminal.Rows)
+		t.Fatalf("run %s did not complete: outcome %q, rows %+v", requestID, terminal.Outcome, terminal.Rows)
 	}
 	return terminal
 }
@@ -258,23 +258,23 @@ var testMasterKey = []byte("0123456789abcdef0123456789abcdef")
 
 // journalBackend opens a migrated in-memory store, builds the real
 // backend over it, and seeds the named agents — the shape of
-// turn_context_test.go's contextBackend. The store's foreign keys
+// run_context_test.go's contextBackend. The store's foreign keys
 // require the agent and thread rows before anything commits.
-func journalBackend(t *testing.T, agentIDs ...string) (*sql.DB, *backend.TurnService) {
+func journalBackend(t *testing.T, agentIDs ...string) (*sql.DB, *backend.RunService) {
 	t.Helper()
 	sqlDB, err := sqlstore.OpenSQLite(":memory:")
 	if err != nil {
 		t.Fatalf("opening store failed: %v", err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("building backend failed: %v", err)
 	}
 	for _, agentID := range agentIDs {
 		seedAgent(t, sqlDB, agentID)
 	}
-	return sqlDB, turns
+	return sqlDB, runs
 }
 
 // seedAgent inserts one agent with an active thread — the minimum the
@@ -320,12 +320,12 @@ func activeThreadID(t *testing.T, sqlDB *sql.DB, agentID string) string {
 }
 
 // journalGateway is one gateway server over a real in-memory backend:
-// admission, turns, and recovery all run through the durable journal
+// admission, runs, and recovery all run through the durable journal
 // the shipped protocol requires.
 type journalGateway struct {
 	url   string
 	sqlDB *sql.DB
-	turns *backend.TurnService
+	runs  *backend.RunService
 }
 
 // dialJournalGateway builds a gateway over a fresh in-memory backend
@@ -333,12 +333,12 @@ type journalGateway struct {
 // one (tests may wrap the service); the named agents are seeded.
 func dialJournalGateway(t *testing.T, cfg *gateway.Config, agentIDs ...string) *journalGateway {
 	t.Helper()
-	sqlDB, turns := journalBackend(t, agentIDs...)
+	sqlDB, runs := journalBackend(t, agentIDs...)
 	if cfg == nil {
 		cfg = &gateway.Config{}
 	}
 	if cfg.Journal == nil {
-		cfg.Journal = turns
+		cfg.Journal = runs
 	}
 	handler, err := gateway.New(cfg, zerolog.Nop())
 	if err != nil {
@@ -346,7 +346,7 @@ func dialJournalGateway(t *testing.T, cfg *gateway.Config, agentIDs ...string) *
 	}
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	return &journalGateway{url: server.URL, sqlDB: sqlDB, turns: turns}
+	return &journalGateway{url: server.URL, sqlDB: sqlDB, runs: runs}
 }
 
 // dial opens one more client connection to the gateway.
@@ -358,9 +358,9 @@ func (g *journalGateway) dial(t *testing.T) *coderws.Conn {
 
 // cursorAt renders the wire cursor for one journal position of the
 // agent.
-func cursorAt(t *testing.T, turns *backend.TurnService, agentID string, pos int64) string {
+func cursorAt(t *testing.T, runs *backend.RunService, agentID string, pos int64) string {
 	t.Helper()
-	historyID, _, _, err := turns.JournalStatus(context.Background(), agentID)
+	historyID, _, _, err := runs.JournalStatus(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("journal status failed: %v", err)
 	}
@@ -369,19 +369,19 @@ func cursorAt(t *testing.T, turns *backend.TurnService, agentID string, pos int6
 
 // headCursor renders the agent's committed head as the cursor the
 // wire carries.
-func headCursor(t *testing.T, turns *backend.TurnService, agentID string) string {
+func headCursor(t *testing.T, runs *backend.RunService, agentID string) string {
 	t.Helper()
-	_, head, _, err := turns.JournalStatus(context.Background(), agentID)
+	_, head, _, err := runs.JournalStatus(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("journal status failed: %v", err)
 	}
-	return cursorAt(t, turns, agentID, head)
+	return cursorAt(t, runs, agentID, head)
 }
 
 // historyOf reads the database's history identity for replay requests.
-func historyOf(t *testing.T, turns *backend.TurnService, agentID string) string {
+func historyOf(t *testing.T, runs *backend.RunService, agentID string) string {
 	t.Helper()
-	historyID, _, _, err := turns.JournalStatus(context.Background(), agentID)
+	historyID, _, _, err := runs.JournalStatus(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("journal status failed: %v", err)
 	}
@@ -391,9 +391,9 @@ func historyOf(t *testing.T, turns *backend.TurnService, agentID string) string 
 // journalEvents reads the retained events after pos straight from the
 // journal, decoded — the committed history replay answers are compared
 // against.
-func journalEvents(t *testing.T, turns *backend.TurnService, agentID string, after int64) []apitypes.LifecycleEvent {
+func journalEvents(t *testing.T, runs *backend.RunService, agentID string, after int64) []apitypes.LifecycleEvent {
 	t.Helper()
-	page, err := turns.ReplayAfter(context.Background(), agentID, historyOf(t, turns, agentID), after, 1000)
+	page, err := runs.ReplayAfter(context.Background(), agentID, historyOf(t, runs, agentID), after, 1000)
 	if err != nil {
 		t.Fatalf("replaying journal after %d failed: %v", after, err)
 	}
@@ -454,7 +454,7 @@ func fixedResolver(url string) func(context.Context, *apitypes.ModelEntry) (back
 	}
 }
 
-// With no model resolver bound, the turn fails at message level. The
+// With no model resolver bound, the run fails at message level. The
 // failure is durable now: a terminal lifecycle event carries the error
 // row, so every device — live or resynchronizing — sees the same fact.
 func TestPromptWithoutResolverEmitsError(t *testing.T) {
@@ -478,8 +478,8 @@ func TestPromptWithoutResolverEmitsError(t *testing.T) {
 
 // The thread source is required, like the resolver: with no
 // GetAgentThread bound there is no working context to run on, and the
-// turn fails at message level with a durable error row.
-func TestPromptWithoutThreadSourceFailsTurn(t *testing.T) {
+// run fails at message level with a durable error row.
+func TestPromptWithoutThreadSourceFailsRun(t *testing.T) {
 	g := dialJournalGateway(t, &gateway.Config{}, "_superagent")
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
@@ -528,7 +528,7 @@ func TestSyncReadyReportsIdleLane(t *testing.T) {
 	conn := g.dial(t)
 	ready := syncConn(t, conn, "_superagent")
 
-	if ready.Cursor != headCursor(t, g.turns, "_superagent") {
+	if ready.Cursor != headCursor(t, g.runs, "_superagent") {
 		t.Fatalf("ready cursor %q is not the committed head", ready.Cursor)
 	}
 	lane := ready.Lane
@@ -584,7 +584,7 @@ func TestSyncBindsAgentLikePrompt(t *testing.T) {
 }
 
 // The stop frame binds the socket to one agent like every other frame:
-// a connection joined to agent B must not stop agent A's running turn.
+// a connection joined to agent B must not stop agent A's active run.
 // The pin holds the model mid-stream, sends the cross-agent interrupt,
 // and requires A's answer to settle normally.
 func TestInterruptBindsAgentLikePrompt(t *testing.T) {
@@ -608,14 +608,14 @@ func TestInterruptBindsAgentLikePrompt(t *testing.T) {
 		GetAgentThread: emptyThread,
 		ResolveModel:   fixedResolver(llm.URL),
 	}, "agent-a", "agent-b")
-	// One gateway, two sockets: connA drives agent A's turn, connB is
+	// One gateway, two sockets: connA drives agent A's run, connB is
 	// bound to agent B — the cross-agent frame travels one manager.
 	connA := g.dial(t)
 	connB := g.dial(t)
 	syncConn(t, connA, "agent-a")
 	syncConn(t, connB, "agent-b")
 
-	// Start agent A's turn on connA and wait for the model call.
+	// Start agent A's run on connA and wait for the model call.
 	itemID := sendPrompt(t, connA, "agent-a", "r1", "hi", nil)
 	select {
 	case <-started:
@@ -628,11 +628,11 @@ func TestInterruptBindsAgentLikePrompt(t *testing.T) {
 	writeFrame(t, connB, map[string]string{"type": "interrupt", "agent_id": "agent-a"})
 	finishStream()
 
-	// A's turn settles normally: the terminal event is a completion
+	// A's run settles normally: the terminal event is a completion
 	// carrying the reply, not a stop and not a failure.
 	terminal := readTerminal(t, connA, itemID)
 	if terminal.Outcome != apitypes.ItemCompleted {
-		t.Fatalf("turn must settle as completed, got %q (%+v)", terminal.Outcome, terminal.Rows)
+		t.Fatalf("run must settle as completed, got %q (%+v)", terminal.Outcome, terminal.Rows)
 	}
 	if len(terminal.Rows) == 0 || terminal.Rows[len(terminal.Rows)-1].Content != "unstopped" {
 		t.Fatalf("expected the unstopped reply, got %+v", terminal.Rows)
@@ -701,11 +701,11 @@ func TestPromptContentValidated(t *testing.T) {
 	}
 }
 
-// A device arriving mid-turn synchronizes into the live conversation:
+// A device arriving mid-run synchronizes into the live conversation:
 // the snapshot baseline, then the ready frame with the queue's active
 // item and the in-flight prefix, before the chunks still to come. The
 // prefix's sequence is what the next chunk continues.
-func TestSyncHandshakeMidTurnJoinsPrefix(t *testing.T) {
+func TestSyncHandshakeMidRunJoinsPrefix(t *testing.T) {
 	release := make(chan struct{})
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -743,7 +743,7 @@ func TestSyncHandshakeMidTurnJoinsPrefix(t *testing.T) {
 		t.Fatalf("unexpected first chunk: %+v", first)
 	}
 
-	// conn2 arrives mid-turn: the snapshot carries the committed user
+	// conn2 arrives mid-run: the snapshot carries the committed user
 	// row at the committed head.
 	conn2 := g.dial(t)
 	snapEv := syncAnswer(t, conn2, "_superagent", "")
@@ -751,7 +751,7 @@ func TestSyncHandshakeMidTurnJoinsPrefix(t *testing.T) {
 		t.Fatalf("fresh cursor must answer sync_snapshot, got %v", snapEv.Type)
 	}
 	snap := payload[wstypes.SyncSnapshotEvent](t, snapEv)
-	if snap.Cursor != headCursor(t, g.turns, "_superagent") {
+	if snap.Cursor != headCursor(t, g.runs, "_superagent") {
 		t.Fatalf("snapshot cursor %q is not the committed head", snap.Cursor)
 	}
 	var page apitypes.ThreadPage
@@ -788,13 +788,13 @@ func TestSyncHandshakeMidTurnJoinsPrefix(t *testing.T) {
 		t.Fatalf("ready queue should hold only the running item: %+v", ready.Queue)
 	}
 	if ready.Prefix == nil {
-		t.Fatal("mid-turn ready must carry the in-flight prefix")
+		t.Fatal("mid-run ready must carry the in-flight prefix")
 	}
 	if ready.Prefix.ItemID != itemID || ready.Prefix.Text != "par " || ready.Prefix.LastSeq != 1 {
 		t.Fatalf("ready prefix = %+v, want the streamed prefix of %s", ready.Prefix, itemID)
 	}
 	if !ready.Lane.Working {
-		t.Fatalf("ready lane must report the running turn: %+v", ready.Lane)
+		t.Fatalf("ready lane must report the active run: %+v", ready.Lane)
 	}
 
 	close(release)
@@ -854,7 +854,7 @@ func TestShutdownClosesConnectionsGoingAway(t *testing.T) {
 	}
 }
 
-// The live lane reports the submitted model while the turn runs: the
+// The live lane reports the submitted model while a run is in progress: the
 // working broadcast carries it.
 func TestLiveLaneReportsModel(t *testing.T) {
 	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "_superagent")
@@ -983,8 +983,8 @@ func TestDeadPeerReaped(t *testing.T) {
 	}
 }
 
-// emptyThread is the thread seam for gateway-level tests that run
-// turns without a store: no history rides the model call.
+// emptyThread is the thread seam for gateway-level tests that drive
+// runs without a store: no history rides the model call.
 func emptyThread(context.Context, string) ([]backend.AgentThreadMessage, error) {
 	return nil, nil
 }
@@ -1120,11 +1120,11 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
 
-	// Three committed turns; the checkpoint after the first is the
+	// Three committed runs; the checkpoint after the first is the
 	// reconnecting client's stored cursor.
-	runTurn(t, conn1, "_superagent", "t1", "one")
-	midCursor := headCursor(t, g.turns, "_superagent")
-	runTurn(t, conn1, "_superagent", "t2", "two")
+	driveRun(t, conn1, "_superagent", "t1", "one")
+	midCursor := headCursor(t, g.runs, "_superagent")
+	driveRun(t, conn1, "_superagent", "t2", "two")
 
 	// A fresh device with no cursor: the snapshot names the committed
 	// head and carries the newest display page.
@@ -1134,7 +1134,7 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 		t.Fatalf("fresh cursor must answer sync_snapshot, got %v", snapEv.Type)
 	}
 	snap := payload[wstypes.SyncSnapshotEvent](t, snapEv)
-	if snap.Cursor != headCursor(t, g.turns, "_superagent") {
+	if snap.Cursor != headCursor(t, g.runs, "_superagent") {
 		t.Fatalf("snapshot cursor %q is not the committed head", snap.Cursor)
 	}
 	var page apitypes.ThreadPage
@@ -1142,7 +1142,7 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 		t.Fatalf("decoding snapshot page failed: %v", err)
 	}
 	if len(page.Items) != 4 {
-		t.Fatalf("snapshot page should carry both turns' rows, got %+v", page.Items)
+		t.Fatalf("snapshot page should carry both runs' rows, got %+v", page.Items)
 	}
 	for i, want := range []struct {
 		role    apitypes.ThreadRole
@@ -1159,7 +1159,7 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 	}
 
 	// The reconnecting client at midCursor receives only what it
-	// missed: turn two's batch, equal with the journal's replay.
+	// missed: run two's batch, equal with the journal's replay.
 	batchEv := syncAnswer(t, conn2, "_superagent", midCursor)
 	if batchEv.Type != wstypes.EventTypeSyncBatch {
 		t.Fatalf("stale cursor must answer sync_batch, got %v", batchEv.Type)
@@ -1168,13 +1168,13 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 	// One batch answers the whole retained remainder: the comparison
 	// below is against every event after the cursor.
 	replayed := decodeEvents(t, batch.Events)
-	if !reflect.DeepEqual(replayed, journalEvents(t, g.turns, "_superagent", 3)) {
+	if !reflect.DeepEqual(replayed, journalEvents(t, g.runs, "_superagent", 3)) {
 		t.Fatalf("replayed batch %+v is not the journal's committed history after position 3", replayed)
 	}
 
-	// Another turn commits while the device is between requests: the
+	// Another run commits while the device is between requests: the
 	// next sync answers another batch, still only what is missing.
-	runTurn(t, conn1, "_superagent", "t3", "three")
+	driveRun(t, conn1, "_superagent", "t3", "three")
 	batchEv2 := syncAnswer(t, conn2, "_superagent", batch.Cursor)
 	if batchEv2.Type != wstypes.EventTypeSyncBatch {
 		t.Fatalf("cursor behind the head must answer sync_batch, got %v", batchEv2.Type)
@@ -1184,7 +1184,7 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 
 	// The concatenated batches equal the committed history in position
 	// order — exactly what the client missed and nothing more.
-	if !reflect.DeepEqual(replayed, journalEvents(t, g.turns, "_superagent", 3)) {
+	if !reflect.DeepEqual(replayed, journalEvents(t, g.runs, "_superagent", 3)) {
 		t.Fatalf("concatenated replay %+v is not the committed history after position 3", replayed)
 	}
 	for i := 1; i < len(replayed); i++ {
@@ -1199,13 +1199,13 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 		t.Fatalf("caught-up cursor must answer sync_ready, got %v", readyEv.Type)
 	}
 	ready := payload[wstypes.SyncReadyEvent](t, readyEv)
-	if ready.Cursor != headCursor(t, g.turns, "_superagent") {
-		t.Fatalf("ready cursor %q is not the committed head %q", ready.Cursor, headCursor(t, g.turns, "_superagent"))
+	if ready.Cursor != headCursor(t, g.runs, "_superagent") {
+		t.Fatalf("ready cursor %q is not the committed head %q", ready.Cursor, headCursor(t, g.runs, "_superagent"))
 	}
 }
 
-// A second connection that appears only after a turn committed still
-// receives that turn's events from the journal alone — the
+// A second connection that appears only after a run committed still
+// receives that run's events from the journal alone — the
 // commit-without-broadcast gap closes on the recovering side.
 func TestSecondConnectionReceivesCommittedEventsFromJournal(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1")
@@ -1215,23 +1215,23 @@ func TestSecondConnectionReceivesCommittedEventsFromJournal(t *testing.T) {
 	}, "_superagent")
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
-	terminal := runTurn(t, conn1, "_superagent", "t1", "hello")
+	terminal := driveRun(t, conn1, "_superagent", "t1", "hello")
 	itemID := terminal.ItemID
 
-	// The device's stored cursor predates the turn, so recovery replays
+	// The device's stored cursor predates the run, so recovery replays
 	// the whole transaction history instead of a display snapshot.
 	conn2 := g.dial(t)
-	batchEv := syncAnswer(t, conn2, "_superagent", cursorAt(t, g.turns, "_superagent", 0))
+	batchEv := syncAnswer(t, conn2, "_superagent", cursorAt(t, g.runs, "_superagent", 0))
 	if batchEv.Type != wstypes.EventTypeSyncBatch {
 		t.Fatalf("cursor behind the head must answer sync_batch, got %v", batchEv.Type)
 	}
 	batch := payload[wstypes.LifecycleBatchEvent](t, batchEv)
 	events := decodeEvents(t, batch.Events)
-	if !reflect.DeepEqual(events, journalEvents(t, g.turns, "_superagent", 0)) {
+	if !reflect.DeepEqual(events, journalEvents(t, g.runs, "_superagent", 0)) {
 		t.Fatalf("replayed batch %+v is not the journal's committed history", events)
 	}
 	if len(events) != 3 {
-		t.Fatalf("one completed turn journals three events, got %d", len(events))
+		t.Fatalf("one completed run journals three events, got %d", len(events))
 	}
 	wantKinds := []string{
 		apitypes.LifecycleItemAccepted,
@@ -1261,7 +1261,7 @@ func TestSecondConnectionReceivesCommittedEventsFromJournal(t *testing.T) {
 	// Recovery then reaches the live state at the committed head, and
 	// the feed stays quiet — nothing else was missed.
 	ready, _ := syncHandshake(t, conn2, "_superagent", batch.Cursor)
-	if ready.Cursor != headCursor(t, g.turns, "_superagent") {
+	if ready.Cursor != headCursor(t, g.runs, "_superagent") {
 		t.Fatalf("ready cursor %q is not the committed head", ready.Cursor)
 	}
 	drainSilent(t, conn2, 150*time.Millisecond)
@@ -1301,14 +1301,14 @@ func TestMutationsBeforeSyncRejected(t *testing.T) {
 	writeFrame(t, conn, map[string]string{"type": "interrupt", "agent_id": "_superagent"})
 
 	// The connection remains usable: the handshake completes and the
-	// same mutation is admitted afterwards. The turn fails for the
+	// same mutation is admitted afterwards. The run fails for the
 	// missing resolver — a failure, not a stop, proving the dropped
 	// interrupt never armed.
 	syncConn(t, conn, "_superagent")
 	itemID := sendPrompt(t, conn, "_superagent", "r3", "hi", nil)
 	terminal := readTerminal(t, conn, itemID)
 	if terminal.Outcome != apitypes.ItemFailed {
-		t.Fatalf("post-sync turn outcome = %q, want failed (the pre-sync interrupt must not stop it)", terminal.Outcome)
+		t.Fatalf("post-sync run outcome = %q, want failed (the pre-sync interrupt must not stop it)", terminal.Outcome)
 	}
 }
 
@@ -1323,8 +1323,8 @@ func TestSyncUnusableCursorAnswersSnapshot(t *testing.T) {
 	}, "_superagent")
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
-	runTurn(t, conn1, "_superagent", "t1", "hello")
-	head := headCursor(t, g.turns, "_superagent")
+	driveRun(t, conn1, "_superagent", "t1", "hello")
+	head := headCursor(t, g.runs, "_superagent")
 
 	conn2 := g.dial(t)
 	ask := func(cursor string) wstypes.SyncSnapshotEvent {
@@ -1345,7 +1345,7 @@ func TestSyncUnusableCursorAnswersSnapshot(t *testing.T) {
 	}{
 		{"malformed", "not-a-cursor"},
 		{"foreign history", backend.FormatCursor("0f3b1e68-0000-4000-8000-000000000000", 1)},
-		{"ahead of head", cursorAt(t, g.turns, "_superagent", 1<<20)},
+		{"ahead of head", cursorAt(t, g.runs, "_superagent", 1<<20)},
 	} {
 		snap := ask(tc.cursor)
 		if snap.Cursor != head {
@@ -1358,7 +1358,7 @@ func TestSyncUnusableCursorAnswersSnapshot(t *testing.T) {
 // replay batch and the hand-off — exactly the window the ready gap
 // must close. Everything else delegates to the real service.
 type racingJournal struct {
-	*backend.TurnService
+	*backend.RunService
 	agentID string
 	// atPos arms the race; -1 keeps it disarmed (journal positions are
 	// never negative).
@@ -1375,7 +1375,7 @@ func (j *racingJournal) ReplayAfter(ctx context.Context, agentID, historyID stri
 			return nil, err
 		}
 	}
-	return j.TurnService.ReplayAfter(ctx, agentID, historyID, afterPos, limit)
+	return j.RunService.ReplayAfter(ctx, agentID, historyID, afterPos, limit)
 }
 
 // Gap-free hand-off: an event committed between the reconnecting
@@ -1385,8 +1385,8 @@ func (j *racingJournal) ReplayAfter(ctx context.Context, agentID, historyID stri
 // inside the replay step the hand-off follows.
 func TestSyncHandOffClosesCommitGap(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1", "answer-2", "answer-3")
-	_, turns := journalBackend(t, "_superagent")
-	race := &racingJournal{TurnService: turns, agentID: "_superagent", atPos: -1}
+	_, runs := journalBackend(t, "_superagent")
+	race := &racingJournal{RunService: runs, agentID: "_superagent", atPos: -1}
 	g := dialJournalGateway(t, &gateway.Config{
 		Journal:        race,
 		GetAgentThread: emptyThread,
@@ -1395,20 +1395,20 @@ func TestSyncHandOffClosesCommitGap(t *testing.T) {
 
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
-	runTurn(t, conn1, "_superagent", "t1", "one")
-	runTurn(t, conn1, "_superagent", "t2", "two")
-	runTurn(t, conn1, "_superagent", "t3", "three")
+	driveRun(t, conn1, "_superagent", "t1", "one")
+	driveRun(t, conn1, "_superagent", "t2", "two")
+	driveRun(t, conn1, "_superagent", "t3", "three")
 
 	// The client reconnects from zero; the next caught-up probe races a
 	// fresh commit.
-	_, head, _, err := turns.JournalStatus(context.Background(), "_superagent")
+	_, head, _, err := runs.JournalStatus(context.Background(), "_superagent")
 	if err != nil {
 		t.Fatalf("journal status failed: %v", err)
 	}
 	race.atPos = head
 
 	conn2 := g.dial(t)
-	batchEv := syncAnswer(t, conn2, "_superagent", cursorAt(t, turns, "_superagent", 0))
+	batchEv := syncAnswer(t, conn2, "_superagent", cursorAt(t, runs, "_superagent", 0))
 	if batchEv.Type != wstypes.EventTypeSyncBatch {
 		t.Fatalf("cursor behind the head must answer sync_batch, got %v", batchEv.Type)
 	}
@@ -1430,7 +1430,7 @@ func TestSyncHandOffClosesCommitGap(t *testing.T) {
 
 	// Nothing was lost: the concatenated batches are the committed
 	// history in position order.
-	if !reflect.DeepEqual(replayed, journalEvents(t, turns, "_superagent", 0)) {
+	if !reflect.DeepEqual(replayed, journalEvents(t, runs, "_superagent", 0)) {
 		t.Fatalf("concatenated replay %+v is not the committed history", replayed)
 	}
 
@@ -1440,15 +1440,15 @@ func TestSyncHandOffClosesCommitGap(t *testing.T) {
 		t.Fatalf("caught-up cursor must answer sync_ready, got %v", readyEv.Type)
 	}
 	ready := payload[wstypes.SyncReadyEvent](t, readyEv)
-	if ready.Cursor != headCursor(t, turns, "_superagent") {
-		t.Fatalf("ready cursor %q is not the committed head %q", ready.Cursor, headCursor(t, turns, "_superagent"))
+	if ready.Cursor != headCursor(t, runs, "_superagent") {
+		t.Fatalf("ready cursor %q is not the committed head %q", ready.Cursor, headCursor(t, runs, "_superagent"))
 	}
 }
 
 // failingReplay wraps the real journal with a ReplayAfter that always
 // errors — an unexpected store failure, not a classified cursor.
 type failingReplay struct {
-	*backend.TurnService
+	*backend.RunService
 	err error
 }
 
@@ -1459,13 +1459,13 @@ func (j *failingReplay) ReplayAfter(context.Context, string, string, int64, int)
 // An unexpected replay failure is answered and the connection closes:
 // never a socket left open in 'syncing', silently stuck.
 func TestSyncReplayFailureAnswersAndCloses(t *testing.T) {
-	_, turns := journalBackend(t, "_superagent")
-	history, _, _, err := turns.JournalStatus(context.Background(), "_superagent")
+	_, runs := journalBackend(t, "_superagent")
+	history, _, _, err := runs.JournalStatus(context.Background(), "_superagent")
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
 	g := dialJournalGateway(t, &gateway.Config{
-		Journal:        &failingReplay{TurnService: turns, err: errors.New("disk on fire")},
+		Journal:        &failingReplay{RunService: runs, err: errors.New("disk on fire")},
 		GetAgentThread: emptyThread,
 	})
 	conn := g.dial(t)

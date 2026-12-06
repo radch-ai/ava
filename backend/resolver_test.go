@@ -2,7 +2,7 @@ package backend_test
 
 // Resolver pins: an explicit pair — or a set default — resolves to
 // the provider's endpoint; a missing default, unknown provider, or
-// missing key fails closed. The tests call the TurnService methods
+// missing key fails closed. The tests call the RunService methods
 // directly — the same method values the gateway binds.
 
 import (
@@ -26,8 +26,8 @@ import (
 )
 
 // resolverDB boots a fresh backend over its own seeded database and
-// hands back its turn service; catalog is the resolver's last tier.
-func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, *backend.TurnService) {
+// hands back its run service; catalog is the resolver's last tier.
+func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, *backend.RunService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
 	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", catalog, backend.OAuthConfig{})
@@ -311,7 +311,7 @@ func TestRecordDiscoveredWindowMergesSingleKey(t *testing.T) {
 }
 
 // Nothing knows a model's window: resolution answers zero rather than
-// guessing a capacity — and never fails the turn, because prompt turns
+// guessing a capacity — and never fails the run, because prompt runs
 // consume no window; only window-aware paths (the compact lane) name the
 // failure. A nil catalog is simply one more tier that knows nothing.
 func TestResolveModelUnknownWindowIsZero(t *testing.T) {
@@ -329,7 +329,7 @@ func TestResolveModelUnknownWindowIsZero(t *testing.T) {
 	resolved, err := svc.ResolveModel(context.Background(),
 		&apitypes.ModelEntry{ID: "nobody/unknown", ProviderID: "prov-1"})
 	if err != nil {
-		t.Fatalf("ResolveModel unknown window must not fail the turn: %v", err)
+		t.Fatalf("ResolveModel unknown window must not fail the run: %v", err)
 	}
 	if resolved.ContextWindowTokens != 0 {
 		t.Fatalf("window = %d, want 0 — nothing stated a capacity", resolved.ContextWindowTokens)
@@ -344,7 +344,7 @@ func TestResolveModelUnknownWindowIsZero(t *testing.T) {
 	}
 	resolved, err = svc.ResolveModel(context.Background(), nil)
 	if err != nil {
-		t.Fatalf("ResolveModel default branch must not fail the turn: %v", err)
+		t.Fatalf("ResolveModel default branch must not fail the run: %v", err)
 	}
 	if resolved.ContextWindowTokens != 0 {
 		t.Fatalf("default branch window = %d, want 0", resolved.ContextWindowTokens)

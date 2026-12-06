@@ -181,12 +181,12 @@ WITH RECURSIVE chain(thread_id, depth) AS (
     FROM threads t JOIN chain ON t.id = chain.thread_id
     WHERE t.previous_thread_id IS NOT NULL
 )
-SELECT id, role, content, created_at, turn_id, tool_calls, elided, is_summary FROM (
+SELECT id, role, content, created_at, run_id, tool_calls, elided, is_summary FROM (
     SELECT m.created_at AS sort_ms,
            CASE WHEN m.is_summary = 1 THEN 0 ELSE 2 END AS band,
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
            m.id AS id, m.role AS role, m.content AS content, m.created_at AS created_at,
-           m.turn_id AS turn_id, m.tool_calls AS tool_calls,
+           m.run_id AS run_id, m.tool_calls AS tool_calls,
            m.elided AS elided, m.is_summary AS is_summary
     FROM thread_messages m
     WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
@@ -202,7 +202,7 @@ SELECT id, role, content, created_at, turn_id, tool_calls, elided, is_summary FR
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
            src.id, src.role, src.content, src.created_at,
-           src.turn_id, src.tool_calls, src.elided, src.is_summary
+           src.run_id, src.tool_calls, src.elided, src.is_summary
     FROM thread_context_refs r
     JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
     WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
@@ -214,12 +214,12 @@ SELECT id, role, content, created_at, turn_id, tool_calls, elided, is_summary FR
 )
 ORDER BY sort_ms ASC, band ASC, sort_seq ASC;
 
--- name: GetThreadNewestTurn :one
--- /shake's protection anchor: the newest row's turn, whatever its
--- role -- the active exchange is the thread's newest turn, which may
+-- name: GetThreadNewestRun :one
+-- /shake's protection anchor: the newest row's run, whatever its
+-- role -- the active exchange is the thread's newest run, which may
 -- carry no tool rows of its own. sql.ErrNoRows means the thread has
 -- no rows, so there is nothing to protect or elide.
-SELECT turn_id FROM thread_messages
+SELECT run_id FROM thread_messages
 WHERE agent_id = ? AND thread_id = ?
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
@@ -231,7 +231,7 @@ LIMIT 1;
 -- floor -- and is only a prefilter: the envelope JSON is never shorter
 -- than the result it wraps, so no elidable row is lost, but the exact
 -- size check stays with the caller, which decodes the envelope.
-SELECT id, turn_id, content FROM thread_messages
+SELECT id, run_id, content FROM thread_messages
 WHERE agent_id = ? AND thread_id = ? AND role = 'tool' AND elided = 0
   AND octet_length(content) >= CAST(sqlc.arg(min_bytes) AS INTEGER)
 ORDER BY created_at ASC, id ASC;
@@ -253,10 +253,10 @@ SELECT content FROM thread_messages
 WHERE agent_id = ? AND id = ? AND role = 'tool' AND elided = 1;
 
 -- name: InsertThreadMessage :exec
--- One turn message; the caller mints the id and the ms timestamp.
--- turn_id groups the queue item's rows; tool_calls is the assistant
+-- One run message; the caller mints the id and the ms timestamp.
+-- run_id groups the queue item's rows; tool_calls is the assistant
 -- row's model-authored call group as JSON [{"id","name","arguments"}];
 -- thread_id is the active thread the sink resolves at write time;
 -- is_summary marks a compaction successor's seeded summary row.
-INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, tool_calls, thread_id, is_summary)
+INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id, is_summary)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);

@@ -22,7 +22,7 @@ import (
 
 // bootBackend boots over an already-seeded database; every boot owns its
 // MCP clients, so each one registers its own teardown.
-func bootBackend(t *testing.T, sqlDB *sql.DB) *backend.TurnService {
+func bootBackend(t *testing.T, sqlDB *sql.DB) *backend.RunService {
 	t.Helper()
 	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
@@ -95,7 +95,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	for _, remote := range []string{"echo", long} {
 		for _, info := range gated.Infos {
 			if info.Name == mcp.ModelName("helper", remote) {
-				t.Fatalf("globally disabled tool %q entered the turn set", remote)
+				t.Fatalf("globally disabled tool %q entered the run set", remote)
 			}
 		}
 		if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
@@ -116,7 +116,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 			}
 		}
 		if found == nil {
-			t.Fatalf("remote tool %q not in the turn set: %d tools", remote, len(resolved.Impls))
+			t.Fatalf("remote tool %q not in the run set: %d tools", remote, len(resolved.Impls))
 		}
 		out, err := found.InvokableRun(ctx, `{"text":"boot round"}`)
 		if err != nil {

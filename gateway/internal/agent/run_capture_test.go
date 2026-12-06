@@ -1,10 +1,10 @@
 package agent_test
 
-// Tool capture pins: a tool round reaches the wire in order — the
-// invocation's start, its outcome, then the answer's chunks and the
-// terminal event — each invocation lands as its own thread row between the
-// user row and the answer, and the outcome's text is one rendering shared
-// by the wire and the stored row.
+// Tool capture pins three things about a tool turn: its events reach the
+// wire in order — the invocation's start, its outcome, then the answer's
+// chunks and the terminal event; each invocation lands as its own thread
+// row between the user row and the answer; and the outcome's text is one
+// rendering shared by the wire and the stored row.
 
 import (
 	"database/sql"
@@ -21,9 +21,9 @@ import (
 	"github.com/radch-ai/ava/gateway/wstypes"
 )
 
-// toolRoundManager wires a lane whose one resolved tool reports through the
+// toolTurnManager wires a lane whose one resolved tool reports through the
 // real journal, and returns the store its rows land in.
-func toolRoundManager(t *testing.T, echo *fakeTool, llmResponses []string) (*agent.UserAgentManager, *sql.DB) {
+func toolTurnManager(t *testing.T, echo *fakeTool, llmResponses []string) (*agent.UserAgentManager, *sql.DB) {
 	t.Helper()
 	llm := newScriptedLLM(t, llmResponses...)
 	return journaledLane(t, &agent.UserAgentManagerOptions{
@@ -33,7 +33,10 @@ func toolRoundManager(t *testing.T, echo *fakeTool, llmResponses []string) (*age
 	})
 }
 
-// toolOrder reads one frame's contribution to the round's ordering.
+// toolOrder classifies one wire frame for the ordering assertions:
+// "chunk" for an answer chunk; "call", "result" or "message" for the
+// lifecycle event it carries, which it also returns. Other frames
+// contribute nothing.
 func toolOrder(t *testing.T, ev wstypes.Event) (stage string, lifecycle apitypes.LifecycleEvent) {
 	t.Helper()
 	switch ev.Type {
@@ -55,9 +58,9 @@ func toolOrder(t *testing.T, ev wstypes.Event) (stage string, lifecycle apitypes
 	return "", apitypes.LifecycleEvent{}
 }
 
-func TestToolRoundEmitsWireEventsInOrder(t *testing.T) {
+func TestToolTurnEmitsWireEventsInOrder(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	mgr, _ := toolRoundManager(t, echo,
+	mgr, _ := toolTurnManager(t, echo,
 		[]string{toolCallChunk("echo_tool") + toolCallDone(), sseChunk("final answer")})
 
 	c, sc := wsPair(t)
@@ -87,7 +90,7 @@ func TestToolRoundEmitsWireEventsInOrder(t *testing.T) {
 			require.Equal(t, apitypes.ItemCompleted, lifecycle.Outcome)
 			require.Equal(t, []string{"call", "result", "message"}, order)
 			require.NotEmpty(t, call.InvocationID, "the invocation carries a server identity")
-			require.Equal(t, itemID, call.ItemID, "tool events carry their turn's item id")
+			require.Equal(t, itemID, call.ItemID, "tool events carry their run's item id")
 			require.Equal(t, "echo_tool", call.ToolName)
 			require.Equal(t, `{"query":"plush otters"}`, call.ToolArgs)
 			require.Equal(t, call.InvocationID, result.InvocationID)
@@ -101,7 +104,7 @@ func TestToolRoundEmitsWireEventsInOrder(t *testing.T) {
 
 func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	mgr, sqlDB := toolRoundManager(t, echo,
+	mgr, sqlDB := toolTurnManager(t, echo,
 		[]string{toolCallChunk("echo_tool") + toolCallDone(), sseChunk("final answer")})
 	c, sc := wsPair(t)
 	itemID := submit(t, mgr, "agent-cappersist", "conn-1", sc, "search for otters")
@@ -115,7 +118,7 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role)
-	require.Equal(t, itemID, rows[1].TurnID)
+	require.Equal(t, itemID, rows[1].RunID)
 	var group []backend.AgentThreadCall
 	require.NoError(t, json.Unmarshal([]byte(rows[1].ToolCalls), &group))
 	require.Len(t, group, 1)
@@ -124,7 +127,7 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 		"arguments ride verbatim as the model-authored string")
 
 	require.Equal(t, apitypes.ThreadRoleTool, rows[2].Role)
-	require.Equal(t, itemID, rows[2].TurnID)
+	require.Equal(t, itemID, rows[2].RunID)
 	var envelope backend.ToolEnvelope
 	require.NoError(t, json.Unmarshal([]byte(rows[2].Content), &envelope))
 	require.Equal(t, "echo_tool", envelope.Name)
@@ -136,7 +139,7 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[3].Role)
 	require.Equal(t, "final answer", rows[3].Content,
-		"the terminal row carries only the terminal round's text")
+		"the terminal row carries only the terminal turn's text")
 }
 
 // The wire's failure text and the persisted row's text come from one
@@ -146,7 +149,7 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 func TestToolFailureTextMatchesPersistedRow(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool",
 		err: fmt.Errorf("search backend down: %w", errors.New("timeout"))}
-	mgr, sqlDB := toolRoundManager(t, echo,
+	mgr, sqlDB := toolTurnManager(t, echo,
 		[]string{toolCallChunk("echo_tool") + toolCallDone(), sseChunk("never reached")})
 
 	c, sc := wsPair(t)
@@ -178,7 +181,7 @@ func TestToolFailureTextMatchesPersistedRow(t *testing.T) {
 		rows := storedRows(t, sqlDB, "agent-capfail")
 		require.Len(t, rows, 3)
 		require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role,
-			"the failed round still carries its assistant call")
+			"the failed run still carries its assistant call")
 		require.Equal(t, apitypes.ThreadRoleTool, rows[2].Role)
 		var envelope backend.ToolEnvelope
 		require.NoError(t, json.Unmarshal([]byte(rows[2].Content), &envelope))
@@ -221,7 +224,7 @@ func twoCallChunk(name string) string {
 // provider call ids cannot collide.
 func TestToolGroupPreservesDeclaredOrder(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	mgr, sqlDB := toolRoundManager(t, echo,
+	mgr, sqlDB := toolTurnManager(t, echo,
 		[]string{twoCallChunk("echo_tool") + toolCallDone(), sseChunk("done")})
 
 	c, sc := wsPair(t)

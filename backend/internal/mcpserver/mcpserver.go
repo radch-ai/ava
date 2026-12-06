@@ -303,7 +303,7 @@ const (
 // guard), then upserts every tool with its definition, prunes what
 // the server no longer reports, and marks the
 // catalog active — one transaction, so readers (the catalog page, a
-// turn's tool resolution) never see a torn or half-published listing.
+// run's tool resolution) never see a torn or half-published listing.
 func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool) error {
 	return upsertListing(ctx, sqlDB, vaultStore, serverID, cfg, listed, enableNewTools, listingCommit{})
 }

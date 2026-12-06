@@ -2,7 +2,7 @@ package wstypes
 
 import "encoding/json"
 
-// Queue item kinds. QueueItemKindPrompt is an ordinary Eino turn;
+// Queue item kinds. QueueItemKindPrompt is an ordinary Eino run;
 // QueueItemKindNewThread is a /new or /reset command; QueueItemKindShake
 // is a /shake command — both commands execute without a model call and
 // store no user row. QueueItemKindCompact is a /compact command: it
@@ -33,7 +33,7 @@ type PromptMessage struct {
 }
 
 // SendNowMessage is the payload of a send_now frame: promote one
-// pending item to run next, interrupting the active turn. The item
+// pending item to run next, interrupting the active run. The item
 // is addressed by its queue ID, never resubmitted as text. Model is
 // the caller's current selection; a paused queue rebinds its failed-
 // model entries to it, a healthy queue ignores it. Model nil =
@@ -45,7 +45,7 @@ type SendNowMessage struct {
 }
 
 // LaneStatus is the payload of a lane_status event. Model is the
-// active lane's model id — display only. Working reports a turn in
+// active lane's model id — display only. Working reports a run in
 // flight; the composer's stop control tracks it. Reasoning reports
 // the model streaming reasoning tokens right now. Compacting reports
 // auto-compaction's summarization in flight — the pre-prompt
@@ -112,13 +112,13 @@ type MessageChunkEvent struct {
 	Seq   int64  `json:"seq"`
 }
 
-// ErrorEvent is the payload of a transient error event: why a turn
+// ErrorEvent is the payload of a transient error event: why a run
 // failed when nothing durable could carry the failure. Tool is set when a
-// tool invocation failed the turn — its own row already shows the
+// tool invocation failed the run — its own row already shows the
 // failure, so clients need not repeat it. Durable failures arrive as
 // lifecycle events carrying their stored rows; this frame never does.
 type ErrorEvent struct {
-	TurnID  string `json:"turn_id,omitempty"`
+	RunID   string `json:"run_id,omitempty"`
 	Message string `json:"message"`
 	Tool    string `json:"tool,omitempty"`
 }
@@ -140,25 +140,25 @@ type SyncSnapshotEvent struct {
 
 // SyncReadyEvent ends synchronization: the committed head and the runtime
 // state a live client needs. Queue and Lane replace stale runtime state;
-// Prefix is the in-flight turn's answer so far while its worker lives.
+// Prefix is the in-flight run's answer so far while its worker lives.
 type SyncReadyEvent struct {
 	Cursor string          `json:"cursor"`
 	Queue  QueueStateEvent `json:"queue"`
 	Lane   LaneStatus      `json:"lane"`
-	Prefix *TurnPrefix     `json:"prefix,omitempty"`
+	Prefix *RunPrefix      `json:"prefix,omitempty"`
 }
 
-// TurnPrefix is one in-flight turn's replayable state: the answer text
+// RunPrefix is one in-flight run's replayable state: the answer text
 // streamed so far, the last chunk sequence it includes, and every
-// invocation of the turn — pending ones included.
-type TurnPrefix struct {
+// invocation of the run — pending ones included.
+type RunPrefix struct {
 	ItemID      string                `json:"item_id"`
 	Text        string                `json:"text"`
 	LastSeq     int64                 `json:"last_seq"`
 	Invocations []ToolInvocationState `json:"invocations,omitempty"`
 }
 
-// ToolInvocationState is one tool invocation of the in-flight turn, keyed
+// ToolInvocationState is one tool invocation of the in-flight run, keyed
 // by the server-assigned invocation id.
 type ToolInvocationState struct {
 	InvocationID string `json:"invocation_id"`

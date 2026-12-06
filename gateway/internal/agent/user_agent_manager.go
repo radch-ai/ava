@@ -27,17 +27,17 @@ type UserAgentManagerOptions struct {
 	ResolveModel ModelResolver
 	// Journal is the durable lifecycle feed every transition commits
 	// through; bound by the gateway at boot. An unbound journal fails
-	// every admission and turn closed.
+	// every admission and run closed.
 	Journal LifecycleJournal
 	// GetAgentConfig reads an agent's editable config — the prompt
-	// texts a turn needs; bound by the gateway at boot.
+	// texts a run needs; bound by the gateway at boot.
 	GetAgentConfig AgentConfigSource
-	// Tools fetches each lane's effective tools per turn —
+	// Tools fetches each lane's effective tools per run —
 	// permissions applied; nil leaves lanes tool-less.
 	Tools AgentToolsFunc
-	// GetAgentThread reads the agent's active thread as the turn's
+	// GetAgentThread reads the agent's active thread as the run's
 	// model input; bound by the gateway at boot. Required: an unbound
-	// source fails each turn at message level.
+	// source fails each run at message level.
 	GetAgentThread AgentThreadSource
 	// NoteDiscoveredWindow records a window a provider stated in its
 	// own rejection; bound by the gateway at boot. Optional: an unbound
@@ -60,8 +60,8 @@ type UserAgentManager struct {
 	journal              LifecycleJournal
 	noteDiscoveredWindow WindowNoteFunc
 
-	// turns counts claimed turns across every lane; Drain waits on it.
-	turns sync.WaitGroup
+	// runs counts claimed runs across every lane; Drain waits on it.
+	runs sync.WaitGroup
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -101,7 +101,7 @@ func (m *UserAgentManager) state(agentID string) *agentState {
 	if s, ok := m.states[agentID]; ok {
 		return s
 	}
-	s = newAgentState(agentID, m.rootCtx, &m.turns, m.logger)
+	s = newAgentState(agentID, m.rootCtx, &m.runs, m.logger)
 	s.ensureWorker = func() { m.ensureWorker(s) }
 	m.states[agentID] = s
 	return s
@@ -235,7 +235,7 @@ func (m *UserAgentManager) HandOff(ctx context.Context, agentID, connID string, 
 	// order matches the streaming flush (snapMu → worker.mu, snapMu →
 	// conns), so nothing inverts.
 	s.snapMu.Lock()
-	var prefix *wstypes.TurnPrefix
+	var prefix *wstypes.RunPrefix
 	if w != nil {
 		prefix = w.prefixSnapshotLocked()
 	}
@@ -303,10 +303,10 @@ func (m *UserAgentManager) Drain(timeout time.Duration) {
 		s.interruptActive()
 	}
 	// Every claim settles exactly one finish, so the wait ends as soon
-	// as the last interrupted turn has persisted — no polling.
+	// as the last interrupted run has persisted — no polling.
 	done := make(chan struct{})
 	go func() {
-		m.turns.Wait()
+		m.runs.Wait()
 		close(done)
 	}()
 	select {

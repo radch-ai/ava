@@ -30,18 +30,18 @@ const (
 )
 
 // ModelResolver maps a selection to a callable endpoint. An alias of
-// backend TurnService.ResolveModel, so the bound method value needs
+// backend RunService.ResolveModel, so the bound method value needs
 // no adapter.
 type ModelResolver = func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error)
 
 // WindowNoteFunc records a context window a provider stated in its own
-// rejection. An alias of backend TurnService.RecordDiscoveredWindow, so
+// rejection. An alias of backend RunService.RecordDiscoveredWindow, so
 // the bound method value needs no adapter; an unbound note is a no-op.
 type WindowNoteFunc = func(ctx context.Context, providerID, model string, window int) error
 
-// LifecycleJournal is the durable half of a turn: item bookkeeping, the
+// LifecycleJournal is the durable half of a run: item bookkeeping, the
 // conversation rows each transition commits, and the ordered event feed
-// every subscriber receives. *backend.TurnService satisfies it, so the
+// every subscriber receives. *backend.RunService satisfies it, so the
 // binary binds the service directly. The backend owns item, thread, and
 // row identities — the gateway never mints them.
 type LifecycleJournal interface {
@@ -73,11 +73,11 @@ type LifecycleJournal interface {
 	// RotateThreadCompacted commits the itemless compaction rotation,
 	// tagged with the upcoming prompt's item id.
 	RotateThreadCompacted(ctx context.Context, agentID, tagItemID, summary string) (*backend.ActivatedThread, *backend.JournalBatch, error)
-	// RotateThreadMidTurn commits the mid-loop rotation for one running
+	// RotateThreadMidRun commits the mid-loop rotation for one running
 	// prompt item: successor thread seeded with the summary, ordered
 	// references to the retained rows, pointer swap, and the item's
 	// rebind — published as one refresh event.
-	RotateThreadMidTurn(ctx context.Context, agentID, itemID, summary string, retain backend.MidTurnRetainMode) (*backend.ActivatedThread, *backend.JournalBatch, error)
+	RotateThreadMidRun(ctx context.Context, agentID, itemID, summary string, retain backend.MidRunRetainMode) (*backend.ActivatedThread, *backend.JournalBatch, error)
 	// ReplayAfter answers one bounded replay page, validating the
 	// cursor's history inside the same read.
 	ReplayAfter(ctx context.Context, agentID, historyID string, afterPos int64, limit int) (*backend.JournalPage, error)
@@ -89,27 +89,27 @@ type LifecycleJournal interface {
 }
 
 // AgentConfigSource reads an agent's editable config — the prompt
-// texts a turn needs. An alias of backend TurnService.GetAgentConfig,
+// texts a run needs. An alias of backend RunService.GetAgentConfig,
 // so the bound method value needs no adapter.
 type AgentConfigSource = func(ctx context.Context, agentID string) (*apitypes.AgentConfig, error)
 
-// AgentToolsFunc fetches an agent's effective tools for a turn —
-// permissions applied, metadata and the turn's scrubber resolved in the
+// AgentToolsFunc fetches an agent's effective tools for a run —
+// permissions applied, metadata and the run's scrubber resolved in the
 // same pass, ready for the capture wrapper. An alias of backend
-// TurnService.AgentTools, so the bound method value needs no adapter.
-type AgentToolsFunc = func(ctx context.Context, agentID string) (backend.TurnTools, error)
+// RunService.AgentTools, so the bound method value needs no adapter.
+type AgentToolsFunc = func(ctx context.Context, agentID string) (backend.RunTools, error)
 
-// AgentThreadSource reads the agent's active thread as the turn's
-// model input. An alias of backend TurnService.GetAgentThread, so the
+// AgentThreadSource reads the agent's active thread as the run's
+// model input. An alias of backend RunService.GetAgentThread, so the
 // bound method value needs no adapter.
 type AgentThreadSource = func(ctx context.Context, agentID string) ([]backend.AgentThreadMessage, error)
 
-// turnOutcome classifies a settled turn for the queue: only
+// runOutcome classifies a settled run for the queue: only
 // outcomeMessageFailed pauses automatic dispatch.
-type turnOutcome int
+type runOutcome int
 
 const (
-	outcomeSucceeded turnOutcome = iota
+	outcomeSucceeded runOutcome = iota
 	outcomeStopped
 	outcomeToolFailed
 	outcomeMessageFailed
@@ -127,16 +127,16 @@ type UserAgentOptions struct {
 	ResolveModel ModelResolver
 	// Journal is the durable lifecycle feed every transition commits
 	// through; bound by the gateway at boot. An unbound journal fails
-	// every turn and command closed.
+	// every run and command closed.
 	Journal LifecycleJournal
-	// GetAgentConfig reads the agent's config for each turn's
+	// GetAgentConfig reads the agent's config for each run's
 	// prompt; bound by the gateway at boot.
 	GetAgentConfig AgentConfigSource
-	// Tools fetches the agent's effective tools for each turn —
+	// Tools fetches the agent's effective tools for each run —
 	// permissions applied; bound by the gateway at boot. A failed
-	// read fails the turn; a user stop during it settles as a stop.
+	// read fails the run; a user stop during it settles as a stop.
 	Tools AgentToolsFunc
-	// GetAgentThread reads one thread as the turn's model input;
+	// GetAgentThread reads one thread as the run's model input;
 	// bound by the gateway at boot.
 	GetAgentThread AgentThreadSource
 	// NoteDiscoveredWindow records a window a provider stated in an
@@ -155,7 +155,7 @@ type UserAgent struct {
 	state *agentState
 	mu    sync.Mutex
 
-	// working reports a turn in flight; reasoning reports the model
+	// working reports a run in flight; reasoning reports the model
 	// streaming reasoning tokens within it; compacting reports
 	// auto-compaction's summarization call in flight — the pre-prompt
 	// checker's or a mid-loop rotation's. All guarded by mu.
@@ -163,19 +163,19 @@ type UserAgent struct {
 	reasoning  bool
 	compacting bool
 
-	// turnMsgID, turnPrefix, and recorder describe the live turn: its
+	// runMsgID, runPrefix, and recorder describe the live run: its
 	// streamed text and invocation states, the prefix a synchronizing
-	// device receives before the chunks still to come. turnSeq is the
+	// device receives before the chunks still to come. runSeq is the
 	// stream's own increasing sequence, read atomically by the prefix
-	// snapshot. turnPrefixGen bumps when a round's rows commit — the
-	// committed round rides the journal, so a stream whose generation
+	// snapshot. runPrefixGen bumps when a turn's rows commit — the
+	// committed turn rides the journal, so a stream whose generation
 	// is behind stops extending the prefix. Guarded by mu except
-	// turnSeq.
-	turnMsgID     string
-	turnPrefix    strings.Builder
-	turnPrefixGen uint64
-	turnSeq       atomic.Int64
-	recorder      *turnRecorder
+	// runSeq.
+	runMsgID     string
+	runPrefix    strings.Builder
+	runPrefixGen uint64
+	runSeq       atomic.Int64
+	recorder     *runRecorder
 
 	onExit         func(*UserAgent)
 	logger         zerolog.Logger
@@ -187,15 +187,15 @@ type UserAgent struct {
 	// noteDiscoveredWindow records windows a provider states in its
 	// rejections; nil drops the lesson.
 	noteDiscoveredWindow WindowNoteFunc
-	// turnScrub is the live turn's resolved scrubber (the agent's
+	// runScrub is the live run's resolved scrubber (the agent's
 	// servers' known values plus the pattern battery); nil outside a
-	// turn keeps the pattern battery alone. Guarded by mu.
-	turnScrub *backend.Scrubber
+	// run keeps the pattern battery alone. Guarded by mu.
+	runScrub *backend.Scrubber
 }
 
-// newUserAgent creates a worker and starts its claim loop. Turn
+// newUserAgent creates a worker and starts its claim loop. Run
 // contexts are minted from the state's root context, so cancelling the
-// root ends any turn still running.
+// root ends any run still in progress.
 func newUserAgent(opts UserAgentOptions) *UserAgent {
 	a := &UserAgent{
 		state:                opts.State,
@@ -214,15 +214,15 @@ func newUserAgent(opts UserAgentOptions) *UserAgent {
 }
 
 // scrubCopy sanitizes one observable copy of tool-call content: the
-// live turn's resolved scrubber (the agent's servers' known values
+// live run's resolved scrubber (the agent's servers' known values
 // plus the pattern battery) when tools resolved, the pattern battery
-// alone otherwise. Never fails the turn.
+// alone otherwise. Never fails the run.
 func (a *UserAgent) scrubCopy(content string) string {
 	if content == "" {
 		return content
 	}
 	a.mu.Lock()
-	scrub := a.turnScrub
+	scrub := a.runScrub
 	a.mu.Unlock()
 	if scrub == nil {
 		return fanOutScrubber(content)
@@ -231,8 +231,8 @@ func (a *UserAgent) scrubCopy(content string) string {
 	return sanitized
 }
 
-// prefixSnapshotLocked captures the live turn's replayable state, or
-// nil when no turn runs, for the final synchronization hand-off: a
+// prefixSnapshotLocked captures the live run's replayable state, or
+// nil when no run is in progress, for the final synchronization hand-off: a
 // synchronizing device receives the text and invocations that precede
 // the chunks still to come. Caller holds the agent state's snapMu
 // across the whole hand-off step, so the cut and the connection
@@ -240,16 +240,16 @@ func (a *UserAgent) scrubCopy(content string) string {
 // the registration instead of falling between the two. The streaming
 // flush shares snapMu: a prefix never includes a chunk whose frame has
 // not been written, and never omits one that has.
-func (a *UserAgent) prefixSnapshotLocked() *wstypes.TurnPrefix {
+func (a *UserAgent) prefixSnapshotLocked() *wstypes.RunPrefix {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.turnMsgID == "" {
+	if a.runMsgID == "" {
 		return nil
 	}
-	prefix := &wstypes.TurnPrefix{
-		ItemID:  a.turnMsgID,
-		Text:    a.turnPrefix.String(),
-		LastSeq: a.turnSeq.Load(),
+	prefix := &wstypes.RunPrefix{
+		ItemID:  a.runMsgID,
+		Text:    a.runPrefix.String(),
+		LastSeq: a.runSeq.Load(),
 	}
 	if a.recorder != nil {
 		prefix.Invocations = a.recorder.snapshotInvocations()
@@ -277,13 +277,13 @@ func (a *UserAgent) loop() {
 			// runs unchecked — the same benign one-off degradation as
 			// any checker seam failure; its own claim was never peeked.
 			// No recheck here: running the checker after the claim
-			// installs checking while the turn context is live, and a
+			// installs checking while the run context is live, and a
 			// stop or send-now in that window would cancel the claimed
 			// prompt instead of skipping automation.
 			handoff = nil
 		}
 		a.setWorking(true)
-		outcome := a.processTurn(claim, handoff)
+		outcome := a.processRun(claim, handoff)
 		a.setWorking(false)
 		// finish reports whether more work may run now; its false
 		// arm is claim's own nil predicate, so the worker retires
@@ -296,7 +296,7 @@ func (a *UserAgent) loop() {
 }
 
 // exit tells the lane's connections the worker is gone, then runs
-// the exit hook exactly once. The final turn bracket leaves active
+// the exit hook exactly once. The final run bracket leaves active
 // true while the worker lives; without this broadcast the strip
 // shows a live lane until the next status reply. The broadcast
 // precedes the hook so a respawned worker's own events can never be
@@ -314,25 +314,25 @@ func (a *UserAgent) exit() {
 	}
 }
 
-// processTurn runs exactly one claimed item: persist its prompt, read
+// processRun runs exactly one claimed item: persist its prompt, read
 // the conversation the backend owns, run the model, and settle —
 // assembled, or whatever streamed when the item was stopped. A
 // non-nil handoff carries the pre-prompt checker's single read and
-// resolutions; the turn then performs no second fetch or resolution.
+// resolutions; the run then performs no second fetch or resolution.
 // The returned outcome drives the queue's pause gate.
-func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) turnOutcome {
+func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOutcome {
 	msgID := claim.item.id
 	entry := claim.item.model
 
-	// Events outlive the turn's context: an interrupted turn still
+	// Events outlive the run's context: an interrupted run still
 	// reports why it ended.
 	emitCtx := context.WithoutCancel(claim.ctx)
 
-	// The turn's replay state starts now: joins during this turn
+	// The run's replay state starts now: joins during this run
 	// replay whatever streams from here on.
-	a.beginTurn(msgID)
+	a.beginRun(msgID)
 
-	// A command item is the whole turn: a durable thread switch, a
+	// A command item is the whole run: a durable thread switch, a
 	// context elision, or — for /compact — one summarization model call
 	// wrapped by durable effects; never a user row.
 	switch claim.item.kind {
@@ -349,7 +349,7 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 	// tool work. A prompt that cannot start never reaches the model.
 	if a.journal == nil {
 		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no lifecycle journal")
-		a.failTurn(emitCtx, msgID, "no lifecycle journal configured", "")
+		a.failRun(emitCtx, msgID, "no lifecycle journal configured", "")
 		return outcomeMessageFailed
 	}
 	// The started batch and the running projection land in one
@@ -359,7 +359,7 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID)
 	}); err != nil {
 		a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("start item")
-		a.failTurn(emitCtx, msgID, "persist item start: "+err.Error(), "")
+		a.failRun(emitCtx, msgID, "persist item start: "+err.Error(), "")
 		return outcomeMessageFailed
 	}
 
@@ -367,15 +367,15 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 	// context is the committed user row.
 	if a.getAgentThread == nil {
 		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no thread source")
-		if a.failTurn(emitCtx, msgID, "no thread source configured", "") {
+		if a.failRun(emitCtx, msgID, "no thread source configured", "") {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded
 	}
-	// The turn's input is the backend's read: it already includes the
+	// The run's input is the backend's read: it already includes the
 	// row just committed, so the prompt appears exactly once — the
 	// committed user row is the prompt, unconditionally. A failed load
-	// fails the turn; a stop during it settles as a quiet stop. A
+	// fails the run; a stop during it settles as a quiet stop. A
 	// checker handoff replaces the read with the records it measured —
 	// the same instance, fetched before the claim, without the prompt
 	// (its row commits only now).
@@ -396,7 +396,7 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 	// directly like every other seam.
 	if a.resolveModel == nil {
 		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no model resolver")
-		a.failTurn(emitCtx, msgID, "no model resolver configured", "")
+		a.failRun(emitCtx, msgID, "no model resolver configured", "")
 		return outcomeMessageFailed
 	}
 	var cfg backend.ResolvedModel
@@ -412,7 +412,7 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build chat model", err)
 	}
-	// The persona is fetched per turn: config edits apply to the next
+	// The persona is fetched per run: config edits apply to the next
 	// prompt without lane churn. A missing config or a failed read
 	// fails open — a persona-less answer beats none, unlike the
 	// resolver, where no model means no answer at all. The checker's
@@ -424,32 +424,32 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 		cfg, err := a.getAgentConfig(claim.ctx, a.state.agentID)
 		if err != nil {
 			a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
-				Msg("fetch agent config; turn proceeds without persona")
+				Msg("fetch agent config; run proceeds without persona")
 		} else {
 			instruction = BuildSystemPrompt(cfg)
 		}
 	}
-	// The recorder owns this turn's replay rows: the native assistant
+	// The recorder owns this run's replay rows: the native assistant
 	// hook writes call groups, the tool wrapper writes outcomes. Its
 	// window closes on every exit from here — a setup failure must not
-	// leave the recorder accepting rows after the turn is over.
-	rec := newTurnRecorder(a, msgID, emitCtx)
+	// leave the recorder accepting rows after the run is over.
+	rec := newRunRecorder(a, msgID, emitCtx)
 	a.setRecorder(rec)
 	defer rec.close()
 	// Tools arrive through their own seam — permissions and global
 	// switches already applied, ready to wrap; the bound backend seam
 	// always includes the internal read tool, so only an unbound seam
-	// runs a tool-less turn. A failed read or an unreadable manifest
-	// fails the turn. A stop during setup is not a failure.
-	var resolved backend.TurnTools
+	// runs a tool-less run. A failed read or an unreadable manifest
+	// fails the run. A stop during setup is not a failure.
+	var resolved backend.RunTools
 	if handoff != nil {
 		resolved = handoff.tools
-		// The turn's scrubber rides the same resolution, empty toolset
+		// The run's scrubber rides the same resolution, empty toolset
 		// included: known values and implementations come from one
-		// pass, and a tool-less turn must not fall back to the pattern
+		// pass, and a tool-less run must not fall back to the pattern
 		// battery over its seam's scrubber.
 		a.mu.Lock()
-		a.turnScrub = resolved.Scrubber
+		a.runScrub = resolved.Scrubber
 		a.mu.Unlock()
 	} else if a.tools != nil {
 		fetched, err := a.tools(claim.ctx, a.state.agentID)
@@ -457,25 +457,25 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 			return a.setupFailure(emitCtx, claim, msgID, "resolve tools", err)
 		}
 		resolved = fetched
-		// The turn's scrubber rides the same resolution, empty toolset
+		// The run's scrubber rides the same resolution, empty toolset
 		// included: known values and implementations come from one
-		// pass, and a tool-less turn must not fall back to the pattern
+		// pass, and a tool-less run must not fall back to the pattern
 		// battery over its seam's scrubber.
 		a.mu.Lock()
-		a.turnScrub = resolved.Scrubber
+		a.runScrub = resolved.Scrubber
 		a.mu.Unlock()
 	}
-	var turnTools []tool.BaseTool
+	var runTools []tool.BaseTool
 	if len(resolved.Impls) > 0 {
 		var err error
-		if turnTools, err = a.wrapTools(rec, resolved); err != nil {
+		if runTools, err = a.wrapTools(rec, resolved); err != nil {
 			return a.setupFailure(emitCtx, claim, msgID, "wrap tools", err)
 		}
 	}
 	// The mid-loop boundary: the pre-prompt checker's saved records
 	// (prompt excluded) when it ran, otherwise the committed history
 	// minus the user row that just landed as its trailing record. The
-	// turn's tool infos ride the same resolution — no refetch at any
+	// run's tool infos ride the same resolution — no refetch at any
 	// checkpoint.
 	var mlc *midLoopCompactor
 	if handoff != nil {
@@ -506,7 +506,7 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 	if mlc != nil {
 		handlers = append(handlers, mlc)
 	}
-	einoAgent, err := buildEinoAgent(claim.ctx, a.state.agentID, instruction, chatModel, turnTools, handlers)
+	einoAgent, err := buildEinoAgent(claim.ctx, a.state.agentID, instruction, chatModel, runTools, handlers)
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build agent", err)
 	}
@@ -517,7 +517,7 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 
 	var answer strings.Builder
 	// The model receives the conversation the backend returned — prior
-	// turns' replay-eligible history plus this prompt exactly once. The
+	// runs' replay-eligible history plus this prompt exactly once. The
 	// system instruction rides the agent, so stale personas never
 	// accumulate in the history itself. A handoff's records exclude
 	// the prompt — its row commits at StartItem moments before — so it
@@ -533,7 +533,7 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 		if event.Output == nil || event.Output.MessageOutput == nil {
 			continue
 		}
-		// Tool rounds surface as Role=Tool outputs here and are
+		// Tool turns surface as Role=Tool outputs here and are
 		// skipped; wire events and replay rows for them come from the
 		// recorder and its tool wrappers, which run beside this loop.
 		out := event.Output.MessageOutput
@@ -552,36 +552,36 @@ func (a *UserAgent) processTurn(claim *turnClaim, handoff *prePromptHandoff) tur
 	}
 	// Recording is over before settlement: a stale invocation may
 	// still report its wire event, but cannot add a durable row after
-	// this turn's closing row.
+	// this run's closing row.
 	rec.close()
 	// The answer settles: persist first so the UI's refetch cannot
-	// outrun the write, then broadcast. A failed turn settles through
-	// failTurn instead; a crash between the two leaves the user row
+	// outrun the write, then broadcast. A failed run settles through
+	// failRun instead; a crash between the two leaves the user row
 	// standing alone. The terminal row carries only the terminal
-	// round's text — earlier rounds are their own recorded rows.
-	return a.settleTurn(emitCtx, msgID, rec.terminalContent(answer.String()))
+	// turn's text — earlier turns are their own recorded rows.
+	return a.settleRun(emitCtx, msgID, rec.terminalContent(answer.String()))
 }
 
-// failEvent classifies one turn error. A required-write failure wins
+// failEvent classifies one run error. A required-write failure wins
 // over the stop check: a write racing a user stop is still a message
-// failure. A stopped turn settles quietly; anything else fails the
-// turn (tool-attributed failures do not pause the queue).
-func (a *UserAgent) failEvent(emitCtx context.Context, claim *turnClaim, msgID string, err error, answer *strings.Builder, rec *turnRecorder) turnOutcome {
+// failure. A stopped run settles quietly; anything else fails the
+// run (tool-attributed failures do not pause the queue).
+func (a *UserAgent) failEvent(emitCtx context.Context, claim *runClaim, msgID string, err error, answer *strings.Builder, rec *runRecorder) runOutcome {
 	rec.close()
 	var rwe *requiredWriteError
 	if errors.As(err, &rwe) {
-		a.logger.Error().Str("error", a.scrubCopy(rwe.err.Error())).Str("agent_id", a.state.agentID).Msg("persist turn message")
-		if a.failTurn(emitCtx, msgID, "persist turn message: "+rwe.err.Error(), "") {
+		a.logger.Error().Str("error", a.scrubCopy(rwe.err.Error())).Str("agent_id", a.state.agentID).Msg("persist run message")
+		if a.failRun(emitCtx, msgID, "persist run message: "+rwe.err.Error(), "") {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded
 	}
-	if turnStopped(claim.ctx) {
+	if runStopped(claim.ctx) {
 		return a.finishInterrupted(emitCtx, msgID, answer)
 	}
 	a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("model query")
-	text, toolName := turnError(err)
-	if a.failTurn(emitCtx, msgID, text, toolName) {
+	text, toolName := runError(err)
+	if a.failRun(emitCtx, msgID, text, toolName) {
 		// A tool-attributed failure already shows on its own row and
 		// must not pause the queue.
 		if toolName != "" {
@@ -594,7 +594,7 @@ func (a *UserAgent) failEvent(emitCtx context.Context, claim *turnClaim, msgID s
 
 // mapAgentThread converts thread records into model messages.
 // Arguments ride as the model-authored strings, unchanged. The system
-// prompt is deliberately absent: each turn's instruction supplies it
+// prompt is deliberately absent: each run's instruction supplies it
 // fresh, so stale personas never accumulate.
 func mapAgentThread(msgs []backend.AgentThreadMessage) []*schema.Message {
 	out := make([]*schema.Message, 0, len(msgs))
@@ -621,37 +621,37 @@ func mapAgentThread(msgs []backend.AgentThreadMessage) []*schema.Message {
 // setupFailure classifies a pre-stream failure: an intentional
 // cancel (a send-now reservation landed before the first token) is a
 // stop, not a pause-worthy error; anything else fails the message.
-func (a *UserAgent) setupFailure(emitCtx context.Context, claim *turnClaim, msgID, site string, err error) turnOutcome {
-	if turnStopped(claim.ctx) {
+func (a *UserAgent) setupFailure(emitCtx context.Context, claim *runClaim, msgID, site string, err error) runOutcome {
+	if runStopped(claim.ctx) {
 		return a.finishInterrupted(emitCtx, msgID, &strings.Builder{})
 	}
 	a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg(site)
-	if a.failTurn(emitCtx, msgID, err.Error(), "") {
+	if a.failRun(emitCtx, msgID, err.Error(), "") {
 		return outcomeMessageFailed
 	}
 	return outcomeTerminalUnrecorded
 }
 
-// turnStopped separates a user stop from a real failure: the turn's
+// runStopped separates a user stop from a real failure: the run's
 // context has exactly one cancel source (the queue's interrupt), so a
 // canceled context alone identifies a stop.
-func turnStopped(queryCtx context.Context) bool {
+func runStopped(queryCtx context.Context) bool {
 	return queryCtx.Err() != nil
 }
 
-// finishInterrupted ends a user-stopped turn: the item settles as
+// finishInterrupted ends a user-stopped run: the item settles as
 // stopped, carrying whatever streamed as its answer row. A quiet stop
 // commits no row at all — no error bubble, no empty assistant row: a
 // stop is not a failure, the user message already stands in the
-// transcript, and the next prompt is simply another user turn.
-func (a *UserAgent) finishInterrupted(emitCtx context.Context, msgID string, answer *strings.Builder) turnOutcome {
+// transcript, and the next prompt is simply another user run.
+func (a *UserAgent) finishInterrupted(emitCtx context.Context, msgID string, answer *strings.Builder) runOutcome {
 	var drafts []backend.ThreadMessageDraft
 	if answer.Len() > 0 {
-		// The settlement sink applies the same scrub as mid-turn rows:
+		// The settlement sink applies the same scrub as mid-run rows:
 		// the partial answer is persisted exactly like any other
 		// assistant content.
 		drafts = []backend.ThreadMessageDraft{{
-			Role: apitypes.ThreadRoleAssistant, Content: a.scrubCopy(answer.String()), TurnID: msgID,
+			Role: apitypes.ThreadRoleAssistant, Content: a.scrubCopy(answer.String()), RunID: msgID,
 		}}
 	}
 	err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
@@ -659,73 +659,73 @@ func (a *UserAgent) finishInterrupted(emitCtx context.Context, msgID string, ans
 	})
 	if err != nil {
 		a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("persist stopped item")
-		a.emitError(emitCtx, a.scrubCopy("persist turn outcome: "+err.Error()), "", msgID)
+		a.emitError(emitCtx, a.scrubCopy("persist run outcome: "+err.Error()), "", msgID)
 		return outcomeTerminalUnrecorded
 	}
-	a.clearTurnPrefix()
+	a.clearRunPrefix()
 	return outcomeStopped
 }
 
-// settleTurn persists the terminal answer and broadcasts the committed
+// settleRun persists the terminal answer and broadcasts the committed
 // batch — the persist-before-emit ordering is what keeps the durable
 // feed evidence of a recorded outcome rather than a claim. A failed
-// persist settles the item as failed through failTurn; when even that
+// persist settles the item as failed through failRun; when even that
 // cannot commit, the outcome is unrecorded and the lane must halt.
-func (a *UserAgent) settleTurn(emitCtx context.Context, msgID, content string) turnOutcome {
-	// The settlement sink applies the same scrub as mid-turn rows: the
+func (a *UserAgent) settleRun(emitCtx context.Context, msgID, content string) runOutcome {
+	// The settlement sink applies the same scrub as mid-run rows: the
 	// terminal answer is persisted exactly like any other assistant
 	// content.
 	content = a.scrubCopy(content)
 	err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		return a.journal.FinishItem(emitCtx, a.state.agentID, msgID, apitypes.ItemCompleted, "",
 			[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant,
-				Content: content, TurnID: msgID}})
+				Content: content, RunID: msgID}})
 	})
 	if err != nil {
 		a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("persist assistant message")
-		if a.failTurn(emitCtx, msgID, "persist assistant message: "+err.Error(), "") {
+		if a.failRun(emitCtx, msgID, "persist assistant message: "+err.Error(), "") {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded
 	}
-	a.clearTurnPrefix()
+	a.clearRunPrefix()
 	return outcomeSucceeded
 }
 
-// beginTurn resets the replay state for a new turn; a synchronizing
+// beginRun resets the replay state for a new run; a synchronizing
 // device receives whatever streams from here on.
-func (a *UserAgent) beginTurn(msgID string) {
+func (a *UserAgent) beginRun(msgID string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.turnMsgID = msgID
-	a.turnPrefix.Reset()
+	a.runMsgID = msgID
+	a.runPrefix.Reset()
 	a.recorder = nil
-	a.turnScrub = nil
-	a.turnSeq.Store(0)
+	a.runScrub = nil
+	a.runSeq.Store(0)
 }
 
-// setRecorder installs the turn's recorder for prefix snapshots; nil at
-// turn end.
-func (a *UserAgent) setRecorder(rec *turnRecorder) {
+// setRecorder installs the run's recorder for prefix snapshots; nil at
+// run end.
+func (a *UserAgent) setRecorder(rec *runRecorder) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.recorder = rec
 }
 
-// clearTurnPrefix retires the replay state at turn end, before the
+// clearRunPrefix retires the replay state at run end, before the
 // closing event goes out.
-func (a *UserAgent) clearTurnPrefix() {
+func (a *UserAgent) clearRunPrefix() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.turnPrefix.Reset()
-	a.turnMsgID = ""
+	a.runPrefix.Reset()
+	a.runMsgID = ""
 	a.recorder = nil
-	a.turnScrub = nil
+	a.runScrub = nil
 }
 
-// dropCommittedPrefix retires committed rounds' text from the replay
-// prefix: those rows ride the journal now, so a mid-turn snapshot must
-// not repeat them. The generation bump also stops the committed round's
+// dropCommittedPrefix retires committed turns' text from the replay
+// prefix: those rows ride the journal now, so a mid-run snapshot must
+// not repeat them. The generation bump also stops the committed turn's
 // own stream — whose drain may still be flushing — from re-extending
 // the prefix after the cut. Same locks as the streaming flush's cut.
 func (a *UserAgent) dropCommittedPrefix() {
@@ -733,11 +733,11 @@ func (a *UserAgent) dropCommittedPrefix() {
 	defer a.state.snapMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.turnPrefix.Reset()
-	a.turnPrefixGen++
+	a.runPrefix.Reset()
+	a.runPrefixGen++
 }
 
-// noteMidLoopRotation records that the live turn's prompt row is
+// noteMidLoopRotation records that the live run's prompt row is
 // durably placed by the committed rotation — referenced into the
 // successor (ordinary) or left in its earlier segment (rolling). The
 // queue snapshot stops naming the user row, so a reconnecting device's
@@ -754,7 +754,7 @@ func (a *UserAgent) noteMidLoopRotation() {
 
 // streamAnswer relays one streamed answer in coalesced deltas and
 // accumulates the text for the final message event; each flush also
-// extends the replay prefix mid-turn joins receive. Recv blocks, so
+// extends the replay prefix mid-run joins receive. Recv blocks, so
 // it runs beside the loop and the flush window can fire while the
 // stream is quiet. A join between a chunk's arrival and its flush is
 // safe: the unflushed text can only enqueue after the join's backlog,
@@ -786,12 +786,12 @@ func (a *UserAgent) streamAnswer(ctx context.Context, stream *schema.StreamReade
 	}()
 
 	var pending strings.Builder
-	// The prefix carries only this round's text while it is still
-	// uncommitted: a round whose rows committed mid-drain rides the
+	// The prefix carries only this turn's text while it is still
+	// uncommitted: a turn whose rows committed mid-drain rides the
 	// journal, so its chunks keep flowing to live connections but stop
 	// extending the replay prefix.
 	a.mu.Lock()
-	gen := a.turnPrefixGen
+	gen := a.runPrefixGen
 	a.mu.Unlock()
 	flush := func() {
 		if pending.Len() == 0 {
@@ -800,20 +800,20 @@ func (a *UserAgent) streamAnswer(ctx context.Context, stream *schema.StreamReade
 		delta := pending.String()
 		pending.Reset()
 		// The prefix extension, its sequence, and the frame share one cut
-		// under snapMu, so a device registering mid-turn receives text
+		// under snapMu, so a device registering mid-run receives text
 		// and sequence that agree — never a chunk it already has in the
 		// prefix, never a hole. The cut is deliberately not pubMu: a
 		// journal write must never queue behind streaming frames.
 		a.state.snapMu.Lock()
 		a.mu.Lock()
-		if a.turnPrefixGen == gen {
-			a.turnPrefix.WriteString(delta)
+		if a.runPrefixGen == gen {
+			a.runPrefix.WriteString(delta)
 		}
 		a.mu.Unlock()
 		// The sequence is stream-local: a synchronizing device compares
 		// it with the prefix's last sequence and reconnects on a gap
 		// instead of displaying torn text.
-		seq := a.turnSeq.Add(1)
+		seq := a.runSeq.Add(1)
 		_ = a.state.conns.WriteJSON(ctx, wstypes.Event{
 			Type:    wstypes.EventTypeMessageChunk,
 			AgentID: a.state.agentID,
@@ -889,7 +889,7 @@ func (a *UserAgent) LaneStatus() wstypes.LaneStatus {
 	}
 }
 
-// setWorking flips the turn-running flag and, on change, tells the
+// setWorking flips the run-in-progress flag and, on change, tells the
 // lane's connections.
 func (a *UserAgent) setWorking(working bool) {
 	a.mu.Lock()

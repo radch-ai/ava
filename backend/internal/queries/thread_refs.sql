@@ -14,11 +14,11 @@ VALUES (?, ?, ?, ?);
 SELECT position, message_id FROM thread_context_refs
  WHERE agent_id = ? AND thread_id = ? ORDER BY position;
 
--- name: ListItemTurnRows :many
+-- name: ListItemRunRows :many
 -- One item's physical rows in one thread, native order -- the retained
--- set a mid-turn rotation selects from. No placement filtering: this
--- is the source of truth about what the turn wrote and where.
-SELECT id, role, content, created_at, turn_id, tool_calls, thread_id, elided, is_summary
+-- set a mid-run rotation selects from. No placement filtering: this
+-- is the source of truth about what the run wrote and where.
+SELECT id, role, content, created_at, run_id, tool_calls, thread_id, elided, is_summary
   FROM thread_messages
- WHERE agent_id = ? AND thread_id = ? AND turn_id = ?
+ WHERE agent_id = ? AND thread_id = ? AND run_id = ?
  ORDER BY created_at, id;

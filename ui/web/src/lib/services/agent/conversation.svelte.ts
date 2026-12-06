@@ -16,7 +16,7 @@ import type {
 	SyncReadyEvent
 } from '#lib/types/gen/wstypes.gen'
 import { parseLifecycleEvent, type ValidatedLifecycleEvent } from './lifecycle'
-import { createLiveTurns } from './live-turn.svelte'
+import { createLiveRuns } from './live-run.svelte'
 import {
 	type AgentThread,
 	getAgentThread,
@@ -70,7 +70,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	// The lane's last broadcast, verbatim; the strip derives its queue
 	// count from the queue projection below.
 	let laneStatus = $state<LaneStatus | null>(null)
-	const liveTurns = createLiveTurns()
+	const liveRuns = createLiveRuns()
 
 	// The gateway-owned queue projection: full-replacement snapshots
 	// only — the surface never schedules or mutates the queue itself.
@@ -120,7 +120,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	 * replacing any stored row with the same key. A thread the display has
 	 * not seen appends at the bottom — its boundary, if it has one,
 	 * arrives as a thread_changed event, never as a guess. Structure-only
-	 * rows — an empty assistant record that carries just the round's
+	 * rows — an empty assistant record that carries just the turn's
 	 * tool-call structure — never place: the server projection excludes
 	 * them, and the live path must converge on the same visibility. */
 	function placeStoredRows(threadId: string, rows: ThreadItem[]) {
@@ -143,7 +143,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 
 	/** Reduces one batch of committed events, live or replayed. Each event
 	 * carries the server identity of every row it commits, so the display
-	 * never infers a thread or a row id from whichever turn is followed. */
+	 * never infers a thread or a row id from whichever run is followed. */
 	function applyLifecycleEvents(raw: unknown[]) {
 		for (const payload of raw) {
 			const event = parseLifecycleEvent(payload)
@@ -163,9 +163,9 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 				break
 			}
 			case 'tool_started': {
-				liveTurns.beginTool({
+				liveRuns.beginTool({
 					invocationId: event.invocationId,
-					turnId: event.itemId,
+					runId: event.itemId,
 					name: event.toolName ?? '',
 					args: event.toolArgs ?? ''
 				})
@@ -177,11 +177,11 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 					// display and the live invocation line retires — the
 					// journal carries it now.
 					placeStoredRows(event.threadId, event.rows)
-					liveTurns.retireTool(event.invocationId)
+					liveRuns.retireTool(event.invocationId)
 					break
 				}
 				// Journal-less mode: the live line carries the outcome.
-				liveTurns.finishTool(
+				liveRuns.finishTool(
 					event.invocationId,
 					event.toolResult ?? '',
 					event.toolError ?? null
@@ -189,11 +189,11 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 				break
 			}
 			case 'message_committed': {
-				// A mid-turn round's rows are committed: they enter the
-				// stored display, and the round's streamed copy retires —
-				// the next round's first chunk recreates the row.
+				// A mid-run turn's rows are committed: they enter the
+				// stored display, and the turn's streamed copy retires —
+				// the next turn's first chunk recreates the row.
 				placeStoredRows(event.threadId, event.rows ?? [])
-				liveTurns.settleTurn(event.itemId, [], [])
+				liveRuns.settleRun(event.itemId, [], [])
 				break
 			}
 			case 'item_finished': {
@@ -221,7 +221,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 				if (event.threadId) {
 					placeStoredRows(event.threadId, rows)
 				}
-				liveTurns.settleTurn(
+				liveRuns.settleRun(
 					event.itemId,
 					rows.filter((m) => m.role === 'user').map((m) => m.id),
 					rows.filter((m) => m.role === 'error').map((m) => m.id)
@@ -232,7 +232,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 				// The durable switch committed: the boundary takes its place at
 				// the bottom of the display, and the live tail's rows freeze
 				// into the thread they ran in — above it. Commands are
-				// serialized behind the turn that was running, so every live
+				// serialized behind the run in progress, so every live
 				// row predates this boundary.
 				// Nothing displayed yet: the first page supplies its own
 				// boundary.
@@ -241,7 +241,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 				// A replayed event: the boundary is already in place.
 				if (last.threadId === event.threadId) return
 				const known = new Set(last.items.map(threadRowKey))
-				const frozen = liveTurns.takeRows().filter((m) => {
+				const frozen = liveRuns.takeRows().filter((m) => {
 					const key = threadRowKey(m)
 					if (known.has(key)) return false
 					known.add(key)
@@ -272,7 +272,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 				// A committed mid-loop rotation: the authoritative page
 				// replaces the cached projection and its pagination
 				// cursor wholesale. Only sync_ready replaces the live
-				// tail — the running turn's continuation must survive
+				// tail — the active run's continuation must survive
 				// the refresh below the replaced segments.
 				applySnapshot(event.page)
 				break
@@ -290,9 +290,9 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		laneStatus = data.lane
 		const prefix = data.prefix
 		if (!prefix) {
-			liveTurns.replaceWith(undefined)
+			liveRuns.replaceWith(undefined)
 		} else {
-			liveTurns.replaceWith({
+			liveRuns.replaceWith({
 				itemId: prefix.item_id,
 				userRow:
 					active?.user_message_id && active.kind === 'prompt'
@@ -308,7 +308,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		// to restore them. The snapshot re-feeds the lane's own
 		// signals: mid-reasoning or mid-compaction reconnects
 		// rehydrate their pulse rows.
-		liveTurns.applyEvent({ type: 'lane_status', data: data.lane })
+		liveRuns.applyEvent({ type: 'lane_status', data: data.lane })
 	}
 
 	// Connection state from the socket: the handshake declares `live`
@@ -323,7 +323,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	}
 
 	function handleSocketEvent(event: AgentSocketEvent) {
-		liveTurns.applyEvent(event)
+		liveRuns.applyEvent(event)
 		if (event.type === 'queue_state') {
 			applyQueueState(event.data)
 		}
@@ -351,7 +351,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	}
 
 	// One socket per store, opened eagerly at creation: a page
-	// (re)loaded mid-turn asks for lane status on connect, which joins
+	// (re)loaded mid-run asks for lane status on connect, which joins
 	// the lane and replays the streamed prefix — a lazy, first-submit
 	// socket would miss that window. Reconnects happen inside.
 	const socket = createAgentSocket(
@@ -427,7 +427,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 			return segments.flatMap((segment) => segment.items)
 		},
 		get liveItems(): ThreadItem[] {
-			return liveTurns.messages
+			return liveRuns.messages
 		},
 		get threadError() {
 			return threadError

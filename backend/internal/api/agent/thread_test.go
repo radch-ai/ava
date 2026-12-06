@@ -67,7 +67,7 @@ func seedMessagesAt(t *testing.T, sqlDB *sql.DB, agentID, threadID string, base 
 	t.Helper()
 	for i, id := range ids {
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 			 VALUES (?, ?, 'user', ?, ?, '', ?)`,
 			id, agentID, id, base+int64(i)*1000, threadID,
 		); err != nil {
@@ -184,7 +184,7 @@ func TestGetThreadCarriesErrorRows(t *testing.T) {
 		{"m2", "error", "no default model set"},
 	} {
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 			 VALUES (?, 'research', ?, ?, ?, '', 'research-t1')`,
 			seed.id, seed.role, seed.content, pageBase+int64(i)*1000,
 		); err != nil {
@@ -418,7 +418,7 @@ func TestGetThreadPredecessorWalk(t *testing.T) {
 func TestGetThreadKeysetTiebreak(t *testing.T) {
 	sqlDB, queries := threadStore(t)
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 		 VALUES ('a', 'research', 'user', 'a', ?, '', 'research-t1'),
 		        ('b', 'research', 'user', 'b', ?, '', 'research-t1')`,
 		pageBase, pageBase); err != nil {
@@ -536,7 +536,7 @@ func TestGetThreadLimitRules(t *testing.T) {
 func seedStructureRow(t *testing.T, sqlDB *sql.DB, id string, createdAt int64) {
 	t.Helper()
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, tool_calls, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id)
 		 VALUES (?, 'research', 'assistant', '', ?, 't1', '[{"id":"c","name":"t","arguments":"{}"}]', 'research-t2')`,
 		id, createdAt,
 	); err != nil {
@@ -550,7 +550,7 @@ func TestGetThreadFiltersStructureRowsBeforeLimit(t *testing.T) {
 	sqlDB, queries := threadStore(t)
 	activateThread(t, sqlDB, "research", "research-t2")
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 		 VALUES ('m1', 'research', 'user', 'm1', ?, '', 'research-t2')`, pageBase); err != nil {
 		t.Fatalf("seed m1: %v", err)
 	}
@@ -558,7 +558,7 @@ func TestGetThreadFiltersStructureRowsBeforeLimit(t *testing.T) {
 		seedStructureRow(t, sqlDB, fmt.Sprintf("h%02d", i), pageBase+int64(i+1))
 	}
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 		 VALUES ('m2', 'research', 'user', 'm2', ?, '', 'research-t2')`, pageBase+100); err != nil {
 		t.Fatalf("seed m2: %v", err)
 	}

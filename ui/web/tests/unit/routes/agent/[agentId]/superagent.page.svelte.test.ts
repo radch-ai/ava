@@ -123,7 +123,7 @@ function sendLifecycle(...events: Partial<LifecycleEvent>[]) {
 	})
 }
 
-/** A committed turn's terminal event: the rows ride the event, so the
+/** A committed run's terminal event: the rows ride the event, so the
  * display never refetches to learn them. */
 function itemFinished(
 	itemId: string,
@@ -156,7 +156,7 @@ function threadChanged(to: string, from: string) {
 	}
 }
 
-/** One streamed piece of the running turn's answer. */
+/** One streamed piece of the active run's answer. */
 function sendChunk(id: string, delta: string, seq: number) {
 	capturedOnEvent?.({
 		type: 'message_chunk',
@@ -884,7 +884,7 @@ describe('AgentPage (superagent branch)', () => {
 			sendChunk('q-test', 'streamed', 2)
 			await expect.element(page.getByText('hello streamed')).toBeVisible()
 
-			// The turn commits: its rows ride the terminal event, and the
+			// The run commits: its rows ride the terminal event, and the
 			// streamed copy gives way to the committed one.
 			sendLifecycle(
 				itemFinished('q-test', [
@@ -934,7 +934,7 @@ describe('AgentPage (superagent branch)', () => {
 			})
 		})
 
-		it('places the committed rows when a turn settles — no refetch', async () => {
+		it('places the committed rows when a run settles — no refetch', async () => {
 			const { container } = render(AgentPageTestWrapper, {
 				data: createMockData()
 			})
@@ -945,7 +945,7 @@ describe('AgentPage (superagent branch)', () => {
 
 			sendChunk('q-test', 'stored ', 1)
 
-			// The terminal event carries the persisted turn: the rows
+			// The terminal event carries the persisted run: the rows
 			// ride it, so the display never refetches.
 			sendLifecycle(
 				itemFinished('q-test', [
@@ -956,8 +956,8 @@ describe('AgentPage (superagent branch)', () => {
 
 			const urls = vi.mocked(api.get).mock.calls.map(([url]) => String(url))
 			expect(urls.filter((url) => url.includes('thread?'))).toEqual([])
-			// The stored rows render the turn; the live copies are gone —
-			// nothing appears twice — and the settled turn sits at the
+			// The stored rows render the run; the live copies are gone —
+			// nothing appears twice — and the settled run sits at the
 			// bottom, still oldest→newest.
 			await vi.waitFor(() => {
 				expect(page.getByText('recon me').elements()).toHaveLength(1)
@@ -971,13 +971,13 @@ describe('AgentPage (superagent branch)', () => {
 			expect(answerIdx).toBeGreaterThan(promptIdx)
 		})
 
-		it('settles a tool turn: committed rounds ride their own events', async () => {
+		it('settles a tool run: committed turns ride their own events', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			const textarea = page.getByPlaceholder('Enter your query!')
 			await textarea.click()
 			await userEvent.type(textarea, 'search otters{Enter}')
 
-			// The turn runs a tool before answering: one invocation,
+			// The run calls a tool before answering: one invocation,
 			// keyed by its server id from start to finish.
 			sendLifecycle({
 				kind: 'tool_started',
@@ -1007,17 +1007,17 @@ describe('AgentPage (superagent branch)', () => {
 				expect(page.getByText(/web_search/).elements()).toHaveLength(1)
 			})
 
-			// A mid-run assistant round commits before the terminal one:
+			// A mid-run assistant turn commits before the terminal one:
 			// its row rides message_committed and must survive
 			// settlement without reload or duplication.
 			sendLifecycle({
 				kind: 'message_committed',
 				itemId: 'q-test',
 				threadId: 'thread-1',
-				rows: [row('stored-r1', 'assistant', 'round one text')]
+				rows: [row('stored-r1', 'assistant', 'turn one text')]
 			})
 			await vi.waitFor(() => {
-				expect(page.getByText('round one text').elements()).toHaveLength(1)
+				expect(page.getByText('turn one text').elements()).toHaveLength(1)
 			})
 
 			// The terminal event carries only the terminal rows; the
@@ -1030,7 +1030,7 @@ describe('AgentPage (superagent branch)', () => {
 			)
 			await vi.waitFor(() => {
 				expect(page.getByText(/web_search/).elements()).toHaveLength(1)
-				expect(page.getByText('round one text').elements()).toHaveLength(1)
+				expect(page.getByText('turn one text').elements()).toHaveLength(1)
 				expect(page.getByText('found 2 hits').elements()).toHaveLength(1)
 			})
 		})
@@ -1069,7 +1069,7 @@ describe('AgentPage (superagent branch)', () => {
 			})
 		})
 
-		it('keeps a transient error bubble through a later turn’s settlement', async () => {
+		it('keeps a transient error bubble through a later run’s settlement', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			const textarea = page.getByPlaceholder('Enter your query!')
 			await textarea.click()
@@ -1081,7 +1081,7 @@ describe('AgentPage (superagent branch)', () => {
 			capturedOnEvent?.({
 				type: 'error',
 				data: {
-					turn_id: 'q-test',
+					run_id: 'q-test',
 					message: 'read provider p-1: no rows'
 				}
 			})
@@ -1089,10 +1089,10 @@ describe('AgentPage (superagent branch)', () => {
 				.element(page.getByText('read provider p-1: no rows'))
 				.toBeVisible()
 
-			// A later turn settles from its event; the uncovered bubble
+			// A later run settles from its event; the uncovered bubble
 			// stays visible alongside the new answer.
 			sendLifecycle(
-				itemFinished('turn-2', [row('stored-a', 'assistant', 'later answer')])
+				itemFinished('run-2', [row('stored-a', 'assistant', 'later answer')])
 			)
 			await vi.waitFor(() => {
 				expect(page.getByText('later answer').elements()).toHaveLength(1)
@@ -1108,16 +1108,16 @@ describe('AgentPage (superagent branch)', () => {
 			await textarea.click()
 			await userEvent.type(textarea, 'fail me{Enter}')
 
-			// Two turns fail with the same message: each commits its own
+			// Two runs fail with the same message: each commits its own
 			// row under its own id.
 			sendLifecycle(
 				itemFinished(
-					'turn-1',
+					'run-1',
 					[row('u-1', 'user', 'fail me'), row('e-1', 'error', 'same failure')],
 					{ outcome: 'failed' }
 				),
 				itemFinished(
-					'turn-2',
+					'run-2',
 					[row('u-2', 'user', 'fail me'), row('e-2', 'error', 'same failure')],
 					{ outcome: 'failed' }
 				)
@@ -1153,7 +1153,7 @@ describe('AgentPage (superagent branch)', () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			const textarea = page.getByPlaceholder('Enter your query!')
 			await textarea.click()
-			await userEvent.type(textarea, 'long turn{Enter}')
+			await userEvent.type(textarea, 'long run{Enter}')
 
 			capturedOnEvent?.({
 				type: 'lane_status',
@@ -1178,7 +1178,7 @@ describe('AgentPage (superagent branch)', () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			const textarea = page.getByPlaceholder('Enter your query!')
 			await textarea.click()
-			await userEvent.type(textarea, 'long turn{Enter}')
+			await userEvent.type(textarea, 'long run{Enter}')
 
 			capturedOnEvent?.({
 				type: 'lane_status',
@@ -1205,7 +1205,7 @@ describe('AgentPage (superagent branch)', () => {
 				}
 			})
 			// The settle snapshot clears the claim, as the gateway
-			// publishes it when the turn finishes.
+			// publishes it when the run finishes.
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: { items: [], paused: false }
@@ -1614,7 +1614,7 @@ describe('AgentPage (superagent branch)', () => {
 				data: createMockData({
 					thread: {
 						threadId: 'thread-1',
-						items: [row('msg-1', 'user', 'existing turn')],
+						items: [row('msg-1', 'user', 'existing run')],
 						nextCursor: null
 					}
 				})
@@ -1659,7 +1659,7 @@ describe('AgentPage (superagent branch)', () => {
 			expect(all).toBe(1)
 		})
 
-		it('applies the sync hand-off: queue and running turn replace stale state', async () => {
+		it('applies the sync hand-off: queue and active run replace stale state', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			capturedOnEvent?.({
 				type: 'queue_state',
@@ -1683,7 +1683,7 @@ describe('AgentPage (superagent branch)', () => {
 			)
 
 			// The hand-off replaces the queue wholesale — the stale
-			// waiting row is gone — and restores the running turn's
+			// waiting row is gone — and restores the active run's
 			// user row and streamed prefix.
 			await vi.waitFor(() => {
 				expect(page.getByText('stale waiting').elements()).toHaveLength(0)
@@ -1696,7 +1696,7 @@ describe('AgentPage (superagent branch)', () => {
 				.toBeVisible()
 
 			// The restored stream continues after the prefix's last
-			// sequence, and the turn keeps the composer busy.
+			// sequence, and the run keeps the composer busy.
 			sendChunk('q-live', 'answer', 3)
 			await expect.element(page.getByText('partial answer')).toBeVisible()
 			await expect
@@ -1745,19 +1745,19 @@ describe('AgentPage (superagent branch)', () => {
 				expect(page.getByText('New session').elements()).toHaveLength(2)
 			})
 
-			// The next turn runs in the new thread: its start and settle
+			// The next run starts in the new thread: its start and settle
 			// ride lifecycle events pinned to thread-2, landing below the
 			// boundary — no refetch tells the display where they go.
 			sendLifecycle(
 				{
 					kind: 'item_started',
-					itemId: 'turn-2',
+					itemId: 'run-2',
 					threadId: 'thread-2',
 					userMessageId: 'u-2',
 					rows: [row('u-2', 'user', 'second session')]
 				},
 				itemFinished(
-					'turn-2',
+					'run-2',
 					[
 						row('u-2', 'user', 'second session'),
 						row('a-2', 'assistant', 'answer')
@@ -1793,7 +1793,7 @@ describe('AgentPage (superagent branch)', () => {
 			})
 			await expect.element(page.getByText('old answer')).toBeVisible()
 
-			// The old turn claims and starts in thread-1, then /new commits
+			// The old run claims and starts in thread-1, then /new commits
 			// while it runs, then its terminal event lands late.
 			capturedOnEvent?.({
 				type: 'queue_state',
@@ -1801,7 +1801,7 @@ describe('AgentPage (superagent branch)', () => {
 					items: [],
 					paused: false,
 					active: {
-						id: 'turn-1',
+						id: 'run-1',
 						content: 'old prompt',
 						kind: 'prompt',
 						user_message_id: 'm-1'
@@ -1810,14 +1810,14 @@ describe('AgentPage (superagent branch)', () => {
 			})
 			sendLifecycle({
 				kind: 'item_started',
-				itemId: 'turn-1',
+				itemId: 'run-1',
 				threadId: 'thread-1',
 				userMessageId: 'm-1',
 				rows: [row('m-1', 'user', 'old prompt')]
 			})
 			sendLifecycle(threadChanged('thread-2', 'thread-1'))
 			sendLifecycle(
-				itemFinished('turn-1', [row('m-2', 'assistant', 'old answer')])
+				itemFinished('run-1', [row('m-2', 'assistant', 'old answer')])
 			)
 
 			await vi.waitFor(() => {
@@ -1827,7 +1827,7 @@ describe('AgentPage (superagent branch)', () => {
 				expect(oldIdx).toBeGreaterThanOrEqual(0)
 				expect(dividerIdx).toBeGreaterThan(oldIdx)
 			})
-			// The late rows stayed pinned to the thread the turn ran in.
+			// The late rows stayed pinned to the thread the run ran in.
 			expect(page.getByText('New session').elements()).toHaveLength(1)
 			expect(page.getByText('old answer').elements()).toHaveLength(1)
 		})
@@ -1854,7 +1854,7 @@ describe('AgentPage (superagent branch)', () => {
 				.toBeVisible()
 		})
 
-		it('keeps the load-more cursor when a turn settles', async () => {
+		it('keeps the load-more cursor when a run settles', async () => {
 			const threadPage = createThread(
 				[
 					{ id: 'msg-1', role: 'user', content: 'older prompt' },
@@ -1873,7 +1873,7 @@ describe('AgentPage (superagent branch)', () => {
 
 			sendLifecycle(
 				itemFinished(
-					'turn-2',
+					'run-2',
 					[
 						row('msg-3', 'user', 'newer prompt'),
 						row('msg-4', 'assistant', 'newer answer')
@@ -1901,7 +1901,7 @@ describe('AgentPage (superagent branch)', () => {
 					items: [],
 					paused: false,
 					active: {
-						id: 'turn-1',
+						id: 'run-1',
 						content: 'one prompt',
 						kind: 'prompt',
 						user_message_id: 'u-1'
@@ -1911,12 +1911,12 @@ describe('AgentPage (superagent branch)', () => {
 			sendLifecycle(
 				{
 					kind: 'item_started',
-					itemId: 'turn-1',
+					itemId: 'run-1',
 					threadId: 'thread-1',
 					userMessageId: 'u-1',
 					rows: [row('u-1', 'user', 'one prompt')]
 				},
-				itemFinished('turn-1', [
+				itemFinished('run-1', [
 					row('u-1', 'user', 'one prompt'),
 					row('a-1', 'assistant', 'one answer')
 				])
@@ -1950,12 +1950,12 @@ describe('AgentPage (superagent branch)', () => {
 			await expect.element(page.getByText('old answer')).toBeVisible()
 
 			sendLifecycle(threadChanged('thread-2', 'thread-1'))
-			// The new thread's turn settles from its event: its rows
+			// The new thread's run settles from its event: its rows
 			// carry no divider of their own — the boundary belongs to
 			// the thread_changed event.
 			sendLifecycle(
 				itemFinished(
-					'turn-2',
+					'run-2',
 					[
 						row('u-2', 'user', 'new prompt'),
 						row('a-2', 'assistant', 'new answer')
@@ -1991,14 +1991,14 @@ describe('AgentPage (superagent branch)', () => {
 			await expect.element(page.getByText('old answer')).toBeVisible()
 
 			// Both boundaries arrived as command events — repeated empty
-			// sessions — so the turn's rows must land below both.
+			// sessions — so the run's rows must land below both.
 			sendLifecycle(threadChanged('thread-2', 'thread-1'))
 			sendLifecycle(threadChanged('thread-3', 'thread-2'))
 			// A prompt in the newest thread settles: its rows land below
 			// both boundaries, which keep their order.
 			sendLifecycle(
 				itemFinished(
-					'turn-3',
+					'run-3',
 					[
 						row('u-3', 'user', 'newest prompt'),
 						row('a-3', 'assistant', 'newest answer')
@@ -2020,7 +2020,7 @@ describe('AgentPage (superagent branch)', () => {
 			expect(page.getByText('New session').elements()).toHaveLength(2)
 		})
 
-		it('keeps the loaded cursor when a turn adopts a new thread', async () => {
+		it('keeps the loaded cursor when a run adopts a new thread', async () => {
 			const threadPage = createThread(
 				[
 					{ id: 'm-1', role: 'user', content: 'old prompt' },
@@ -2049,7 +2049,7 @@ describe('AgentPage (superagent branch)', () => {
 			await expect.element(page.getByText('old answer')).toBeVisible()
 
 			sendLifecycle(
-				itemFinished('turn-2', [row('u-2', 'user', 'new prompt')], {
+				itemFinished('run-2', [row('u-2', 'user', 'new prompt')], {
 					threadId: 'thread-2'
 				})
 			)
@@ -2110,14 +2110,14 @@ describe('AgentPage (superagent branch)', () => {
 			})
 			await expect.element(page.getByText('old prompt')).toBeVisible()
 
-			// The turn claims and starts in thread-1 …
+			// The run claims and starts in thread-1 …
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
 					items: [],
 					paused: false,
 					active: {
-						id: 'turn-1',
+						id: 'run-1',
 						content: 'old prompt',
 						kind: 'prompt',
 						user_message_id: 'm-1'
@@ -2126,7 +2126,7 @@ describe('AgentPage (superagent branch)', () => {
 			})
 			sendLifecycle({
 				kind: 'item_started',
-				itemId: 'turn-1',
+				itemId: 'run-1',
 				threadId: 'thread-1',
 				userMessageId: 'm-1',
 				rows: [row('m-1', 'user', 'old prompt')]
@@ -2135,7 +2135,7 @@ describe('AgentPage (superagent branch)', () => {
 			sendLifecycle(threadChanged('thread-2', 'thread-1'))
 			sendLifecycle(threadChanged('thread-3', 'thread-2'))
 			sendLifecycle(
-				itemFinished('turn-1', [row('m-2', 'assistant', 'late answer')])
+				itemFinished('run-1', [row('m-2', 'assistant', 'late answer')])
 			)
 
 			// The late rows land inside thread-1's position — above both
@@ -2158,7 +2158,7 @@ describe('AgentPage (superagent branch)', () => {
 					items: [],
 					paused: false,
 					active: {
-						id: 'turn-2',
+						id: 'run-2',
 						content: 'next prompt',
 						kind: 'prompt',
 						user_message_id: 'u-9'
@@ -2168,13 +2168,13 @@ describe('AgentPage (superagent branch)', () => {
 			sendLifecycle(
 				{
 					kind: 'item_started',
-					itemId: 'turn-2',
+					itemId: 'run-2',
 					threadId: 'thread-3',
 					userMessageId: 'u-9',
 					rows: [row('u-9', 'user', 'next prompt')]
 				},
 				itemFinished(
-					'turn-2',
+					'run-2',
 					[
 						row('u-9', 'user', 'next prompt'),
 						row('a-9', 'assistant', 'next answer')
@@ -2205,7 +2205,7 @@ describe('AgentPage (superagent branch)', () => {
 			})
 			await expect.element(page.getByText('old prompt')).toBeVisible()
 
-			// The switch into thread-2 commits, then the turn claims and
+			// The switch into thread-2 commits, then the run claims and
 			// starts there …
 			sendLifecycle(threadChanged('thread-2', 'thread-1'))
 			capturedOnEvent?.({
@@ -2214,7 +2214,7 @@ describe('AgentPage (superagent branch)', () => {
 					items: [],
 					paused: false,
 					active: {
-						id: 'turn-1',
+						id: 'run-1',
 						content: 'ask T2',
 						kind: 'prompt',
 						user_message_id: 'm-2'
@@ -2223,17 +2223,17 @@ describe('AgentPage (superagent branch)', () => {
 			})
 			sendLifecycle({
 				kind: 'item_started',
-				itemId: 'turn-1',
+				itemId: 'run-1',
 				threadId: 'thread-2',
 				userMessageId: 'm-2',
 				rows: [row('m-2', 'user', 'ask T2')]
 			})
-			// … and the surface moves on to thread-3 before the turn's
+			// … and the surface moves on to thread-3 before the run's
 			// terminal event arrives.
 			sendLifecycle(threadChanged('thread-3', 'thread-2'))
 			sendLifecycle(
 				itemFinished(
-					'turn-1',
+					'run-1',
 					[
 						row('m-2', 'user', 'ask T2'),
 						row('m-3', 'assistant', 'late T2 answer')
@@ -2263,7 +2263,7 @@ describe('AgentPage (superagent branch)', () => {
 					items: [],
 					paused: false,
 					active: {
-						id: 'turn-2',
+						id: 'run-2',
 						content: 'next prompt',
 						kind: 'prompt',
 						user_message_id: 'u-9'
@@ -2273,13 +2273,13 @@ describe('AgentPage (superagent branch)', () => {
 			sendLifecycle(
 				{
 					kind: 'item_started',
-					itemId: 'turn-2',
+					itemId: 'run-2',
 					threadId: 'thread-3',
 					userMessageId: 'u-9',
 					rows: [row('u-9', 'user', 'next prompt')]
 				},
 				itemFinished(
-					'turn-2',
+					'run-2',
 					[
 						row('u-9', 'user', 'next prompt'),
 						row('a-9', 'assistant', 'next answer')
@@ -2312,7 +2312,7 @@ describe('AgentPage (superagent branch)', () => {
 			await expect.element(page.getByText('only prompt')).toBeVisible()
 
 			sendLifecycle(
-				itemFinished('turn-1', [
+				itemFinished('run-1', [
 					row('m-1', 'user', 'only prompt'),
 					row('a-1', 'assistant', 'only answer')
 				])
@@ -2350,7 +2350,7 @@ describe('AgentPage (superagent branch)', () => {
 					items: [],
 					paused: false,
 					active: {
-						id: 'turn-1',
+						id: 'run-1',
 						content: 'old prompt',
 						kind: 'prompt',
 						user_message_id: 'm-1'
@@ -2359,7 +2359,7 @@ describe('AgentPage (superagent branch)', () => {
 			})
 			sendLifecycle({
 				kind: 'item_started',
-				itemId: 'turn-1',
+				itemId: 'run-1',
 				threadId: 'thread-1',
 				userMessageId: 'm-1',
 				rows: [row('m-1', 'user', 'old prompt')]
@@ -2370,7 +2370,7 @@ describe('AgentPage (superagent branch)', () => {
 			sendLifecycle(threadChanged('thread-3', 'thread-2'))
 			// The older thread's terminal event lands afterwards.
 			sendLifecycle(
-				itemFinished('turn-1', [row('a-1', 'assistant', 'old answer')])
+				itemFinished('run-1', [row('a-1', 'assistant', 'old answer')])
 			)
 
 			await vi.waitFor(() => {
@@ -2384,7 +2384,7 @@ describe('AgentPage (superagent branch)', () => {
 			expect(page.getByText('old answer').elements()).toHaveLength(1)
 		})
 
-		it('freezes a persist-failed turn’s live rows above the boundary', async () => {
+		it('freezes a persist-failed run’s live rows above the boundary', async () => {
 			const seed = createThread(
 				[{ id: 'm-1', role: 'user', content: 'old prompt' }],
 				{ threadId: 'thread-1' }
@@ -2398,7 +2398,7 @@ describe('AgentPage (superagent branch)', () => {
 			await userEvent.type(textarea, 'ask A{Enter}')
 			await expect.element(page.getByText('ask A')).toBeVisible()
 
-			// The turn runs a tool and streams an answer in thread-1 —
+			// The run calls a tool and streams an answer in thread-1 —
 			// then its journal write fails, so no terminal event will
 			// ever commit rows for it. The queued /new still runs.
 			sendLifecycle({
@@ -2414,7 +2414,7 @@ describe('AgentPage (superagent branch)', () => {
 
 			// The tail is frozen above the boundary at once: one user
 			// row, one tool line, one answer, then the boundary — the
-			// live rows are all the turn will ever have.
+			// live rows are all the run will ever have.
 			await vi.waitFor(() => {
 				expect(rowTexts(container)).toHaveLength(5)
 			})
@@ -2427,11 +2427,11 @@ describe('AgentPage (superagent branch)', () => {
 			expect(page.getByText(/search/).elements()).toHaveLength(1)
 
 			// The boundary does not swallow later committed work: the
-			// next turn in the new thread settles from its event, below
+			// next run in the new thread settles from its event, below
 			// the divider, still once each.
 			sendLifecycle(
 				itemFinished(
-					'turn-2',
+					'run-2',
 					[
 						row('u-2', 'user', 'next prompt'),
 						row('a-2', 'assistant', 'next answer')

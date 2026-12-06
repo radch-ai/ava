@@ -1,7 +1,7 @@
 // MCP-server rules: the DB-enforced shape of server-owned catalog rows
 // -- cascades that uninstall a server completely, discovery sync and
 // prune semantics, and the two switches (global, per-agent gate) that
-// decide turn resolution.
+// decide run resolution.
 package schema_test
 
 import (
@@ -96,7 +96,7 @@ func enableTool(t *testing.T, sqlDB *sql.DB, toolID string) {
 	}
 }
 
-// resolveIDs reads the turn's effective tool set for one agent.
+// resolveIDs reads the run's effective tool set for one agent.
 func resolveIDs(t *testing.T, sqlDB *sql.DB, agentID string) []string {
 	t.Helper()
 	rows, err := db.New(sqlDB).ResolveAgentToolsDetailed(t.Context(), agentID)
@@ -186,7 +186,7 @@ func TestVanishedToolPruneCascadesOptOuts(t *testing.T) {
 	}
 }
 
-// The server kill switch gates turn resolution: a disabled server's
+// The server kill switch gates run resolution: a disabled server's
 // tools resolve to nothing while built-ins stay live -- same
 // inertness as the global tool switch, one join.
 func TestDisabledServerResolvesNothing(t *testing.T) {

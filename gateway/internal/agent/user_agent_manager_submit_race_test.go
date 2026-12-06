@@ -23,7 +23,7 @@ import (
 )
 
 func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
-	// One plain SSE answer per request: every turn settles, so the
+	// One plain SSE answer per request: every run settles, so the
 	// only way a prompt goes missing is a stranded admission.
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

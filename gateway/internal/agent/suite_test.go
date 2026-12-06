@@ -2,7 +2,7 @@ package agent_test
 
 // Shared harness for the lane's external tests: a real backend journal over
 // an in-memory store, the subscription seam, and the frame readers over
-// it. Turn mechanics are pinned through these; storage behavior itself is
+// it. Run mechanics are pinned through these; storage behavior itself is
 // pinned in the backend's own tests.
 
 import (
@@ -30,14 +30,14 @@ var testKey = []byte("0123456789abcdef0123456789abcdef")
 
 // journalFor opens a migrated in-memory store and builds the backend over it
 // — the durable half every lane commits through.
-func journalFor(t *testing.T) (*sql.DB, *backend.TurnService) {
+func journalFor(t *testing.T) (*sql.DB, *backend.RunService) {
 	t.Helper()
 	sqlDB, err := sqlstore.OpenSQLite(":memory:")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	require.NoError(t, err)
-	return sqlDB, turns
+	return sqlDB, runs
 }
 
 // subscribe attaches a connection to the lane's feed — the subscription half
@@ -91,7 +91,7 @@ type threadRow struct {
 	Role      apitypes.ThreadRole
 	Content   string
 	CreatedAt int64
-	TurnID    string
+	RunID     string
 	ToolCalls string
 	ThreadID  string
 }
@@ -99,7 +99,7 @@ type threadRow struct {
 func storedRows(t *testing.T, sqlDB *sql.DB, agentID string) []threadRow {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, role, content, created_at, turn_id, COALESCE(tool_calls, ''), thread_id
+		`SELECT id, role, content, created_at, run_id, COALESCE(tool_calls, ''), thread_id
 		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agentID)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
@@ -107,7 +107,7 @@ func storedRows(t *testing.T, sqlDB *sql.DB, agentID string) []threadRow {
 	for rows.Next() {
 		var row threadRow
 		require.NoError(t, rows.Scan(&row.ID, &row.Role, &row.Content, &row.CreatedAt,
-			&row.TurnID, &row.ToolCalls, &row.ThreadID))
+			&row.RunID, &row.ToolCalls, &row.ThreadID))
 		out = append(out, row)
 	}
 	require.NoError(t, rows.Err())
@@ -152,7 +152,7 @@ func describe(rows []threadRow) string {
 // lane tests name their agents freely; storage invariants are pinned in the
 // backend's own tests.
 type lazyJournal struct {
-	*backend.TurnService
+	*backend.RunService
 	sqlDB *sql.DB
 	mu    sync.Mutex
 	seen  map[string]struct{}
@@ -178,7 +178,7 @@ func (j *lazyJournal) AcceptItem(ctx context.Context, agentID, itemID, content, 
 		j.seen[agentID] = struct{}{}
 	}
 	j.mu.Unlock()
-	return j.TurnService.AcceptItem(ctx, agentID, itemID, content, kind, model)
+	return j.RunService.AcceptItem(ctx, agentID, itemID, content, kind, model)
 }
 
 func (j *lazyJournal) seedAgent(agentID string) error {
@@ -291,7 +291,7 @@ func hookedManager(t *testing.T, opts *agent.UserAgentManagerOptions, hook *jour
 }
 
 // gatedStream serves a model that flushes "par ", parks until released, then
-// streams "tial" and finishes — a turn that is genuinely mid-flight.
+// streams "tial" and finishes — a run that is genuinely mid-flight.
 func gatedStream(t *testing.T) (url string, release chan struct{}) {
 	t.Helper()
 	release = make(chan struct{})
@@ -314,10 +314,10 @@ func gatedStream(t *testing.T) (url string, release chan struct{}) {
 // that assert the durable half alongside the wire feed.
 func journaledLane(t *testing.T, opts *agent.UserAgentManagerOptions) (*agent.UserAgentManager, *sql.DB) {
 	t.Helper()
-	sqlDB, turns := journalFor(t)
+	sqlDB, runs := journalFor(t)
 	if opts == nil {
 		opts = &agent.UserAgentManagerOptions{}
 	}
-	opts.Journal = &lazyJournal{TurnService: turns, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	opts.Journal = &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
 	return agent.NewUserAgentManager(zerolog.Nop(), opts), sqlDB
 }

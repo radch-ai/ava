@@ -1,7 +1,7 @@
 package agent_test
 
-// Send-immediately pins at the turn level: promoting a pending item
-// interrupts the active turn, the interrupted turn settles first,
+// Send-immediately pins at the run level: promoting a pending item
+// interrupts the active run, the interrupted run settles first,
 // and the selected item executes next — once — before the remaining
 // FIFO, which then continues on its own.
 
@@ -33,7 +33,7 @@ func parkedStream(t *testing.T) *httptest.Server {
 	}))
 }
 
-// quickStream answers one short turn immediately.
+// quickStream answers one short run immediately.
 func quickStream(t *testing.T) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +49,7 @@ func quickStream(t *testing.T) *httptest.Server {
 // depends on: the queue publishes the waiting→executing transition —
 // the item's persisted user-row identity included — before any
 // streamed output, so a subscriber shows the user's message
-// immediately instead of waiting for the turn to settle.
+// immediately instead of waiting for the run to settle.
 func TestClaimSnapshotPrecedesFirstChunk(t *testing.T) {
 	quick := quickStream(t)
 	defer quick.Close()
@@ -108,7 +108,7 @@ func TestSendNowInterruptsActiveAndRunsSelectedNext(t *testing.T) {
 	cID, err := admitItem(t, mgr, "agent-sendnow", "conn-1", sc, "c chosen", &apitypes.ModelEntry{ID: "quick"}, "")
 	require.NoError(t, err)
 
-	// The parked turn's first chunk is on the wire.
+	// The parked run's first chunk is on the wire.
 	for {
 		ev := readEvent(t, c)
 		if ev.Type == wstypes.EventTypeMessageChunk {
@@ -121,7 +121,7 @@ func TestSendNowInterruptsActiveAndRunsSelectedNext(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, cID, promoted)
 
-	// The parked turn settles its partial as the stopped item's final
+	// The parked run settles its partial as the stopped item's final
 	// row — send-now is a stop, not a failure.
 	_, settled := readUntilSettled(t, c)
 	require.Equal(t, "slow ", settled.Content)

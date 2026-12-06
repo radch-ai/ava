@@ -9,7 +9,7 @@ import (
 )
 
 // SecretSet is a live registry of exact secret values a Scrubber can
-// watch. Managed OAuth grants rotate while the clients and turns built
+// watch. Managed OAuth grants rotate while the clients and runs built
 // around them keep running, so their redaction view has to follow the
 // values: Replace publishes one immutable compiled set, every watcher
 // sees it on its next scrub, and a watching scrubber notices the new

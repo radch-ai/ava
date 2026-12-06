@@ -85,7 +85,7 @@ WHERE queue_items.agent_id = ? AND state NOT IN ('accepted', 'started')
 
 -- name: InsertToolInvocation :exec
 -- One executing call, keyed by the server-minted invocation id. The
--- provider's call id is metadata: repeated tool rounds may reuse it.
+-- provider's call id is metadata: repeated tool turns may reuse it.
 INSERT INTO tool_invocations (id, agent_id, item_id, call_id, name, args, started_ms, state)
 VALUES (?, ?, ?, ?, ?, ?, ?, 'open');
 
@@ -149,7 +149,7 @@ DELETE FROM lifecycle_journal WHERE agent_id = ? AND pos <= ?;
 
 -- name: CountOpenItemInvocations :one
 -- The mid-loop rotation's settle guard: one checkpoint may rotate only
--- between rounds, when every dispatched invocation of the item has its
+-- between turns, when every dispatched invocation of the item has its
 -- outcome recorded. Zero is the only admissible answer.
 SELECT COUNT(*) FROM tool_invocations
 WHERE agent_id = ? AND item_id = ? AND state = 'open';

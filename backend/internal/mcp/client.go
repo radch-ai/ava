@@ -49,7 +49,7 @@ type Client struct {
 	scrub *security.Scrubber
 
 	// cache is the last committed generation's wrapped tools keyed by
-	// remote name — the per-turn lookup path, no network.
+	// remote name — the per-run lookup path, no network.
 	mu    sync.Mutex
 	cache map[string]tool.InvokableTool
 
@@ -576,7 +576,7 @@ func (c *Client) scrubText(err error) string {
 	return sanitized
 }
 
-// InvokableByRemote answers from the last Sync's cache — the per-turn
+// InvokableByRemote answers from the last Sync's cache — the per-run
 // path; no network.
 func (c *Client) InvokableByRemote(remote string) (tool.InvokableTool, bool) {
 	c.mu.Lock()

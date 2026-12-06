@@ -23,7 +23,7 @@
 		activeTab: 'conversation' | 'activity'
 		onTabChange: (tab: 'conversation' | 'activity') => void
 		threadItems?: ThreadItem[]
-		/** Live tail: turn messages assembled from gateway events. */
+		/** Live tail: run messages assembled from gateway events. */
 		liveItems?: ThreadItem[]
 		threadError?: string | null
 		isLoadingThread?: boolean
@@ -65,8 +65,8 @@
 
 	const agentId = $derived(agent.id)
 	const isConversation = $derived(activeTab === 'conversation')
-	// A running turn's user row is live; the refetched stored copy must
-	// not render beside it. Live wins until the turn settles — and with no
+	// An active run's user row is live; the refetched stored copy must
+	// not render beside it. Live wins until the run settles — and with no
 	// live rows there is nothing to filter, so the stored list is used
 	// as-is.
 	const conversationItems = $derived.by(() => {
@@ -139,7 +139,7 @@
 	}
 
 	// A freshly opened thread starts at the newest message — once per
-	// agent, so live turns and Load-more never yank the view.
+	// agent, so live runs and Load-more never yank the view.
 	let bottomedAgent: string | undefined
 	$effect(() => {
 		if (threadItems?.length && bottomedAgent !== agentId) {

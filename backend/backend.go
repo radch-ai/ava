@@ -57,7 +57,7 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 // boot failure.
 //
 // It also returns the vault-backed session store (auth.NewVaultSessions)
-// the binary's auth layer consumes, and the TurnService whose method
+// the binary's auth layer consumes, and the RunService whose method
 // values the binary binds into the gateway.
 //
 // Routes are mount-relative and carry no auth of their own: the
@@ -82,7 +82,7 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 //
 // registryURL overrides the MCP Registry the plugins catalog resolves
 // against; empty takes the official registry.
-func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog, oauth OAuthConfig) (http.Handler, auth.Sessions, *TurnService, error) {
+func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog, oauth OAuthConfig) (http.Handler, auth.Sessions, *RunService, error) {
 	if err := oauth.Validate(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -129,10 +129,10 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		return nil, nil, nil, fmt.Errorf("catalog service: %w", err)
 	}
 	// The invocation boundary: one admitter and one cancellation
-	// registry per process, shared by every turn.
+	// registry per process, shared by every run.
 	registry2 := tooladmission.NewCancelRegistry()
 	admitter := tooladmission.New(queries, limits, registry2, logger)
-	turns := &TurnService{
+	runs := &RunService{
 		queries:         queries,
 		sqlDB:           sqlDB,
 		vaultStore:      vaultStore,
@@ -143,22 +143,22 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		lastPersistedMs: watermark,
 		historyID:       historyID,
 	}
-	turns.grants = grants
-	if err := turns.recoverUnfinished(context.Background()); err != nil {
+	runs.grants = grants
+	if err := runs.recoverUnfinished(context.Background()); err != nil {
 		return nil, nil, nil, err
 	}
 	// Retention must expire by age without waiting for traffic. Each
 	// later boot step stops the ticker on its failure — a rejected boot
 	// leaks nothing.
-	turns.stopPrune = admitter.StartPrune(time.Hour)
+	runs.stopPrune = admitter.StartPrune(time.Hour)
 	if err := syncToolCatalog(queries, registry.Catalog()); err != nil {
-		turns.stopPrune()
+		runs.stopPrune()
 		return nil, nil, nil, err
 	}
 	// MCP discovery is best-effort per server: a down server's
 	// tools stay listed but inert; boot never fails on it.
 	if err := mcpserver.SyncEnabled(context.Background(), sqlDB, queries, registry.MCP(), vaultStore, logger, grants); err != nil {
-		turns.stopPrune()
+		runs.stopPrune()
 		return nil, nil, nil, err
 	}
 	// Toggle endpoints absorb bursts: one accepted write per target
@@ -202,26 +202,26 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	// Per-agent tool preferences — live toggles, like cron jobs.
 	mux.Handle("GET /agent/{id}/tools", api.Log(logger, agent.GetAgentTools(queries)))
 	mux.Handle("PATCH /agent/{id}/mcp/{serverId}",
-		api.Log(logger, agent.ToggleAgentMcp(toggleThrottle, sqlDB, queries, turns)))
+		api.Log(logger, agent.ToggleAgentMcp(toggleThrottle, sqlDB, queries, runs)))
 	mux.Handle("PATCH /agent/{id}/tools/{toolId}",
-		api.Log(logger, agent.ToggleAgentTool(toggleThrottle, sqlDB, queries, turns)))
+		api.Log(logger, agent.ToggleAgentTool(toggleThrottle, sqlDB, queries, runs)))
 
 	// Tool catalog: one row by id (the built-in plugin page's read) plus
 	// the global switch. The whole-catalog list died with its only
 	// consumer.
 	mux.Handle("GET /tools/{id}", api.Log(logger, tools.GetTool(queries)))
-	mux.Handle("PATCH /tools/{id}", api.Log(logger, tools.ToggleTool(toggleThrottle, sqlDB, queries, turns)))
+	mux.Handle("PATCH /tools/{id}", api.Log(logger, tools.ToggleTool(toggleThrottle, sqlDB, queries, runs)))
 
 	// MCP servers: CRUD + refresh; writes throttled per server.
 	mcpThrottle := api.NewThrottle(500 * time.Millisecond)
 	mux.Handle("GET /mcp/servers/{id}", api.Log(logger, mcpservers.Get(queries)))
 	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sqlDB, queries, vaultStore, catalogService)))
 	mux.Handle("PATCH /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger, grants)))
+		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, runs, logger, grants)))
 	mux.Handle("DELETE /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), queries, vaultStore, turns, grants)))
+		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), queries, vaultStore, runs, grants)))
 	mux.Handle("POST /mcp/servers/{id}/refresh",
-		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, turns, logger, grants)))
+		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, runs, logger, grants)))
 	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition",
 		api.Log(logger, mcpservers.ToolDefinition(queries)))
 	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed",
@@ -250,7 +250,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	})
 	oauthHandlers := mcpservers.OAuthDeps{
 		Service: oauthService, Grants: grants, Manager: registry.MCP(),
-		SQLDB: sqlDB, Queries: queries, Vault: vaultStore, Canceler: turns,
+		SQLDB: sqlDB, Queries: queries, Vault: vaultStore, Canceler: runs,
 		Logger: logger,
 	}
 	mux.Handle("POST /mcp/oauth/prepare", api.Log(logger, oauthHandlers.Prepare))
@@ -273,5 +273,5 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("PUT /vault/{name}", api.Log(logger, vaults.PutSecret(vaultStore)))
 	mux.Handle("DELETE /vault/{name}", api.Log(logger, vaults.DeleteSecret(vaultStore)))
 
-	return mux, sessions, turns, nil
+	return mux, sessions, runs, nil
 }

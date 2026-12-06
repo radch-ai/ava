@@ -68,7 +68,7 @@ func nextLaneStatus(t *testing.T, c *websocket.Conn) wstypes.LaneStatus {
 	}
 }
 
-func TestTurnSignalsReasoningPhases(t *testing.T) {
+func TestRunSignalsReasoningPhases(t *testing.T) {
 	llm := reasoningServer(t)
 	defer llm.Close()
 
@@ -80,8 +80,8 @@ func TestTurnSignalsReasoningPhases(t *testing.T) {
 
 	submit(t, mgr, "agent-reason", "conn-1", sc, "hi")
 
-	// The turn brackets itself with working; reasoning flips on at
-	// the first reasoning token — before any turn output — and off
+	// The run brackets itself with working; reasoning flips on at
+	// the first reasoning token — before any run output — and off
 	// when the answer starts.
 	started := nextLaneStatus(t, c)
 	require.True(t, started.Working)
@@ -104,7 +104,7 @@ func TestTurnSignalsReasoningPhases(t *testing.T) {
 
 func TestReasoningSignalResetsWhenTheStreamEndsUnanswered(t *testing.T) {
 	// A stream that ends after reasoning, without ever answering,
-	// still lowers the flag — the turn cannot end mid-thought.
+	// still lowers the flag — the run cannot end mid-thought.
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
@@ -128,7 +128,7 @@ func TestReasoningSignalResetsWhenTheStreamEndsUnanswered(t *testing.T) {
 	thinking := nextLaneStatus(t, c)
 	require.True(t, thinking.Reasoning)
 
-	// The turn settles with an empty answer; the reasoning flag is
+	// The run settles with an empty answer; the reasoning flag is
 	// already down by then.
 	ended := nextLaneStatus(t, c)
 	require.False(t, ended.Reasoning)

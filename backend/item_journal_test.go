@@ -22,12 +22,12 @@ import (
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
-// journalService builds the backend's turn service over a fresh store
+// journalService builds the backend's run service over a fresh store
 // with one seeded agent, exactly as the binary does at boot.
-func journalService(t *testing.T) (*backend.TurnService, *sql.DB) {
+func journalService(t *testing.T) (*backend.RunService, *sql.DB) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -36,7 +36,7 @@ func journalService(t *testing.T) (*backend.TurnService, *sql.DB) {
 		SoulPersonality: "curious", SoulIdentity: "verifies claims",
 		OperatingInstructions: "cite everything", ToolsContext: "",
 	})
-	return turns, sqlDB
+	return runs, sqlDB
 }
 
 // countRows runs one count query.
@@ -62,9 +62,9 @@ func itemState(t *testing.T, sqlDB *sql.DB, agentID, itemID string) string {
 }
 
 // journalPosition reports the agent's committed head.
-func journalPosition(t *testing.T, turns *backend.TurnService, agentID string) int64 {
+func journalPosition(t *testing.T, runs *backend.RunService, agentID string) int64 {
 	t.Helper()
-	_, head, _, err := turns.JournalStatus(context.Background(), agentID)
+	_, head, _, err := runs.JournalStatus(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
@@ -87,11 +87,11 @@ func decodeReplayPage(t *testing.T, page *backend.JournalPage) []apitypes.Lifecy
 }
 
 func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
 
-	accepted, err := turns.AcceptItem(ctx, agent, item, "hello", "prompt", nil)
+	accepted, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil)
 	if err != nil {
 		t.Fatalf("accept: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("cursor = %q, want the v1 shape at position 1", accepted.Cursor)
 	}
 
-	start, started, err := turns.StartItem(ctx, agent, item)
+	start, started, err := runs.StartItem(ctx, agent, item)
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -128,17 +128,17 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("item state = %q, want started", state)
 	}
 
-	// A mid-turn call group commits as one message_committed event.
-	if _, err := turns.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{{
+	// A mid-run call group commits as one message_committed event.
+	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{{
 		Role:      apitypes.ThreadRoleAssistant,
 		Content:   "checking",
-		TurnID:    item,
+		RunID:     item,
 		ToolCalls: []byte(`[{"id":"call-1","name":"fetch","arguments":"{}"}]`),
 	}}); err != nil {
 		t.Fatalf("append item messages: %v", err)
 	}
 
-	startedTool, err := turns.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", `{"url":"x"}`)
+	startedTool, err := runs.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", `{"url":"x"}`)
 	if err != nil {
 		t.Fatalf("record tool start: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("tool start event = %+v, want the invocation identity", ev)
 	}
 
-	finishedTool, err := turns.RecordToolFinished(ctx, agent, item, "inv-1", "42", nil)
+	finishedTool, err := runs.RecordToolFinished(ctx, agent, item, "inv-1", "42", nil)
 	if err != nil {
 		t.Fatalf("record tool finish: %v", err)
 	}
@@ -166,8 +166,8 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("tool finish event = %+v, want the outcome row riding it", ev)
 	}
 
-	finished, err := turns.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "", []backend.ThreadMessageDraft{{
-		Role: apitypes.ThreadRoleAssistant, Content: "done", TurnID: item,
+	finished, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "", []backend.ThreadMessageDraft{{
+		Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: item,
 	}})
 	if err != nil {
 		t.Fatalf("finish: %v", err)
@@ -183,7 +183,7 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 
 	// One terminal outcome per item: a second finish is refused and
 	// writes nothing.
-	if _, err := turns.FinishItem(ctx, agent, item, apitypes.ItemFailed, "", nil); err == nil {
+	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemFailed, "", nil); err == nil {
 		t.Fatal("second finish succeeded, want a state conflict")
 	}
 	if n := countRows(t, sqlDB,
@@ -191,11 +191,11 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("item_finished events = %d, want exactly 1", n)
 	}
 
-	history, _, _, err := turns.JournalStatus(ctx, agent)
+	history, _, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
-	page, err := turns.ReplayAfter(ctx, agent, history, 0, 100)
+	page, err := runs.ReplayAfter(ctx, agent, history, 0, 100)
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -224,20 +224,20 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 			t.Errorf("event %d batchEnd = false, want every single-event batch closed", i)
 		}
 	}
-	if got := journalPosition(t, turns, agent); got != int64(len(wantKinds)) {
+	if got := journalPosition(t, runs, agent); got != int64(len(wantKinds)) {
 		t.Errorf("head = %d, want %d", got, len(wantKinds))
 	}
 }
 
 func TestFinishItemRollbackLeavesNeitherRowNorEvent(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
 
-	if _, err := turns.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	rowsBefore := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = ?`, agent)
@@ -249,8 +249,8 @@ func TestFinishItemRollbackLeavesNeitherRowNorEvent(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END`); err != nil {
 		t.Fatalf("create trigger: %v", err)
 	}
-	if _, err := turns.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", TurnID: item}}); err == nil {
+	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
+		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: item}}); err == nil {
 		t.Fatal("finish succeeded with the journal write broken, want an error")
 	}
 	if got := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = ?`, agent); got != rowsBefore {
@@ -265,28 +265,28 @@ func TestFinishItemRollbackLeavesNeitherRowNorEvent(t *testing.T) {
 	if _, err := sqlDB.Exec(`DROP TRIGGER break_journal`); err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
-	if _, err := turns.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", TurnID: item}}); err != nil {
+	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
+		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: item}}); err != nil {
 		t.Fatalf("finish after rollback: %v", err)
 	}
 }
 
 func TestThreadSwitchBatchReplaysWhole(t *testing.T) {
-	turns, _ := journalService(t)
+	runs, _ := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "cmd-1"
 
-	if _, err := turns.AcceptItem(ctx, agent, item, "/new", "new_thread", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, item, "/new", "new_thread", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	start, _, err := turns.StartItem(ctx, agent, item)
+	start, _, err := runs.StartItem(ctx, agent, item)
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if start.UserMessageID != "" {
 		t.Errorf("command start = %+v, want no user row", start)
 	}
-	activated, batch, err := turns.ExecuteThreadSwitch(ctx, agent, item)
+	activated, batch, err := runs.ExecuteThreadSwitch(ctx, agent, item)
 	if err != nil {
 		t.Fatalf("switch: %v", err)
 	}
@@ -309,11 +309,11 @@ func TestThreadSwitchBatchReplaysWhole(t *testing.T) {
 
 	// A page that stops inside the transaction extends to its boundary:
 	// the switch committed two events, one batch.
-	history, _, _, err := turns.JournalStatus(ctx, agent)
+	history, _, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
-	page, err := turns.ReplayAfter(ctx, agent, history, 2, 1)
+	page, err := runs.ReplayAfter(ctx, agent, history, 2, 1)
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestThreadSwitchBatchReplaysWhole(t *testing.T) {
 	if !events[len(events)-1].BatchEnd {
 		t.Error("page does not end on a transaction boundary")
 	}
-	following, err := turns.ReplayAfter(ctx, agent, history, 4, 10)
+	following, err := runs.ReplayAfter(ctx, agent, history, 4, 10)
 	if err != nil {
 		t.Fatalf("replay at head: %v", err)
 	}
@@ -334,34 +334,34 @@ func TestThreadSwitchBatchReplaysWhole(t *testing.T) {
 }
 
 func TestReplayCursorBounds(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
 
-	if _, err := turns.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if _, err := turns.FinishItem(ctx, agent, item, apitypes.ItemStopped, "", nil); err != nil {
+	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemStopped, "", nil); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-	head := journalPosition(t, turns, agent)
+	head := journalPosition(t, runs, agent)
 	if head != 3 {
 		t.Fatalf("head = %d, want 3", head)
 	}
-	history, _, _, err := turns.JournalStatus(ctx, agent)
+	history, _, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
 
 	// A cursor ahead of the committed head cannot resume.
-	if _, err := turns.ReplayAfter(ctx, agent, history, head+1, 10); !errors.Is(err, backend.ErrReplayAhead) {
+	if _, err := runs.ReplayAfter(ctx, agent, history, head+1, 10); !errors.Is(err, backend.ErrReplayAhead) {
 		t.Fatalf("ahead err = %v, want ErrReplayAhead", err)
 	}
 	// A cursor from another database's history never resumes here.
-	if _, err := turns.ReplayAfter(ctx, agent, "another-history", 0, 10); !errors.Is(err, backend.ErrReplayForeign) {
+	if _, err := runs.ReplayAfter(ctx, agent, "another-history", 0, 10); !errors.Is(err, backend.ErrReplayForeign) {
 		t.Fatalf("foreign err = %v, want ErrReplayForeign", err)
 	}
 	// Retention advances the floor: the cursor one below it resumes at
@@ -370,10 +370,10 @@ func TestReplayCursorBounds(t *testing.T) {
 	if _, err := sqlDB.Exec(`UPDATE agent_sync_state SET floor_pos = 2 WHERE agent_id = ?`, agent); err != nil {
 		t.Fatalf("advance floor: %v", err)
 	}
-	if _, err := turns.ReplayAfter(ctx, agent, history, 0, 10); !errors.Is(err, backend.ErrReplayExpired) {
+	if _, err := runs.ReplayAfter(ctx, agent, history, 0, 10); !errors.Is(err, backend.ErrReplayExpired) {
 		t.Fatalf("expired err = %v, want ErrReplayExpired", err)
 	}
-	atEdge, err := turns.ReplayAfter(ctx, agent, history, 1, 10)
+	atEdge, err := runs.ReplayAfter(ctx, agent, history, 1, 10)
 	if err != nil {
 		t.Fatalf("replay at floor-1: %v", err)
 	}
@@ -381,7 +381,7 @@ func TestReplayCursorBounds(t *testing.T) {
 	if len(atEdgeEvents) != 2 || atEdgeEvents[0].Pos != 2 {
 		t.Errorf("floor-1 page = %+v, want the retained events from the floor", atEdgeEvents)
 	}
-	page, err := turns.ReplayAfter(ctx, agent, history, 2, 10)
+	page, err := runs.ReplayAfter(ctx, agent, history, 2, 10)
 	if err != nil {
 		t.Fatalf("replay at floor: %v", err)
 	}
@@ -389,12 +389,12 @@ func TestReplayCursorBounds(t *testing.T) {
 	if len(pageEvents) != 1 || pageEvents[0].Pos != 3 {
 		t.Errorf("page = %+v, want the retained event after the floor", pageEvents)
 	}
-	if _, err := turns.ReplayAfter(ctx, agent, history, head, 10); err != nil {
+	if _, err := runs.ReplayAfter(ctx, agent, history, head, 10); err != nil {
 		t.Fatalf("replay at head: %v", err)
 	}
 
 	// Unknown agent: replaying from zero answers an empty journal.
-	empty, err := turns.ReplayAfter(ctx, "ghost", history, 0, 10)
+	empty, err := runs.ReplayAfter(ctx, "ghost", history, 0, 10)
 	if err != nil {
 		t.Fatalf("replay unknown agent: %v", err)
 	}
@@ -427,12 +427,12 @@ func TestParseCursorShape(t *testing.T) {
 }
 
 func TestSyncSnapshotPairsPageWithHead(t *testing.T) {
-	turns, _ := journalService(t)
+	runs, _ := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
 
 	// An agent with no journal still answers a baseline.
-	empty, err := turns.SyncSnapshot(ctx, agent, 20)
+	empty, err := runs.SyncSnapshot(ctx, agent, 20)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
@@ -446,22 +446,22 @@ func TestSyncSnapshotPairsPageWithHead(t *testing.T) {
 		t.Errorf("empty snapshot items = %+v, want none", empty.Page.Items)
 	}
 
-	if _, err := turns.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if _, err := turns.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "hi", TurnID: item}}); err != nil {
+	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
+		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "hi", RunID: item}}); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
 
-	snapshot, err := turns.SyncSnapshot(ctx, agent, 20)
+	snapshot, err := runs.SyncSnapshot(ctx, agent, 20)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	historyID, head, _, err := turns.JournalStatus(ctx, agent)
+	historyID, head, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
@@ -475,10 +475,10 @@ func TestSyncSnapshotPairsPageWithHead(t *testing.T) {
 		roles = append(roles, row.Role)
 	}
 	if len(roles) != 2 || roles[0] != apitypes.ThreadRoleUser || roles[1] != apitypes.ThreadRoleAssistant {
-		t.Errorf("page roles = %v, want the committed turn", roles)
+		t.Errorf("page roles = %v, want the committed run", roles)
 	}
 
-	if _, err := turns.SyncSnapshot(ctx, "ghost", 20); err == nil {
+	if _, err := runs.SyncSnapshot(ctx, "ghost", 20); err == nil {
 		t.Error("snapshot for an unknown agent succeeded, want ErrUnknownAgent")
 	}
 }
@@ -528,7 +528,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 
 	// Reopening the same database is the restart: recovery runs at boot.
 	reopened := testdb.Open(t, false)
-	_, _, turns, err := backend.New(reopened, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(reopened, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New after restart: %v", err)
 	}
@@ -564,11 +564,11 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 
 	// The cancellation notice names the submission from the retained
 	// event, and its terminal outcome is durable.
-	history, _, _, statusErr := turns.JournalStatus(ctx, "research")
+	history, _, _, statusErr := runs.JournalStatus(ctx, "research")
 	if statusErr != nil {
 		t.Fatalf("journal status: %v", statusErr)
 	}
-	page, err := turns.ReplayAfter(ctx, "research", history, 0, 200)
+	page, err := runs.ReplayAfter(ctx, "research", history, 0, 200)
 	if err != nil {
 		t.Fatalf("replay: %v", err)
 	}
@@ -587,7 +587,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	}
 
 	// Recovery is idempotent: another restart writes nothing new.
-	head := journalPosition(t, turns, "research")
+	head := journalPosition(t, runs, "research")
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("close reopened store: %v", err)
 	}

@@ -38,36 +38,36 @@ const (
 )
 
 // Config is the gateway's runtime configuration. A nil config or a
-// zero field keeps that seam unbound: turns fail closed, not with a
+// zero field keeps that seam unbound: runs fail closed, not with a
 // crash.
 type Config struct {
 	// PingInterval overrides pingInterval. Zero keeps the default; the
 	// field exists for tests to shrink the wait.
 	PingInterval time.Duration
 	// ResolveModel maps a selection to a callable endpoint — bound
-	// to TurnService.ResolveModel by the binary at boot. Zero keeps the
-	// lanes unresolved: turns fail closed.
+	// to RunService.ResolveModel by the binary at boot. Zero keeps the
+	// lanes unresolved: runs fail closed.
 	ResolveModel agent.ModelResolver
 	// Journal is the durable conversation lifecycle feed — bound to the
-	// backend TurnService by the binary at boot. It admits, settles, and
+	// backend RunService by the binary at boot. It admits, settles, and
 	// replays items; zero fails every admission closed.
 	Journal agent.LifecycleJournal
-	// GetAgentConfig reads an agent's config for each turn's prompt —
-	// bound to TurnService.GetAgentConfig by the binary at boot. Zero
-	// keeps turns persona-less.
+	// GetAgentConfig reads an agent's config for each run's prompt —
+	// bound to RunService.GetAgentConfig by the binary at boot. Zero
+	// keeps runs persona-less.
 	GetAgentConfig agent.AgentConfigSource
-	// Tools fetches an agent's effective tools for each turn — bound
-	// to TurnService.AgentTools by the binary at boot. Zero keeps
-	// turns tool-less.
+	// Tools fetches an agent's effective tools for each run — bound
+	// to RunService.AgentTools by the binary at boot. Zero keeps
+	// runs tool-less.
 	Tools agent.AgentToolsFunc
-	// GetAgentThread reads the agent's active thread as the turn's
-	// model input — bound to TurnService.GetAgentThread by the binary
+	// GetAgentThread reads the agent's active thread as the run's
+	// model input — bound to RunService.GetAgentThread by the binary
 	// at boot. Required: the working context is the committed user
-	// row, so an unbound source fails the turn.
+	// row, so an unbound source fails the run.
 	GetAgentThread agent.AgentThreadSource
 	// NoteDiscoveredWindow records a context window a provider stated in
-	// its own rejection — bound to TurnService.RecordDiscoveredWindow by
-	// the binary at boot. Zero drops the lesson; it never fails a turn.
+	// its own rejection — bound to RunService.RecordDiscoveredWindow by
+	// the binary at boot. Zero drops the lesson; it never fails a run.
 	NoteDiscoveredWindow agent.WindowNoteFunc
 }
 
@@ -115,8 +115,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.handler.ServeHTTP(w, r)
 }
 
-// Drain interrupts every lane's running turn and waits, bounded by
-// the timeout, for the interrupted turns to settle into their
+// Drain interrupts every lane's active run and waits, bounded by
+// the timeout, for the interrupted runs to settle into their
 // threads. Call it after the HTTP server has closed its
 // connections.
 func (g *Gateway) Drain(timeout time.Duration) {
@@ -452,14 +452,14 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 					return
 				}
 			case wstypes.EnvelopeTypeInterrupt:
-				// A peer that has not synchronized does not know the turn
+				// A peer that has not synchronized does not know the run
 				// it would stop: its interrupt is ignored, not guessed at.
 				if !synced {
 					logger.Warn().Str("agent_id", env.AgentID).Msg("interrupt before synchronization")
 					continue
 				}
 				// The stop frame binds like every other frame: a socket
-				// bound to one agent must not stop another agent's turn.
+				// bound to one agent must not stop another agent's run.
 				if !bindAgent(&joinedAgent, env.AgentID) {
 					logger.Warn().Str("agent_id", env.AgentID).Msg("connection already bound to another agent")
 					continue

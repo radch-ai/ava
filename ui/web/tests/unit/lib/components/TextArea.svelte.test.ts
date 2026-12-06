@@ -165,7 +165,7 @@ describe('TextArea', () => {
 			await expect.element(textarea).toHaveValue('edited while waiting')
 		})
 
-		it('replaces Send with Stop while a turn runs', async () => {
+		it('replaces Send with Stop while a run is in progress', async () => {
 			render(TextArea, {
 				onsubmit: () => Promise.resolve(),
 				working: true

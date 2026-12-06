@@ -1,16 +1,16 @@
 package agent
 
-// Turn recording: Eino's own synchronous extension points carry the
+// Run recording: Eino's own synchronous extension points carry the
 // thread structure. The model handler records each complete native
 // assistant call group before its tools can run; the tool wrapper
 // (tool_capture.go) records each invocation's original outcome. Both
 // writes are required — a failure returns into the graph and stops it,
-// surfacing as a message-level turn failure.
+// surfacing as a message-level run failure.
 //
-// All state here is turn-local: the recorder is built per run and
-// captured by that run's tool wrappers. Closing it at turn end keeps
+// All state here is run-local: the recorder is built per run and
+// captured by that run's tool wrappers. Closing it at run end keeps
 // an abandoned parallel invocation from writing a late row into the
-// transcript, so no callback can touch a later turn.
+// transcript, so no callback can touch a later run.
 
 import (
 	"context"
@@ -36,7 +36,7 @@ type requiredWriteError struct{ err error }
 func (e *requiredWriteError) Error() string { return e.err.Error() }
 func (e *requiredWriteError) Unwrap() error { return e.err }
 
-// invState is one invocation of the running turn as the prefix snapshot
+// invState is one invocation of the active run as the prefix snapshot
 // reports it: the recorded intent plus, once it finishes, its outcome.
 // The map key is the invocation id, so the state need not repeat it.
 type invState struct {
@@ -48,13 +48,13 @@ type invState struct {
 	committed bool // outcome row is durable; the journal carries it now
 }
 
-// turnRecorder records one run's replay structure through the
+// runRecorder records one run's replay structure through the
 // assistant-message hook and the tool wrapper's outcome capture, and
-// keeps the turn's invocation registry for the prefix snapshot.
-type turnRecorder struct {
+// keeps the run's invocation registry for the prefix snapshot.
+type runRecorder struct {
 	*adk.TypedBaseChatModelAgentMiddleware[*schema.Message]
 
-	turnID  string
+	runID   string
 	emitCtx context.Context
 	lane    *UserAgent
 	// scrub sanitizes the copies this recorder persists.
@@ -63,7 +63,7 @@ type turnRecorder struct {
 	// writeMu serializes the closed-check and the journal sink across
 	// persist/recordStart/recordOutcome and close: a late callback
 	// either finishes its write before close lands or refuses after —
-	// never a durable row after the turn's window. It is a separate
+	// never a durable row after the run's window. It is a separate
 	// mutex from mu on purpose: mu is never held across the sink, so
 	// publication lock order (pubMu → snapMu → a.mu) cannot invert.
 	// writeMu sits above that order — nothing below it acquires it —
@@ -78,13 +78,13 @@ type turnRecorder struct {
 	order       []string
 }
 
-// newTurnRecorder builds one turn's recorder. The lane owns the agent
+// newRunRecorder builds one run's recorder. The lane owns the agent
 // identity and the journal the backend attributes rows through; the
 // item's execution thread was resolved when the item started.
-func newTurnRecorder(lane *UserAgent, turnID string, emitCtx context.Context) *turnRecorder {
-	return &turnRecorder{
+func newRunRecorder(lane *UserAgent, runID string, emitCtx context.Context) *runRecorder {
+	return &runRecorder{
 		TypedBaseChatModelAgentMiddleware: &adk.TypedBaseChatModelAgentMiddleware[*schema.Message]{},
-		turnID:                            turnID,
+		runID:                             runID,
 		emitCtx:                           emitCtx,
 		lane:                              lane,
 		invocations:                       make(map[string]*invState),
@@ -97,7 +97,7 @@ func newTurnRecorder(lane *UserAgent, turnID string, emitCtx context.Context) *t
 // complete assistant message, its text, call ids, names, arguments,
 // and declared order are all present. An error here aborts the model
 // call, so the group's tools never run.
-func (r *turnRecorder) AfterModelRewriteState(
+func (r *runRecorder) AfterModelRewriteState(
 	ctx context.Context,
 	state *adk.TypedChatModelAgentState[*schema.Message],
 	mc *adk.TypedModelContext[*schema.Message],
@@ -148,7 +148,7 @@ func (r *turnRecorder) AfterModelRewriteState(
 	if err := r.persist([]backend.ThreadMessageDraft{{
 		Role:      apitypes.ThreadRoleAssistant,
 		Content:   r.cleanCopy(msg.Content),
-		TurnID:    r.turnID,
+		RunID:     r.runID,
 		ToolCalls: group,
 	}}); err != nil {
 		return ctx, state, err
@@ -157,27 +157,27 @@ func (r *turnRecorder) AfterModelRewriteState(
 }
 
 // cleanCopy sanitizes one persisted copy through the lane's scrubber.
-func (r *turnRecorder) cleanCopy(content string) string {
+func (r *runRecorder) cleanCopy(content string) string {
 	return r.scrub(content)
 }
 
 // persist writes one required batch and publishes the event that carries
-// it. A closed recorder refuses: the turn is over, and a late row would
-// land after the next turn's prompt.
-func (r *turnRecorder) persist(msgs []backend.ThreadMessageDraft) error {
+// it. A closed recorder refuses: the run is over, and a late row would
+// land after the next run's prompt.
+func (r *runRecorder) persist(msgs []backend.ThreadMessageDraft) error {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	if r.isClosed() {
 		return nil
 	}
 	err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-		batch, err := r.lane.journal.AppendItemMessages(r.emitCtx, r.lane.state.agentID, r.turnID, msgs)
+		batch, err := r.lane.journal.AppendItemMessages(r.emitCtx, r.lane.state.agentID, r.runID, msgs)
 		if err != nil {
 			return nil, err
 		}
 		// The committed rows ride the journal from here: drop their
 		// text from the replay prefix inside the same publication
-		// boundary, so a mid-turn snapshot never repeats what replay
+		// boundary, so a mid-run snapshot never repeats what replay
 		// already delivers.
 		r.lane.dropCommittedPrefix()
 		return batch, nil
@@ -192,14 +192,14 @@ func (r *turnRecorder) persist(msgs []backend.ThreadMessageDraft) error {
 // the event that carries it, and registers the invocation for the prefix
 // snapshot. A required-write error reaches the wrapper, which then never
 // invokes the tool: intent the journal cannot record must not run.
-func (r *turnRecorder) recordStart(invocationID, callID, name, args string) error {
+func (r *runRecorder) recordStart(invocationID, callID, name, args string) error {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	if r.isClosed() {
 		return nil
 	}
 	err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-		batch, err := r.lane.journal.RecordToolStarted(r.emitCtx, r.lane.state.agentID, r.turnID,
+		batch, err := r.lane.journal.RecordToolStarted(r.emitCtx, r.lane.state.agentID, r.runID,
 			invocationID, callID, name, args)
 		if err != nil {
 			return nil, err
@@ -224,9 +224,9 @@ func (r *turnRecorder) recordStart(invocationID, callID, name, args string) erro
 
 // recordOutcome commits the invocation's outcome row and publishes the
 // event that carries it. It returns a required-write error when the
-// write fails — the wrapper passes it out of the invocation so the round
-// aborts at message level.
-func (r *turnRecorder) recordOutcome(invocationID, result string, invocationErr error) error {
+// write fails — the wrapper passes it out of the invocation so the run
+// fails at message level.
+func (r *runRecorder) recordOutcome(invocationID, result string, invocationErr error) error {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	errText := ""
@@ -256,7 +256,7 @@ func (r *turnRecorder) recordOutcome(invocationID, result string, invocationErr 
 		errRef = &errText
 	}
 	err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-		batch, err := r.lane.journal.RecordToolFinished(r.emitCtx, r.lane.state.agentID, r.turnID,
+		batch, err := r.lane.journal.RecordToolFinished(r.emitCtx, r.lane.state.agentID, r.runID,
 			invocationID, result, errRef)
 		if err != nil {
 			return nil, err
@@ -278,12 +278,12 @@ func (r *turnRecorder) recordOutcome(invocationID, result string, invocationErr 
 	return nil
 }
 
-// snapshotInvocations renders the turn's invocations for a prefix
+// snapshotInvocations renders the run's invocations for a prefix
 // snapshot, pending ones included: a device that reconnects mid-call
 // sees the call that began while it was away. Committed invocations
 // ride the journal as tool rows; the snapshot carries only what is not
 // yet durable.
-func (r *turnRecorder) snapshotInvocations() []wstypes.ToolInvocationState {
+func (r *runRecorder) snapshotInvocations() []wstypes.ToolInvocationState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]wstypes.ToolInvocationState, 0, len(r.order))
@@ -308,9 +308,9 @@ func (r *turnRecorder) snapshotInvocations() []wstypes.ToolInvocationState {
 	return out
 }
 
-// close ends the turn's recording window. Late invocations may still
+// close ends the run's recording window. Late invocations may still
 // report their wire event, but never write a durable row.
-func (r *turnRecorder) close() {
+func (r *runRecorder) close() {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	r.mu.Lock()
@@ -318,16 +318,16 @@ func (r *turnRecorder) close() {
 	r.mu.Unlock()
 }
 
-func (r *turnRecorder) isClosed() bool {
+func (r *runRecorder) isClosed() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.closed
 }
 
-// terminalContent returns the terminal assistant round's text — the
-// row settlement persists. A stopped turn keeps the accumulated
+// terminalContent returns the terminal assistant turn's text — the
+// row settlement persists. A stopped run keeps the accumulated
 // streamed text instead.
-func (r *turnRecorder) terminalContent(fallback string) string {
+func (r *runRecorder) terminalContent(fallback string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.last != nil && len(r.last.ToolCalls) == 0 {

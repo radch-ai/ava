@@ -7,7 +7,7 @@ package agent
 // their itemless forms. The prompt stays queued while any action runs;
 // it claims only after the checker settles, so its user row commits
 // once, directly into the resulting thread. Every seam failure of the
-// checker's own degrades to a nil handoff: the ordinary turn path then
+// checker's own degrades to a nil handoff: the ordinary run path then
 // behaves exactly as before.
 
 import (
@@ -36,17 +36,17 @@ const (
 )
 
 // prePromptHandoff carries the checker's single read and resolutions
-// to the turn: the projected records (post-rotation or post-shake when
+// to the run: the projected records (post-rotation or post-shake when
 // either ran, plain otherwise — the incoming prompt is NOT among
 // them), the resolved model, persona instruction, and tool set. The
 // no-action path performs no second thread read and no second
-// resolution; the turn appends the incoming prompt message and runs.
+// resolution; the run appends the incoming prompt message and proceeds.
 type prePromptHandoff struct {
 	item        *queuedItem
 	records     []backend.AgentThreadMessage
 	cfg         backend.ResolvedModel
 	instruction string
-	tools       backend.TurnTools
+	tools       backend.RunTools
 }
 
 // prePromptTokens measures the projected complete request. Per record,
@@ -82,11 +82,11 @@ func prePromptTokens(instruction string, infos []*schema.ToolInfo,
 
 // prePromptCheck runs the lane-level automation for one queued prompt
 // item before it is claimed. Every seam failure of its own degrades to
-// a nil handoff — the ordinary turn path then behaves exactly as
+// a nil handoff — the ordinary run path then behaves exactly as
 // before; the checker never introduces a new failure mode.
 func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePromptHandoff {
 	// Unbound seams — unit-test constructions and half-wired lanes —
-	// skip the checker; the turn's own guards own their failures.
+	// skip the checker; the run's own guards own their failures.
 	if a.resolveModel == nil || a.getAgentThread == nil || a.journal == nil {
 		return nil
 	}
@@ -102,7 +102,7 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 			Msg("pre-prompt check: load thread; prompt runs unchecked")
 		return nil
 	}
-	// The persona mirrors the turn's block: a missing config or a
+	// The persona mirrors the run's block: a missing config or a
 	// failed read fails open — a persona-less projection beats none.
 	instruction := ""
 	if a.getAgentConfig != nil {
@@ -114,7 +114,7 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 			instruction = BuildSystemPrompt(cfg2)
 		}
 	}
-	var tools backend.TurnTools
+	var tools backend.RunTools
 	if a.tools != nil {
 		resolved, err := a.tools(ctx, a.state.agentID)
 		if err != nil {
@@ -141,7 +141,7 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 		return handoff
 	}
 	for {
-		if turnStopped(ctx) {
+		if runStopped(ctx) {
 			// Stop semantics: the claim that follows runs the prompt
 			// with no automation.
 			return nil
@@ -194,7 +194,7 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 				break
 			}
 			if elided == 0 {
-				// Nothing elidable (protected newest-turn rows): the
+				// Nothing elidable (protected newest-run rows): the
 				// silent exit — proceed without a sound.
 				break
 			}
@@ -210,7 +210,7 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 		}
 		break
 	}
-	if turnStopped(ctx) {
+	if runStopped(ctx) {
 		return nil
 	}
 	return handoff

@@ -3,7 +3,7 @@ package agent_test
 // Admission and halt contracts over the real journal: a live subscriber
 // receives the accepted item's durable event before the runtime queue
 // names it — keeping live cursors contiguous with replay — and a lane
-// whose turn ends without a recorded terminal outcome dispatches
+// whose run ends without a recorded terminal outcome dispatches
 // nothing, not even a reserved-next selection.
 
 import (
@@ -77,15 +77,15 @@ func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 	}
 }
 
-// A turn whose terminal outcome cannot be recorded halts the lane: the
+// A run whose terminal outcome cannot be recorded halts the lane: the
 // reserved-next selection — the one path that otherwise bypasses the
 // pause gate — must not run ahead of an outcome nobody recorded.
 func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	llm := fakeOpenAI(t, "done")
 	defer llm.Close()
-	sqlDB, turns := journalFor(t)
+	sqlDB, runs := journalFor(t)
 	hook := &journalHook{
-		LifecycleJournal: &lazyJournal{TurnService: turns, sqlDB: sqlDB, seen: make(map[string]struct{})},
+		LifecycleJournal: &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})},
 		finishItem: func(context.Context, string, string, string, string, []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 			return nil, errors.New("terminal write unavailable")
 		},
@@ -97,7 +97,7 @@ func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	first, err := admitItem(t, mgr, "agent-halt", "conn-1", sc, "one", nil, wstypes.QueueItemKindPrompt)
 	require.NoError(t, err)
 
-	// The turn ends without a terminal record: the transient error is
+	// The run ends without a terminal record: the transient error is
 	// the only report, and the lane must halt behind it.
 	readUntilError(t, c)
 
@@ -111,7 +111,7 @@ func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	// settles the stuck item.
 	require.Never(t, func() bool {
 		for _, row := range storedRows(t, sqlDB, "agent-halt") {
-			if row.TurnID == second && row.Role == apitypes.ThreadRoleUser {
+			if row.RunID == second && row.Role == apitypes.ThreadRoleUser {
 				return true
 			}
 		}
@@ -129,7 +129,7 @@ func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	// state stays unrecorded for service recovery to settle.
 	var started int
 	for _, row := range storedRows(t, sqlDB, "agent-halt") {
-		if row.TurnID == first {
+		if row.RunID == first {
 			started++
 		}
 	}

@@ -1,13 +1,14 @@
 -- One row per message in a thread; tool rows carry one
 -- completed invocation (the ToolEnvelope JSON) as their content,
--- error rows a failed turn's message. Only the gateway's conversation
--- turns write here; scheduled runs live in agent_activity.
+-- error rows a failed run's message. Only the gateway's conversation
+-- runs write here; scheduled runs live in agent_activity.
 --
--- Working-context structure: turn_id groups a queue item's rows (the
--- stream id); tool_calls carries an assistant row's model-authored
--- call group as JSON [{"id","name","arguments"}]. Replay reads one
--- thread (agent_id, thread_id, created_at, id) via the thread index;
--- display walks the agent page index below.
+-- Working-context structure: run_id — a run's id — groups a queue item's
+-- rows (the stream id); tool_calls
+-- carries an assistant row's model-authored call group as JSON
+-- [{"id","name","arguments"}]. Replay reads one thread (agent_id,
+-- thread_id, created_at, id) via the thread index; display walks the
+-- agent page index below.
 CREATE TABLE IF NOT EXISTS thread_messages (
     id         TEXT NOT NULL PRIMARY KEY,
     agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -15,7 +16,7 @@ CREATE TABLE IF NOT EXISTS thread_messages (
     content    TEXT NOT NULL,
     created_at BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
-    turn_id    TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
     tool_calls TEXT,
     thread_id  TEXT NOT NULL,
     -- /shake's working-context elision flag: 1 means the model replay

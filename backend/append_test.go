@@ -2,7 +2,7 @@ package backend_test
 
 // The journal's row writer: drafts land in the item's execution thread
 // with minted ids and strictly rising timestamps — within one batch and
-// across the commits a turn makes — and rows the replay projection would
+// across the commits a run makes — and rows the replay projection would
 // treat as corruption are rejected before any write.
 
 import (
@@ -33,8 +33,8 @@ func readThread(t *testing.T, sqlDB *sql.DB, agentID string) []db.ListActiveThre
 }
 
 // startedItem admits and starts one prompt, returning the committed user
-// row's id — the state every mid-turn write requires.
-func startedItem(t *testing.T, svc *backend.TurnService, agentID, itemID, content string) string {
+// row's id — the state every mid-run write requires.
+func startedItem(t *testing.T, svc *backend.RunService, agentID, itemID, content string) string {
 	t.Helper()
 	ctx := context.Background()
 	if _, err := svc.AcceptItem(ctx, agentID, itemID, content, "prompt", nil); err != nil {
@@ -90,7 +90,7 @@ func TestToolOutcomeRowRoundTrip(t *testing.T) {
 	startedItem(t, svc, "a2", "item-2", "search for ava")
 	if _, err := svc.AppendItemMessages(ctx, "a2", "item-2", []backend.ThreadMessageDraft{{
 		Role:      apitypes.ThreadRoleAssistant,
-		TurnID:    "item-2",
+		RunID:     "item-2",
 		ToolCalls: []byte(`[{"id":"call-1","name":"web_search","arguments":"{\"query\":\"ava superagent\"}"}]`),
 	}}); err != nil {
 		t.Fatalf("append call group: %v", err)
@@ -103,7 +103,7 @@ func TestToolOutcomeRowRoundTrip(t *testing.T) {
 		t.Fatalf("record tool finish: %v", err)
 	}
 	if _, err := svc.FinishItem(ctx, "a2", "item-2", apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "found 2 hits", TurnID: "item-2"}}); err != nil {
+		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "found 2 hits", RunID: "item-2"}}); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
 
@@ -154,11 +154,11 @@ func TestRowTimestampsRiseAcrossCommits(t *testing.T) {
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "a1", Name: "Thread", Icon: "globe"})
 	ctx := context.Background()
 
-	// A turn can complete within one millisecond; the writer owns
+	// A run can complete within one millisecond; the writer owns
 	// ordering, not luck.
 	startedItem(t, svc, "a1", "item-1", "first")
 	if _, err := svc.FinishItem(ctx, "a1", "item-1", apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "answer", TurnID: "item-1"}}); err != nil {
+		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "answer", RunID: "item-1"}}); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
 
@@ -222,7 +222,7 @@ func TestItemMessageBatchIsAtomic(t *testing.T) {
 
 	// A pre-existing id makes the batch's second row fail.
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 		 VALUES ('taken', 'atomic', 'error', 'existing', 1, '', ?)`, testdb.ThreadID("atomic")); err != nil {
 		t.Fatalf("seed row: %v", err)
 	}
@@ -332,7 +332,7 @@ func TestWatermarkSeededFromStore(t *testing.T) {
 	// must never write behind it.
 	ahead := time.Now().Add(time.Hour).UnixMilli()
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 		 VALUES ('ahead', 'future', 'user', 'from the future', ?, 't0', ?)`, ahead, testdb.ThreadID("future")); err != nil {
 		t.Fatalf("seed future row: %v", err)
 	}

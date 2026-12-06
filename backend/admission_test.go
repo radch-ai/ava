@@ -4,7 +4,7 @@ package backend_test
 // code paths, cancellation of admitted calls, the advertised-definition
 // ceiling, and the audit rows the chain leaves behind. The chain's unit
 // behavior lives in internal/tooladmission; this file proves it is
-// composed where turns resolve tools.
+// composed where runs resolve tools.
 
 import (
 	"context"
@@ -27,7 +27,7 @@ import (
 // boots the backend with the given limits.
 type admissionSetup struct {
 	sqlDB *sql.DB
-	svc   *backend.TurnService
+	svc   *backend.RunService
 	srv   *mcptest.Server
 }
 
@@ -77,7 +77,7 @@ func (s *admissionSetup) toolNamed(t *testing.T, remote string) tool.InvokableTo
 			return impl
 		}
 	}
-	t.Fatalf("tool %q not in the turn set (%d tools)", modelName, len(resolved.Impls))
+	t.Fatalf("tool %q not in the run set (%d tools)", modelName, len(resolved.Impls))
 	return nil
 }
 
@@ -181,7 +181,7 @@ func TestRevocationCancelsInFlight(t *testing.T) {
 	}
 }
 
-// The per-turn advertised-definition ceiling fails visibly and names the
+// The per-run advertised-definition ceiling fails visibly and names the
 // largest offenders: tools are never silently hidden.
 func TestToolsetBudgetExceeded(t *testing.T) {
 	// 40 tools × 4 KiB descriptions ≈ 160 KiB, over the 128 KiB budget.

@@ -1,6 +1,6 @@
 package agent_test
 
-// Turn pins: a submitted prompt runs one LLM turn end to end —
+// Run pins: a submitted prompt drives one run end to end —
 // resolve, query, answer broadcast — and failures surface as error
 // events without killing the worker. A message-level failure pauses
 // the queue; an explicit selection resumes it. Tests use a fake
@@ -35,9 +35,9 @@ func fakeOpenAI(t *testing.T, reply string) *httptest.Server {
 	return sseOpenAI(t, reply)
 }
 
-// settledTurn is a completed turn's committed outcome in the shape these
+// settledRun is a completed run's committed outcome in the shape these
 // tests assert on: the item id and its terminal answer text.
-type settledTurn struct {
+type settledRun struct {
 	ID      string
 	Content string
 	Event   apitypes.LifecycleEvent
@@ -54,9 +54,9 @@ func terminalText(rows []apitypes.ThreadMessage) string {
 	return ""
 }
 
-// readUntilMessage drains mid-turn frames until the turn's terminal
+// readUntilMessage drains mid-run frames until the run's terminal
 // lifecycle event and reports the settled answer.
-func readUntilMessage(t *testing.T, c *websocket.Conn) (wstypes.Event, settledTurn) {
+func readUntilMessage(t *testing.T, c *websocket.Conn) (wstypes.Event, settledRun) {
 	t.Helper()
 	for {
 		ev := readEvent(t, c)
@@ -67,7 +67,7 @@ func readUntilMessage(t *testing.T, c *websocket.Conn) (wstypes.Event, settledTu
 			if lifecycle.Kind != apitypes.LifecycleItemFinished || lifecycle.Outcome != apitypes.ItemCompleted {
 				continue
 			}
-			return ev, settledTurn{
+			return ev, settledRun{
 				ID:      lifecycle.ItemID,
 				Content: terminalText(lifecycle.Rows),
 				Event:   lifecycle,
@@ -76,7 +76,7 @@ func readUntilMessage(t *testing.T, c *websocket.Conn) (wstypes.Event, settledTu
 	}
 }
 
-// readUntilError drains frames until a turn failure is reported: the
+// readUntilError drains frames until a run failure is reported: the
 // transient error frame (tool-attributed failures, unpersisted
 // outcomes), or a failed item's terminal event, whose error row
 // carries the message.
@@ -102,7 +102,7 @@ func readUntilError(t *testing.T, c *websocket.Conn) wstypes.Event {
 					Type:    wstypes.EventTypeError,
 					AgentID: ev.AgentID,
 					Data: wstypes.ErrorEvent{
-						TurnID:  lifecycle.ItemID,
+						RunID:   lifecycle.ItemID,
 						Message: lifecycle.Rows[len(lifecycle.Rows)-1].Content,
 					},
 				}
@@ -124,10 +124,10 @@ func lifecycleBatch(t *testing.T, ev wstypes.Event) []apitypes.LifecycleEvent {
 	return out
 }
 
-// readUntilSettled drains mid-turn frames until the turn's terminal
+// readUntilSettled drains mid-run frames until the run's terminal
 // lifecycle event — any outcome, a stop included — and reports the
-// settled turn.
-func readUntilSettled(t *testing.T, c *websocket.Conn) (wstypes.Event, settledTurn) {
+// settled run.
+func readUntilSettled(t *testing.T, c *websocket.Conn) (wstypes.Event, settledRun) {
 	t.Helper()
 	for {
 		ev := readEvent(t, c)
@@ -138,7 +138,7 @@ func readUntilSettled(t *testing.T, c *websocket.Conn) (wstypes.Event, settledTu
 			if lifecycle.Kind != apitypes.LifecycleItemFinished {
 				continue
 			}
-			return ev, settledTurn{
+			return ev, settledRun{
 				ID:      lifecycle.ItemID,
 				Content: terminalText(lifecycle.Rows),
 				Event:   lifecycle,
@@ -160,7 +160,7 @@ func readQueueState(t *testing.T, c *websocket.Conn) wstypes.QueueStateEvent {
 }
 
 // submit accommodates one prompt on a subscribed connection and returns the
-// admitted item's stable id — the turn's stream id on the wire.
+// admitted item's stable id — the run's stream id on the wire.
 func submit(t *testing.T, mgr *agent.UserAgentManager, agentID, connID string, conn *websocket.Conn, content string) string {
 	t.Helper()
 	subscribe(mgr, agentID, connID, conn)
@@ -252,7 +252,7 @@ func sseOpenAI(t *testing.T, deltas ...string) *httptest.Server {
 	}))
 }
 
-func TestTurnStreamsChunks(t *testing.T) {
+func TestRunStreamsChunks(t *testing.T) {
 	llm := sseOpenAI(t, "hello ", "streamed ", "world")
 	defer llm.Close()
 
@@ -293,7 +293,7 @@ func TestTurnStreamsChunks(t *testing.T) {
 	}
 }
 
-func TestTurnBroadcastsAnswer(t *testing.T) {
+func TestRunBroadcastsAnswer(t *testing.T) {
 	llm := fakeOpenAI(t, "hello from the model")
 	defer llm.Close()
 
@@ -302,16 +302,16 @@ func TestTurnBroadcastsAnswer(t *testing.T) {
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-turn", "conn-1", sc, "hi")
+	itemID := submit(t, mgr, "agent-run", "conn-1", sc, "hi")
 
 	ev, p := readUntilMessage(t, c)
-	require.Equal(t, "agent-turn", ev.AgentID)
+	require.Equal(t, "agent-run", ev.AgentID)
 
 	require.Equal(t, itemID, p.ID)
 	require.Equal(t, "hello from the model", p.Content)
 }
 
-func TestTurnResolverErrorPausesUntilExplicitSelection(t *testing.T) {
+func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 	llm := fakeOpenAI(t, "recovered")
 	defer llm.Close()
 
@@ -319,8 +319,8 @@ func TestTurnResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 	// Every resolver call reports the selection it ran on: the routing
 	// choice is not projected on the wire, so the rebind is proven where
 	// it takes effect. The first two calls fail — the pre-prompt
-	// checker's measurement first, then the turn's own resolve — so
-	// the failure the pause gate records is the turn's, not the
+	// checker's measurement first, then the run's own resolve — so
+	// the failure the pause gate records is the run's, not the
 	// checker's degraded one.
 	resolved := make(chan string, 8)
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
@@ -372,7 +372,7 @@ func TestTurnResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 
 	// The explicit selection resumes — and, paused, carries the
 	// recovery rebind: item2 was captured on default routing like the
-	// failed turn, so the caller's current selection replaces it
+	// failed run, so the caller's current selection replaces it
 	// before the claim.
 	_, err := mgr.SendNow("agent-rerr", item2,
 		&apitypes.ModelEntry{ID: "recovered", ProviderID: "prov"})
@@ -383,11 +383,11 @@ func TestTurnResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 	_, p2 := readUntilMessage(t, c)
 	require.Equal(t, "recovered", p2.Content)
 	require.Equal(t, "", <-resolved, "the checker measured the first item on default routing")
-	require.Equal(t, "", <-resolved, "the failed turn ran on default routing")
+	require.Equal(t, "", <-resolved, "the failed run ran on default routing")
 	require.Equal(t, "recovered", <-resolved, "the paused rebind replaced the gated item's selection")
 }
 
-func TestTurnInterruptCancelsQuery(t *testing.T) {
+func TestRunInterruptCancelsQuery(t *testing.T) {
 	var hits atomic.Int32
 	arrived := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -427,7 +427,7 @@ func TestTurnInterruptCancelsQuery(t *testing.T) {
 
 	mgr.Interrupt("agent-int")
 
-	// The stopped turn winds down through status and queue traffic
+	// The stopped run winds down through status and queue traffic
 	// only — an error would turn the stop into a failure.
 	for idle := false; !idle; {
 		ev := readEvent(t, c)
@@ -453,7 +453,7 @@ func TestTurnInterruptCancelsQuery(t *testing.T) {
 }
 
 // The durable copies of the model's own text scrub at persistence:
-// the settled terminal row and an interrupted turn's partial carry the
+// the settled terminal row and an interrupted run's partial carry the
 // static marker, while the live chunk stream stays the model's text.
 func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
@@ -466,7 +466,7 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 		_, _ = w.Write([]byte(sseChunk("the key is " + secret)))
 		flusher.Flush()
 		if flushes.Add(1) > 1 {
-			// Second turn: hold the stream open so the interrupt
+			// Second run: hold the stream open so the interrupt
 			// lands mid-answer with a partial on record.
 			arrived <- struct{}{}
 			<-release
@@ -498,14 +498,14 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 	}
 	mgr.Interrupt("agent-scrub")
 
-	// The stopped turn's terminal batch carries the partial row: wait
+	// The stopped run's terminal batch carries the partial row: wait
 	// for it instead of an idle status — the lane's trailing frames
-	// from turn one would satisfy an idle check before turn two
+	// from run one would satisfy an idle check before run two
 	// settles.
 	_, stopped := readUntilSettled(t, c)
 	require.Equal(t, apitypes.ItemStopped, stopped.Event.Outcome)
 	require.NotContains(t, stopped.Content, secret, "the broadcast partial leaked the secret")
-	require.Contains(t, stopped.Content, "[REDACTED:api_key]", "the stopped turn's partial")
+	require.Contains(t, stopped.Content, "[REDACTED:api_key]", "the stopped run's partial")
 
 	rows := storedRows(t, sqlDB, "agent-scrub")
 	for _, row := range rows {
@@ -520,17 +520,17 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 // A resolved scrubber owns the observable copies even when the toolset
 // is empty: an empty Impls list is still a resolved seam, and its
 // scrubber — here a zero scrubber that redacts nothing — must ride the
-// turn instead of the nil fallback's pattern battery.
+// run instead of the nil fallback's pattern battery.
 func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
 	llm := newScriptedLLM(t, sseChunk("the key is "+secret))
 	mgr, _ := journaledLane(t, &agent.UserAgentManagerOptions{
 		ResolveModel:   fixedResolver(llm.URL),
 		GetAgentThread: emptyThread,
-		Tools: func(context.Context, string) (backend.TurnTools, error) {
+		Tools: func(context.Context, string) (backend.RunTools, error) {
 			// Zero tools, but the scrubber is resolved: the seam
-			// owns scrub policy for this turn.
-			return backend.TurnTools{Scrubber: new(backend.Scrubber)}, nil
+			// owns scrub policy for this run.
+			return backend.RunTools{Scrubber: new(backend.Scrubber)}, nil
 		},
 	})
 
@@ -541,11 +541,11 @@ func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 		"the resolved scrubber owns the durable copy; the pattern battery must not re-apply")
 }
 
-// A prompt turn never consumed a context window: a resolution that
+// A prompt run never consumed a context window: a resolution that
 // answers zero — nothing declared, discovered, or cataloged — must not
-// fail the turn. Only window-aware paths (the compact lane) name the
+// fail the run. Only window-aware paths (the compact lane) name the
 // failure.
-func TestPromptTurnRunsOnUnresolvedWindow(t *testing.T) {
+func TestPromptRunWorksOnUnresolvedWindow(t *testing.T) {
 	llm := newScriptedLLM(t, sseChunk("still answering"))
 	mgr, _ := journaledLane(t, &agent.UserAgentManagerOptions{
 		ResolveModel: func(_ context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
@@ -565,20 +565,20 @@ func TestPromptTurnRunsOnUnresolvedWindow(t *testing.T) {
 	submit(t, mgr, "agent-zerowin", "conn-1", sc, "hi")
 	_, p := readUntilMessage(t, c)
 	require.Contains(t, p.Content, "still answering",
-		"a zero-window resolution must not fail a prompt turn")
+		"a zero-window resolution must not fail a prompt run")
 }
 
-// A canceled turn settles as a stop even when the failing seam
-// returned its own error: classification goes by the turn's context,
+// A canceled run settles as a stop even when the failing seam
+// returned its own error: classification goes by the run's context,
 // which has exactly one cancel source.
-func TestTurnCanceledDuringResolveSettlesAsStop(t *testing.T) {
+func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	defer close(release)
 	var calls atomic.Int32
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		// The checker resolves first and must degrade quickly; the
-		// parked call below is the turn's own — the stop-during-
+		// parked call below is the run's own — the stop-during-
 		// resolve scenario under test.
 		if calls.Add(1) == 1 {
 			return backend.ResolvedModel{}, errors.New("no default model set")
@@ -605,7 +605,7 @@ func TestTurnCanceledDuringResolveSettlesAsStop(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
-		t.Fatal("a turn never reached the resolver")
+		t.Fatal("a run never reached the resolver")
 	}
 
 	// Stop with nothing waiting: interrupt only.
@@ -622,7 +622,7 @@ func TestTurnCanceledDuringResolveSettlesAsStop(t *testing.T) {
 					continue
 				}
 				require.Equal(t, apitypes.ItemStopped, lifecycle.Outcome,
-					"a stopped turn must not settle a message")
+					"a stopped run must not settle a message")
 				require.Empty(t, lifecycle.Rows, "a quiet stop commits no rows")
 			}
 		case wstypes.EventTypeLaneStatus:
@@ -630,7 +630,7 @@ func TestTurnCanceledDuringResolveSettlesAsStop(t *testing.T) {
 				idle = true
 			}
 		case wstypes.EventTypeError:
-			t.Fatalf("a canceled turn must not emit an error: %+v", ev.Data)
+			t.Fatalf("a canceled run must not emit an error: %+v", ev.Data)
 		default:
 			t.Fatalf("unexpected event %v", ev.Type)
 		}
@@ -744,16 +744,16 @@ func TestInterruptMidStreamSettlesPartial(t *testing.T) {
 	require.Equal(t, apitypes.ItemStopped, p.Event.Outcome)
 	require.Equal(t, "partial answer", p.Content)
 
-	// The turn bracket closes and nothing else follows.
+	// The run bracket closes and nothing else follows.
 	for ended := (wstypes.LaneStatus{Working: true}); ended.Working; {
 		last := readEvent(t, c)
 		if last.Type != wstypes.EventTypeLaneStatus {
 			continue
 		}
 		ended = eventPayload[wstypes.LaneStatus](t, last)
-		require.False(t, ended.Reasoning, "the bracket lowers reasoning with the turn")
+		require.False(t, ended.Reasoning, "the bracket lowers reasoning with the run")
 	}
-	// Queue traffic may trail the bracket; further turn output may not.
+	// Queue traffic may trail the bracket; further run output may not.
 	quiet := time.Now().Add(250 * time.Millisecond)
 	for {
 		ev, ok := readEventMaybe(t, c, time.Until(quiet))
@@ -771,7 +771,7 @@ func TestInterruptMidStreamSettlesPartial(t *testing.T) {
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role)
 	require.Equal(t, "partial answer", rows[1].Content)
-	require.Equal(t, itemID, rows[1].TurnID)
+	require.Equal(t, itemID, rows[1].RunID)
 }
 
 // A stop before any output is a quiet stop: no error, no assistant
@@ -810,7 +810,7 @@ func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
 
 	mgr.Interrupt("agent-stop2")
 
-	// The turn winds down through status and queue traffic only; an
+	// The run winds down through status and queue traffic only; an
 	// error event here would turn the stop into a failure.
 	for idle := false; !idle; {
 		ev := readEvent(t, c)
@@ -843,7 +843,7 @@ func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
 	require.Equal(t, "quick reply", p.Content)
 }
 
-func TestTurnSurvivesSubmittingConnectionLoss(t *testing.T) {
+func TestRunSurvivesSubmittingConnectionLoss(t *testing.T) {
 	llm := fakeOpenAI(t, "survivor")
 	defer llm.Close()
 
@@ -857,15 +857,15 @@ func TestTurnSurvivesSubmittingConnectionLoss(t *testing.T) {
 
 	submit(t, mgr, "agent-outlive", "conn-1", sc, "hi")
 
-	// The submitting connection dies mid-turn: the worker owns the
-	// turn's lifetime, not the connection that submitted it.
+	// The submitting connection dies mid-run: the worker owns the
+	// run's lifetime, not the connection that submitted it.
 	closeConn(sc)
 	closeConn(c)
 
 	require.Eventually(t, func() bool {
 		rows := storedRows(t, sqlDB, "agent-outlive")
 		return len(rows) == 2 && rows[1].Content == "survivor"
-	}, 5*time.Second, 10*time.Millisecond, "the turn must settle despite the submitter's loss")
+	}, 5*time.Second, 10*time.Millisecond, "the run must settle despite the submitter's loss")
 
 	require.Eventually(t, func() bool {
 		return agent.Worker(mgr, "agent-outlive") == nil
@@ -929,7 +929,7 @@ func (f *failingStart) StartItem(ctx context.Context, agentID, itemID string) (*
 // errJournalWrite names the journal-write failure in tests.
 var errJournalWrite = errors.New("journal write unavailable")
 
-func TestQueuedPromptsRunOnePerTurn(t *testing.T) {
+func TestQueuedPromptsRunOnePerRun(t *testing.T) {
 	llm := fakeOpenAI(t, "same reply")
 	defer llm.Close()
 
@@ -944,7 +944,7 @@ func TestQueuedPromptsRunOnePerTurn(t *testing.T) {
 	first := submit(t, mgr, "agent-persist", "conn-1", sc, "hello")
 	second := submit(t, mgr, "agent-persist", "conn-1", sc, "again")
 
-	// Two prompts, two turns: each is one model call with exactly
+	// Two prompts, two runs: each is one model call with exactly
 	// its own text — never a joined batch. Each prompt's user row
 	// rides its own item_started, under the id the backend minted.
 	started1 := readLifecycle(t, c, func(ev apitypes.LifecycleEvent) bool {
@@ -960,7 +960,7 @@ func TestQueuedPromptsRunOnePerTurn(t *testing.T) {
 	require.Equal(t, second, p.ID)
 
 	rows := storedRows(t, sqlDB, "agent-persist")
-	require.Len(t, rows, 4, "user+assistant rows per turn, one turn per item: "+describe(rows))
+	require.Len(t, rows, 4, "user+assistant rows per run, one run per item: "+describe(rows))
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, "hello", rows[0].Content)
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role)
@@ -968,22 +968,22 @@ func TestQueuedPromptsRunOnePerTurn(t *testing.T) {
 	require.Equal(t, apitypes.ThreadRoleUser, rows[2].Role)
 	require.Equal(t, "again", rows[2].Content)
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[3].Role)
-	require.Equal(t, first, rows[0].TurnID)
-	require.Equal(t, second, rows[2].TurnID)
+	require.Equal(t, first, rows[0].RunID)
+	require.Equal(t, second, rows[2].RunID)
 	require.NotEmpty(t, rows[0].ID)
 	require.Equal(t, rows[0].ID, started1.UserMessageID, "the started user row rides item_started")
 	require.Equal(t, rows[2].ID, started2.UserMessageID)
 }
 
-func TestTurnPersistsAssistantBeforeFinalEvent(t *testing.T) {
+func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
 	llm := fakeOpenAI(t, "ordered")
 	defer llm.Close()
 
 	// Park the answer row's journal write: the terminal event and the
 	// row are one transaction, so while the write is parked neither
 	// can exist.
-	sqlDB, turns := journalFor(t)
-	journal := &lazyJournal{TurnService: turns, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	sqlDB, runs := journalFor(t)
+	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
 	parked := &parkedFinish{
 		LifecycleJournal: journal,
 		blocked:          make(chan struct{}),
@@ -1042,7 +1042,7 @@ func TestTurnPersistsAssistantBeforeFinalEvent(t *testing.T) {
 	require.Equal(t, "ordered", rows[1].Content)
 }
 
-func TestTurnErrorPersistsUserThenErrorRow(t *testing.T) {
+func TestRunErrorPersistsUserThenErrorRow(t *testing.T) {
 	llm := fakeOpenAI(t, "never reached")
 	defer llm.Close()
 
@@ -1071,20 +1071,20 @@ func TestTurnErrorPersistsUserThenErrorRow(t *testing.T) {
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, "hello", rows[0].Content)
 	require.Equal(t, apitypes.ThreadRoleError, rows[1].Role)
-	require.Equal(t, itemID, rows[1].TurnID, "the error row names its turn like every other row")
+	require.Equal(t, itemID, rows[1].RunID, "the error row names its run like every other row")
 	require.Equal(t, "read provider p-1: no rows", rows[1].Content)
 	require.NotEmpty(t, terminal.Rows[0].ID)
 	require.Equal(t, terminal.Rows[0].ID, rows[1].ID, "the terminal event names the stored error row")
 }
 
-func TestTurnErrorPersistsBeforeEvent(t *testing.T) {
+func TestRunErrorPersistsBeforeEvent(t *testing.T) {
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		return backend.ResolvedModel{}, errors.New("read provider p-1: no rows")
 	}
 	// Park the failed outcome's journal write — the error row and its
 	// terminal event are one transaction.
-	sqlDB, turns := journalFor(t)
-	journal := &lazyJournal{TurnService: turns, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	sqlDB, runs := journalFor(t)
+	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
 	parked := &parkedFinish{
 		LifecycleJournal: journal,
 		blocked:          make(chan struct{}),
@@ -1139,14 +1139,14 @@ func TestTurnErrorPersistsBeforeEvent(t *testing.T) {
 	require.Equal(t, terminal.Rows[0].ID, rows[1].ID, "the terminal event names the stored error row")
 }
 
-func TestTurnErrorSinkFailureStaysTransient(t *testing.T) {
+func TestRunErrorSinkFailureStaysTransient(t *testing.T) {
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		return backend.ResolvedModel{}, errors.New("read provider p-1: no rows")
 	}
 	// The outcome write fails like a sick database: nothing durable
 	// can settle the item, so the failure must stay transient.
-	sqlDB, turns := journalFor(t)
-	journal := &lazyJournal{TurnService: turns, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	sqlDB, runs := journalFor(t)
+	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
 	hook := &journalHook{LifecycleJournal: journal}
 	hook.finishItem = func(ctx context.Context, agentID, itemID, outcome, reason string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 		return nil, errJournalWrite
@@ -1165,7 +1165,7 @@ func TestTurnErrorSinkFailureStaysTransient(t *testing.T) {
 	// the failure transient: the event keeps the original cause.
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
 	require.Equal(t, "read provider p-1: no rows", p.Message)
-	require.Equal(t, itemID, p.TurnID)
+	require.Equal(t, itemID, p.RunID)
 
 	// Nothing durable claims the failure: the user row stands alone
 	// and the item stays unresolved for recovery to settle.
@@ -1175,7 +1175,7 @@ func TestTurnErrorSinkFailureStaysTransient(t *testing.T) {
 	require.Equal(t, "started", itemStates(t, sqlDB, "agent-errsink")[itemID])
 }
 
-func TestTurnStreamErrorPersistsErrorRow(t *testing.T) {
+func TestRunStreamErrorPersistsErrorRow(t *testing.T) {
 	// A model that answers 500 fails the query itself — a later
 	// failure exit than the resolver.
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1203,13 +1203,13 @@ func TestTurnStreamErrorPersistsErrorRow(t *testing.T) {
 	require.NotEmpty(t, rows[1].Content)
 }
 
-func TestUserRowSinkFailureFailsTurnBeforeModel(t *testing.T) {
+func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
 	llm := newScriptedLLM(t, sseChunk("never reached"))
 
 	// The user-row write fails like a sick database: a prompt that
 	// cannot become durable never reaches the model.
-	sqlDB, turns := journalFor(t)
-	journal := &lazyJournal{TurnService: turns, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	sqlDB, runs := journalFor(t)
+	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
 	mgr := hookedManager(t,
 		&agent.UserAgentManagerOptions{
 			GetAgentThread: emptyThread,
@@ -1222,7 +1222,7 @@ func TestUserRowSinkFailureFailsTurnBeforeModel(t *testing.T) {
 
 	itemID := submit(t, mgr, "agent-sinkfail", "conn-1", sc, "hi")
 
-	// The turn fails at message level naming the write — transiently:
+	// The run fails at message level naming the write — transiently:
 	// the item never started, so no durable outcome exists to carry
 	// the failure — and the model is never called.
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))

@@ -1,8 +1,8 @@
 package agent_test
 
-// Turn persona pins: the worker fetches the agent's config each turn
+// Run persona pins: the worker fetches the agent's config each run
 // and leads the model call with the built system prompt, and a failed
-// fetch fails open — the turn still runs, persona-less.
+// fetch fails open — the run continues, persona-less.
 
 import (
 	"context"
@@ -70,7 +70,7 @@ func fixedConfig(cfg *apitypes.AgentConfig) agent.AgentConfigSource {
 	}
 }
 
-func TestTurnLeadsModelCallWithPersona(t *testing.T) {
+func TestRunLeadsModelCallWithPersona(t *testing.T) {
 	cfg := &apitypes.AgentConfig{
 		AgentEditableFields: apitypes.AgentEditableFields{
 			Soul:                  &apitypes.SoulConfig{Personality: "You are warm.", Identity: "A research companion."},
@@ -103,7 +103,7 @@ func TestTurnLeadsModelCallWithPersona(t *testing.T) {
 	require.Equal(t, "user", req.Messages[1].Role)
 }
 
-func TestTurnConfigFetchFailureStillAnswers(t *testing.T) {
+func TestRunConfigFetchFailureStillAnswers(t *testing.T) {
 	llm := newRecordingLLM(t, "still answering")
 
 	mgr := newJournaledManager(t,
@@ -122,7 +122,7 @@ func TestTurnConfigFetchFailureStillAnswers(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "still answering", p.Content)
 
-	// Persona-less: no system message leads the turn.
+	// Persona-less: no system message leads the run.
 	for _, m := range llm.lastRequest().Messages {
 		require.NotEqual(t, "system", m.Role)
 	}

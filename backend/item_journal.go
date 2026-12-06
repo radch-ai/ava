@@ -110,7 +110,7 @@ const threadKindNew = "new"
 const restartReason = "service_restart"
 
 // interruptedNotice is the display row a started item gets when the
-// service died mid-turn: the outcome is unknown, so nothing is
+// service died mid-run: the outcome is unknown, so nothing is
 // fabricated beyond the notice itself.
 const interruptedNotice = "interrupted by service restart"
 
@@ -147,7 +147,7 @@ type SyncSnapshot struct {
 
 // nextStamp mints a row timestamp strictly above every row written so
 // far. Caller holds persistMu.
-func (s *TurnService) nextStamp() int64 {
+func (s *RunService) nextStamp() int64 {
 	now := time.Now().UnixMilli()
 	if now <= s.lastPersistedMs {
 		now = s.lastPersistedMs + 1
@@ -159,7 +159,7 @@ func (s *TurnService) nextStamp() int64 {
 // the store nevertheless applied, resyncs the writer's watermark from
 // storage so later batches never mint timestamps at or below committed
 // rows.
-func (s *TurnService) commitTx(tx *sql.Tx) error {
+func (s *RunService) commitTx(tx *sql.Tx) error {
 	if err := tx.Commit(); err != nil {
 		if max, rerr := s.queries.MaxThreadCreatedAt(context.Background()); rerr == nil && max > s.lastPersistedMs {
 			s.lastPersistedMs = max
@@ -176,7 +176,7 @@ func (s *TurnService) commitTx(tx *sql.Tx) error {
 // transaction as a no-op (an idempotent repeat). It may advance
 // s.lastPersistedMs directly: a watermark ahead of a rolled-back commit
 // is harmless, because stamps must rise, not stay dense.
-func journalTx(ctx context.Context, s *TurnService, agentID, label string,
+func journalTx(ctx context.Context, s *RunService, agentID, label string,
 	body func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error)) (*JournalBatch, error) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
@@ -232,10 +232,10 @@ func rawJSONValue(s string) []byte {
 // transaction: either every row becomes visible or none does. Empty ids
 // are minted here; a supplied id is the caller's claim about a stored row
 // and is used verbatim. Each row gets a strictly rising millisecond
-// timestamp from the batch's stamp, so a turn's rows always sort in the
+// timestamp from the batch's stamp, so a run's rows always sort in the
 // order they were written. The committed rows are returned in display
 // shape, the identity events carry.
-func (s *TurnService) insertRows(ctx context.Context, qtx *db.Queries, agentID, threadID string, stampMs int64, drafts []ThreadMessageDraft) ([]apitypes.ThreadMessage, error) {
+func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, threadID string, stampMs int64, drafts []ThreadMessageDraft) ([]apitypes.ThreadMessage, error) {
 	// Structure is the read path's contract: a row the projection would
 	// treat as corruption is rejected here, before any write.
 	// The summary marker is the compaction seed's identity: a draft
@@ -279,7 +279,7 @@ func (s *TurnService) insertRows(ctx context.Context, qtx *db.Queries, agentID, 
 			Role:      string(m.Role),
 			Content:   m.Content,
 			CreatedAt: createdMs,
-			TurnID:    m.TurnID,
+			RunID:     m.RunID,
 			ToolCalls: toolCalls,
 			ThreadID:  threadID,
 			IsSummary: boolInt(m.IsSummary),
@@ -301,7 +301,7 @@ func (s *TurnService) insertRows(ctx context.Context, qtx *db.Queries, agentID, 
 // allocated from the agent's committed head, the payload is the fully
 // hydrated wire event, and the last event carries the batch boundary.
 // Caller holds persistMu and runs the same transaction.
-func (s *TurnService) appendEvents(ctx context.Context, qtx *db.Queries, agentID, itemID string, head, createdMs int64, events []apitypes.LifecycleEvent) (*JournalBatch, error) {
+func (s *RunService) appendEvents(ctx context.Context, qtx *db.Queries, agentID, itemID string, head, createdMs int64, events []apitypes.LifecycleEvent) (*JournalBatch, error) {
 	pos := head
 	for i := range events {
 		pos++
@@ -348,7 +348,7 @@ func boolInt(b bool) int64 {
 // afterJournalCommit counts appended events toward retention and, at the
 // threshold, prunes this agent's journal. Caller holds persistMu; a
 // pruning failure is maintenance noise, never the caller's failure.
-func (s *TurnService) afterJournalCommit(ctx context.Context, agentID string, events int) {
+func (s *RunService) afterJournalCommit(ctx context.Context, agentID string, events int) {
 	if s.appendCounts == nil {
 		s.appendCounts = make(map[string]int)
 	}
@@ -366,7 +366,7 @@ func (s *TurnService) afterJournalCommit(ctx context.Context, agentID string, ev
 // AcceptItem records one admitted submission under its stable item id and
 // journals the acceptance. Admission is durable before the gateway
 // exposes the item, so a crash here leaves a known item recovery cancels.
-func (s *TurnService) AcceptItem(ctx context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) (*JournalBatch, error) {
+func (s *RunService) AcceptItem(ctx context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) (*JournalBatch, error) {
 	switch kind {
 	case itemKindPrompt, itemKindNewThread, itemKindShake, itemKindCompact:
 	default:
@@ -409,7 +409,7 @@ func (s *TurnService) AcceptItem(ctx context.Context, agentID, itemID, content, 
 // resolved, a prompt's user row commits with the transition, and
 // item_started is journaled. A command records the pre-switch thread and
 // no row. The caller publishes the batch before doing model or tool work.
-func (s *TurnService) StartItem(ctx context.Context, agentID, itemID string) (*ItemStart, *JournalBatch, error) {
+func (s *RunService) StartItem(ctx context.Context, agentID, itemID string) (*ItemStart, *JournalBatch, error) {
 	var start *ItemStart
 	batch, err := journalTx(ctx, s, agentID, "start item",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -443,7 +443,7 @@ func (s *TurnService) StartItem(ctx context.Context, agentID, itemID string) (*I
 					ID:      userMsgID,
 					Role:    apitypes.ThreadRoleUser,
 					Content: item.Content,
-					TurnID:  itemID,
+					RunID:   itemID,
 				}})
 				if err != nil {
 					return nil, fmt.Errorf("user row: %w", err)
@@ -478,7 +478,7 @@ func (s *TurnService) StartItem(ctx context.Context, agentID, itemID string) (*I
 // RecordToolStarted records one invocation's intent, keyed by the
 // server-minted invocation id: what was authorized and where. It is
 // intent, not proof an external effect happened.
-func (s *TurnService) RecordToolStarted(ctx context.Context, agentID, itemID, invocationID, callID, name, args string) (*JournalBatch, error) {
+func (s *RunService) RecordToolStarted(ctx context.Context, agentID, itemID, invocationID, callID, name, args string) (*JournalBatch, error) {
 	batch, err := journalTx(ctx, s, agentID, "record tool start",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
 			item, err := qtx.GetQueueItem(ctx, db.GetQueueItemParams{AgentID: agentID, ID: itemID})
@@ -519,7 +519,7 @@ func (s *TurnService) RecordToolStarted(ctx context.Context, agentID, itemID, in
 // RecordToolFinished commits one invocation's actual outcome as a tool
 // row in the item's execution thread and journals the result. The
 // envelope marshal lives here — the gateway hands over the raw strings.
-func (s *TurnService) RecordToolFinished(ctx context.Context, agentID, itemID, invocationID, result string, errText *string) (*JournalBatch, error) {
+func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, invocationID, result string, errText *string) (*JournalBatch, error) {
 	batch, err := journalTx(ctx, s, agentID, "record tool finish",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
 			invocation, err := qtx.GetToolInvocation(ctx, db.GetToolInvocationParams{
@@ -557,7 +557,7 @@ func (s *TurnService) RecordToolFinished(ctx context.Context, agentID, itemID, i
 			rows, err := s.insertRows(ctx, qtx, agentID, item.ThreadID.String, stamp, []ThreadMessageDraft{{
 				Role:    apitypes.ThreadRoleTool,
 				Content: string(envelope),
-				TurnID:  itemID,
+				RunID:   itemID,
 			}})
 			if err != nil {
 				return nil, err
@@ -592,10 +592,10 @@ func (s *TurnService) RecordToolFinished(ctx context.Context, agentID, itemID, i
 }
 
 // AppendItemMessages commits a started item's nonterminal rows — the
-// assistant call groups a turn writes mid-run — in the item's execution
+// assistant call groups a run writes between its turns — in the item's execution
 // thread, journaling them as one message_committed event. The row
 // identities ride the event, so no second record describes the same row.
-func (s *TurnService) AppendItemMessages(ctx context.Context, agentID, itemID string, msgs []ThreadMessageDraft) (*JournalBatch, error) {
+func (s *RunService) AppendItemMessages(ctx context.Context, agentID, itemID string, msgs []ThreadMessageDraft) (*JournalBatch, error) {
 	if len(msgs) == 0 {
 		return nil, nil
 	}
@@ -634,7 +634,7 @@ func (s *TurnService) AppendItemMessages(ctx context.Context, agentID, itemID st
 // FinishItem settles a started item: its final rows (an answer, a
 // persisted error, or nothing for a quiet stop) commit in the item's
 // execution thread and the item reaches exactly one terminal outcome.
-func (s *TurnService) FinishItem(ctx context.Context, agentID, itemID, outcome, reason string, msgs []ThreadMessageDraft) (*JournalBatch, error) {
+func (s *RunService) FinishItem(ctx context.Context, agentID, itemID, outcome, reason string, msgs []ThreadMessageDraft) (*JournalBatch, error) {
 	switch outcome {
 	case apitypes.ItemCompleted, apitypes.ItemFailed, apitypes.ItemStopped,
 		apitypes.ItemCancelled, apitypes.ItemInterrupted:
@@ -668,7 +668,7 @@ func (s *TurnService) FinishItem(ctx context.Context, agentID, itemID, outcome, 
 				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
 			// A terminal outcome closes every invocation the item still
-			// had open: the turn is over, so nothing finishes them later.
+			// had open: the run is over, so nothing finishes them later.
 			if _, err := qtx.InterruptOpenToolInvocations(ctx, db.InterruptOpenToolInvocationsParams{
 				AgentID: agentID,
 				ItemID:  itemID,
@@ -710,7 +710,7 @@ type ActivatedThread struct {
 // item_finished(completed) — so a committed switch can never be
 // misclassified after a restart. The new identity is returned only after
 // commit.
-func (s *TurnService) ExecuteThreadSwitch(ctx context.Context, agentID, itemID string) (*ActivatedThread, *JournalBatch, error) {
+func (s *RunService) ExecuteThreadSwitch(ctx context.Context, agentID, itemID string) (*ActivatedThread, *JournalBatch, error) {
 	var activated *ActivatedThread
 	batch, err := journalTx(ctx, s, agentID, "switch thread",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -802,12 +802,12 @@ func (s *TurnService) ExecuteThreadSwitch(ctx context.Context, agentID, itemID s
 // seedCompactionSuccessor is the rotation core the three compaction paths
 // share, inside the caller's journal transaction: create the compact-kind
 // successor linked to the active thread, seed the summary as its first
-// assistant row (carrying turnID — the convention every row an item mints
+// assistant row (carrying runID — the convention every row an item mints
 // follows), attach the caller's retained context references in order, and
 // activate the successor. Item settlement, rebinding, and events stay with
 // the callers: their lifecycle contracts differ.
-func (s *TurnService) seedCompactionSuccessor(ctx context.Context, qtx *db.Queries,
-	agentID, turnID, summary string, retainedIDs []string, stamp int64,
+func (s *RunService) seedCompactionSuccessor(ctx context.Context, qtx *db.Queries,
+	agentID, runID, summary string, retainedIDs []string, stamp int64,
 ) (db.CreateThreadFromActiveRow, []apitypes.ThreadMessage, string, error) {
 	threadID := uuid.NewString()
 	row, err := qtx.CreateThreadFromActive(ctx, db.CreateThreadFromActiveParams{
@@ -825,7 +825,7 @@ func (s *TurnService) seedCompactionSuccessor(ctx context.Context, qtx *db.Queri
 		ID:        uuid.NewString(),
 		Role:      apitypes.ThreadRoleAssistant,
 		Content:   summary,
-		TurnID:    turnID,
+		RunID:     runID,
 		IsSummary: true,
 	}})
 	if err != nil {
@@ -863,7 +863,7 @@ func (s *TurnService) seedCompactionSuccessor(ctx context.Context, qtx *db.Queri
 // riding item_finished so live and replayed clients render the summary
 // in the new segment. The summarization itself is the gateway's model
 // call; this is only its committed effect.
-func (s *TurnService) ExecuteCompaction(ctx context.Context, agentID, itemID, summary string) (*ActivatedThread, *JournalBatch, error) {
+func (s *RunService) ExecuteCompaction(ctx context.Context, agentID, itemID, summary string) (*ActivatedThread, *JournalBatch, error) {
 	var activated *ActivatedThread
 	batch, err := journalTx(ctx, s, agentID, "compact thread",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -939,9 +939,9 @@ func (s *TurnService) ExecuteCompaction(ctx context.Context, agentID, itemID, su
 // RotateThreadCompacted is the pre-prompt automation's rotation: the
 // committed half of ExecuteCompaction without its item settlement —
 // the tagged prompt item is accepted, not started, and settles when
-// its own turn finishes. tagItemID must name an accepted queue item
+// its own run finishes. tagItemID must name an accepted queue item
 // of this agent (the journal's item FK requires it).
-func (s *TurnService) RotateThreadCompacted(ctx context.Context, agentID, tagItemID, summary string) (*ActivatedThread, *JournalBatch, error) {
+func (s *RunService) RotateThreadCompacted(ctx context.Context, agentID, tagItemID, summary string) (*ActivatedThread, *JournalBatch, error) {
 	var activated *ActivatedThread
 	batch, err := journalTx(ctx, s, agentID, "rotate thread compacted",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -1001,42 +1001,42 @@ func (s *TurnService) RotateThreadCompacted(ctx context.Context, agentID, tagIte
 	return activated, batch, nil
 }
 
-// MidTurnRetainMode selects which of the running item's committed rows
+// MidRunRetainMode selects which of the running item's committed rows
 // a mid-loop rotation carries into the successor as ordered references.
-type MidTurnRetainMode int
+type MidRunRetainMode int
 
 const (
-	// RetainCurrentTurn keeps the whole current prompt: the user row
-	// and every completed assistant/tool round of the running item.
-	RetainCurrentTurn MidTurnRetainMode = iota
+	// RetainCurrentRun keeps the whole current prompt: the user row
+	// and every completed assistant/tool turn of the running item.
+	RetainCurrentRun MidRunRetainMode = iota
 	// RetainLatestBatch keeps only the trailing native batch — the
 	// latest assistant call group and its tool outcomes — so the
-	// summarizer may fold the prompt and earlier rounds into the
+	// summarizer may fold the prompt and earlier turns into the
 	// summary.
 	RetainLatestBatch
 )
 
-// midTurnRefreshPageLimit is the display page a committed mid-loop
+// midRunRefreshPageLimit is the display page a committed mid-loop
 // rotation carries on its refresh event — the same newest-page budget
 // the synchronization snapshot serves.
-const midTurnRefreshPageLimit = 20
+const midRunRefreshPageLimit = 20
 
-// RotateThreadMidTurn is the mid-loop automation's rotation: between
-// two completed rounds of one running prompt item, it creates the
+// RotateThreadMidRun is the mid-loop automation's rotation: between
+// two completed turns of one running prompt item, it creates the
 // linked successor, seeds the summary, stores the retained tail as
 // ordered references to the source rows, activates the successor, and
 // rebinds the item's subsequent writes there — one transaction, so a
-// half-rotated turn can never be observed. The item stays started and
-// unsettled: its own turn settles it, in the successor. The single
+// half-rotated run can never be observed. The item stays started and
+// unsettled: its own run settles it, in the successor. The single
 // refresh event carries the post-activation display page; no
 // thread_changed is minted, because the page is its superset and replay
 // applies journal order.
-func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, summary string, retain MidTurnRetainMode) (*ActivatedThread, *JournalBatch, error) {
+func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, summary string, retain MidRunRetainMode) (*ActivatedThread, *JournalBatch, error) {
 	var activated *ActivatedThread
-	batch, err := journalTx(ctx, s, agentID, "rotate thread mid-turn",
+	batch, err := journalTx(ctx, s, agentID, "rotate thread mid-run",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
 			if summary == "" {
-				return nil, errors.New("rotate thread mid-turn: empty summary")
+				return nil, errors.New("rotate thread mid-run: empty summary")
 			}
 			item, err := qtx.GetQueueItem(ctx, db.GetQueueItemParams{AgentID: agentID, ID: itemID})
 			if errors.Is(err, sql.ErrNoRows) {
@@ -1048,13 +1048,13 @@ func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, 
 				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
 			if item.Kind != itemKindPrompt {
-				return nil, fmt.Errorf("rotate thread mid-turn: item %s has kind %q", itemID, item.Kind)
+				return nil, fmt.Errorf("rotate thread mid-run: item %s has kind %q", itemID, item.Kind)
 			}
 			if !item.ThreadID.Valid {
 				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
 			source := item.ThreadID.String
-			// The rotation must land on the thread the turn is
+			// The rotation must land on the thread the run is
 			// actually writing: a stale active pointer means another
 			// boundary moved underneath the checkpoint.
 			active, err := qtx.GetActiveThreadID(ctx, agentID)
@@ -1065,9 +1065,9 @@ func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, 
 				return nil, err
 			}
 			if active != source {
-				return nil, fmt.Errorf("rotate thread mid-turn: active thread %q is not item %s's thread %q", active, itemID, source)
+				return nil, fmt.Errorf("rotate thread mid-run: active thread %q is not item %s's thread %q", active, itemID, source)
 			}
-			// Between rounds only: a checkpoint with an invocation
+			// Between turns only: a checkpoint with an invocation
 			// still open is not a boundary the rotation may cross.
 			open, err := qtx.CountOpenItemInvocations(ctx, db.CountOpenItemInvocationsParams{
 				AgentID: agentID, ItemID: itemID,
@@ -1076,10 +1076,10 @@ func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, 
 				return nil, err
 			}
 			if open != 0 {
-				return nil, fmt.Errorf("rotate thread mid-turn: item %s has %d open invocations", itemID, open)
+				return nil, fmt.Errorf("rotate thread mid-run: item %s has %d open invocations", itemID, open)
 			}
-			turnRows, err := qtx.ListItemTurnRows(ctx, db.ListItemTurnRowsParams{
-				AgentID: agentID, ThreadID: source, TurnID: itemID,
+			runRows, err := qtx.ListItemRunRows(ctx, db.ListItemRunRowsParams{
+				AgentID: agentID, ThreadID: source, RunID: itemID,
 			})
 			if err != nil {
 				return nil, err
@@ -1090,8 +1090,8 @@ func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, 
 				// declared calls plus everything after it — its
 				// outcomes in native order, parallel batch included.
 				retainFrom = -1
-				for i := len(turnRows) - 1; i >= 0; i-- {
-					row := turnRows[i]
+				for i := len(runRows) - 1; i >= 0; i-- {
+					row := runRows[i]
 					if row.Role != string(apitypes.ThreadRoleAssistant) || !row.ToolCalls.Valid {
 						continue
 					}
@@ -1102,24 +1102,24 @@ func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, 
 					break
 				}
 				if retainFrom < 0 {
-					return nil, fmt.Errorf("rotate thread mid-turn: item %s has no complete assistant/tool batch to retain", itemID)
+					return nil, fmt.Errorf("rotate thread mid-run: item %s has no complete assistant/tool batch to retain", itemID)
 				}
 				tools := 0
-				for _, row := range turnRows[retainFrom+1:] {
+				for _, row := range runRows[retainFrom+1:] {
 					if row.Role == string(apitypes.ThreadRoleTool) {
 						tools++
 					}
 				}
 				if tools == 0 {
-					return nil, fmt.Errorf("rotate thread mid-turn: item %s's latest batch has no tool outcomes", itemID)
+					return nil, fmt.Errorf("rotate thread mid-run: item %s's latest batch has no tool outcomes", itemID)
 				}
 			}
-			if len(turnRows[retainFrom:]) == 0 {
-				return nil, fmt.Errorf("rotate thread mid-turn: item %s retained no rows", itemID)
+			if len(runRows[retainFrom:]) == 0 {
+				return nil, fmt.Errorf("rotate thread mid-run: item %s retained no rows", itemID)
 			}
 
-			ids := make([]string, len(turnRows[retainFrom:]))
-			for i, src := range turnRows[retainFrom:] {
+			ids := make([]string, len(runRows[retainFrom:]))
+			for i, src := range runRows[retainFrom:] {
 				ids[i] = src.ID
 			}
 			row, _, threadID, err := s.seedCompactionSuccessor(ctx, qtx, agentID, itemID, summary, ids, stamp)
@@ -1140,7 +1140,7 @@ func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, 
 			}
 			// The refresh page reads the committed shape inside this
 			// transaction: divider, seeded summary, referenced rows.
-			page, err := threadpage.Read(ctx, qtx, agentID, "", midTurnRefreshPageLimit)
+			page, err := threadpage.Read(ctx, qtx, agentID, "", midRunRefreshPageLimit)
 			if err != nil {
 				return nil, err
 			}
@@ -1171,7 +1171,7 @@ func (s *TurnService) RotateThreadMidTurn(ctx context.Context, agentID, itemID, 
 // and snapshot read, so classification and the events it classifies can
 // never come from different snapshots. An agent whose journal is empty
 // reports head and floor zero.
-func (s *TurnService) agentCoords(ctx context.Context, q *db.Queries, agentID string) (head, floor int64, err error) {
+func (s *RunService) agentCoords(ctx context.Context, q *db.Queries, agentID string) (head, floor int64, err error) {
 	state, err := q.GetAgentSyncState(ctx, agentID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, nil
@@ -1184,7 +1184,7 @@ func (s *TurnService) agentCoords(ctx context.Context, q *db.Queries, agentID st
 // JournalStatus reports the database's history identity and one agent's
 // committed journal coordinates; historyID is immutable, so the single
 // SELECT is atomic by itself.
-func (s *TurnService) JournalStatus(ctx context.Context, agentID string) (string, int64, int64, error) {
+func (s *RunService) JournalStatus(ctx context.Context, agentID string) (string, int64, int64, error) {
 	head, floor, err := s.agentCoords(ctx, s.queries, agentID)
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("journal status: %w", err)
@@ -1199,7 +1199,7 @@ func (s *TurnService) JournalStatus(ctx context.Context, agentID string) (string
 // A cursor from another history, below the retention floor, or above
 // the committed head cannot resume — the caller recovers from a
 // snapshot instead.
-func (s *TurnService) ReplayAfter(ctx context.Context, agentID, historyID string, afterPos int64, limit int) (*JournalPage, error) {
+func (s *RunService) ReplayAfter(ctx context.Context, agentID, historyID string, afterPos int64, limit int) (*JournalPage, error) {
 	if limit < 1 {
 		limit = 1
 	}
@@ -1240,7 +1240,7 @@ func (s *TurnService) ReplayAfter(ctx context.Context, agentID, historyID string
 // splits a transaction: reading continues until a batch boundary lands
 // inside the answer, and a journal whose tail ends inside a batch is
 // corrupt — the read fails rather than return a partial page.
-func (s *TurnService) readEventsAfter(ctx context.Context, qtx *db.Queries, agentID string, afterPos int64, limit int) (*JournalPage, error) {
+func (s *RunService) readEventsAfter(ctx context.Context, qtx *db.Queries, agentID string, afterPos int64, limit int) (*JournalPage, error) {
 	rows, err := qtx.ListLifecycleEventsAfter(ctx, db.ListLifecycleEventsAfterParams{
 		AgentID: agentID,
 		Pos:     afterPos,
@@ -1284,7 +1284,7 @@ func (s *TurnService) readEventsAfter(ctx context.Context, qtx *db.Queries, agen
 // caller classifies it. Events past preHead mean the transaction
 // applied — the committed batch is reconstructed and returned — while
 // an unmoved head means nothing landed. nil always means "not applied".
-func (s *TurnService) readbackBatch(ctx context.Context, agentID string, preHead int64) *JournalBatch {
+func (s *RunService) readbackBatch(ctx context.Context, agentID string, preHead int64) *JournalBatch {
 	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil
@@ -1319,7 +1319,7 @@ func (s *TurnService) readbackBatch(ctx context.Context, agentID string, preHead
 // committed head and the active thread's newest display page, read in
 // one transaction so a separately fetched page can never be paired
 // with a newer head.
-func (s *TurnService) SyncSnapshot(ctx context.Context, agentID string, pageLimit int64) (*SyncSnapshot, error) {
+func (s *RunService) SyncSnapshot(ctx context.Context, agentID string, pageLimit int64) (*SyncSnapshot, error) {
 	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("sync snapshot: %w", err)
@@ -1394,7 +1394,7 @@ func (s *TurnService) SyncSnapshot(ctx context.Context, agentID string, pageLimi
 // blocks the remaining items. Once every item is settled, retention
 // runs: a journal that filled its budget before shutdown is trimmed at
 // boot, not after the next hundred appends.
-func (s *TurnService) recoverUnfinished(ctx context.Context) error {
+func (s *RunService) recoverUnfinished(ctx context.Context) error {
 	items, err := s.queries.ListUnfinishedItems(ctx)
 	if err != nil {
 		return fmt.Errorf("recover unfinished items: %w", err)
@@ -1445,7 +1445,7 @@ func (s *TurnService) recoverUnfinished(ctx context.Context) error {
 						inserted, err := s.insertRows(ctx, qtx, item.AgentID, item.ThreadID.String, stamp, []ThreadMessageDraft{{
 							Role:    apitypes.ThreadRoleError,
 							Content: interruptedNotice,
-							TurnID:  item.ID,
+							RunID:   item.ID,
 						}})
 						if err != nil {
 							return nil, err
@@ -1520,7 +1520,7 @@ func (s *TurnService) recoverUnfinished(ctx context.Context) error {
 // floor, then drop terminal item bookkeeping no retained event needs.
 // Unresolved items survive — restart recovery still depends on them.
 // Caller holds persistMu.
-func (s *TurnService) pruneJournalLocked(ctx context.Context, agentID string) error {
+func (s *RunService) pruneJournalLocked(ctx context.Context, agentID string) error {
 	tx, err := s.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

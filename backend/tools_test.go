@@ -1,6 +1,6 @@
 package backend_test
 
-// AgentTools pins the lane's per-turn fetch: the registry executables
+// AgentTools pins the lane's per-run fetch: the registry executables
 // an agent may use — globally enabled built-ins, inherited unless the
 // agent opted out — matched by id, plus the boot sync that must never
 // reset a saved global switch or drop an agent's opt-out.
@@ -22,7 +22,7 @@ import (
 
 // toolsDB boots a backend — real registry, real sync — and one agent
 // row.
-func toolsDB(t *testing.T, ephemeral bool) (*sql.DB, *db.Queries, *backend.TurnService) {
+func toolsDB(t *testing.T, ephemeral bool) (*sql.DB, *db.Queries, *backend.RunService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, ephemeral)
 	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
@@ -52,7 +52,7 @@ func builtinID(t *testing.T, queries *db.Queries) string {
 // fetchTools returns the catalog tool names AgentTools handed the
 // lane; the internal read_tool_output is filtered out so the catalog
 // pins below assert exactly the catalog.
-func fetchTools(t *testing.T, svc *backend.TurnService, agentID string) []string {
+func fetchTools(t *testing.T, svc *backend.RunService, agentID string) []string {
 	t.Helper()
 	resolved, err := svc.AgentTools(context.Background(), agentID)
 	if err != nil {
@@ -67,7 +67,7 @@ func fetchTools(t *testing.T, svc *backend.TurnService, agentID string) []string
 	return names
 }
 
-// Built-ins default ON and inherit: a fresh agent's first turn already
+// Built-ins default ON and inherit: a fresh agent's first run already
 // sees the built-in with no per-agent row written.
 func TestAgentToolsDefaultOnForFreshAgent(t *testing.T) {
 	_, _, svc := toolsDB(t, true)
@@ -255,12 +255,12 @@ func TestAgentToolsIncludesReadToolOutput(t *testing.T) {
 }
 
 // hasTool reports whether one resolved tool id is present.
-func hasTool(resolved backend.TurnTools, id string) bool {
+func hasTool(resolved backend.RunTools, id string) bool {
 	return slices.Contains(toolNames(resolved), id)
 }
 
 // toolNames lists the resolved tool ids.
-func toolNames(resolved backend.TurnTools) []string {
+func toolNames(resolved backend.RunTools) []string {
 	out := make([]string, 0, len(resolved.Infos))
 	for _, info := range resolved.Infos {
 		out = append(out, info.Name)
@@ -272,7 +272,7 @@ func toolNames(resolved backend.TurnTools) []string {
 // one call restores this agent's elided original, and another agent's
 // reference answers as an ordinary unknown-reference result.
 func TestAgentToolsReadToolOutputInvokesScopedRead(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	original := strings.Repeat("x", 3000)
 
@@ -296,7 +296,7 @@ func TestAgentToolsReadToolOutputInvokesScopedRead(t *testing.T) {
 		t.Fatalf("elide other row: %v", err)
 	}
 
-	resolved, err := turns.AgentTools(ctx, "research")
+	resolved, err := runs.AgentTools(ctx, "research")
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}
@@ -320,7 +320,7 @@ func TestAgentToolsReadToolOutputInvokesScopedRead(t *testing.T) {
 	}
 
 	// A malformed argument is the tool's own result, never an error:
-	// the model corrects its call instead of losing the turn.
+	// the model corrects its call instead of losing the run.
 	for args, want := range map[string]string{
 		``:                  "decode arguments",
 		`null`:              `"reference" is required`,
@@ -335,12 +335,12 @@ func TestAgentToolsReadToolOutputInvokesScopedRead(t *testing.T) {
 	}
 }
 
-// The restore re-serves the stored copy through this turn's scrubber:
+// The restore re-serves the stored copy through this run's scrubber:
 // a leak-shaped original stored by any writer comes back redacted, so
 // capture-time cleanliness never has to be trusted as permanent.
 func TestAgentToolsReadToolOutputScrubsRestore(t *testing.T) {
 	const raw = "sk-abcdefghijklmnop1234" // the pattern battery's api_key shape
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	seedRows(t, sqlDB, "research", []backend.ThreadMessageDraft{
 		userDraft("search", "t1"),
@@ -352,7 +352,7 @@ func TestAgentToolsReadToolOutputScrubsRestore(t *testing.T) {
 		t.Fatalf("elide seed row: %v", err)
 	}
 
-	resolved, err := turns.AgentTools(ctx, "research")
+	resolved, err := runs.AgentTools(ctx, "research")
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestAgentToolsReadToolOutputScrubsRestore(t *testing.T) {
 func TestAgentToolsReadToolOutputDeliversBounded(t *testing.T) {
 	huge := strings.Repeat("x", 70000)
 	jsonHuge := `{"blob":"` + strings.Repeat("y", 70000) + `"}` // valid JSON
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	seedRows(t, sqlDB, "research", []backend.ThreadMessageDraft{
 		userDraft("search", "t1"),
@@ -393,7 +393,7 @@ func TestAgentToolsReadToolOutputDeliversBounded(t *testing.T) {
 		t.Fatalf("elide seed rows: %v", err)
 	}
 
-	resolved, err := turns.AgentTools(ctx, "research")
+	resolved, err := runs.AgentTools(ctx, "research")
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}

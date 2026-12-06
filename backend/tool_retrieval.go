@@ -5,7 +5,7 @@ package backend
 // catalog entry: AgentTools offers it beside the effective ids for
 // every agent, so no catalog or grant state can strand a placeholder.
 // Hand-rolled rather than eino's typed wrappers because they answer a
-// malformed argument with an error, which fails the whole turn; here
+// malformed argument with an error, which fails the whole run; here
 // every failure is the tool's own result text, so the model can
 // correct its call and the outcome row still records why.
 
@@ -41,12 +41,12 @@ var readToolOutputInfo = &schema.ToolInfo{
 var readToolOutputInfoJSON, _ = json.Marshal(readToolOutputInfo)
 
 // readToolOutputTool restores one elided tool result by reference,
-// scoped to one agent. The scrubber is the assembling turn's: the
-// restored observable copy is redacted with the turn's current known
+// scoped to one agent. The scrubber is the assembling run's: the
+// restored observable copy is redacted with the run's current known
 // values, so capture-time cleanliness never has to be trusted as
 // permanent.
 type readToolOutputTool struct {
-	svc     *TurnService
+	svc     *RunService
 	agentID string
 	scrub   *security.Scrubber
 }
@@ -57,7 +57,7 @@ func (t *readToolOutputTool) Info(context.Context) (*schema.ToolInfo, error) {
 }
 
 // InvokableRun answers the model's call. A malformed argument is
-// returned as the result text, not a turn error: the model can correct
+// returned as the result text, not a run error: the model can correct
 // its own call, and the failure is captured as an ordinary outcome.
 func (t *readToolOutputTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
 	var call struct {
@@ -76,7 +76,7 @@ func (t *readToolOutputTool) InvokableRun(ctx context.Context, args string, _ ..
 		// restore did not happen and can correct the call.
 		return fmt.Sprintf("read_tool_output: %v", err), nil
 	}
-	// Redact with the turn's scrubber before the final bound: scrubbing
+	// Redact with the run's scrubber before the final bound: scrubbing
 	// can grow the text (each redaction marker outgrows a short secret),
 	// so the ceiling must see the grown size.
 	scrubbed, _ := t.scrub.ScrubString(text)

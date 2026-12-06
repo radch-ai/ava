@@ -1,13 +1,15 @@
 package agent
 
-// Turn failure rendering and reporting: how a failed turn reaches
+// Run failure rendering and reporting: how a failed run reaches
 // the wire and the thread.
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
+	"github.com/cloudwego/eino/adk"
 	"github.com/google/uuid"
 
 	"github.com/radch-ai/ava/backend"
@@ -26,12 +28,18 @@ func toolFailure(err error) (tool, cause string, ok bool) {
 	return terr.name, cleanToolError(terr), true
 }
 
-// turnError renders a turn failure for the wire: a tool failure
-// names its tool and shows its clean cause; anything else keeps its
-// own text. Rendering is unscrubbed — every caller scrubs exactly once
-// at the failing sink (failTurn at its entry; emitError's contract is
+// runError renders a run failure for the wire: a run that used up its
+// model calls gets one sentence naming the limit; a tool failure names
+// its tool and shows its clean cause; anything else keeps its own
+// text. Rendering is unscrubbed — every caller scrubs exactly once
+// at the failing sink (failRun at its entry; emitError's contract is
 // pre-scrubbed input), so error text takes one scrubbing pass.
-func turnError(err error) (text, toolName string) {
+func runError(err error) (text, toolName string) {
+	// The limit arrives inside eino's node frame. The frame stays in the
+	// log, which records the raw error; a row never carries it.
+	if errors.Is(err, adk.ErrExceedMaxIterations) {
+		return fmt.Sprintf("This run stopped at the limit of %d model calls. The work so far is kept in the thread.", maxTurnsPerRun), ""
+	}
 	tool, cause, ok := toolFailure(err)
 	if !ok {
 		return err.Error(), ""
@@ -49,7 +57,7 @@ const invokeHarnessFrame = "[LocalFunc] "
 // rather than how it was invoked. Any other wrapping keeps its
 // context — a tool's own "fetch customer record: ..." survives.
 // The rendering is unscrubbed; its sinks scrub — the recorder's
-// outcome row applies cleanCopy, failTurn scrubs at entry, and
+// outcome row applies cleanCopy, failRun scrubs at entry, and
 // emitError requires pre-scrubbed input.
 func cleanToolError(err error) string {
 	var terr *toolError
@@ -73,17 +81,17 @@ func fanOutScrubber(text string) string {
 	return scrubbed
 }
 
-// failTurn ends a failed turn and settles its item, reporting whether
+// failRun ends a failed run and settles its item, reporting whether
 // a terminal outcome committed. The item always reaches a terminal
 // outcome — otherwise a restart would misreport it as interrupted. A
-// turn-level failure (no tool attribution) carries one persisted error
+// run-level failure (no tool attribution) carries one persisted error
 // row, committed with the outcome, so live and reloaded state converge
 // on the same row: the row rides the lifecycle event and no transient
 // notice repeats it. A tool-attributed failure's own row already
 // carries the failure, so the durable batch is the whole report. When
 // the durable write itself fails, the client gets the transient notice
 // and the caller knows the outcome is unrecorded.
-func (a *UserAgent) failTurn(ctx context.Context, msgID, message, toolName string) bool {
+func (a *UserAgent) failRun(ctx context.Context, msgID, message, toolName string) bool {
 	// The sink is the one scrub boundary: whether the text lands in a
 	// durable error row or a transient broadcast, it must not carry a
 	// credential the admission chain scrubbed everywhere else.
@@ -95,14 +103,14 @@ func (a *UserAgent) failTurn(ctx context.Context, msgID, message, toolName strin
 				ID:      uuid.NewString(),
 				Role:    apitypes.ThreadRoleError,
 				Content: message,
-				TurnID:  msgID,
+				RunID:   msgID,
 			}}
 		}
 		err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 			return a.journal.FinishItem(ctx, a.state.agentID, msgID, apitypes.ItemFailed, "", drafts)
 		})
 		if err == nil {
-			a.clearTurnPrefix()
+			a.clearRunPrefix()
 			return true
 		}
 		a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("persist item outcome")
@@ -112,17 +120,17 @@ func (a *UserAgent) failTurn(ctx context.Context, msgID, message, toolName strin
 }
 
 // emitError reports a transient failure to the lane's connections. The
-// replay prefix retires first: nothing replays after the turn is over.
+// replay prefix retires first: nothing replays after the run is over.
 // Durable failures arrive as lifecycle events instead. Callers hand over
 // already-scrubbed text — the boundary rule is one scrubbing pass at the
-// failing sink's caller, exactly as failTurn does.
-func (a *UserAgent) emitError(ctx context.Context, message, tool, turnID string) {
-	a.clearTurnPrefix()
+// failing sink's caller, exactly as failRun does.
+func (a *UserAgent) emitError(ctx context.Context, message, tool, runID string) {
+	a.clearRunPrefix()
 	_ = a.state.conns.WriteJSON(ctx, wstypes.Event{
 		Type:    wstypes.EventTypeError,
 		AgentID: a.state.agentID,
 		Data: wstypes.ErrorEvent{
-			TurnID:  turnID,
+			RunID:   runID,
 			Message: message,
 			Tool:    tool,
 		},

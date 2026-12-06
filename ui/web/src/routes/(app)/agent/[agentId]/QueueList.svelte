@@ -17,7 +17,7 @@
 	}: {
 		items: QueueItem[]
 		/** The send-now reservation: pinned above the waiting items,
-		 * action-less — its turn comes next regardless. */
+		 * action-less — its run comes next regardless. */
 		next?: QueueItem | null
 		paused?: boolean
 		pendingId?: string | null

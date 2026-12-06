@@ -14,7 +14,7 @@ const (
 	// resolving its thread; a prompt's user row commits with it.
 	LifecycleItemStarted = "item_started"
 	// LifecycleMessageCommitted reports a nonterminal assistant row
-	// committed mid-turn, carrying its canonical row identity.
+	// committed mid-run, carrying its canonical row identity.
 	LifecycleMessageCommitted = "message_committed"
 	// LifecycleToolStarted reports one invocation authorized to begin.
 	LifecycleToolStarted = "tool_started"
@@ -53,7 +53,7 @@ type LifecycleEvent struct {
 	BatchEnd bool   `json:"batchEnd"`
 	Kind     string `json:"kind"`
 	ItemID   string `json:"itemId"`
-	// ItemKind classifies the submission: a prompt runs a model turn, a
+	// ItemKind classifies the submission: a prompt drives a model run, a
 	// command switches threads.
 	ItemKind string `json:"itemKind,omitempty"`
 	// Content is the submission text, carried by item_accepted and by

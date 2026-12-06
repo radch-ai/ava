@@ -1,7 +1,7 @@
 package agent_test
 
-// Synchronization hand-off pins: a connection registered mid-turn receives
-// the runtime snapshot and the live turn's prefix before the chunks still to
+// Synchronization hand-off pins: a connection registered mid-run receives
+// the runtime snapshot and the live run's prefix before the chunks still to
 // come, the prefix's sequence is what the next chunk continues, and a
 // hand-off never claims readiness for a position the committed head has
 // already passed. This is the lane side of the protocol; the gateway's own
@@ -45,7 +45,7 @@ func readSyncReady(t *testing.T, mgr *agent.UserAgentManager, agentID, connID st
 	}
 }
 
-func TestHandOffMidTurnDeliversQueueThenPrefix(t *testing.T) {
+func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
 	url, release := gatedStream(t)
 	mgr := newJournaledManager(t,
 		&agent.UserAgentManagerOptions{
@@ -76,7 +76,7 @@ func TestHandOffMidTurnDeliversQueueThenPrefix(t *testing.T) {
 	require.NotNil(t, ready.Queue.Active)
 	require.Equal(t, itemID, ready.Queue.Active.ID)
 	require.NotEmpty(t, ready.Queue.Active.UserMessageID,
-		"the joiner can render the running turn's user row")
+		"the joiner can render the active run's user row")
 	require.Empty(t, ready.Queue.Items)
 	require.False(t, ready.Queue.Paused)
 	require.NotNil(t, ready.Prefix)
@@ -135,7 +135,7 @@ func TestHandOffWithoutWorkerSubscribes(t *testing.T) {
 	require.Nil(t, agent.Worker(mgr, "agent-nolane"), "the hand-off must not spawn a worker")
 	require.Empty(t, ready.Queue.Items)
 	require.False(t, ready.Queue.Paused)
-	require.Nil(t, ready.Prefix, "no turn runs, so there is no prefix")
+	require.Nil(t, ready.Prefix, "no run is in progress, so there is no prefix")
 	require.Equal(t, 1, agent.ConnCount(mgr, "agent-nolane"))
 }
 
@@ -187,7 +187,7 @@ func TestHandOffChunkContiguity(t *testing.T) {
 			fmt.Sprintf("join-%d", i), sc2, head)
 		require.NoError(t, err)
 		require.True(t, registered)
-		var prefix *wstypes.TurnPrefix
+		var prefix *wstypes.RunPrefix
 		for prefix == nil {
 			ev := readEvent(t, c2)
 			if ev.Type == wstypes.EventTypeSyncReady {
@@ -195,7 +195,7 @@ func TestHandOffChunkContiguity(t *testing.T) {
 				prefix = ready.Prefix
 			}
 		}
-		require.NotNil(t, prefix, "join %d: mid-turn hand-off must carry a prefix", i)
+		require.NotNil(t, prefix, "join %d: mid-run hand-off must carry a prefix", i)
 		// The first chunk after ready must continue the prefix exactly.
 		last := prefix.LastSeq
 		for range 3 {

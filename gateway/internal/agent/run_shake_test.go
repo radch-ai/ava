@@ -4,7 +4,7 @@ package agent_test
 // call, leaves the active thread alone, elides only old large tool
 // results, keeps the queue moving, pauses on failure like any command,
 // and makes the placeholder resolvable by the read_tool_output tool the
-// next turn is offered.
+// next run is offered.
 
 import (
 	"bytes"
@@ -29,10 +29,10 @@ import (
 	"github.com/radch-ai/ava/gateway/wstypes"
 )
 
-// seedTurn is one conversation turn the lane's shake reads: a prompt, an
+// seedRun is one conversation run the lane's shake reads: a prompt, an
 // assistant call group, and the outcome row.
-type seedTurn struct {
-	turnID string
+type seedRun struct {
+	runID  string
 	callID string
 	rowID  string
 	name   string
@@ -40,44 +40,44 @@ type seedTurn struct {
 	err    *string
 }
 
-// seedConversation writes the turns directly, oldest first — storage
+// seedConversation writes the runs directly, oldest first — storage
 // shape only; the write path itself is pinned in the backend's tests.
-func seedConversation(t *testing.T, sqlDB *sql.DB, agentID string, turns []seedTurn) {
+func seedConversation(t *testing.T, sqlDB *sql.DB, agentID string, runs []seedRun) {
 	t.Helper()
 	threadID := agentID + "-t1"
-	// Seeded in the past: the live turn mints its own rising stamps, and
+	// Seeded in the past: the live run mints its own rising stamps, and
 	// fixtures stamped at call time could sort inside them.
 	base := time.Now().Add(-time.Hour).UnixMilli()
 	at := base
-	for i, turn := range turns {
+	for i, run := range runs {
 		at++
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 			 VALUES (?, ?, 'user', ?, ?, ?, ?)`,
-			fmt.Sprintf("%s-user-%d", agentID, i), agentID, "prompt "+turn.turnID, at, turn.turnID, threadID); err != nil {
+			fmt.Sprintf("%s-user-%d", agentID, i), agentID, "prompt "+run.runID, at, run.runID, threadID); err != nil {
 			t.Fatalf("seed user row %d: %v", i, err)
 		}
 		calls, err := json.Marshal([]backend.AgentThreadCall{{
-			ID: turn.callID, Name: turn.name, Arguments: `{"query":"x"}`,
+			ID: run.callID, Name: run.name, Arguments: `{"query":"x"}`,
 		}})
 		require.NoError(t, err)
 		at++
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, tool_calls, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id)
 			 VALUES (?, ?, 'assistant', '', ?, ?, ?, ?)`,
-			fmt.Sprintf("%s-group-%d", agentID, i), agentID, at, turn.turnID, string(calls), threadID); err != nil {
+			fmt.Sprintf("%s-group-%d", agentID, i), agentID, at, run.runID, string(calls), threadID); err != nil {
 			t.Fatalf("seed group %d: %v", i, err)
 		}
 		env, err := json.Marshal(backend.ToolEnvelope{
-			Name: turn.name, CallID: turn.callID, Args: json.RawMessage(`{"query":"x"}`),
-			Result: turn.result, Error: turn.err,
+			Name: run.name, CallID: run.callID, Args: json.RawMessage(`{"query":"x"}`),
+			Result: run.result, Error: run.err,
 		})
 		require.NoError(t, err)
 		at++
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 			 VALUES (?, ?, 'tool', ?, ?, ?, ?)`,
-			turn.rowID, agentID, string(env), at, turn.turnID, threadID); err != nil {
+			run.rowID, agentID, string(env), at, run.runID, threadID); err != nil {
 			t.Fatalf("seed tool row %d: %v", i, err)
 		}
 	}
@@ -85,7 +85,7 @@ func seedConversation(t *testing.T, sqlDB *sql.DB, agentID string, turns []seedT
 
 // laneShakeManager wires the lane to a real backend whose shakes and
 // retrieval reads are the backend's own.
-func laneShakeManager(t *testing.T, llm *contextLLM, svc *backend.TurnService, hook *journalHook) *agent.UserAgentManager {
+func laneShakeManager(t *testing.T, llm *contextLLM, svc *backend.RunService, hook *journalHook) *agent.UserAgentManager {
 	t.Helper()
 	if hook == nil {
 		hook = &journalHook{}
@@ -168,10 +168,10 @@ func TestShakeLaneElidesWithoutModel(t *testing.T) {
 	llm := newContextLLM(t) // any model request would land here
 	sqlDB, svc := contextBackend(t, "agent-shake")
 	big := strings.Repeat("x", 3000)
-	seedConversation(t, sqlDB, "agent-shake", []seedTurn{
-		{turnID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
-		{turnID: "t1b", callID: "call-small", rowID: "row-small", name: "fetch", result: "tiny"},
-		{turnID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: big},
+	seedConversation(t, sqlDB, "agent-shake", []seedRun{
+		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
+		{runID: "t1b", callID: "call-small", rowID: "row-small", name: "fetch", result: "tiny"},
+		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: big},
 	})
 	mgr := laneShakeManager(t, llm, svc, nil)
 
@@ -217,9 +217,9 @@ func TestShakeLaneElidesWithoutModel(t *testing.T) {
 func TestShakeLaneQueueContinues(t *testing.T) {
 	llm := newContextLLM(t, sseChunk("after shake"))
 	sqlDB, svc := contextBackend(t, "agent-shakeq")
-	seedConversation(t, sqlDB, "agent-shakeq", []seedTurn{
-		{turnID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: strings.Repeat("x", 3000)},
-		{turnID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
+	seedConversation(t, sqlDB, "agent-shakeq", []seedRun{
+		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: strings.Repeat("x", 3000)},
+		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
 	})
 	mgr := laneShakeManager(t, llm, svc, nil)
 
@@ -252,7 +252,7 @@ func TestShakeLaneFailurePauses(t *testing.T) {
 	promptID, err := admitItem(t, mgr, "agent-shakef", "conn-1", sc, "queued behind", nil, "")
 	require.NoError(t, err)
 
-	failure := readTurnError(t, c)
+	failure := readRunError(t, c)
 	require.Equal(t, errSink.Error(), failure.Message)
 	paused := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool { return p.Paused })
 	require.Len(t, paused.Items, 1)
@@ -265,9 +265,9 @@ func TestShakeLaneCancelBeforeCommitIsQuietStop(t *testing.T) {
 	llm := newContextLLM(t)
 	sqlDB, svc := contextBackend(t, "agent-shakec")
 	big := strings.Repeat("x", 3000)
-	seedConversation(t, sqlDB, "agent-shakec", []seedTurn{
-		{turnID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
-		{turnID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
+	seedConversation(t, sqlDB, "agent-shakec", []seedRun{
+		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
+		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
 	})
 	entered := make(chan struct{})
 	blocked := func(ctx context.Context, _, _ string) (int, *backend.JournalBatch, error) {
@@ -294,14 +294,14 @@ func TestShakeLaneCancelBeforeCommitIsQuietStop(t *testing.T) {
 // The placeholder is resolvable: the model calls read_tool_output with
 // the reference and receives the exact stored original, captured as an
 // ordinary tool row.
-func TestShakeLaneRetrievalRound(t *testing.T) {
+func TestShakeLaneRetrievalTurn(t *testing.T) {
 	big := strings.Repeat("x", 3000)
 	sqlDB, svc := contextBackend(t, "agent-shaker")
-	seedConversation(t, sqlDB, "agent-shaker", []seedTurn{
-		{turnID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
-		{turnID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
+	seedConversation(t, sqlDB, "agent-shaker", []seedRun{
+		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
+		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
 	})
-	// The model's first round restores the reference, the second answers.
+	// The model's first turn restores the reference, the second answers.
 	llm := newContextLLM(t,
 		toolCallArgsChunk("read_tool_output", "call-restore", `{"reference":"row-big"}`)+toolCallDone(),
 		sseChunk("restored"))
@@ -339,9 +339,9 @@ func TestShakeLaneRetrievalRound(t *testing.T) {
 func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 	sqlDB, svc := contextBackend(t, "agent-shakecold")
 	big := strings.Repeat("x", 3000)
-	seedConversation(t, sqlDB, "agent-shakecold", []seedTurn{
-		{turnID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
-		{turnID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
+	seedConversation(t, sqlDB, "agent-shakecold", []seedRun{
+		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
+		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
 	})
 	silent := newContextLLM(t)
 	c, sc := wsPair(t)
@@ -411,7 +411,7 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 	sqlDB, svc := contextBackend(t, "agent-shakeredact")
 
 	// The scripted provider's queue grows as the test learns the minted
-	// row id: the restore round must name it.
+	// row id: the restore turn must name it.
 	var mu sync.Mutex
 	var responses []string
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -433,8 +433,8 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 	mu.Lock()
 	responses = []string{
 		toolCallChunk("echo_tool") + toolCallDone(),
-		sseChunk("done"),        // turn A settles
-		sseChunk("tail answer"), // turn B: the protected active tail
+		sseChunk("done"),        // run A settles
+		sseChunk("tail answer"), // run B: the protected active tail
 	}
 	mu.Unlock()
 
@@ -445,14 +445,14 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel:   fixedResolver(llm.URL),
 		GetAgentThread: svc.GetAgentThread,
-		Tools: func(ctx context.Context, agentID string) (backend.TurnTools, error) {
+		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
 			resolved, err := svc.AgentTools(ctx, agentID)
 			if err != nil {
-				return backend.TurnTools{}, err
+				return backend.RunTools{}, err
 			}
 			info, err := leaky.Info(ctx)
 			if err != nil {
-				return backend.TurnTools{}, err
+				return backend.RunTools{}, err
 			}
 			resolved.Impls = append(resolved.Impls, leaky)
 			resolved.Infos = append(resolved.Infos, info)

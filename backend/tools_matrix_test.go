@@ -2,7 +2,7 @@ package backend_test
 
 // The effective-tool predicate has one definition — the
 // agent_effective_tools view — and this test is its migration guard:
-// both view-backed queries (the turn's resolution and the
+// both view-backed queries (the run's resolution and the
 // per-invocation authorization fold) must report the seeded oracle's
 // set across every toggle permutation.
 
@@ -70,7 +70,7 @@ func TestEnablementEncodingsAgree(t *testing.T) {
 				}
 			}
 
-			// The turn's resolution: it lists exactly the effective set.
+			// The run's resolution: it lists exactly the effective set.
 			rows, err := queries.ResolveAgentToolsDetailed(ctx, "a1")
 			if err != nil {
 				t.Fatalf("resolve: %v", err)

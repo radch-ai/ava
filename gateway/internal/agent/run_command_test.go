@@ -1,6 +1,6 @@
 package agent_test
 
-// Command-turn pins: a /new or /reset item executes as one durable
+// Command-run pins: a /new or /reset item executes as one durable
 // thread switch — no model call, no user row, one two-event lifecycle
 // batch — while queueing, promotion, failure, and stop behave like any
 // other item.
@@ -24,7 +24,7 @@ import (
 
 // commandManager wires the lane to the real backend, with no switch
 // override.
-func commandManager(t *testing.T, llm *contextLLM, svc *backend.TurnService,
+func commandManager(t *testing.T, llm *contextLLM, svc *backend.RunService,
 	hook func(ctx context.Context, agentID, itemID string) (*backend.ActivatedThread, *backend.JournalBatch, error)) *agent.UserAgentManager {
 	t.Helper()
 	return hookedManager(t, &agent.UserAgentManagerOptions{
@@ -56,8 +56,8 @@ func readUntilCommandCompleted(t *testing.T, c *websocket.Conn) apitypes.Lifecyc
 	}
 }
 
-// awaitFirstChunk blocks until the running turn streams its first
-// chunk, so the turn is genuinely in flight.
+// awaitFirstChunk blocks until the active run streams its first
+// chunk, so the run is genuinely in flight.
 func awaitFirstChunk(t *testing.T, c *websocket.Conn) {
 	t.Helper()
 	for {
@@ -68,13 +68,13 @@ func awaitFirstChunk(t *testing.T, c *websocket.Conn) {
 	}
 }
 
-// readTurnError drains frames up to a turn error's payload.
-func readTurnError(t *testing.T, c *websocket.Conn) wstypes.ErrorEvent {
+// readRunError drains frames up to a run error's payload.
+func readRunError(t *testing.T, c *websocket.Conn) wstypes.ErrorEvent {
 	t.Helper()
 	return eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
 }
 
-// A command is the whole turn: the thread switch commits with its two
+// A command is the whole run: the thread switch commits with its two
 // lifecycle events, the divider rides thread_changed, and nothing else
 // runs.
 func TestCommandCreatesThreadWithoutModel(t *testing.T) {
@@ -112,7 +112,7 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 			require.Equal(t, "New session", payload.Divider.Content)
 			require.NotEmpty(t, payload.Divider.CreatedAt)
 
-			// The turn ends: the active item clears, nothing pends.
+			// The run ends: the active item clears, nothing pends.
 			final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
 				return p.Active == nil
 			})
@@ -141,8 +141,8 @@ func TestCommandBypassesModelResolution(t *testing.T) {
 		ResolveModel: func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			return backend.ResolvedModel{}, errSink
 		},
-		Tools: func(ctx context.Context, agentID string) (backend.TurnTools, error) {
-			return backend.TurnTools{}, errSink
+		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
+			return backend.RunTools{}, errSink
 		},
 		GetAgentThread: func(ctx context.Context, agentID string) ([]backend.AgentThreadMessage, error) {
 			return nil, errSink
@@ -161,7 +161,7 @@ func TestCommandBypassesModelResolution(t *testing.T) {
 	require.Equal(t, payload.ThreadID, activeThreadRow(t, sqlDB, "agent-cmdx"))
 }
 
-// A command queued behind a running prompt waits its turn: the prompt
+// A command queued behind a running prompt waits behind it: the prompt
 // finishes in the old thread, the switch commits, and the prompt
 // behind the command sees only the new thread's context.
 func TestCommandQueuedBehindPrompt(t *testing.T) {
@@ -213,7 +213,7 @@ func TestCommandSendNowPromotion(t *testing.T) {
 
 	c, sc := wsPair(t)
 	submit(t, mgr, "agent-cmdsn", "conn-1", sc, "prompt A")
-	// Promotion only interrupts a running turn: wait until A streams.
+	// Promotion only interrupts an active run: wait until A streams.
 	awaitFirstChunk(t, c)
 	cmdID, err := admitItem(t, mgr, "agent-cmdsn", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
@@ -252,7 +252,7 @@ func TestCommandFailurePausesAndReports(t *testing.T) {
 	bID, err := admitItem(t, mgr, "agent-cmdf", "conn-1", sc, "prompt B", nil, "")
 	require.NoError(t, err)
 
-	failure := readTurnError(t, c)
+	failure := readRunError(t, c)
 	require.Equal(t, errSink.Error(), failure.Message)
 	paused := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
 		return p.Paused
@@ -290,7 +290,7 @@ func TestCommandFailureShowsBackendWrapOnce(t *testing.T) {
 	_, err := admitItem(t, mgr, "agent-cmdw", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
 
-	failure := readTurnError(t, c)
+	failure := readRunError(t, c)
 	require.Equal(t, "create thread: sink unavailable", failure.Message)
 	require.Equal(t, "agent-cmdw-t1", activeThreadRow(t, sqlDB, "agent-cmdw"))
 }
@@ -376,7 +376,7 @@ func TestCommandDrainingAdmitsNothing(t *testing.T) {
 		close(entered)
 		<-release
 		// The queued intent still commits: the drain's interrupt ends
-		// the turn, not the durability of a claimed switch.
+		// the run, not the durability of a claimed switch.
 		return svc.ExecuteThreadSwitch(context.Background(), agentID, itemID)
 	}
 	mgr := commandManager(t, llm, svc, parked)

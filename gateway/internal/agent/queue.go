@@ -1,7 +1,7 @@
 package agent
 
 // The authoritative per-agent queue: pending prompts, the reserved
-// next item, the active turn, and the pause gate. Manager-owned, so
+// next item, the active run, and the pause gate. Manager-owned, so
 // the queue and its subscriptions outlive the disposable runtime
 // worker.
 
@@ -44,10 +44,10 @@ type queuedItem struct {
 	model   *apitypes.ModelEntry
 }
 
-// turnClaim is an item moving to execution, with the context the turn
+// runClaim is an item moving to execution, with the context the run
 // runs on. The persisted user row's identity is assigned by the backend
-// when the turn starts, so the claim carries none.
-type turnClaim struct {
+// when the run starts, so the claim carries none.
+type runClaim struct {
 	item *queuedItem
 	ctx  context.Context
 }
@@ -79,18 +79,18 @@ type agentState struct {
 	// nil both for default routing and while unpaused. A paused
 	// send_now rebinds the pending entries captured on it.
 	pauseModel *apitypes.ModelEntry
-	cancel     context.CancelFunc // cancels the active item's turn ctx
+	cancel     context.CancelFunc // cancels the active item's run ctx
 	// checking is the queued item the pre-prompt checker holds, with
 	// its own cancellable context; the loop goroutine is the only
 	// registrar. Both mu-guarded.
 	checking    *queuedItem
 	checkCancel context.CancelFunc // cancels the checker's ctx
-	// halted stops all dispatch after a turn whose terminal outcome
+	// halted stops all dispatch after a run whose terminal outcome
 	// could not be recorded; only service recovery — which settles the
 	// stuck item before the next process serves the lane — clears it.
 	halted bool
 
-	// rootCtx parents every turn's context; the manager's root, set
+	// rootCtx parents every run's context; the manager's root, set
 	// once when the state is created.
 	rootCtx context.Context
 
@@ -106,9 +106,9 @@ type agentState struct {
 	// draining gates admission and claims for good once shutdown starts.
 	draining atomic.Bool
 
-	// turnWG counts claimed turns still settling; the manager's Drain
+	// runWG counts claimed runs still settling; the manager's Drain
 	// waits on it instead of polling the lane flags.
-	turnWG *sync.WaitGroup
+	runWG *sync.WaitGroup
 
 	// workerMu guards the disposable runtime worker handle; the
 	// queue itself never depends on it.
@@ -116,12 +116,12 @@ type agentState struct {
 	worker   *UserAgent
 }
 
-func newAgentState(agentID string, rootCtx context.Context, turnWG *sync.WaitGroup, logger zerolog.Logger) *agentState {
+func newAgentState(agentID string, rootCtx context.Context, runWG *sync.WaitGroup, logger zerolog.Logger) *agentState {
 	s := &agentState{
 		agentID: agentID,
 		rootCtx: rootCtx,
 		conns:   wsconn.NewBroadcaster(logger),
-		turnWG:  turnWG,
+		runWG:   runWG,
 	}
 	s.publish = func(ev wstypes.QueueStateEvent) {
 		_ = s.conns.WriteJSON(context.Background(), wstypes.Event{
@@ -137,7 +137,7 @@ func newAgentState(agentID string, rootCtx context.Context, turnWG *sync.WaitGro
 func (s *agentState) drainingNow() bool { return s.draining.Load() }
 
 // beginDrain gates the queue against new admissions and further
-// claims; the active turn, if any, keeps settling.
+// claims; the active run, if any, keeps settling.
 func (s *agentState) beginDrain() { s.draining.Store(true) }
 
 // admit records one submission and queues it. The capacity and drain
@@ -201,7 +201,7 @@ func (s *agentState) admit(itemID, content string, model *apitypes.ModelEntry, k
 // queue snapshots around it share one serialization, so a subscriber
 // applies durable facts in commit order. Publication is best-effort —
 // a device that misses frames resynchronizes from the journal, which
-// is why nothing here can fail a turn.
+// is why nothing here can fail a run.
 func (s *agentState) publishLifecycleLocked(batch *backend.JournalBatch) {
 	if batch == nil || len(batch.Events) == 0 {
 		return
@@ -273,10 +273,10 @@ func (s *agentState) nextSlotCount() int {
 // head when not paused. The claim publishes nothing: the
 // waiting→executing projection lands after the backend commits the
 // item's start (startItem), so no subscriber ever sees a running item
-// whose user row does not exist. The turn context is installed with the
+// whose user row does not exist. The run context is installed with the
 // claim so an interrupt can land before streaming starts. Returns nil
 // when nothing may run now.
-func (s *agentState) claim() *turnClaim {
+func (s *agentState) claim() *runClaim {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 
@@ -298,21 +298,21 @@ func (s *agentState) claim() *turnClaim {
 	claim := s.activateLocked(item)
 	// Every claim is settled by exactly one finish: Drain waits on this
 	// count instead of sampling the lane flags.
-	s.turnWG.Add(1)
+	s.runWG.Add(1)
 	s.mu.Unlock()
 	return claim
 }
 
-// activateLocked installs the item as active with a fresh turn
+// activateLocked installs the item as active with a fresh run
 // context; caller holds mu.
-func (s *agentState) activateLocked(item *queuedItem) *turnClaim {
+func (s *agentState) activateLocked(item *queuedItem) *runClaim {
 	ctx, cancel := context.WithCancel(s.rootCtx)
 	s.active = item
 	s.cancel = cancel
 	// The backend assigns the user row when the item starts; commands
 	// never own one.
 	s.userMsgID = ""
-	return &turnClaim{item: item, ctx: ctx}
+	return &runClaim{item: item, ctx: ctx}
 }
 
 // peekClaimable reports the item claim() would hand out next, without
@@ -354,19 +354,19 @@ func (s *agentState) clearChecking() {
 	s.checkCancel = nil
 }
 
-// finish records the active turn's end and reports whether another
+// finish records the active run's end and reports whether another
 // item may run now. outcomeTerminalUnrecorded stops the lane for good:
 // a terminal outcome nobody recorded must not be overtaken by any later
 // item, so only service recovery clears it. outcomeMessageFailed arms
 // the pause gate, and only while waiting work remains: the gate exists
 // to hold items queued before the failure, so an empty queue never
-// pauses — the next prompt runs normally. The failed turn's selection
+// pauses — the next prompt runs normally. The failed run's selection
 // rides the gate so a paused send_now can rebind the entries sharing
 // it. Every other outcome leaves dispatch alone.
 //
-// The turn's context is cancelled here: it exists for exactly one turn,
+// The run's context is cancelled here: it exists for exactly one run,
 // and nothing outside it may keep work alive after settlement.
-func (s *agentState) finish(outcome turnOutcome) bool {
+func (s *agentState) finish(outcome runOutcome) bool {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 
@@ -389,18 +389,18 @@ func (s *agentState) finish(outcome turnOutcome) bool {
 
 	s.publish(snapshot)
 	// Cancel is idempotent and takes no other lock, so finishing the
-	// turn under pubMu is safe.
+	// run under pubMu is safe.
 	if cancel != nil {
 		defer cancel()
 	}
-	s.turnWG.Done()
+	s.runWG.Done()
 	return canRun
 }
 
 // sendNow promotes one pending item to run next. The first
 // reservation wins; a repeat for the already-reserved item is an
-// idempotent ack. The active turn, if any, is interrupted through
-// the cancel captured with the reservation — never a later turn's.
+// idempotent ack. The active run, if any, is interrupted through
+// the cancel captured with the reservation — never a later run's.
 //
 // Model is the caller's current selection and applies only while
 // paused — the recovery path: every waiting entry captured on the
@@ -457,7 +457,7 @@ func (s *agentState) sendNow(itemID string, model *apitypes.ModelEntry) (*queued
 
 	// The interrupt and the spawn sit outside pubMu: the reservation
 	// is already published, and the cancel was captured with it — it
-	// can only ever name the interrupted turn, never a later one.
+	// can only ever name the interrupted run, never a later one.
 	if cancel != nil {
 		cancel()
 	}
@@ -497,7 +497,7 @@ func sameModelEntry(a, b *apitypes.ModelEntry) bool {
 	return *a == *b
 }
 
-// interruptActive cancels the active turn's context and any running
+// interruptActive cancels the active run's context and any running
 // pre-prompt checker's, if either exists. Manual stops and send-now
 // share this; neither pauses the queue.
 func (s *agentState) interruptActive() {
@@ -513,13 +513,13 @@ func (s *agentState) interruptActive() {
 	}
 }
 
-// stopNow is the Stop button: interrupt the active turn and, while
+// stopNow is the Stop button: interrupt the active run and, while
 // waiting work remains, arm the pause gate so the queue does not
 // continue on its own — the stopper decides what runs next, and
-// Send immediately is the resume. The stopped turn's selection rides
+// Send immediately is the resume. The stopped run's selection rides
 // the gate like a failure's. An already-armed gate is never
 // rewritten: its recorded selection names what failed, and a stop
-// with no turn to interrupt has nothing to attribute. An existing
+// with no run to interrupt has nothing to attribute. An existing
 // reservation wins: it was an explicit send-now and claims
 // momentarily; an empty queue only interrupts, per the arming
 // invariant. A stop during the pre-prompt checker aborts it and
@@ -528,10 +528,10 @@ func (s *agentState) interruptActive() {
 func (s *agentState) stopNow() {
 	// The interrupt lands before the publication boundary is taken: a
 	// durable mutation in flight runs under pubMu and may itself be
-	// waiting on this turn's context, so the cancel must never queue
+	// waiting on this run's context, so the cancel must never queue
 	// behind the boundary it is meant to release. The selection the
 	// gate attributes is read after, off the settled (or settling)
-	// turn — a stop is a stop whether or not the turn got there first.
+	// run — a stop is a stop whether or not the run got there first.
 	s.interruptActive()
 
 	s.pubMu.Lock()
@@ -599,7 +599,7 @@ func (s *agentState) stateSnapshot() wstypes.QueueStateEvent {
 }
 
 // runnableLocked reports whether claim() would hand out an item right
-// now: not draining, not halted, no active turn, and either a reserved
+// now: not draining, not halted, no active run, and either a reserved
 // send-now or a FIFO head past the pause gate. claim and the respawn
 // path share this one predicate by construction — two hand-kept
 // copies of "may run" drift (a copy missing the halt gate

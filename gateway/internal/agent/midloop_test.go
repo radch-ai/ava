@@ -29,8 +29,8 @@ import (
 	"github.com/radch-ai/ava/gateway/wstypes"
 )
 
-// midLoopLLM serves the three call shapes a mid-turn checkpoint makes:
-// scripted SSE rounds for the prompt's model requests (optionally gated
+// midLoopLLM serves the three call shapes a mid-run checkpoint makes:
+// scripted SSE turns for the prompt's model requests (optionally gated
 // per request), and scripted JSON completions for the summarization
 // calls (optionally parked). Every request body is recorded verbatim.
 type midLoopLLM struct {
@@ -39,11 +39,11 @@ type midLoopLLM struct {
 	mu   sync.Mutex
 	body []string
 
-	rounds  []string        // one SSE payload per streaming request, in order
+	turns   []string        // one SSE payload per streaming request, in order
 	gates   []chan struct{} // optional release gate per streaming request
 	streams atomic.Int32
 	// streamStatus, when set per request, rejects that streaming
-	// request with the given status instead of serving its round.
+	// request with the given status instead of serving its turn.
 	streamStatus []int
 
 	answers     []string      // one content per non-streaming request, in order
@@ -52,9 +52,9 @@ type midLoopLLM struct {
 	status      int           // non-streaming status when non-200
 }
 
-func newMidLoopLLM(t *testing.T, rounds []string, answers []string) *midLoopLLM {
+func newMidLoopLLM(t *testing.T, turns []string, answers []string) *midLoopLLM {
 	t.Helper()
-	s := &midLoopLLM{rounds: rounds, answers: answers}
+	s := &midLoopLLM{turns: turns, answers: answers}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
@@ -63,12 +63,12 @@ func newMidLoopLLM(t *testing.T, rounds []string, answers []string) *midLoopLLM 
 		streaming := strings.Contains(string(raw), `"stream":true`)
 		var gate, park chan struct{}
 		var answer string
-		var round string
+		var turn string
 		var fail int
 		if streaming {
 			i := int(s.streams.Add(1)) - 1
-			if i < len(s.rounds) {
-				round = s.rounds[i]
+			if i < len(s.turns) {
+				turn = s.turns[i]
 			}
 			if i < len(s.gates) {
 				gate = s.gates[i]
@@ -104,8 +104,8 @@ func newMidLoopLLM(t *testing.T, rounds []string, answers []string) *midLoopLLM 
 		if streaming {
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher := w.(http.Flusher)
-			if round != "" {
-				_, _ = w.Write([]byte(round))
+			if turn != "" {
+				_, _ = w.Write([]byte(turn))
 			}
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))
 			flusher.Flush()
@@ -147,7 +147,7 @@ func (s *midLoopLLM) gateStream(n int) (release func()) {
 }
 
 // failStream rejects the n-th streaming request (zero-based) with the
-// given status instead of serving its round.
+// given status instead of serving its turn.
 func (s *midLoopLLM) failStream(n, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,7 +191,7 @@ func (s *midLoopLLM) bodies() []string {
 	return append([]string(nil), s.body...)
 }
 
-// --- SSE frame builders: rounds carry their tool calls; usage rides
+// --- SSE frame builders: turns carry their tool calls; usage rides
 // its own choices-empty chunk, the only shape the stream parser reads
 // it from. ---
 
@@ -200,10 +200,10 @@ func mlData(payload map[string]any) string {
 	return "data: " + string(raw) + "\n\n"
 }
 
-// mlToolRound frames one complete round: an assistant message whose
+// mlToolTurn frames one complete turn: an assistant message whose
 // calls name the tool once per id, finished for tool dispatch, with
 // the reported total usage on the trailing chunk.
-func mlToolRound(name string, callIDs []string, usage int) string {
+func mlToolTurn(name string, callIDs []string, usage int) string {
 	calls := make([]any, 0, len(callIDs))
 	for i, id := range callIDs {
 		calls = append(calls, map[string]any{
@@ -211,31 +211,31 @@ func mlToolRound(name string, callIDs []string, usage int) string {
 			"function": map[string]any{"name": name, "arguments": `{"query":"run it"}`},
 		})
 	}
-	round := mlData(map[string]any{
+	turn := mlData(map[string]any{
 		"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 		"choices": []any{map[string]any{
 			"index": 0, "finish_reason": nil,
 			"delta": map[string]any{"role": "assistant", "tool_calls": calls},
 		}},
 	})
-	round += mlData(map[string]any{
+	turn += mlData(map[string]any{
 		"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 		"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "delta": map[string]any{}}},
 	})
 	if usage > 0 {
-		round += mlData(map[string]any{
+		turn += mlData(map[string]any{
 			"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 			"choices": []any{},
 			"usage":   map[string]any{"prompt_tokens": usage - 10, "completion_tokens": 10, "total_tokens": usage},
 		})
 	}
-	return round
+	return turn
 }
 
-// mlToolRoundArgs is mlToolRound with model-authored arguments large
+// mlToolTurnArgs is mlToolTurn with model-authored arguments large
 // enough to move the estimator — the fallback path's fuel.
-func mlToolRoundArgs(name, callID, arguments string, usage int) string {
-	round := mlData(map[string]any{
+func mlToolTurnArgs(name, callID, arguments string, usage int) string {
+	turn := mlData(map[string]any{
 		"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 		"choices": []any{map[string]any{
 			"index": 0, "finish_reason": nil,
@@ -245,24 +245,24 @@ func mlToolRoundArgs(name, callID, arguments string, usage int) string {
 			}}},
 		}},
 	})
-	round += mlData(map[string]any{
+	turn += mlData(map[string]any{
 		"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 		"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "delta": map[string]any{}}},
 	})
 	if usage > 0 {
-		round += mlData(map[string]any{
+		turn += mlData(map[string]any{
 			"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 			"choices": []any{},
 			"usage":   map[string]any{"prompt_tokens": usage - 10, "completion_tokens": 10, "total_tokens": usage},
 		})
 	}
-	return round
+	return turn
 }
 
-// mlToolRoundContent is mlToolRound with assistant content riding the
+// mlToolTurnContent is mlToolTurn with assistant content riding the
 // same delta as the calls — user-visible bulk the in-range reduction
 // cannot shrink.
-func mlToolRoundContent(name string, callIDs []string, content string, usage int) string {
+func mlToolTurnContent(name string, callIDs []string, content string, usage int) string {
 	calls := make([]any, 0, len(callIDs))
 	for i, id := range callIDs {
 		calls = append(calls, map[string]any{
@@ -270,25 +270,25 @@ func mlToolRoundContent(name string, callIDs []string, content string, usage int
 			"function": map[string]any{"name": name, "arguments": `{"query":"run it"}`},
 		})
 	}
-	round := mlData(map[string]any{
+	turn := mlData(map[string]any{
 		"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 		"choices": []any{map[string]any{
 			"index": 0, "finish_reason": nil,
 			"delta": map[string]any{"role": "assistant", "content": content, "tool_calls": calls},
 		}},
 	})
-	round += mlData(map[string]any{
+	turn += mlData(map[string]any{
 		"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 		"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "delta": map[string]any{}}},
 	})
 	if usage > 0 {
-		round += mlData(map[string]any{
+		turn += mlData(map[string]any{
 			"id": "chatcmpl-midloop", "object": "chat.completion.chunk", "created": 0, "model": "test-model",
 			"choices": []any{},
 			"usage":   map[string]any{"prompt_tokens": usage - 10, "completion_tokens": 10, "total_tokens": usage},
 		})
 	}
-	return round
+	return turn
 }
 
 // mlFinal frames the terminal answer, with optional reported usage.
@@ -310,7 +310,7 @@ func mlFinal(content string, usage int) string {
 
 // midLoopManager wires the lane to a real backend, a named window, and
 // one counting fake tool.
-func midLoopManager(t *testing.T, llmURL string, svc *backend.TurnService, window int,
+func midLoopManager(t *testing.T, llmURL string, svc *backend.RunService, window int,
 	echo *fakeTool, reads *atomic.Int32) *agent.UserAgentManager {
 	t.Helper()
 	hook := &journalHook{}
@@ -356,7 +356,7 @@ func seedSummaryOnlyThread(t *testing.T, sqlDB *sql.DB, agent, summary string) {
 		 VALUES (?, ?, ?, 'compact', ?)`, thread, agent, agent+"-t1", base)
 	require.NoError(t, err)
 	_, err = tx.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id, is_summary)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id, is_summary)
 		 VALUES (?, ?, 'assistant', ?, ?, '', ?, 1)`, agent+"-summary", agent, summary, base+1, thread)
 	require.NoError(t, err)
 	_, err = tx.Exec(`UPDATE agents SET active_thread_id = ? WHERE id = ?`, thread, agent)
@@ -368,21 +368,21 @@ func userRowID(t *testing.T, sqlDB *sql.DB, agent, item string) string {
 	t.Helper()
 	var id string
 	require.NoError(t, sqlDB.QueryRow(
-		`SELECT id FROM thread_messages WHERE agent_id = ? AND role = 'user' AND turn_id = ?`,
+		`SELECT id FROM thread_messages WHERE agent_id = ? AND role = 'user' AND run_id = ?`,
 		agent, item).Scan(&id))
 	return id
 }
 
 // 1. Below threshold, usage present: no rotation, no extra thread read,
-// the turn completes normally.
+// the run completes normally.
 func TestMidLoopBelowThresholdNoRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "moderate outcome"}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRound("echo_tool", []string{"call-1"}, 300), mlFinal("the answer", 0)},
+		[]string{mlToolTurn("echo_tool", []string{"call-1"}, 300), mlFinal("the answer", 0)},
 		nil)
 	sqlDB, svc := contextBackend(t, "agent-mlbelow")
-	seedConversation(t, sqlDB, "agent-mlbelow", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlbelow", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	var reads atomic.Int32
 	mgr := midLoopManager(t, llm.url, svc, 100000, echo, &reads)
@@ -402,11 +402,11 @@ func TestMidLoopBelowThresholdNoRotation(t *testing.T) {
 func TestMidLoopExactThresholdTriggers(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small outcome"}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRound("echo_tool", []string{"call-1"}, 1600), mlFinal("the answer", 0)},
+		[]string{mlToolTurn("echo_tool", []string{"call-1"}, 1600), mlFinal("the answer", 0)},
 		[]string{"mid summary"})
 	sqlDB, svc := contextBackend(t, "agent-mlexact")
-	seedConversation(t, sqlDB, "agent-mlexact", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlexact", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlexact")
@@ -425,20 +425,20 @@ func TestMidLoopExactThresholdTriggers(t *testing.T) {
 
 // 3. Reported 78% plus the new tool results crossing 80%: ordinary
 // rotation — successor summary and references to the prompt and its
-// rounds, the item rebound and still running, the refresh event with
+// turns, the item rebound and still running, the refresh event with
 // the page, one user row, no tool rerun, queued prompts untouched.
 func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40) // ~180 tokens
 	echo := &fakeTool{name: "echo_tool", result: big}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1", "call-2"}, 1560), // 78% + delta crosses
+			mlToolTurn("echo_tool", []string{"call-1", "call-2"}, 1560), // 78% + delta crosses
 			mlFinal("the answer", 0),
 		},
 		[]string{"mid summary"})
 	sqlDB, svc := contextBackend(t, "agent-mlrotate")
-	seedConversation(t, sqlDB, "agent-mlrotate", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlrotate", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 	source := activeThreadID(t, sqlDB, "agent-mlrotate")
@@ -446,7 +446,7 @@ func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlrotate", "conn-1", sc, "continue", nil, "")
 	require.NoError(t, err)
-	// A second prompt waits behind the running turn the whole time.
+	// A second prompt waits behind the active run the whole time.
 	queued, err := admitItem(t, mgr, "agent-mlrotate", "conn-1", sc, "behind", nil, "")
 	require.NoError(t, err)
 
@@ -466,23 +466,23 @@ func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 	require.Equal(t, "started", itemStates(t, sqlDB, "agent-mlrotate")[prompt])
 
 	// Ordinary retention: the successor references the prompt row and
-	// the round's group and both parallel outcomes.
+	// the turn's group and both parallel outcomes.
 	refs := threadRefs(t, sqlDB, "agent-mlrotate", successor)
 	require.Len(t, refs, 4)
 	require.Equal(t, userRowID(t, sqlDB, "agent-mlrotate", prompt), refs[0])
 
-	// The turn finishes in the successor; one user row, no tool rerun.
+	// The run finishes in the successor; one user row, no tool rerun.
 	terminal, _ := drainToTerminal(t, c, prompt)
 	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
 	require.Equal(t, successor, terminal.ThreadID)
 	var users int
 	require.NoError(t, sqlDB.QueryRow(
-		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-mlrotate' AND role = 'user' AND turn_id = ?`,
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-mlrotate' AND role = 'user' AND run_id = ?`,
 		prompt).Scan(&users))
 	require.Equal(t, 1, users)
 	require.Len(t, echo.ranWith(), 2, "each scripted call ran exactly once")
 
-	// The summarizer saw the older prefix, not the live round.
+	// The summarizer saw the older prefix, not the live turn.
 	require.Equal(t, 1, llm.summarizerCalls())
 
 	// The queued prompt claims next and writes its user row into the
@@ -511,11 +511,11 @@ func TestMidLoopEstimatorFallbackRotates(t *testing.T) {
 	blob := strings.Repeat("measurement observation record ", 300) // ~900 BPE tokens
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRoundArgs("echo_tool", "call-1", `{"query":"`+blob+`"}`, 0), mlFinal("the answer", 0)},
+		[]string{mlToolTurnArgs("echo_tool", "call-1", `{"query":"`+blob+`"}`, 0), mlFinal("the answer", 0)},
 		[]string{"fallback summary"})
 	sqlDB, svc := contextBackend(t, "agent-mlfallback")
-	seedConversation(t, sqlDB, "agent-mlfallback", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlfallback", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 1000, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlfallback")
@@ -537,8 +537,8 @@ func TestMidLoopRollingRetainsLatestBatch(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: big}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
-			mlToolRound("echo_tool", []string{"call-2"}, 1700), // 85%: trigger
+			mlToolTurn("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
+			mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: trigger
 			mlFinal("the answer", 0),
 		},
 		[]string{"rolling summary"})
@@ -583,20 +583,20 @@ func TestMidLoopRollingRetainsLatestBatch(t *testing.T) {
 }
 
 // 6. One operation per checkpoint: usage stays over the threshold
-// after the rotation, and the turn finishes with exactly one
+// after the rotation, and the run finishes with exactly one
 // summarization — no same-checkpoint second pass.
 func TestMidLoopOneOperationPerCheckpoint(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1"}, 1900), // 95%: trigger at checkpoint one
-			mlToolRound("echo_tool", []string{"call-2"}, 1900), // still 95%: a later round
+			mlToolTurn("echo_tool", []string{"call-1"}, 1900), // 95%: trigger at checkpoint one
+			mlToolTurn("echo_tool", []string{"call-2"}, 1900), // still 95%: a later turn
 			mlFinal("the answer", 0),
 		},
 		[]string{"first summary", "second summary"})
 	sqlDB, svc := contextBackend(t, "agent-mlone")
-	seedConversation(t, sqlDB, "agent-mlone", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlone", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 
@@ -611,7 +611,7 @@ func TestMidLoopOneOperationPerCheckpoint(t *testing.T) {
 			rotations++
 		}
 	}
-	require.Equal(t, 2, rotations, "one rotation per completed round, none extra")
+	require.Equal(t, 2, rotations, "one rotation per completed turn, none extra")
 	require.Equal(t, 2, llm.summarizerCalls())
 }
 
@@ -620,11 +620,11 @@ func TestMidLoopOneOperationPerCheckpoint(t *testing.T) {
 func TestMidLoopUnknownWindowSkips(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRound("echo_tool", []string{"call-1"}, 999999), mlFinal("the answer", 0)},
+		[]string{mlToolTurn("echo_tool", []string{"call-1"}, 999999), mlFinal("the answer", 0)},
 		nil)
 	sqlDB, svc := contextBackend(t, "agent-mlzero")
-	seedConversation(t, sqlDB, "agent-mlzero", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlzero", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 0, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlzero")
@@ -639,15 +639,15 @@ func TestMidLoopUnknownWindowSkips(t *testing.T) {
 }
 
 // 8. A summarization failure degrades: no successor, no refresh, the
-// turn completes uncompacted in the original thread.
+// run completes uncompacted in the original thread.
 func TestMidLoopSummarizerFailureDegrades(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRound("echo_tool", []string{"call-1"}, 1900), mlFinal("the answer", 0)},
+		[]string{mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlFinal("the answer", 0)},
 		[]string{""}) // empty summary: the engine's no-content failure
 	sqlDB, svc := contextBackend(t, "agent-mldegrade")
-	seedConversation(t, sqlDB, "agent-mldegrade", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mldegrade", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mldegrade")
@@ -665,16 +665,16 @@ func TestMidLoopSummarizerFailureDegrades(t *testing.T) {
 // 8b. A rotation the commit's guards reject — here a forged open
 // invocation, the boundary the rotation must never cross — degrades
 // like a summarization failure: no successor, no refresh, and the
-// turn completes in the unchanged thread.
+// run completes in the unchanged thread.
 func TestMidLoopRotationFailureDegrades(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRound("echo_tool", []string{"call-1"}, 1900), mlFinal("the answer", 0)},
+		[]string{mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlFinal("the answer", 0)},
 		[]string{"mid summary"})
 	parked, release := llm.parkSummaries()
 	sqlDB, svc := contextBackend(t, "agent-mlrotfail")
-	seedConversation(t, sqlDB, "agent-mlrotfail", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlrotfail", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlrotfail")
@@ -684,7 +684,7 @@ func TestMidLoopRotationFailureDegrades(t *testing.T) {
 	require.NoError(t, err)
 	<-parked
 	// The rotation is parked behind its summarization: forge an open
-	// invocation for the running item, so the commit's between-rounds
+	// invocation for the running item, so the commit's between-turns
 	// guard rejects the attempt instead of crossing it.
 	_, err = sqlDB.Exec(`INSERT INTO tool_invocations
 		(id, agent_id, item_id, call_id, name, args, started_ms, state)
@@ -701,20 +701,20 @@ func TestMidLoopRotationFailureDegrades(t *testing.T) {
 }
 
 // 8c. No fit gate: an oversized successor the provider rejects fails
-// through the ordinary turn-error path — no second rotation, no retry,
+// through the ordinary run-error path — no second rotation, no retry,
 // no truncation — and the committed transition stays real.
 func TestMidLoopProviderRejectionAfterRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1"}, 1900), // 95%: rotate
-			mlToolRound("echo_tool", []string{"call-2"}, 1900), // still oversized
+			mlToolTurn("echo_tool", []string{"call-1"}, 1900), // 95%: rotate
+			mlToolTurn("echo_tool", []string{"call-2"}, 1900), // still oversized
 		},
 		[]string{"mid summary"})
 	llm.failStream(1, 400)
 	sqlDB, svc := contextBackend(t, "agent-mlrej")
-	seedConversation(t, sqlDB, "agent-mlrej", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlrej", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 
@@ -731,18 +731,18 @@ func TestMidLoopProviderRejectionAfterRotation(t *testing.T) {
 	require.Equal(t, successor, itemThreadOfLane(t, sqlDB, "agent-mlrej", prompt))
 }
 
-// 9. A stop while the summarization is in flight cancels the turn: no
+// 9. A stop while the summarization is in flight cancels the run: no
 // successor, no refresh, and the queue's stop semantics hold.
 func TestMidLoopStopDuringSummarizeCancels(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRound("echo_tool", []string{"call-1"}, 1560), mlFinal("the answer", 0)},
+		[]string{mlToolTurn("echo_tool", []string{"call-1"}, 1560), mlFinal("the answer", 0)},
 		[]string{"mid summary"})
 	parked, release := llm.parkSummaries()
 	sqlDB, svc := contextBackend(t, "agent-mlstop1")
-	seedConversation(t, sqlDB, "agent-mlstop1", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlstop1", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlstop1")
@@ -776,14 +776,14 @@ func TestMidLoopStopAfterCommitKeepsSuccessor(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1"}, 1900),
-			mlToolRound("echo_tool", []string{"call-2"}, 1900),
+			mlToolTurn("echo_tool", []string{"call-1"}, 1900),
+			mlToolTurn("echo_tool", []string{"call-2"}, 1900),
 		},
 		[]string{"mid summary"})
 	release2 := llm.gateStream(1) // park the second model request
 	sqlDB, svc := contextBackend(t, "agent-mlstop2")
-	seedConversation(t, sqlDB, "agent-mlstop2", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlstop2", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 
@@ -811,12 +811,12 @@ func TestMidLoopStopAfterCommitKeepsSuccessor(t *testing.T) {
 func TestMidLoopCompactingStatusWhileWorking(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
-		[]string{mlToolRound("echo_tool", []string{"call-1"}, 1900), mlFinal("the answer", 0)},
+		[]string{mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlFinal("the answer", 0)},
 		[]string{"mid summary"})
 	parked, release := llm.parkSummaries()
 	sqlDB, svc := contextBackend(t, "agent-mlstatus")
-	seedConversation(t, sqlDB, "agent-mlstatus", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mlstatus", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 
@@ -843,14 +843,14 @@ func TestMidLoopReconnectAfterRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1"}, 1900),
+			mlToolTurn("echo_tool", []string{"call-1"}, 1900),
 			mlFinal("the answer", 0),
 		},
 		[]string{"mid summary"})
 	release2 := llm.gateStream(1)
 	sqlDB, svc := contextBackend(t, "agent-mljoin")
-	seedConversation(t, sqlDB, "agent-mljoin", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
+	seedConversation(t, sqlDB, "agent-mljoin", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mgr := midLoopManager(t, llm.url, svc, 2000, echo, nil)
 
@@ -901,8 +901,8 @@ func TestMidLoopReconnectAfterRollingRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: big}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
-			mlToolRound("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
+			mlToolTurn("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
+			mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 			mlFinal("the answer", 0),
 		},
 		[]string{"rolling summary"})
@@ -947,19 +947,19 @@ func TestMidLoopReconnectAfterRollingRotation(t *testing.T) {
 }
 
 // 12c. A rolling summary input that overflows preflight is reduced in
-// memory: the big first-round result inside the selected range becomes
+// memory: the big first-turn result inside the selected range becomes
 // the neutral omission note — never a restore placeholder — and the
-// rotation still commits so the turn completes in the successor.
+// rotation still commits so the run completes in the successor.
 func TestMidLoopRollingReductionUsesNeutralOmission(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 300)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	llm := newMidLoopLLM(t,
 		[]string{
 			// reported usage below the trigger; the estimated delta over
-			// the big round-1 result still trips the first rotation
-			mlToolRound("echo_tool", []string{"call-1"}, 1000),
+			// the big turn-1 result still trips the first rotation
+			mlToolTurn("echo_tool", []string{"call-1"}, 1000),
 			// crossing it: the second rolling rotation
-			mlToolRound("echo_tool", []string{"call-2"}, 1700),
+			mlToolTurn("echo_tool", []string{"call-2"}, 1700),
 			mlFinal("the answer", 0),
 		},
 		[]string{"rolling one", "rolling two"})
@@ -982,7 +982,7 @@ func TestMidLoopRollingReductionUsesNeutralOmission(t *testing.T) {
 		"two rolling rotations: the second one's summary input carries the big result")
 
 	// The second rotation's summarization is the reduced one: its
-	// selected range reaches the big first-round result, which the
+	// selected range reaches the big first-turn result, which the
 	// preflight overflows on and the reduction replaces.
 	var noted int
 	nonStreaming := 0
@@ -1004,15 +1004,15 @@ func TestMidLoopRollingReductionUsesNeutralOmission(t *testing.T) {
 // 13. A rolling selection too large to compact usefully — its bulk is
 // assistant content, which the in-range reduction cannot shrink —
 // degrades silently: no rotation, no summarization wire call (the fit
-// check fails first), and the turn finishes in the unchanged thread.
-// No retry loop: the checkpoint runs once and the turn ends.
+// check fails first), and the run finishes in the unchanged thread.
+// No retry loop: the checkpoint runs once and the run ends.
 func TestMidLoopOversizedRangeDegradesWithoutRetry(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 600)
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRoundContent("echo_tool", []string{"call-1"}, big, 1000), // 50%: no trigger
-			mlToolRound("echo_tool", []string{"call-2"}, 1700),             // 85%: trigger
+			mlToolTurnContent("echo_tool", []string{"call-1"}, big, 1000), // 50%: no trigger
+			mlToolTurn("echo_tool", []string{"call-2"}, 1700),             // 85%: trigger
 			mlFinal("the answer", 0),
 		},
 		[]string{"rolling summary"})
@@ -1043,8 +1043,8 @@ func TestMidLoopRollingContinuationCarriesUserFrame(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: big}
 	llm := newMidLoopLLM(t,
 		[]string{
-			mlToolRound("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
-			mlToolRound("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
+			mlToolTurn("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
+			mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 			mlFinal("the answer", 0),
 		},
 		[]string{"rolling summary"})
@@ -1080,7 +1080,7 @@ func TestMidLoopRollingContinuationCarriesUserFrame(t *testing.T) {
 		modelReqs = append(modelReqs, r)
 	}
 	llm.mu.Unlock()
-	require.Len(t, modelReqs, 3, "two tool rounds plus the final answer")
+	require.Len(t, modelReqs, 3, "two tool turns plus the final answer")
 	post := modelReqs[2]
 	require.Equal(t, "user", post.Messages[0].Role,
 		"the rolling checkpoint rides as a user-side frame")

@@ -115,7 +115,7 @@ describe('createConversation committed-row visibility', () => {
 				events: [
 					{
 						kind: 'message_committed',
-						itemId: 'turn-1',
+						itemId: 'run-1',
 						threadId: 't-1',
 						pos: 3,
 						batchEnd: true,
@@ -126,7 +126,7 @@ describe('createConversation committed-row visibility', () => {
 		})
 		expect(store.threadItems.map((m) => m.id)).toEqual(['m-1'])
 
-		// The round's visible rows still place, and a later snapshot
+		// The turn's visible rows still place, and a later snapshot
 		// converges on the same projection.
 		captured.onEvent.at(-1)?.({
 			type: 'lifecycle',
@@ -135,7 +135,7 @@ describe('createConversation committed-row visibility', () => {
 				events: [
 					{
 						kind: 'tool_finished',
-						itemId: 'turn-1',
+						itemId: 'run-1',
 						threadId: 't-1',
 						invocationId: 'inv-1',
 						pos: 4,
@@ -165,7 +165,7 @@ describe('createConversation committed-row visibility', () => {
 				events: [
 					{
 						kind: 'thread_changed',
-						itemId: 'turn-2',
+						itemId: 'run-2',
 						threadId: 't-2',
 						pos: 5,
 						batchEnd: true,
@@ -197,7 +197,7 @@ describe('createConversation conversation_refresh', () => {
 	) {
 		return {
 			kind: 'conversation_refresh',
-			itemId: 'turn-1',
+			itemId: 'run-1',
 			threadId,
 			pos: 7,
 			batchEnd: true,
@@ -216,7 +216,7 @@ describe('createConversation conversation_refresh', () => {
 		const store = createConversation('a', {
 			thread: page('t-1', [item('m-1', 'before')], 'c-1')
 		})
-		// The running turn streams on below whatever the display caches.
+		// The active run streams on below whatever the display caches.
 		captured.onEvent.at(-1)?.({
 			type: 'message_chunk',
 			data: { id: 'live-1', delta: 'streaming answer', seq: 1 }
@@ -309,7 +309,7 @@ describe('createConversation conversation_refresh', () => {
 				events: [
 					{
 						kind: 'conversation_refresh',
-						itemId: 'turn-1',
+						itemId: 'run-1',
 						threadId: 't-2',
 						pos: 7,
 						batchEnd: true,

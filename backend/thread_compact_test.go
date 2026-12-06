@@ -21,20 +21,20 @@ import (
 
 // runCompaction admits and starts one compact item, then executes it —
 // the real item transitions the gateway drives.
-func runCompaction(t *testing.T, turns *backend.TurnService, agentID, itemID, summary string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
+func runCompaction(t *testing.T, runs *backend.RunService, agentID, itemID, summary string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := turns.AcceptItem(ctx, agentID, itemID, "", "compact", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agentID, itemID, "", "compact", nil); err != nil {
 		t.Fatalf("accept compact: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agentID, itemID); err != nil {
+	if _, _, err := runs.StartItem(ctx, agentID, itemID); err != nil {
 		t.Fatalf("start compact: %v", err)
 	}
-	return turns.ExecuteCompaction(ctx, agentID, itemID, summary)
+	return runs.ExecuteCompaction(ctx, agentID, itemID, summary)
 }
 
 func TestExecuteCompactionSeedsSummaryAndActivates(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	const agent = "research"
 	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
 		userDraft("t1 prompt", "t1"),
@@ -44,7 +44,7 @@ func TestExecuteCompactionSeedsSummaryAndActivates(t *testing.T) {
 	oldThread := testdb.ThreadID(agent)
 
 	const summary = "Goals: ship compaction. Decision: one shared engine."
-	activated, batch, err := runCompaction(t, turns, agent, "compact-1", summary)
+	activated, batch, err := runCompaction(t, runs, agent, "compact-1", summary)
 	if err != nil {
 		t.Fatalf("execute compaction: %v", err)
 	}
@@ -77,16 +77,16 @@ func TestExecuteCompactionSeedsSummaryAndActivates(t *testing.T) {
 	// The successor carries exactly the seeded summary as its first
 	// assistant message, keyed to the item that minted it.
 	var (
-		role, content, turnID string
-		rows                  int
+		role, content, runID string
+		rows                 int
 	)
 	if err := sqlDB.QueryRow(
-		`SELECT role, content, turn_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
-		agent, activated.ID).Scan(&role, &content, &turnID); err != nil {
+		`SELECT role, content, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
+		agent, activated.ID).Scan(&role, &content, &runID); err != nil {
 		t.Fatal(err)
 	}
-	if role != "assistant" || content != summary || turnID != "compact-1" {
-		t.Errorf("seeded row = (%q, %q, %q), want (assistant, summary, compact-1)", role, content, turnID)
+	if role != "assistant" || content != summary || runID != "compact-1" {
+		t.Errorf("seeded row = (%q, %q, %q), want (assistant, summary, compact-1)", role, content, runID)
 	}
 	if err := sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
@@ -125,25 +125,25 @@ func TestExecuteCompactionSeedsSummaryAndActivates(t *testing.T) {
 }
 
 func TestExecuteCompactionRejectsWrongItem(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
 
 	// A shake item cannot compact.
-	if _, err := turns.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "shake-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "shake-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.ExecuteCompaction(ctx, agent, "shake-1", "summary"); err == nil {
+	if _, _, err := runs.ExecuteCompaction(ctx, agent, "shake-1", "summary"); err == nil {
 		t.Error("shake-kind item compacted, want kind rejection")
 	}
 	// An accepted-but-unstarted item cannot compact.
-	if _, err := turns.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.ExecuteCompaction(ctx, agent, "compact-1", "summary"); err == nil {
+	if _, _, err := runs.ExecuteCompaction(ctx, agent, "compact-1", "summary"); err == nil {
 		t.Error("unstarted item compacted, want not-started rejection")
 	}
 	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM threads WHERE agent_id = 'research'`); n != 1 {
@@ -152,16 +152,16 @@ func TestExecuteCompactionRejectsWrongItem(t *testing.T) {
 }
 
 func TestExecuteCompactionEmptySummaryRejected(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
-	if _, err := turns.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "compact-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "compact-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.ExecuteCompaction(ctx, agent, "compact-1", ""); err == nil {
+	if _, _, err := runs.ExecuteCompaction(ctx, agent, "compact-1", ""); err == nil {
 		t.Error("empty summary compacted, want rejection")
 	}
 	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM threads WHERE agent_id = 'research'`); n != 1 {
@@ -175,7 +175,7 @@ func TestExecuteCompactionEmptySummaryRejected(t *testing.T) {
 // Compacted divider.
 func TestExecuteCompactionRestartReplaysSummary(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -193,9 +193,9 @@ func TestExecuteCompactionRestartReplaysSummary(t *testing.T) {
 		groupDraft(t, "t1", "did the thing", callDecl("c1", "fetch")),
 		toolDraft(t, "t1", "c1", "fetch", `{}`, big, nil),
 	})
-	runShake(t, turns, "research", "shake-1")
+	runShake(t, runs, "research", "shake-1")
 	const summary = "Carried context: the fetch tool answer stands."
-	if _, _, err := runCompaction(t, turns, "research", "compact-1", summary); err != nil {
+	if _, _, err := runCompaction(t, runs, "research", "compact-1", summary); err != nil {
 		t.Fatalf("execute compaction: %v", err)
 	}
 
@@ -232,7 +232,7 @@ func TestExecuteCompactionRestartReplaysSummary(t *testing.T) {
 // reference read is agent-scoped, not thread-scoped.
 func TestExecuteCompactionKeepsReferencesRestorable(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -247,16 +247,16 @@ func TestExecuteCompactionKeepsReferencesRestorable(t *testing.T) {
 		userDraft("t1 prompt", "t1"),
 		groupDraft(t, "t1", "did the thing", callDecl("c1", "fetch")),
 		toolDraft(t, "t1", "c1", "fetch", `{}`, big, nil),
-		// A later plain turn makes t1's payload old enough to elide.
+		// A later plain run makes t1's payload old enough to elide.
 		userDraft("t2 prompt", "t2"),
 		groupDraft(t, "t2", "settled", callDecl("c2", "fetch")),
 		toolDraft(t, "t2", "c2", "fetch", `{}`, "tail", nil),
 	})
-	runShake(t, turns, "research", "shake-1")
-	if _, _, err := runCompaction(t, turns, "research", "compact-1", "the summary"); err != nil {
+	runShake(t, runs, "research", "shake-1")
+	if _, _, err := runCompaction(t, runs, "research", "compact-1", "the summary"); err != nil {
 		t.Fatalf("execute compaction: %v", err)
 	}
-	stored, err := turns.ReadToolOutput(ctx, "research", "research-row-2")
+	stored, err := runs.ReadToolOutput(ctx, "research", "research-row-2")
 	if err != nil {
 		t.Fatalf("predecessor row read after compaction: %v", err)
 	}
@@ -267,11 +267,11 @@ func TestExecuteCompactionKeepsReferencesRestorable(t *testing.T) {
 
 // The itemless rotation — the pre-prompt automation's committed half —
 // seeds and swaps exactly like ExecuteCompaction but settles nothing:
-// the tagged prompt item stays accepted and settles when its own turn
+// the tagged prompt item stays accepted and settles when its own run
 // finishes, and the single thread_changed event carries the seeded row
 // (there is no item_finished to ride).
 func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
 	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
@@ -282,13 +282,13 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 	oldThread := testdb.ThreadID(agent)
 
 	// The tag must name a real queued item of this agent.
-	if _, err := turns.AcceptItem(ctx, agent, "prompt-1", "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "prompt-1", "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept prompt: %v", err)
 	}
-	head := journalPosition(t, turns, agent)
+	head := journalPosition(t, runs, agent)
 
 	const summary = "Goals: ship pre-prompt automation. Decision: one engine."
-	activated, batch, err := turns.RotateThreadCompacted(ctx, agent, "prompt-1", summary)
+	activated, batch, err := runs.RotateThreadCompacted(ctx, agent, "prompt-1", summary)
 	if err != nil {
 		t.Fatalf("rotate thread compacted: %v", err)
 	}
@@ -320,14 +320,14 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 
 	// The summary is the successor's single row, keyed to the tagged
 	// prompt item.
-	var role, content, turnID string
+	var role, content, runID string
 	if err := sqlDB.QueryRow(
-		`SELECT role, content, turn_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
-		agent, activated.ID).Scan(&role, &content, &turnID); err != nil {
+		`SELECT role, content, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
+		agent, activated.ID).Scan(&role, &content, &runID); err != nil {
 		t.Fatal(err)
 	}
-	if role != "assistant" || content != summary || turnID != "prompt-1" {
-		t.Errorf("seeded row = (%q, %q, %q), want (assistant, summary, prompt-1)", role, content, turnID)
+	if role != "assistant" || content != summary || runID != "prompt-1" {
+		t.Errorf("seeded row = (%q, %q, %q), want (assistant, summary, prompt-1)", role, content, runID)
 	}
 
 	// Exactly one journal event: thread_changed carrying the divider
@@ -356,26 +356,26 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 
 	// An empty summary is refused, exactly like ExecuteCompaction —
 	// while the tag is still valid, so the summary guard is what fires.
-	if _, _, err := turns.RotateThreadCompacted(ctx, agent, "prompt-1", ""); err == nil {
+	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "prompt-1", ""); err == nil {
 		t.Error("empty summary succeeded")
 	}
 
 	// The tag's guards are enforced, not assumed: an unknown id, a
 	// non-prompt kind, and a non-accepted state all fail, exactly like
 	// every sibling mutation re-reads its item.
-	if _, _, err := turns.RotateThreadCompacted(ctx, agent, "nope", summary); err == nil {
+	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "nope", summary); err == nil {
 		t.Error("unknown tag item succeeded")
 	}
-	if _, err := turns.AcceptItem(ctx, agent, "cmd-1", "/compact", "compact", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "cmd-1", "/compact", "compact", nil); err != nil {
 		t.Fatalf("accept compact item: %v", err)
 	}
-	if _, _, err := turns.RotateThreadCompacted(ctx, agent, "cmd-1", summary); err == nil {
+	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "cmd-1", summary); err == nil {
 		t.Error("compact-kind tag succeeded")
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "prompt-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "prompt-1"); err != nil {
 		t.Fatalf("start prompt item: %v", err)
 	}
-	if _, _, err := turns.RotateThreadCompacted(ctx, agent, "prompt-1", summary); err == nil {
+	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "prompt-1", summary); err == nil {
 		t.Error("started-state tag succeeded")
 	}
 	if got := itemState(t, sqlDB, agent, "prompt-1"); got != "started" {
@@ -387,17 +387,17 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 // is each caller's lifecycle contract. Manual settles the item
 // completed with thread_changed then item_finished; the pre-prompt
 // rotation settles nothing and carries the summary on thread_changed;
-// the mid-turn rotation keeps the item started, rebinds it, and
+// the mid-run rotation keeps the item started, rebinds it, and
 // reports one conversation_refresh whose successor projects summary
-// then the referenced turn — the tool row by its full content.
+// then the referenced run — the tool row by its full content.
 func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("manual", func(t *testing.T) {
-		turns, sqlDB := journalService(t)
+		runs, sqlDB := journalService(t)
 		const agent = "research"
 		seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{userDraft("t1 prompt", "t1")})
-		activated, batch, err := runCompaction(t, turns, agent, "compact-1", "manual summary")
+		activated, batch, err := runCompaction(t, runs, agent, "compact-1", "manual summary")
 		if err != nil {
 			t.Fatalf("execute compaction: %v", err)
 		}
@@ -417,13 +417,13 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 	})
 
 	t.Run("preprompt", func(t *testing.T) {
-		turns, sqlDB := journalService(t)
+		runs, sqlDB := journalService(t)
 		const agent = "research"
 		seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{userDraft("t1 prompt", "t1")})
-		if _, err := turns.AcceptItem(ctx, agent, "prompt-1", "hello", "prompt", nil); err != nil {
+		if _, err := runs.AcceptItem(ctx, agent, "prompt-1", "hello", "prompt", nil); err != nil {
 			t.Fatal(err)
 		}
-		activated, batch, err := turns.RotateThreadCompacted(ctx, agent, "prompt-1", "preprompt summary")
+		activated, batch, err := runs.RotateThreadCompacted(ctx, agent, "prompt-1", "preprompt summary")
 		if err != nil {
 			t.Fatalf("rotate thread compacted: %v", err)
 		}
@@ -442,22 +442,22 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 		}
 	})
 
-	t.Run("midturn", func(t *testing.T) {
-		turns, sqlDB := journalService(t)
+	t.Run("midrun", func(t *testing.T) {
+		runs, sqlDB := journalService(t)
 		const agent, item = "research", "item-1"
-		if _, err := turns.AcceptItem(ctx, agent, item, "run it", "prompt", nil); err != nil {
+		if _, err := runs.AcceptItem(ctx, agent, item, "run it", "prompt", nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := turns.StartItem(ctx, agent, item); err != nil {
+		if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
 			t.Fatal(err)
 		}
 		seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
 			groupDraft(t, item, "looking", callDecl("c1", "fetch")),
 			toolDraft(t, item, "c1", "fetch", `{}`, "tool outcome payload", nil),
 		})
-		activated, batch, err := turns.RotateThreadMidTurn(ctx, agent, item, "midturn summary", backend.RetainCurrentTurn)
+		activated, batch, err := runs.RotateThreadMidRun(ctx, agent, item, "midrun summary", backend.RetainCurrentRun)
 		if err != nil {
-			t.Fatalf("rotate thread mid-turn: %v", err)
+			t.Fatalf("rotate thread mid-run: %v", err)
 		}
 		if got := itemState(t, sqlDB, agent, item); got != "started" {
 			t.Errorf("running item state = %q, want started", got)
@@ -468,7 +468,7 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 		if len(batch.Events) != 1 || batch.Events[0].Kind != apitypes.LifecycleConversationRefresh {
 			t.Fatalf("events = %+v, want the single conversation_refresh", batch.Events)
 		}
-		projection, err := turns.GetAgentThread(ctx, agent)
+		projection, err := runs.GetAgentThread(ctx, agent)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -485,7 +485,7 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 				t.Errorf("projection[%d] role = %q, want %q", i, projection[i].Role, want)
 			}
 		}
-		if projection[0].Content != "midturn summary" || !projection[0].IsSummary {
+		if projection[0].Content != "midrun summary" || !projection[0].IsSummary {
 			t.Errorf("projection[0] = %+v, want the seeded summary", projection[0])
 		}
 		if projection[3].Content != "tool outcome payload" {

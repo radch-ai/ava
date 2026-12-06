@@ -23,10 +23,10 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 			return backend.ResolvedModel{}, nil
 		}
 		cfgSrc                          = func(context.Context, string) (*apitypes.AgentConfig, error) { return nil, nil }
-		tools                           = func(context.Context, string) (backend.TurnTools, error) { return backend.TurnTools{}, nil }
+		tools                           = func(context.Context, string) (backend.RunTools, error) { return backend.RunTools{}, nil }
 		thread                          = func(context.Context, string) ([]backend.AgentThreadMessage, error) { return nil, nil }
 		noteWind                        = func(context.Context, string, string, int) error { return nil }
-		journal  agent.LifecycleJournal = &backend.TurnService{}
+		journal  agent.LifecycleJournal = &backend.RunService{}
 	)
 	cfg := &Config{
 		ResolveModel:         resolve,

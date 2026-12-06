@@ -285,7 +285,7 @@ func BoundedDial(ctx context.Context, cfg ServerConfig) (*Client, error) {
 // A config that differs from the cached one (any connection-affecting field)
 // replaces the cached client only after the new dial succeeds; a failed dial
 // leaves the old client serving. Dialing runs outside the manager lock: one
-// slow handshake must not stall `Get` (the per-turn lookup) or connects for
+// slow handshake must not stall `Get` (the per-run lookup) or connects for
 // other servers. A race between two dials for the same id resolves in Adopt:
 // the first installed client wins and the loser is closed.
 func (m *Manager) Connect(ctx context.Context, cfg ServerConfig) (*Client, error) {

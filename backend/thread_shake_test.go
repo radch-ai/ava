@@ -26,16 +26,16 @@ func callDecl(id, name string) backend.AgentThreadCall {
 
 // runShake admits and starts one shake item, then runs it: the real
 // item transitions the gateway drives.
-func runShake(t *testing.T, turns *backend.TurnService, agentID, itemID string) int {
+func runShake(t *testing.T, runs *backend.RunService, agentID, itemID string) int {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := turns.AcceptItem(ctx, agentID, itemID, "", "shake", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agentID, itemID, "", "shake", nil); err != nil {
 		t.Fatalf("accept shake: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agentID, itemID); err != nil {
+	if _, _, err := runs.StartItem(ctx, agentID, itemID); err != nil {
 		t.Fatalf("start shake: %v", err)
 	}
-	res, _, err := turns.ShakeThreadContext(ctx, agentID, itemID)
+	res, _, err := runs.ShakeThreadContext(ctx, agentID, itemID)
 	if err != nil {
 		t.Fatalf("shake: %v", err)
 	}
@@ -74,9 +74,9 @@ func toolMessage(t *testing.T, msgs []backend.AgentThreadMessage, callID string)
 
 // The selection rule, one thread: old large results elide (an error
 // result included, because the projection emits it verbatim), small
-// results keep immediacy, and the newest turn is never touched.
+// results keep immediacy, and the newest run is never touched.
 func TestShakeElidesOldLargeToolRows(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
 
@@ -99,7 +99,7 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 	}
 	seedRows(t, sqlDB, agent, drafts)
 
-	res := runShake(t, turns, agent, "shake-1")
+	res := runShake(t, runs, agent, "shake-1")
 	if res != 2 {
 		t.Fatalf("elided rows = %d, want the two old large results", res)
 	}
@@ -110,7 +110,7 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 		{"research-row-2", 1},  // old, large: elided
 		{"research-row-5", 0},  // old, small: immediacy wins
 		{"research-row-8", 1},  // old, large error result: elided
-		{"research-row-11", 0}, // newest turn: protected
+		{"research-row-11", 0}, // newest run: protected
 		{"research-row-0", 0},  // user rows are never candidates
 		{"research-row-1", 0},  // assistant rows are never candidates
 	} {
@@ -121,7 +121,7 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 
 	// The projection now emits placeholders for the elided rows and the
 	// untouched payloads for the rest.
-	msgs, err := turns.GetAgentThread(ctx, agent)
+	msgs, err := runs.GetAgentThread(ctx, agent)
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 		"research-row-2": big,
 		"research-row-8": errText,
 	} {
-		got, err := turns.ReadToolOutput(ctx, agent, rowID)
+		got, err := runs.ReadToolOutput(ctx, agent, rowID)
 		if err != nil {
 			t.Fatalf("read %s: %v", rowID, err)
 		}
@@ -157,7 +157,7 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 	}
 
 	// A second shake finds nothing left to elide and still completes.
-	if res := runShake(t, turns, agent, "shake-2"); res != 0 {
+	if res := runShake(t, runs, agent, "shake-2"); res != 0 {
 		t.Errorf("second shake elided = %d, want a zero-elision no-op", res)
 	}
 	if got := itemState(t, sqlDB, agent, "shake-2"); got != apitypes.ItemCompleted {
@@ -169,7 +169,7 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 // output past the byte floor must elide even when its character count
 // sits below it.
 func TestShakeElidesMultibyteResultPastByteFloor(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	const agent = "research"
 	cjk := strings.Repeat("世", 1500) // 4500 bytes, 1500 characters
 	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
@@ -181,7 +181,7 @@ func TestShakeElidesMultibyteResultPastByteFloor(t *testing.T) {
 		toolDraft(t, "t2", "c2", "fetch", `{}`, "tail", nil), // row 5
 	})
 
-	if res := runShake(t, turns, agent, "shake-1"); res != 1 {
+	if res := runShake(t, runs, agent, "shake-1"); res != 1 {
 		t.Fatalf("elided = %d, want 1: the 4500-byte result is past the byte floor", res)
 	}
 	if got := rowElided(t, sqlDB, agent, "research-row-2"); got != 1 {
@@ -193,7 +193,7 @@ func TestShakeElidesMultibyteResultPastByteFloor(t *testing.T) {
 // leaves, one byte under it stays — the envelope-decoding exact check
 // is the authority the SQL prefilter only approximates.
 func TestShakeFloorBoundary(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	const agent = "research"
 	atFloor := strings.Repeat("a", 2048)
 	underFloor := strings.Repeat("b", 2047)
@@ -206,7 +206,7 @@ func TestShakeFloorBoundary(t *testing.T) {
 		userDraft("t2 chat, no tools", "t2"),
 	})
 
-	if res := runShake(t, turns, agent, "shake-1"); res != 1 {
+	if res := runShake(t, runs, agent, "shake-1"); res != 1 {
 		t.Fatalf("elided = %d, want exactly the at-floor row", res)
 	}
 	if got := rowElided(t, sqlDB, agent, "research-row-2"); got != 1 {
@@ -217,22 +217,22 @@ func TestShakeFloorBoundary(t *testing.T) {
 	}
 }
 
-// The protection anchor is the thread's newest turn, whatever rows it
-// carries: a newest turn without tool rows of its own must not shield
+// The protection anchor is the thread's newest run, whatever rows it
+// carries: a newest run without tool rows of its own must not shield
 // older payloads -- /shake still elides them.
-func TestShakeElidesWhenNewestTurnHasNoToolRows(t *testing.T) {
-	turns, sqlDB := journalService(t)
+func TestShakeElidesWhenNewestRunHasNoToolRows(t *testing.T) {
+	runs, sqlDB := journalService(t)
 	const agent = "research"
 	big := strings.Repeat("x", 3000)
 	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
 		userDraft("t1 prompt", "t1"),
 		groupDraft(t, "t1", "", callDecl("c1", "fetch")),
 		toolDraft(t, "t1", "c1", "fetch", `{}`, big, nil),
-		userDraft("t2 chat, no tools", "t2"), // newest turn: no tool rows
+		userDraft("t2 chat, no tools", "t2"), // newest run: no tool rows
 	})
 
-	if res := runShake(t, turns, agent, "shake-1"); res != 1 {
-		t.Fatalf("elided rows = %d, want 1: the toolless newest turn must not protect the old payload", res)
+	if res := runShake(t, runs, agent, "shake-1"); res != 1 {
+		t.Fatalf("elided rows = %d, want 1: the toolless newest run must not protect the old payload", res)
 	}
 	if got := rowElided(t, sqlDB, agent, "research-row-2"); got != 1 {
 		t.Errorf("old tool row elided = %d, want 1", got)
@@ -242,28 +242,28 @@ func TestShakeElidesWhenNewestTurnHasNoToolRows(t *testing.T) {
 // One shake commits exactly one lifecycle event: the item's completion
 // in the active thread. No thread rotates and no row is minted.
 func TestShakeCommitsOneTerminalEvent(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
 	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
 		userDraft("prompt", "t1"),
 		groupDraft(t, "t1", "", callDecl("c1", "fetch")),
 		toolDraft(t, "t1", "c1", "fetch", `{}`, strings.Repeat("x", 4096), nil),
-		// The newest turn still owns tool rows: it is the protected
+		// The newest run still owns tool rows: it is the protected
 		// tail, so its outcome keeps its payload.
 		userDraft("follow-up", "t2"),
 		groupDraft(t, "t2", "", callDecl("c2", "fetch")),
 		toolDraft(t, "t2", "c2", "fetch", `{}`, "tail", nil),
 	})
 
-	if _, err := turns.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "shake-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "shake-1"); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	before := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages`)
-	res, batch, err := turns.ShakeThreadContext(ctx, agent, "shake-1")
+	res, batch, err := runs.ShakeThreadContext(ctx, agent, "shake-1")
 	if err != nil {
 		t.Fatalf("shake: %v", err)
 	}
@@ -289,25 +289,25 @@ func TestShakeCommitsOneTerminalEvent(t *testing.T) {
 
 // The operation refuses anything but a started shake item.
 func TestShakeRejectsWrongItem(t *testing.T) {
-	turns, _ := journalService(t)
+	runs, _ := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
 
-	if _, err := turns.AcceptItem(ctx, agent, "p1", "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "p1", "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept prompt: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "p1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "p1"); err != nil {
 		t.Fatalf("start prompt: %v", err)
 	}
-	if _, _, err := turns.ShakeThreadContext(ctx, agent, "p1"); err == nil ||
+	if _, _, err := runs.ShakeThreadContext(ctx, agent, "p1"); err == nil ||
 		!strings.Contains(err.Error(), `has kind "prompt"`) {
 		t.Errorf("prompt item shake error = %v, want the kind guard", err)
 	}
 
-	if _, err := turns.AcceptItem(ctx, agent, "s1", "", "shake", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "s1", "", "shake", nil); err != nil {
 		t.Fatalf("accept shake: %v", err)
 	}
-	if _, _, err := turns.ShakeThreadContext(ctx, agent, "s1"); err == nil ||
+	if _, _, err := runs.ShakeThreadContext(ctx, agent, "s1"); err == nil ||
 		!strings.Contains(err.Error(), "item is not started") {
 		t.Errorf("unstarted shake error = %v, want the start guard", err)
 	}
@@ -317,7 +317,7 @@ func TestShakeRejectsWrongItem(t *testing.T) {
 // placeholder exactly as the writing process did.
 func TestShakeElisionSurvivesRestart(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -335,7 +335,7 @@ func TestShakeElisionSurvivesRestart(t *testing.T) {
 		groupDraft(t, "t2", "", callDecl("c2", "fetch")),
 		toolDraft(t, "t2", "c2", "fetch", `{}`, "tail", nil),
 	})
-	runShake(t, turns, "research", "shake-1")
+	runShake(t, runs, "research", "shake-1")
 
 	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
@@ -362,7 +362,7 @@ func TestShakeElisionSurvivesRestart(t *testing.T) {
 // every unusable reference — unknown, foreign, or still in context — as
 // unknown.
 func TestReadToolOutput(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "other", Name: "Other", Icon: "globe",
@@ -393,18 +393,18 @@ func TestReadToolOutput(t *testing.T) {
 		t.Fatalf("mark elided: %v", err)
 	}
 
-	if got, err := turns.ReadToolOutput(ctx, "research", "research-row-0"); err != nil || got != exact {
+	if got, err := runs.ReadToolOutput(ctx, "research", "research-row-0"); err != nil || got != exact {
 		t.Errorf("exact read = %q, %v; want the stored text", got, err)
 	}
 	// 65536 - len(marker): the marker rides inside the cap.
-	got, err := turns.ReadToolOutput(ctx, "research", "research-row-1")
+	got, err := runs.ReadToolOutput(ctx, "research", "research-row-1")
 	want := huge[:65506] + marker
 	if err != nil || got != want {
 		t.Errorf("capped read = %d bytes, %v; want the marker-inside-cap truncation", len(got), err)
 	}
 	// The cut lands one byte into a 3-byte rune: the head backs onto
 	// the boundary at 65505 and stays valid UTF-8.
-	got, err = turns.ReadToolOutput(ctx, "research", "research-row-2")
+	got, err = runs.ReadToolOutput(ctx, "research", "research-row-2")
 	want = cjk[:65505] + marker
 	if err != nil || got != want {
 		t.Errorf("rune-boundary read = %d bytes, %v; want the boundary-trimmed original", len(got), err)
@@ -412,33 +412,33 @@ func TestReadToolOutput(t *testing.T) {
 	// Structured output is never sliced into malformed JSON: the
 	// restore answers with the same overflow denial a catalog tool's
 	// delivered outcome would.
-	got, err = turns.ReadToolOutput(ctx, "research", "research-row-3")
+	got, err = runs.ReadToolOutput(ctx, "research", "research-row-3")
 	if err != nil || !strings.Contains(got, `"code":"output_limit_exceeded"`) {
 		t.Errorf("overflow read = %q, %v; want the output_limit_exceeded denial", got, err)
 	}
 	// An un-elided row's payload is already in the model's context: its
 	// reference reads as unknown, like every other unusable one.
-	if _, err := turns.ReadToolOutput(ctx, "research", "research-row-4"); err == nil {
+	if _, err := runs.ReadToolOutput(ctx, "research", "research-row-4"); err == nil {
 		t.Error("un-elided reference read succeeded")
 	}
-	if _, err := turns.ReadToolOutput(ctx, "research", "nope"); err == nil {
+	if _, err := runs.ReadToolOutput(ctx, "research", "nope"); err == nil {
 		t.Error("unknown reference read succeeded")
 	}
-	if _, err := turns.ReadToolOutput(ctx, "research", ""); err == nil {
+	if _, err := runs.ReadToolOutput(ctx, "research", ""); err == nil {
 		t.Error("empty reference read succeeded")
 	}
 	// Another agent's row is unknown to this agent, never readable.
-	if _, err := turns.ReadToolOutput(ctx, "research", "other-row-0"); err == nil {
+	if _, err := runs.ReadToolOutput(ctx, "research", "other-row-0"); err == nil {
 		t.Error("cross-agent reference read succeeded")
 	}
 }
 
 // The itemless shake elides the same rows /shake does without settling
 // an item or journaling an event: the prompt whose claim armed it is
-// still queued, and the turn that follows publishes everything
+// still queued, and the run that follows publishes everything
 // observable.
 func TestShakeAgentContextElidesWithoutSettling(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
 
@@ -449,18 +449,18 @@ func TestShakeAgentContextElidesWithoutSettling(t *testing.T) {
 		toolDraft(t, "t1", "c1", "fetch", `{}`, big, nil), // row 3: elidable
 		userDraft("t2 prompt", "t2"),
 		groupDraft(t, "t2", "", callDecl("c2", "fetch")),
-		toolDraft(t, "t2", "c2", "fetch", `{}`, big, nil), // row 6: newest turn, protected
+		toolDraft(t, "t2", "c2", "fetch", `{}`, big, nil), // row 6: newest run, protected
 	}
 	seedRows(t, sqlDB, agent, drafts)
 
 	// A queued prompt arms the shake; it must stay untouched.
-	if _, err := turns.AcceptItem(ctx, agent, "prompt-1", "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "prompt-1", "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept prompt: %v", err)
 	}
-	head := journalPosition(t, turns, agent)
+	head := journalPosition(t, runs, agent)
 	journalRows := countRows(t, sqlDB, `SELECT COUNT(*) FROM lifecycle_journal WHERE agent_id = ?`, agent)
 
-	elided, err := turns.ShakeAgentContext(ctx, agent)
+	elided, err := runs.ShakeAgentContext(ctx, agent)
 	if err != nil {
 		t.Fatalf("shake agent context: %v", err)
 	}
@@ -471,7 +471,7 @@ func TestShakeAgentContextElidesWithoutSettling(t *testing.T) {
 		t.Errorf("old row elided = %d, want 1", got)
 	}
 	if got := rowElided(t, sqlDB, agent, "research-row-5"); got != 0 {
-		t.Errorf("newest-turn row elided = %d, want 0 (protected)", got)
+		t.Errorf("newest-run row elided = %d, want 0 (protected)", got)
 	}
 	if got := itemState(t, sqlDB, agent, "prompt-1"); got != "accepted" {
 		t.Errorf("queued prompt state = %q, want accepted", got)
@@ -479,12 +479,12 @@ func TestShakeAgentContextElidesWithoutSettling(t *testing.T) {
 	if got := countRows(t, sqlDB, `SELECT COUNT(*) FROM lifecycle_journal WHERE agent_id = ?`, agent); got != journalRows {
 		t.Errorf("lifecycle_journal rows = %d, want %d (zero events)", got, journalRows)
 	}
-	if got := journalPosition(t, turns, agent); got != head {
+	if got := journalPosition(t, runs, agent); got != head {
 		t.Errorf("journal head = %d, want %d (unchanged)", got, head)
 	}
 
 	// A second run finds nothing left to elide and flips nothing.
-	elided, err = turns.ShakeAgentContext(ctx, agent)
+	elided, err = runs.ShakeAgentContext(ctx, agent)
 	if err != nil {
 		t.Fatalf("second shake agent context: %v", err)
 	}
@@ -492,7 +492,7 @@ func TestShakeAgentContextElidesWithoutSettling(t *testing.T) {
 		t.Fatalf("second elided = %d, want 0", elided)
 	}
 	if got := rowElided(t, sqlDB, agent, "research-row-5"); got != 0 {
-		t.Errorf("newest-turn row elided after rerun = %d, want 0", got)
+		t.Errorf("newest-run row elided after rerun = %d, want 0", got)
 	}
 	if got := countRows(t, sqlDB, `SELECT COUNT(*) FROM lifecycle_journal WHERE agent_id = ?`, agent); got != journalRows {
 		t.Errorf("lifecycle_journal rows after rerun = %d, want %d", got, journalRows)

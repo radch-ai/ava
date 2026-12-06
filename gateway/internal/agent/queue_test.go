@@ -277,7 +277,7 @@ func TestQueueStopHoldsWaitingWork(t *testing.T) {
 	require.True(t, snapshot.Paused)
 	require.Len(t, snapshot.Items, 1)
 
-	// The interrupted turn settles — a stop, not a failure — and the
+	// The interrupted run settles — a stop, not a failure — and the
 	// held queue still claims nothing behind it.
 	require.False(t, s.finish(outcomeSucceeded), "the settle reports nothing runnable — the gate holds")
 	require.Nil(t, s.claim(), "a held queue claims nothing")
@@ -325,7 +325,7 @@ func TestQueueSendNowReservesAndInterruptsActive(t *testing.T) {
 	require.NotNil(t, snapshot.Next)
 	require.Equal(t, c.id, snapshot.Next.ID)
 
-	// After the interrupted turn settles, the reserved item runs
+	// After the interrupted run settles, the reserved item runs
 	// next — before the FIFO remainder.
 	require.True(t, s.finish(outcomeSucceeded))
 	next := s.claim()
@@ -411,7 +411,7 @@ func TestQueueStopKeepsArmedGateModel(t *testing.T) {
 	require.NotNil(t, s.claim())
 	require.False(t, s.finish(outcomeMessageFailed), "message failure pauses with work waiting")
 
-	// A stop arriving after the turn settled (no active item) must
+	// A stop arriving after the run settled (no active item) must
 	// not rewrite the armed gate: the failed selection stays
 	// attributed, so the recovery rebind still targets it.
 	s.stopNow()
@@ -426,9 +426,9 @@ func TestQueueStopKeepsArmedGateModel(t *testing.T) {
 	require.Equal(t, "m2", testPendingModel(s, 0).ID, "a different selection keeps its own model")
 }
 
-// A finished turn's context is cancelled: it exists for exactly one
-// turn, so nothing outside settlement can keep work alive on it.
-func TestQueueFinishCancelsTurnContext(t *testing.T) {
+// A finished run's context is cancelled: it exists for exactly one
+// run, so nothing outside settlement can keep work alive on it.
+func TestQueueFinishCancelsRunContext(t *testing.T) {
 	s, _ := newTestState()
 	_, err := testAdmit(s, "A", nil, wstypes.QueueItemKindPrompt)
 	require.NoError(t, err)
@@ -455,12 +455,12 @@ func TestQueueDrainGatesAdmissionAndClaims(t *testing.T) {
 	_, err = s.sendNow(b.id, nil)
 	require.ErrorIs(t, err, errQueueDraining)
 
-	// The active turn keeps settling, but nothing new claims.
+	// The active run keeps settling, but nothing new claims.
 	claim := s.claim()
 	require.Nil(t, claim)
 }
 
-func TestQueueTurnContextDescendsFromRoot(t *testing.T) {
+func TestQueueRunContextDescendsFromRoot(t *testing.T) {
 	root, rootCancel := context.WithCancel(context.Background())
 	s := newAgentState("agent-root", root, &sync.WaitGroup{}, zerolog.Nop())
 
@@ -473,7 +473,7 @@ func TestQueueTurnContextDescendsFromRoot(t *testing.T) {
 	select {
 	case <-claim.ctx.Done():
 	default:
-		t.Fatal("turn context must descend from the manager's root")
+		t.Fatal("run context must descend from the manager's root")
 	}
 }
 

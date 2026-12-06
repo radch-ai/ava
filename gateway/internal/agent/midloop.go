@@ -1,13 +1,13 @@
 package agent
 
-// The mid-loop compaction middleware: between two completed rounds of
+// The mid-loop compaction middleware: between two completed turns of
 // one running prompt, it measures the next request against the
 // resolved window and — at the threshold — summarizes the selected
 // range with the shared engine and rotates the thread under the
 // running item. The checkpoint runs inside the model node, after every
-// outcome of the last round is durable and before the next request:
+// outcome of the last turn is durable and before the next request:
 // the hook's synchronous contract. Failure before commit degrades to
-// the unchanged context; cancellation aborts the turn through its
+// the unchanged context; cancellation aborts the run through its
 // normal stop path. One operation per checkpoint — no same-checkpoint
 // re-estimation after a rotation.
 
@@ -30,7 +30,7 @@ import (
 const midLoopCompactThreshold = 80 // percent of the resolved window
 
 // midLoopCompactor is one running prompt's checkpoint. Everything it
-// needs was resolved at turn setup — no per-checkpoint refetch,
+// needs was resolved at run setup — no per-checkpoint refetch,
 // re-resolution, or history re-read.
 type midLoopCompactor struct {
 	adk.TypedBaseChatModelAgentMiddleware[*schema.Message]
@@ -40,19 +40,19 @@ type midLoopCompactor struct {
 	emitCtx context.Context
 	scrub   *backend.Scrubber
 
-	// instruction and toolInfos are the turn's own framing terms: the
+	// instruction and toolInfos are the run's own framing terms: the
 	// estimator mirrors the request shape the provider measured.
 	instruction string
 	toolInfos   []*schema.ToolInfo
 
-	// olderRecords is the pre-prompt boundary captured at turn setup —
+	// olderRecords is the pre-prompt boundary captured at run setup —
 	// the ordinary path's summary range, reused without a refetch.
 	olderRecords []backend.AgentThreadMessage
 	// olderIsSummaryOnly reports a boundary that is already only a
 	// seeded compaction summary: rolling fallback applies.
 	olderIsSummaryOnly bool
 	// olderPrefixCount is the message count ahead of the prompt at
-	// turn start; the boundary the context replacement cuts at.
+	// run start; the boundary the context replacement cuts at.
 	olderPrefixCount int
 }
 
@@ -68,7 +68,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 		return ctx, state, nil
 	}
 	// Unknown capacity skips the percentage policy — no invented
-	// window. No completed round yet means the pre-prompt check
+	// window. No completed turn yet means the pre-prompt check
 	// owns this boundary (or there is nothing to measure).
 	window := m.cfg.ContextWindowTokens
 	if window <= 0 || len(state.Messages) <= m.olderPrefixCount+1 {
@@ -105,17 +105,17 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 	// seeded summary; rolling fallback otherwise.
 	var (
 		selected []backend.AgentThreadMessage
-		retain   backend.MidTurnRetainMode
+		retain   backend.MidRunRetainMode
 	)
 	ordinary := !m.olderIsSummaryOnly && len(m.olderRecords) > 0
 	cut := m.olderPrefixCount
 	if ordinary {
 		selected = m.olderRecords
-		retain = backend.RetainCurrentTurn
+		retain = backend.RetainCurrentRun
 	} else {
 		// The latest native batch: the last assistant message that
 		// declared calls, plus everything after it. The checkpoint's
-		// round shape guarantees it exists.
+		// turn shape guarantees it exists.
 		b := -1
 		for i := len(state.Messages) - 1; i >= 0; i-- {
 			msg := state.Messages[i]
@@ -146,12 +146,12 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 	summary, err := m.lane.summarizeForCompaction(ctx, m.cfg, selected, m.scrub)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, errSummaryStopped) {
-			// Cancellation never degrades into more work: the turn
+			// Cancellation never degrades into more work: the run
 			// settles through its stop path.
 			return ctx, state, ctx.Err()
 		}
 		m.lane.logger.Error().Str("error", m.lane.scrubCopy(err.Error())).
-			Str("agent_id", m.lane.state.agentID).Msg("mid-loop compaction degraded; turn continues unchanged")
+			Str("agent_id", m.lane.state.agentID).Msg("mid-loop compaction degraded; run continues unchanged")
 		return ctx, state, nil
 	}
 
@@ -159,7 +159,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 	// emit context: a stop racing the transaction lands as
 	// stop-after-commit, never a half-state.
 	if err := m.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-		_, batch, err := m.lane.journal.RotateThreadMidTurn(
+		_, batch, err := m.lane.journal.RotateThreadMidRun(
 			m.emitCtx, m.lane.state.agentID, m.itemID, summary, retain)
 		if err != nil {
 			return nil, err
@@ -170,16 +170,16 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 		m.lane.noteMidLoopRotation()
 		return batch, nil
 	}); err != nil {
-		if turnStopped(ctx) {
+		if runStopped(ctx) {
 			return ctx, state, ctx.Err()
 		}
 		m.lane.logger.Error().Str("error", m.lane.scrubCopy(err.Error())).
-			Str("agent_id", m.lane.state.agentID).Msg("mid-loop rotation failed; turn continues unchanged")
+			Str("agent_id", m.lane.state.agentID).Msg("mid-loop rotation failed; run continues unchanged")
 		return ctx, state, nil
 	}
 
 	// Replace the in-memory context: the seeded summary ahead of the
-	// retained tail (the prompt and its rounds for ordinary, the
+	// retained tail (the prompt and its turns for ordinary, the
 	// latest batch for rolling). The framework persists this state;
 	// the next request of the same item runs against it.
 	//
@@ -200,7 +200,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 	kept = append(kept, state.Messages[cut:]...)
 	state.Messages = kept
 	// The boundary is now the seeded summary alone: a later checkpoint
-	// of this turn takes rolling fallback against it.
+	// of this run takes rolling fallback against it.
 	m.olderPrefixCount = 1
 	m.olderIsSummaryOnly = true
 	m.olderRecords = nil

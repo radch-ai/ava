@@ -18,7 +18,15 @@ Single module `github.com/radch-ai/ava`. The justfile is the only way to build a
 
 **Migrations** — handwritten SQL in `backend/internal/schema/migrations/` is the source of truth for schema, seed, and data changes; ava applies it at startup with golang-migrate, and there is no manual rollback recipe. After editing, run `just generate`: it regenerates the sqlc layer (gitignored) and the review snapshot `docs/schema.sql` (generated, never hand-edit it). Commit the snapshot with the migration. Every new up migration is exercised against the populated `0014` checkpoint in `upgrade_test.go`; add a targeted populated fixture for any new relationship whose rows must survive, and assert the intended values for every backfill, copy, or intentional deletion.
 
-**Cross-pkg** — the gateway consumes backend through `package backend`'s exported surface (e.g. `TurnService.ResolveModel`), never `backend/internal/*` — internal stays backend-private.
+**Cross-pkg** — the gateway consumes backend through `package backend`'s exported surface (e.g. `RunService.ResolveModel`), never `backend/internal/*` — internal stays backend-private.
+
+## Vocabulary
+
+- **run** — one prompt through its final answer: every model call and tool call it took. A scheduler execution (heartbeat, cron) is also called a run; its records live in `agent_activity`.
+- **turn** — one model call plus the tool calls it requests. A run is made of turns.
+- **tool call** — one tool execution.
+
+Use these words in new names and prose.
 
 ## Layout
 
@@ -30,6 +38,6 @@ ava/
 ├── utils/                # shared helpers (env access, logger setup, serve incl. healthz probe)
 ├── cmd/ava/              # the ava binary; binds AVA_* envs, mounts backend + gateway
 ├── backend/              # control plane; apitypes = wire contract, UI types generate from it (public surface: backend.go)
-├── gateway/              # realtime component — WebSocket turn engine: lanes, model/tools seams, tool capture (public surface: gateway.go)
+├── gateway/              # realtime component — WebSocket run engine: lanes, model/tools seams, tool capture (public surface: gateway.go)
 └── ui/web/               # ava-webui — client of the generated wire types (lib/types/gen, via `just typegen`); also the Go package (web.go, embed.go) serving the packed build
 ```

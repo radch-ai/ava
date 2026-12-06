@@ -54,7 +54,7 @@ FROM tools t
 ORDER BY t.created_at, t.id;
 
 -- name: ResolveAgentToolsDetailed :many
--- The turn's effective tool set: globally enabled tools the agent has
+-- The run's effective tool set: globally enabled tools the agent has
 -- not opted out of, minus MCP tools whose server is switched off
 -- globally, paused, or whose per-agent gate is not on. Builtins have
 -- no server and no gate -- global switch alone. The predicate lives in

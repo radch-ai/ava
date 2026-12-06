@@ -94,7 +94,7 @@ func TestTextResultNotJsonEnveloped(t *testing.T) {
 	}
 }
 
-func TestSyncCachesForPerTurnLookup(t *testing.T) {
+func TestSyncCachesForPerRunLookup(t *testing.T) {
 	c := newInProcess(t, "helper", 5*time.Second)
 
 	listed := syncOnce(t, c)

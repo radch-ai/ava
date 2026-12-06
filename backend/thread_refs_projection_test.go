@@ -45,7 +45,7 @@ func rotateViaRefs(t *testing.T, sqlDB *sql.DB, agent, summary string, refs []st
 	}{
 		{`INSERT INTO threads (id, agent_id, previous_thread_id, kind, created_at)
 		 VALUES (?, ?, ?, 'compact', ?)`, []any{successor, agent, source, base}},
-		{`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id, is_summary)
+		{`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id, is_summary)
 		 VALUES (?, ?, 'assistant', ?, ?, '', ?, 1)`, []any{successor + "-summary", agent, summary, base + 1, successor}},
 		{`UPDATE agents SET active_thread_id = ? WHERE id = ?`, []any{successor, agent}},
 	}
@@ -70,11 +70,11 @@ func rotateViaRefs(t *testing.T, sqlDB *sql.DB, agent, summary string, refs []st
 }
 
 // seedSuccessorRow writes one more physical row into a thread — the
-// continuation a running turn writes after the rotation.
+// continuation the active run writes after the rotation.
 func seedSuccessorRow(t *testing.T, sqlDB *sql.DB, agent, threadID, id, role, content string) {
 	t.Helper()
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
 		 VALUES (?, ?, ?, ?, ?, 't2', ?)`,
 		id, agent, role, content, time.Now().Add(2*time.Hour).UnixMilli(), threadID); err != nil {
 		t.Fatalf("seed successor row: %v", err)
@@ -107,7 +107,7 @@ func refsProjectionRows(t *testing.T, sqlDB *sql.DB, agent string) []string {
 // retained native order, and its own new rows — never by source
 // timestamps — with the summary marked IsSummary.
 func TestRefProjectionComposesSummaryRefsNewRows(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	seedRows(t, sqlDB, "research", []backend.ThreadMessageDraft{
 		userDraft("search", "t1"),
 		groupDraft(t, "t1", "looking",
@@ -115,13 +115,13 @@ func TestRefProjectionComposesSummaryRefsNewRows(t *testing.T) {
 			backend.AgentThreadCall{ID: "call-b", Name: "web_search", Arguments: `{"q":"b"}`}),
 		toolDraft(t, "t1", "call-b", "web_search", `{"q":"b"}`, "b hits", nil),
 		toolDraft(t, "t1", "call-a", "web_search", `{"q":"a"}`, "a hits", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "done", TurnID: "t1"},
+		{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: "t1"},
 	})
 	ids := refsProjectionRows(t, sqlDB, "research")
 	_, successor := rotateViaRefs(t, sqlDB, "research", "the summary", ids)
 	seedSuccessorRow(t, sqlDB, "research", successor, "research-new", "user", "continue")
 
-	msgs, err := turns.GetAgentThread(context.Background(), "research")
+	msgs, err := runs.GetAgentThread(context.Background(), "research")
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestRefProjectionComposesSummaryRefsNewRows(t *testing.T) {
 // suppresses it. A structure-only referenced group row never consumes a
 // display slot, exactly like a stored one.
 func TestRefProjectionSuppressesCarriedRowsInSource(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	seedRows(t, sqlDB, "research", []backend.ThreadMessageDraft{
 		userDraft("search", "t1"),
 		groupDraft(t, "t1", "", callDecl("c1", "fetch")),
@@ -166,7 +166,7 @@ func TestRefProjectionSuppressesCarriedRowsInSource(t *testing.T) {
 	source, successor := rotateViaRefs(t, sqlDB, "research", "the summary", ids)
 	q := db.New(sqlDB)
 
-	snap, err := turns.SyncSnapshot(context.Background(), "research", 20)
+	snap, err := runs.SyncSnapshot(context.Background(), "research", 20)
 	if err != nil {
 		t.Fatalf("SyncSnapshot: %v", err)
 	}
@@ -205,7 +205,7 @@ func TestRefProjectionAnchorAndKeysetWalk(t *testing.T) {
 		userDraft("search", "t1"),
 		groupDraft(t, "t1", "looking", callDecl("c1", "fetch")),
 		toolDraft(t, "t1", "c1", "fetch", `{}`, "hits", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "done", TurnID: "t1"},
+		{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: "t1"},
 	})
 	ids := refsProjectionRows(t, sqlDB, "research")
 	_, successor := rotateViaRefs(t, sqlDB, "research", "the summary", ids)
@@ -265,7 +265,7 @@ func firstWord(s string) string {
 // middle thread's reference to a row the latest successor also carries
 // is suppressed there, so each source id keeps one display location.
 func TestRefProjectionSuppressesIntermediateCarriage(t *testing.T) {
-	turns, sqlDB := journalService(t)
+	runs, sqlDB := journalService(t)
 	seedRows(t, sqlDB, "research", []backend.ThreadMessageDraft{
 		userDraft("first prompt", "t1"),
 	})
@@ -288,7 +288,7 @@ func TestRefProjectionSuppressesIntermediateCarriage(t *testing.T) {
 	}{
 		{`INSERT INTO threads (id, agent_id, previous_thread_id, kind, created_at)
 		 VALUES (?, 'research', ?, 'compact', ?)`, []any{second, first, base}},
-		{`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, thread_id, is_summary)
+		{`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id, is_summary)
 		 VALUES (?, 'research', 'assistant', 'second summary', ?, '', ?, 1)`, []any{second + "-summary", base + 1, second}},
 		{`INSERT INTO thread_context_refs (agent_id, thread_id, position, message_id)
 		 VALUES ('research', ?, 0, ?)`, []any{second, ids[0]}},
@@ -307,7 +307,7 @@ func TestRefProjectionSuppressesIntermediateCarriage(t *testing.T) {
 
 	q := db.New(sqlDB)
 	// The latest successor shows both referenced rows once.
-	snap, err := turns.SyncSnapshot(context.Background(), "research", 20)
+	snap, err := runs.SyncSnapshot(context.Background(), "research", 20)
 	if err != nil {
 		t.Fatalf("SyncSnapshot: %v", err)
 	}
@@ -338,7 +338,7 @@ func TestRefProjectionSuppressesIntermediateCarriage(t *testing.T) {
 // process reads back from storage: no gateway state involved.
 func TestRefProjectionRestartReplaysSamePlacement(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, turns, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -356,7 +356,7 @@ func TestRefProjectionRestartReplaysSamePlacement(t *testing.T) {
 	_, successor := rotateViaRefs(t, sqlDB, "research", "the summary", ids)
 	seedSuccessorRow(t, sqlDB, "research", successor, "research-new", "user", "continue")
 
-	warm, err := turns.GetAgentThread(context.Background(), "research")
+	warm, err := runs.GetAgentThread(context.Background(), "research")
 	if err != nil {
 		t.Fatalf("warm GetAgentThread: %v", err)
 	}

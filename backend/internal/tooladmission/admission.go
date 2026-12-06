@@ -6,8 +6,8 @@
 //
 // The gateway cannot own this: agent identity, the catalog, the vault and
 // the audit store live in the backend, and the gateway may import only the
-// backend's public surface. The turn engine keeps its own turn-scoped
-// attempt budget and a defense-in-depth scrub.
+// backend's public surface. The run engine keeps its own defense-in-depth
+// scrub.
 package tooladmission
 
 import (
@@ -89,7 +89,7 @@ type Scrubber = security.Scrubber
 func NewPatternScrubber() *Scrubber { return security.NewPatternScrubber() }
 
 // Admitter wraps invokables with the admission chain. One instance is
-// shared by every turn: the budgets are process-local by design.
+// shared by every run: the budgets are process-local by design.
 type Admitter struct {
 	limits   Limits
 	queries  *db.Queries
@@ -169,13 +169,13 @@ type admittingTool struct {
 	scrub *security.Scrubber
 }
 
-// Info passes the turn's snapshot through unchanged.
+// Info passes the run's snapshot through unchanged.
 func (t *admittingTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 
 // InvokableRun runs the ordered chain. Authorization, budget and audit
 // failures become structured denial outcomes — a normal tool result, so
-// the turn survives: a safe policy denial is an outcome, not an
-// escalation prompt. A failed dispatch stays a Go error: the turn fails
+// the run survives: a safe policy denial is an outcome, not an
+// escalation prompt. A failed dispatch stays a Go error: the run fails
 // at message level, as before.
 func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (string, error) {
 	a := t.admitter

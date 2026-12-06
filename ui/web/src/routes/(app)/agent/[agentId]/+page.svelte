@@ -119,7 +119,7 @@
 	// the reader may have gone up to check something.
 	let shell = $state<AgentShell>()
 
-	// Busy is gateway truth — a turn in flight, or a claimed item — and
+	// Busy is gateway truth — a run in flight, or a claimed item — and
 	// only while the lane is live: during recovery the strip's state is
 	// stale, so the stop control stays hidden rather than acting on it.
 	const composerWorking = $derived(

@@ -20,7 +20,7 @@ import (
 
 func TestReadbackBatchAnswersAppliedCommits(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -32,17 +32,17 @@ func TestReadbackBatchAnswersAppliedCommits(t *testing.T) {
 	ctx := context.Background()
 	const agent = "research"
 
-	if _, err := turns.AcceptItem(ctx, agent, "item-1", "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "item-1", "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	history, head, _, err := turns.JournalStatus(ctx, agent)
+	history, head, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
 
 	// The pre-call head of the committed accept was zero: readback sees
 	// the applied transaction and rebuilds its batch.
-	batch := turns.readbackBatch(ctx, agent, 0)
+	batch := runs.readbackBatch(ctx, agent, 0)
 	if batch == nil {
 		t.Fatal("readback after an applied commit = nil, want the committed batch")
 	}
@@ -54,10 +54,10 @@ func TestReadbackBatchAnswersAppliedCommits(t *testing.T) {
 	}
 
 	// A pre-call head at or above the stored head means nothing landed.
-	if got := turns.readbackBatch(ctx, agent, head); got != nil {
+	if got := runs.readbackBatch(ctx, agent, head); got != nil {
 		t.Errorf("readback at the head = %+v, want nil", got.Events)
 	}
-	if got := turns.readbackBatch(ctx, agent, head+5); got != nil {
+	if got := runs.readbackBatch(ctx, agent, head+5); got != nil {
 		t.Errorf("readback past the head = %+v, want nil", got.Events)
 	}
 }
@@ -73,7 +73,7 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 
 	sqlDB := testdb.Open(t, false)
 	master := bytes.Repeat([]byte{0x42}, 32)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -85,13 +85,13 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 	ctx := context.Background()
 	for i := range 8 {
 		id := "item-" + string(rune('0'+i))
-		if _, err := turns.AcceptItem(ctx, "research", id, "p", "prompt", nil); err != nil {
+		if _, err := runs.AcceptItem(ctx, "research", id, "p", "prompt", nil); err != nil {
 			t.Fatalf("accept %s: %v", id, err)
 		}
-		if _, _, err := turns.StartItem(ctx, "research", id); err != nil {
+		if _, _, err := runs.StartItem(ctx, "research", id); err != nil {
 			t.Fatalf("start %s: %v", id, err)
 		}
-		if _, err := turns.FinishItem(ctx, "research", id, apitypes.ItemCompleted, "", nil); err != nil {
+		if _, err := runs.FinishItem(ctx, "research", id, apitypes.ItemCompleted, "", nil); err != nil {
 			t.Fatalf("finish %s: %v", id, err)
 		}
 	}
@@ -121,7 +121,7 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 // bookkeeping for an outcome nobody observed.
 func TestRecoverySettlesOpenInvocations(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -133,17 +133,17 @@ func TestRecoverySettlesOpenInvocations(t *testing.T) {
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
 
-	if _, err := turns.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if _, err := turns.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", "{}"); err != nil {
+	if _, err := runs.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", "{}"); err != nil {
 		t.Fatalf("record tool start: %v", err)
 	}
 
-	if err := turns.recoverUnfinished(ctx); err != nil {
+	if err := runs.recoverUnfinished(ctx); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 	var state string
@@ -162,7 +162,7 @@ func TestRecoverySettlesOpenInvocations(t *testing.T) {
 // which submissions never ran from the snapshot itself.
 func TestSyncSnapshotCarriesCancelledNotices(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -174,26 +174,26 @@ func TestSyncSnapshotCarriesCancelledNotices(t *testing.T) {
 	ctx := context.Background()
 	const agent = "research"
 
-	// One cancelled item and one completed turn: only the cancellation
+	// One cancelled item and one completed run: only the cancellation
 	// earns a notice.
-	if _, err := turns.AcceptItem(ctx, agent, "never-ran", "queued words", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "never-ran", "queued words", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if err := turns.recoverUnfinished(ctx); err != nil {
+	if err := runs.recoverUnfinished(ctx); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
-	if _, err := turns.AcceptItem(ctx, agent, "item-2", "ran", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "item-2", "ran", "prompt", nil); err != nil {
 		t.Fatalf("accept 2: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "item-2"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "item-2"); err != nil {
 		t.Fatalf("start 2: %v", err)
 	}
-	if _, err := turns.FinishItem(ctx, agent, "item-2", apitypes.ItemCompleted, "",
-		[]ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", TurnID: "item-2"}}); err != nil {
+	if _, err := runs.FinishItem(ctx, agent, "item-2", apitypes.ItemCompleted, "",
+		[]ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: "item-2"}}); err != nil {
 		t.Fatalf("finish 2: %v", err)
 	}
 
-	snapshot, err := turns.SyncSnapshot(ctx, agent, 20)
+	snapshot, err := runs.SyncSnapshot(ctx, agent, 20)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestSyncSnapshotCarriesCancelledNotices(t *testing.T) {
 		}
 	}
 	// A notice is timestamped like any other display row, so the
-	// baseline stays in transcript order: the answered turn below it
+	// baseline stays in transcript order: the answered run below it
 	// was committed after the cancellation.
 	for i := 1; i < len(snapshot.Page.Items); i++ {
 		if snapshot.Page.Items[i-1].CreatedAt > snapshot.Page.Items[i].CreatedAt {
@@ -226,10 +226,10 @@ func TestSyncSnapshotCarriesCancelledNotices(t *testing.T) {
 }
 
 // A terminal outcome settles every invocation the item still had open:
-// the turn is over, so nothing can finish them afterwards.
+// the run is over, so nothing can finish them afterwards.
 func TestFinishItemSettlesOpenInvocations(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -241,16 +241,16 @@ func TestFinishItemSettlesOpenInvocations(t *testing.T) {
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
 
-	if _, err := turns.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	if _, err := turns.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", "{}"); err != nil {
+	if _, err := runs.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", "{}"); err != nil {
 		t.Fatalf("record tool start: %v", err)
 	}
-	if _, err := turns.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "", nil); err != nil {
+	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "", nil); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
 

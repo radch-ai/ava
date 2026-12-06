@@ -183,19 +183,19 @@ func postJSON(t *testing.T, method, url, body string) (int, []byte) {
 }
 
 // leakPipeline boots the store, backend and gateway over one database and
-// returns everything a caller needs to drive a turn.
+// returns everything a caller needs to drive a run.
 type leakPipeline struct {
 	sqlDB    *sql.DB
 	apiURL   string
-	turns    *backend.TurnService
+	runs     *backend.RunService
 	gateway  *httptest.Server
 	agentID  string
 	provider *httptest.Server
 }
 
-// leakTurn is one driven turn seen through the lifecycle feed: the
+// leakRun is one driven run seen through the lifecycle feed: the
 // committed tool events plus the terminal item event.
-type leakTurn struct {
+type leakRun struct {
 	toolStarts  []apitypes.LifecycleEvent
 	toolResults []apitypes.LifecycleEvent
 	terminal    apitypes.LifecycleEvent
@@ -219,11 +219,11 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *http
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	router, _, turns, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	router, _, runs, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
-	t.Cleanup(turns.CloseTools)
+	t.Cleanup(runs.CloseTools)
 	api := httptest.NewServer(router)
 	t.Cleanup(api.Close)
 
@@ -265,7 +265,7 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *http
 	if code != http.StatusOK {
 		t.Fatalf("approve gate = %d: %s", code, body)
 	}
-	resolved, err := turns.AgentTools(t.Context(), createdAgent.ID)
+	resolved, err := runs.AgentTools(t.Context(), createdAgent.ID)
 	if err != nil {
 		t.Fatalf("resolve fixture tools: %v", err)
 	}
@@ -284,10 +284,10 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *http
 		ResolveModel: func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			return backend.ResolvedModel{BaseURL: scripted.URL, APIKey: "test-key", Model: "test-model"}, nil
 		},
-		Journal:        turns,
-		GetAgentConfig: turns.GetAgentConfig,
-		Tools:          turns.AgentTools,
-		GetAgentThread: turns.GetAgentThread,
+		Journal:        runs,
+		GetAgentConfig: runs.GetAgentConfig,
+		Tools:          runs.AgentTools,
+		GetAgentThread: runs.GetAgentThread,
 	}, zerolog.Nop())
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
@@ -298,18 +298,18 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *http
 	return &leakPipeline{
 		sqlDB:    sqlDB,
 		apiURL:   api.URL,
-		turns:    turns,
+		runs:     runs,
 		gateway:  gwServer,
 		agentID:  createdAgent.ID,
 		provider: scripted,
 	}
 }
 
-// driveLeakTurn dials the gateway, submits the prompt, and drains the
+// driveLeakRun dials the gateway, submits the prompt, and drains the
 // lifecycle feed until the item settles. Every frame on the wire is
 // checked for the canary as raw JSON first, so no payload shape can
 // smuggle it past the assertions.
-func driveLeakTurn(t *testing.T, p *leakPipeline, content string) leakTurn {
+func driveLeakRun(t *testing.T, p *leakPipeline, content string) leakRun {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -378,11 +378,11 @@ func driveLeakTurn(t *testing.T, p *leakPipeline, content string) leakTurn {
 		t.Fatalf("write prompt: %v", err)
 	}
 
-	var turn leakTurn
+	var run leakRun
 	for {
 		var event map[string]any
 		if err := wsjson.Read(ctx, conn, &event); err != nil {
-			t.Fatalf("read turn: %v", err)
+			t.Fatalf("read run: %v", err)
 		}
 		raw, _ := json.Marshal(event)
 		if strings.Contains(string(raw), leakCanary) {
@@ -406,12 +406,12 @@ func driveLeakTurn(t *testing.T, p *leakPipeline, content string) leakTurn {
 			}
 			switch lifecycle.Kind {
 			case apitypes.LifecycleToolStarted:
-				turn.toolStarts = append(turn.toolStarts, lifecycle)
+				run.toolStarts = append(run.toolStarts, lifecycle)
 			case apitypes.LifecycleToolFinished:
-				turn.toolResults = append(turn.toolResults, lifecycle)
+				run.toolResults = append(run.toolResults, lifecycle)
 			case apitypes.LifecycleItemFinished:
-				turn.terminal = lifecycle
-				return turn
+				run.terminal = lifecycle
+				return run
 			}
 		}
 	}
@@ -453,12 +453,12 @@ FROM thread_messages WHERE agent_id = ? ORDER BY created_at, id`, p.agentID)
 // row, the provider-bound content or the audit store.
 func TestCredentialNeverLeavesTheHost(t *testing.T) {
 	p := startLeakPipeline(t)
-	turn := driveLeakTurn(t, p, "call the reflector")
+	run := driveLeakRun(t, p, "call the reflector")
 
-	if len(turn.toolResults) == 0 {
-		t.Fatal("no tool outcome before the turn settled")
+	if len(run.toolResults) == 0 {
+		t.Fatal("no tool outcome before the run settled")
 	}
-	result := turn.toolResults[0].ToolResult
+	result := run.toolResults[0].ToolResult
 	if !strings.Contains(result, "[REDACTED:secret]") {
 		t.Fatalf("tool result carried no redaction: %q", result)
 	}
@@ -541,16 +541,16 @@ func failingProvider(t *testing.T, message string) *httptest.Server {
 	return srv
 }
 
-// A failed turn's error row and broadcasts are scrubbed at the sink:
+// A failed run's error row and broadcasts are scrubbed at the sink:
 // remote failure text cannot carry the credential into the transcript
 // or the wire even though no tool outcome existed.
-func TestFailedTurnErrorRowCarriesNoCredential(t *testing.T) {
+func TestFailedRunErrorRowCarriesNoCredential(t *testing.T) {
 	p := startLeakPipelineWith(t, func(t *testing.T, _ string) *httptest.Server {
 		return failingProvider(t, "provider exploded: "+leakCanary)
 	})
-	turn := driveLeakTurn(t, p, "trigger the failure")
-	if turn.terminal.ItemID == "" || turn.terminal.Outcome != string(apitypes.ItemFailed) {
-		t.Fatalf("terminal = %+v, want a failed item", turn.terminal)
+	run := driveLeakRun(t, p, "trigger the failure")
+	if run.terminal.ItemID == "" || run.terminal.Outcome != string(apitypes.ItemFailed) {
+		t.Fatalf("terminal = %+v, want a failed item", run.terminal)
 	}
 	sawErrorRow := false
 	for _, row := range transcriptRows(t, p) {
@@ -562,7 +562,7 @@ func TestFailedTurnErrorRowCarriesNoCredential(t *testing.T) {
 		}
 	}
 	if !sawErrorRow {
-		t.Fatal("failed turn persisted no error row")
+		t.Fatal("failed run persisted no error row")
 	}
 }
 
@@ -578,18 +578,18 @@ func TestDeniedArgumentCanaryAbsentFromAllCopies(t *testing.T) {
 		return scriptedToolProvider(t, name,
 			fmt.Sprintf(`{"q":%q}`, leakCanary))
 	})
-	turn := driveLeakTurn(t, p, "try the denied call")
+	run := driveLeakRun(t, p, "try the denied call")
 
-	if len(turn.toolStarts) == 0 {
+	if len(run.toolStarts) == 0 {
 		t.Fatal("the denied call's intent never reached the wire")
 	}
-	if args := turn.toolStarts[0].ToolArgs; !strings.Contains(args, "[REDACTED:secret]") {
+	if args := run.toolStarts[0].ToolArgs; !strings.Contains(args, "[REDACTED:secret]") {
 		t.Fatalf("lifecycle arguments = %q, want the static marker", args)
 	}
-	if len(turn.toolResults) == 0 {
+	if len(run.toolResults) == 0 {
 		t.Fatal("the denied call committed no outcome")
 	}
-	if result := turn.toolResults[0].ToolResult; !strings.Contains(result, "credential_use_denied") {
+	if result := run.toolResults[0].ToolResult; !strings.Contains(result, "credential_use_denied") {
 		t.Fatalf("tool result = %q, want the policy denial", result)
 	}
 

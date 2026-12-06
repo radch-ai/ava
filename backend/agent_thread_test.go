@@ -22,7 +22,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
-func groupDraft(t *testing.T, turnID, content string, calls ...backend.AgentThreadCall) backend.ThreadMessageDraft {
+func groupDraft(t *testing.T, runID, content string, calls ...backend.AgentThreadCall) backend.ThreadMessageDraft {
 	t.Helper()
 	raw, err := json.Marshal(calls)
 	if err != nil {
@@ -30,11 +30,11 @@ func groupDraft(t *testing.T, turnID, content string, calls ...backend.AgentThre
 	}
 	return backend.ThreadMessageDraft{
 		Role: apitypes.ThreadRoleAssistant, Content: content,
-		TurnID: turnID, ToolCalls: raw,
+		RunID: runID, ToolCalls: raw,
 	}
 }
 
-func toolDraft(t *testing.T, turnID, callID, name, args, result string, errText *string) backend.ThreadMessageDraft {
+func toolDraft(t *testing.T, runID, callID, name, args, result string, errText *string) backend.ThreadMessageDraft {
 	t.Helper()
 	env, err := json.Marshal(backend.ToolEnvelope{
 		Name: name, CallID: callID, Args: json.RawMessage(args),
@@ -45,13 +45,13 @@ func toolDraft(t *testing.T, turnID, callID, name, args, result string, errText 
 	}
 	return backend.ThreadMessageDraft{
 		Role: apitypes.ThreadRoleTool, Content: string(env),
-		TurnID: turnID,
+		RunID: runID,
 	}
 }
 
-func userDraft(content, turnID string) backend.ThreadMessageDraft {
+func userDraft(content, runID string) backend.ThreadMessageDraft {
 	return backend.ThreadMessageDraft{
-		Role: apitypes.ThreadRoleUser, Content: content, TurnID: turnID,
+		Role: apitypes.ThreadRoleUser, Content: content, RunID: runID,
 	}
 }
 
@@ -73,9 +73,9 @@ func seedRows(t *testing.T, sqlDB *sql.DB, agentID string, drafts []backend.Thre
 			calls = sql.NullString{String: string(d.ToolCalls), Valid: true}
 		}
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, tool_calls, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, agentID, string(d.Role), d.Content, base+int64(i), d.TurnID, calls, threadID,
+			id, agentID, string(d.Role), d.Content, base+int64(i), d.RunID, calls, threadID,
 		); err != nil {
 			t.Fatalf("seed row %d: %v", i, err)
 		}
@@ -86,7 +86,7 @@ func TestGetAgentThreadPreservesNativeGroups(t *testing.T) {
 	sqlDB, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r1", Name: "Thread", Icon: "globe"})
 
-	// One turn: prompt, two parallel calls declared in order a,b but
+	// One run: prompt, two parallel calls declared in order a,b but
 	// completed b then a, then the answer.
 	drafts := []backend.ThreadMessageDraft{
 		userDraft("search", "t1"),
@@ -96,7 +96,7 @@ func TestGetAgentThreadPreservesNativeGroups(t *testing.T) {
 		),
 		toolDraft(t, "t1", "call-b", "web_search", `{"q":"b"}`, "b hits", nil),
 		toolDraft(t, "t1", "call-a", "web_search", `{"q":"a"}`, "a hits", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "done", TurnID: "t1"},
+		{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: "t1"},
 	}
 	seedRows(t, sqlDB, "r1", drafts)
 
@@ -138,7 +138,7 @@ func TestGetAgentThreadProjectsIncompleteGroup(t *testing.T) {
 	sqlDB, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r2", Name: "Thread", Icon: "globe"})
 
-	// Two calls declared; only one outcome landed (interrupted turn).
+	// Two calls declared; only one outcome landed (interrupted run).
 	drafts := []backend.ThreadMessageDraft{
 		userDraft("search", "t1"),
 		groupDraft(t, "t1", "working",
@@ -308,16 +308,16 @@ func TestGetAgentThreadScopesReusedIDsToTheirGroup(t *testing.T) {
 	sqlDB, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r7", Name: "Thread", Icon: "globe"})
 
-	// Two model rounds in one turn reuse provider ids (call_0), and a
-	// later turn repeats one again. Outcomes must pair positionally.
+	// Two model turns in one run reuse provider ids (call_0), and a
+	// later run repeats one again. Outcomes must pair positionally.
 	drafts := []backend.ThreadMessageDraft{
 		userDraft("first", "t1"),
 		groupDraft(t, "t1", "", backend.AgentThreadCall{ID: "call_0", Name: "a", Arguments: `{}`}),
 		toolDraft(t, "t1", "call_0", "a", `{}`, "first outcome", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "round one", TurnID: "t1"},
+		{Role: apitypes.ThreadRoleAssistant, Content: "turn one", RunID: "t1"},
 		groupDraft(t, "t1", "", backend.AgentThreadCall{ID: "call_0", Name: "b", Arguments: `{}`}),
 		toolDraft(t, "t1", "call_0", "b", `{}`, "second outcome", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "round two", TurnID: "t1"},
+		{Role: apitypes.ThreadRoleAssistant, Content: "turn two", RunID: "t1"},
 		userDraft("again", "t2"),
 		groupDraft(t, "t2", "", backend.AgentThreadCall{ID: "call_0", Name: "c", Arguments: `{}`}),
 		toolDraft(t, "t2", "call_0", "c", `{}`, "third outcome", nil),
@@ -368,7 +368,7 @@ func TestGetAgentThreadRejectsCorruptStructure(t *testing.T) {
 			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
 				return []backend.ThreadMessageDraft{
 					userDraft("x", "t1"),
-					{Role: apitypes.ThreadRoleTool, Content: "{nope", TurnID: "t1"},
+					{Role: apitypes.ThreadRoleTool, Content: "{nope", RunID: "t1"},
 				}
 			},
 		},
@@ -378,7 +378,7 @@ func TestGetAgentThreadRejectsCorruptStructure(t *testing.T) {
 				env, _ := json.Marshal(backend.ToolEnvelope{Name: "x", Result: ""})
 				return []backend.ThreadMessageDraft{
 					userDraft("x", "t1"),
-					{Role: apitypes.ThreadRoleTool, Content: string(env), TurnID: "t1"},
+					{Role: apitypes.ThreadRoleTool, Content: string(env), RunID: "t1"},
 				}
 			},
 		},
@@ -400,7 +400,7 @@ func TestGetAgentThreadRejectsCorruptStructure(t *testing.T) {
 				})
 				return []backend.ThreadMessageDraft{
 					userDraft("x", "t1"),
-					{Role: apitypes.ThreadRoleAssistant, ToolCalls: raw, TurnID: "t1"},
+					{Role: apitypes.ThreadRoleAssistant, ToolCalls: raw, RunID: "t1"},
 				}
 			},
 		},
@@ -410,7 +410,7 @@ func TestGetAgentThreadRejectsCorruptStructure(t *testing.T) {
 				return []backend.ThreadMessageDraft{
 					userDraft("x", "t1"),
 					groupDraft(t, "t1", "", backend.AgentThreadCall{ID: "call-1", Name: "x", Arguments: `{}`}),
-					{Role: apitypes.ThreadRoleTool, Content: `{"name":"x","callId":"call-1","result":{"a":1}}`, TurnID: "t1"},
+					{Role: apitypes.ThreadRoleTool, Content: `{"name":"x","callId":"call-1","result":{"a":1}}`, RunID: "t1"},
 				}
 			},
 		},
@@ -436,10 +436,10 @@ func seedDraftsRaw(t *testing.T, sqlDB *sql.DB, agentID string, drafts []backend
 	t.Helper()
 	for i, d := range drafts {
 		_, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, turn_id, tool_calls, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			fmt.Sprintf("raw-%s-%d", agentID, i), agentID, string(d.Role), d.Content,
-			time.Now().UnixMilli()+int64(i), d.TurnID, string(d.ToolCalls), testdb.ThreadID(agentID),
+			time.Now().UnixMilli()+int64(i), d.RunID, string(d.ToolCalls), testdb.ThreadID(agentID),
 		)
 		if err != nil {
 			t.Fatalf("seed raw draft: %v", err)

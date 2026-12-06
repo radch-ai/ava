@@ -805,7 +805,7 @@ func TestOAuthRefreshThroughTheLiveConnection(t *testing.T) {
 	if err != nil || stored.AccessToken != tokens[len(tokens)-1] {
 		t.Fatalf("refreshed credential not persisted: %v", err)
 	}
-	// The redaction view shared by the clients and turns was built
+	// The redaction view shared by the clients and runs was built
 	// before the refresh and still knows the retired token.
 	_, set, err := s.grants.Resolve(s.ctx, s.row(id))
 	if err != nil {

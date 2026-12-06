@@ -3,7 +3,7 @@ package agent
 // The /compact lane: unlike every other command, one summarization
 // model call sits between the durable start and the committed
 // rotation, so this lane runs its own skeleton instead of
-// runCommandTurn's single-backend-operation shape. The gateway owns
+// executeCommandRun's single-backend-operation shape. The gateway owns
 // the model call and the transcript assembly; the backend owns every
 // durable effect (the seeded successor and the pointer swap), each in
 // its own transaction. The fit check is capacity-aware — a local token
@@ -80,15 +80,15 @@ func omittedToolNote(size int) string {
 // processCompact runs one compact item: start, summarize the active
 // thread with the resolved model (reducing an over-window range in
 // memory first), then commit the seeded rotation.
-func (a *UserAgent) processCompact(claim *turnClaim, emitCtx context.Context, msgID string) turnOutcome {
+func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msgID string) runOutcome {
 	if a.journal == nil {
 		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no lifecycle journal")
-		a.failTurn(emitCtx, msgID, "no lifecycle journal configured", "")
+		a.failRun(emitCtx, msgID, "no lifecycle journal configured", "")
 		return outcomeMessageFailed
 	}
-	fail := func(cause error) turnOutcome {
+	fail := func(cause error) runOutcome {
 		a.logger.Error().Str("error", a.scrubCopy(cause.Error())).Str("agent_id", a.state.agentID).Msg("compact thread")
-		if a.failTurn(emitCtx, msgID, compactionFailedMessage, "") {
+		if a.failRun(emitCtx, msgID, compactionFailedMessage, "") {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded
@@ -112,7 +112,7 @@ func (a *UserAgent) processCompact(claim *turnClaim, emitCtx context.Context, ms
 		}); err != nil {
 			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
 		}
-		a.clearTurnPrefix()
+		a.clearRunPrefix()
 		return outcomeSucceeded
 	}
 
@@ -132,7 +132,7 @@ func (a *UserAgent) processCompact(claim *turnClaim, emitCtx context.Context, ms
 	}
 
 	// The persisted summary is durable model-facing text, and this lane
-	// runs outside the tool resolution that arms the live turn's
+	// runs outside the tool resolution that arms the live run's
 	// scrubber: resolve the agent's known values here, before any model
 	// spend — a credential the pattern battery does not recognize must
 	// never reach storage, so an unresolvable seam fails the compact
@@ -147,7 +147,7 @@ func (a *UserAgent) processCompact(claim *turnClaim, emitCtx context.Context, ms
 	}
 	summary, err := a.summarizeForCompaction(claim.ctx, cfg, records, scrub)
 	if err != nil {
-		// A stop mid-summarization settles quietly, like every turn.
+		// A stop mid-summarization settles quietly, like every run.
 		if errors.Is(err, errSummaryStopped) {
 			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
 		}
@@ -158,12 +158,12 @@ func (a *UserAgent) processCompact(claim *turnClaim, emitCtx context.Context, ms
 		_, batch, err := a.journal.ExecuteCompaction(claim.ctx, a.state.agentID, msgID, summary)
 		return batch, err
 	}); err != nil {
-		if turnStopped(claim.ctx) {
+		if runStopped(claim.ctx) {
 			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
 		}
 		return fail(err)
 	}
-	a.clearTurnPrefix()
+	a.clearRunPrefix()
 	return outcomeSucceeded
 }
 
@@ -214,7 +214,7 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 	defer cancel()
 	// The wire call honors its context, but a stop must settle the item
 	// without waiting on the provider: race the call — the lane settles
-	// the moment the turn is stopped, and the abandoned request dies
+	// the moment the run is stopped, and the abandoned request dies
 	// with the two-minute context, its answer discarded.
 	type genResult struct {
 		out *schema.Message
@@ -239,7 +239,7 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 	out, err := generate()
 	if err != nil {
 		// A stop the race missed is still a quiet stop.
-		if turnStopped(ctx) {
+		if runStopped(ctx) {
 			return "", errSummaryStopped
 		}
 		if !isContextOverflow(err) {
@@ -263,7 +263,7 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 		}
 		out, err = generate()
 		if err != nil {
-			if turnStopped(ctx) {
+			if runStopped(ctx) {
 				return "", errSummaryStopped
 			}
 			return "", err
@@ -406,7 +406,7 @@ func statedLimit(err error) int {
 const windowNoteTimeout = 10 * time.Second
 
 // reportWindow hands a stated window to discovery without waiting on
-// it: the turn's outcome never depends on the write, and an unbound
+// it: the run's outcome never depends on the write, and an unbound
 // seam drops the lesson.
 func (a *UserAgent) reportWindow(providerID, model string, window int) {
 	if a.noteDiscoveredWindow == nil || providerID == "" || window <= 0 {

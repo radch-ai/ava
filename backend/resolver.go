@@ -28,7 +28,7 @@ type ResolvedModel struct {
 }
 
 // ResolveModel maps a model selection to its endpoint — the call the
-// gateway makes each turn. A nil entry follows the global default
+// gateway makes each run. A nil entry follows the global default
 // (the default_model row); none set fails closed. The pair is
 // trusted as given: stored model lists are custom ids only — fetched
 // system models are never stored — so membership is not checked.
@@ -37,9 +37,9 @@ type ResolvedModel struct {
 // then a limit the endpoint stated in an overflow, then the catalog,
 // then the endpoint's own live listing — the only tier that costs a
 // fetch, taken last so local answers win. Nothing known answers zero
-// rather than guessing, because prompt turns consume no window; the
+// rather than guessing, because prompt runs consume no window; the
 // compact lane names the failure.
-func (s *TurnService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntry) (ResolvedModel, error) {
+func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntry) (ResolvedModel, error) {
 	if entry == nil {
 		def, err := s.queries.GetDefaultModel(ctx)
 		if err != nil {
@@ -72,7 +72,7 @@ func (s *TurnService) ResolveModel(ctx context.Context, entry *apitypes.ModelEnt
 	if window <= 0 {
 		// Last tier: the endpoint's own listing, fetched live and
 		// cached briefly. A failed or windowless fetch is a miss —
-		// the compact lane names the model, prompt turns run on zero.
+		// the compact lane names the model, prompt runs continue on zero.
 		window, _ = providers.ResolveWindow(declared,
 			providers.ListingWindows(ctx, row.BaseUrl, string(key)), s.catalog, entry.ID)
 	}
@@ -88,10 +88,10 @@ func (s *TurnService) ResolveModel(ctx context.Context, entry *apitypes.ModelEnt
 // RecordDiscoveredWindow merges one endpoint-stated window into the
 // provider's discovered map — the reactive half of discovery: a request
 // that failed against a smaller window than anything known teaches the
-// row, so the next turn sizes itself correctly. One statement per
+// row, so the next run sizes itself correctly. One statement per
 // write, so concurrent discovery writers cannot drop each other's
 // entries. Best-effort; the caller is already handling a failure.
-func (s *TurnService) RecordDiscoveredWindow(ctx context.Context, providerID, model string, window int) error {
+func (s *RunService) RecordDiscoveredWindow(ctx context.Context, providerID, model string, window int) error {
 	if providerID == "" || model == "" || window <= 0 ||
 		window > apitypes.MaxModelContextWindow {
 		return nil

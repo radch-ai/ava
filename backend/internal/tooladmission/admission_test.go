@@ -188,7 +188,7 @@ func TestPolicyDeniedNeverDispatches(t *testing.T) {
 	h := newHarness(t, tooladmission.DefaultLimits())
 	fake := &fakeTool{run: func(context.Context, string) (string, error) { return "ran", nil }}
 
-	// The switch moved between turns: authorization is per call.
+	// The switch moved between runs: authorization is per call.
 	if _, err := h.queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{
 		Enabled: 0, ID: "gh:search",
 	}); err != nil {
@@ -637,7 +637,7 @@ func TestDeadlineExceeded(t *testing.T) {
 	}
 }
 
-// A genuine dispatch failure stays a Go error: the turn fails at message
+// A genuine dispatch failure stays a Go error: the run fails at message
 // level rather than pretending the tool answered.
 func TestDispatchFailureIsAnError(t *testing.T) {
 	h := newHarness(t, tooladmission.DefaultLimits())
@@ -1163,7 +1163,7 @@ func TestErrorPathBounded(t *testing.T) {
 
 	// A JSON-valid oversized error body takes the structured overflow
 	// arm: like the success path, the denial is a normal tool result —
-	// the turn survives, no message-level failure.
+	// the run survives, no message-level failure.
 	structured := &fakeTool{run: func(context.Context, string) (string, error) {
 		return "", errors.New(`"` + strings.Repeat("x", tooladmission.MaxDeliveredBytes) + `"`)
 	}}

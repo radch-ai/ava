@@ -49,7 +49,7 @@ WHERE t.agent_id = a.id;
 SELECT active_thread_id FROM agents WHERE id = ?;
 
 -- name: UpdateActiveThread :execrows
--- Pointer swap; callers serialize at settled turn boundaries. Zero
+-- Pointer swap; callers serialize at settled run boundaries. Zero
 -- rows affected means the agent row does not exist.
 UPDATE agents SET active_thread_id = ? WHERE id = ?;
 

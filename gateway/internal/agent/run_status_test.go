@@ -1,10 +1,10 @@
 package agent_test
 
-// Working-state pins: the worker brackets every turn with
+// Working-state pins: the worker brackets every run with
 // lane_status events carrying working — true before anything the
-// turn emits, false after the final event — so the composer's stop
+// run emits, false after the final event — so the composer's stop
 // control can track it. Queue snapshots may interleave; they are not
-// turn output.
+// run output.
 
 import (
 	"testing"
@@ -16,7 +16,7 @@ import (
 	"github.com/radch-ai/ava/gateway/wstypes"
 )
 
-func TestTurnBroadcastsWorkingTransitions(t *testing.T) {
+func TestRunBroadcastsWorkingTransitions(t *testing.T) {
 	llm := fakeOpenAI(t, "working done")
 
 	mgr := newJournaledManager(t,
@@ -27,7 +27,7 @@ func TestTurnBroadcastsWorkingTransitions(t *testing.T) {
 
 	submit(t, mgr, "agent-working", "conn-1", sc, "hi")
 
-	// The turn announces itself before any turn output; the
+	// The run announces itself before any run output; the
 	// admission's durable event and snapshot may precede the
 	// announcement.
 	first := readEvent(t, c)
@@ -40,12 +40,12 @@ func TestTurnBroadcastsWorkingTransitions(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "working done", p.Content)
 
-	// And reports the turn ended after the final event.
+	// And reports the run ended after the final event.
 	last := nextLaneStatus(t, c)
 	require.False(t, last.Working)
 }
 
-// The worker's exit lowers the lane after the final turn bracket:
+// The worker's exit lowers the lane after the final run bracket:
 // the bracket's active stays true while the worker lives, so the
 // strip would show a live lane forever without an exit broadcast.
 func TestWorkerExitLowersLane(t *testing.T) {

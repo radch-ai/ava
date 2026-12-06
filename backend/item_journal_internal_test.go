@@ -30,7 +30,7 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 	t.Cleanup(func() { journalPruneEvery, journalRetainPerAgent = oldEvery, oldRetain })
 
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -44,24 +44,24 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 
 	// An unresolved item admitted before the retained window: its early
 	// events age out, its bookkeeping must not.
-	if _, err := turns.AcceptItem(ctx, agent, "orphan", "still queued", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "orphan", "still queued", "prompt", nil); err != nil {
 		t.Fatalf("accept orphan: %v", err)
 	}
 	for i := range 5 {
 		id := fmt.Sprintf("item-%d", i)
-		if _, err := turns.AcceptItem(ctx, agent, id, "prompt", "prompt", nil); err != nil {
+		if _, err := runs.AcceptItem(ctx, agent, id, "prompt", "prompt", nil); err != nil {
 			t.Fatalf("accept %s: %v", id, err)
 		}
-		if _, _, err := turns.StartItem(ctx, agent, id); err != nil {
+		if _, _, err := runs.StartItem(ctx, agent, id); err != nil {
 			t.Fatalf("start %s: %v", id, err)
 		}
-		if _, err := turns.FinishItem(ctx, agent, id, apitypes.ItemCompleted, "",
-			[]ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "answer", TurnID: id}}); err != nil {
+		if _, err := runs.FinishItem(ctx, agent, id, apitypes.ItemCompleted, "",
+			[]ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "answer", RunID: id}}); err != nil {
 			t.Fatalf("finish %s: %v", id, err)
 		}
 	}
 
-	history, head, floor, err := turns.JournalStatus(ctx, agent)
+	history, head, floor, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
@@ -82,13 +82,13 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 	// The floor names the oldest retained position, so the cursor one
 	// below it has lost nothing — its page starts exactly at the floor —
 	// while anything older has lost events.
-	if _, err := turns.ReplayAfter(ctx, agent, history, floor-1, 100); err != nil {
+	if _, err := runs.ReplayAfter(ctx, agent, history, floor-1, 100); err != nil {
 		t.Errorf("replay at floor-1 err = %v, want resume", err)
 	}
-	if _, err := turns.ReplayAfter(ctx, agent, history, floor-2, 100); !errors.Is(err, ErrReplayExpired) {
+	if _, err := runs.ReplayAfter(ctx, agent, history, floor-2, 100); !errors.Is(err, ErrReplayExpired) {
 		t.Errorf("replay below the floor err = %v, want ErrReplayExpired", err)
 	}
-	page, err := turns.ReplayAfter(ctx, agent, history, floor, 100)
+	page, err := runs.ReplayAfter(ctx, agent, history, floor, 100)
 	if err != nil {
 		t.Fatalf("replay at the floor: %v", err)
 	}
@@ -107,10 +107,10 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 	// Positions are never reissued: a prune that deleted through the old
 	// cutoff still allocates the next event strictly above every prior
 	// position.
-	if _, err := turns.AcceptItem(ctx, agent, "post-prune", "prompt", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "post-prune", "prompt", "prompt", nil); err != nil {
 		t.Fatalf("accept post-prune: %v", err)
 	}
-	_, newHead, _, err := turns.JournalStatus(ctx, agent)
+	_, newHead, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status after append: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 	if n := countJournalKind(t, sqlDB, agent, apitypes.LifecycleItemAccepted, "orphan"); n != 0 {
 		t.Errorf("orphan acceptance events = %d, want the event pruned", n)
 	}
-	if err := turns.recoverUnfinished(ctx); err != nil {
+	if err := runs.recoverUnfinished(ctx); err != nil {
 		t.Fatalf("recover: %v", err)
 	}
 	if err := sqlDB.QueryRow(
@@ -162,7 +162,7 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 // never closes answers an error, never a partial page.
 func TestReplayFailsOnOpenBatchTail(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -176,11 +176,11 @@ func TestReplayFailsOnOpenBatchTail(t *testing.T) {
 	// Five single-event batches: acceptance is the smallest writer.
 	for i := range 5 {
 		id := fmt.Sprintf("item-%d", i)
-		if _, err := turns.AcceptItem(ctx, agent, id, "prompt", "prompt", nil); err != nil {
+		if _, err := runs.AcceptItem(ctx, agent, id, "prompt", "prompt", nil); err != nil {
 			t.Fatalf("accept %s: %v", id, err)
 		}
 	}
-	history, _, _, err := turns.JournalStatus(ctx, agent)
+	history, _, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestReplayFailsOnOpenBatchTail(t *testing.T) {
 		`UPDATE lifecycle_journal SET batch_end = 0 WHERE agent_id = ? AND pos = 5`, agent); err != nil {
 		t.Fatalf("clear batch_end: %v", err)
 	}
-	page, err := turns.ReplayAfter(ctx, agent, history, 0, 100)
+	page, err := runs.ReplayAfter(ctx, agent, history, 0, 100)
 	if err == nil || !strings.Contains(err.Error(), "journal tail ends inside a batch") {
 		t.Fatalf("replay err = %v, page = %+v; want open-tail failure, not a partial page", err, page)
 	}
@@ -200,7 +200,7 @@ func TestReplayFailsOnOpenBatchTail(t *testing.T) {
 // read instead of extending across an unbounded journal.
 func TestReplayFailsOnUnboundedPage(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, turns, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -211,10 +211,10 @@ func TestReplayFailsOnUnboundedPage(t *testing.T) {
 	})
 	ctx := context.Background()
 	const agent = "research"
-	if _, err := turns.AcceptItem(ctx, agent, "bulk", "prompt", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "bulk", "prompt", "prompt", nil); err != nil {
 		t.Fatalf("accept bulk: %v", err)
 	}
-	history, _, _, err := turns.JournalStatus(ctx, agent)
+	history, _, _, err := runs.JournalStatus(ctx, agent)
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestReplayFailsOnUnboundedPage(t *testing.T) {
 			t.Fatalf("insert event %d: %v", pos, err)
 		}
 	}
-	page, err := turns.ReplayAfter(ctx, agent, history, 0, 100)
+	page, err := runs.ReplayAfter(ctx, agent, history, 0, 100)
 	if err == nil || !strings.Contains(err.Error(), "replay page exceeded") {
 		t.Fatalf("replay err = %v, page = %+v; want page-bound failure", err, page)
 	}

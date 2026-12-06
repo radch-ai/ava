@@ -1,10 +1,10 @@
 package agent_test
 
-// Working-context pins over one real store: the next turn's model
-// call carries the prior turns' replay-eligible history — user,
-// assistant, and tool rounds with paired call ids — and the prompt
+// Working-context pins over one real store: the next run's model
+// call carries the prior runs' replay-eligible history — user,
+// assistant, and tool turns with paired call ids — and the prompt
 // appears exactly once, live or across a restart. Required writes
-// fail the turn at message level; a stop during the history load is
+// fail the run at message level; a stop during the history load is
 // a quiet stop.
 
 import (
@@ -50,7 +50,7 @@ type contextMessage struct {
 
 // failFirstResolver answers the pre-prompt checker's measurement with
 // an error — degrading it to a nil handoff — and serves every later
-// resolution from the given URL: the turn's own seams then run in
+// resolution from the given URL: the run's own seams then run in
 // their pre-checker order, which the parked-load tests below need.
 func failFirstResolver(url string) agent.ModelResolver {
 	var calls atomic.Int32
@@ -110,7 +110,7 @@ func newContextLLM(t *testing.T, responses ...string) *contextLLM {
 
 // contextBackend boots a migrated store and its backend, and seeds one
 // agent — the real append/replay path the gateway binds.
-func contextBackend(t *testing.T, agentID string) (*sql.DB, *backend.TurnService) {
+func contextBackend(t *testing.T, agentID string) (*sql.DB, *backend.RunService) {
 	t.Helper()
 	sqlDB, err := sqlstore.OpenSQLite(":memory:")
 	require.NoError(t, err)
@@ -150,7 +150,7 @@ func queueStateUntil(t *testing.T, c *websocket.Conn, done func(wstypes.QueueSta
 	}
 }
 
-func contextManager(t *testing.T, llm *contextLLM, svc *backend.TurnService,
+func contextManager(t *testing.T, llm *contextLLM, svc *backend.RunService,
 	hook *journalHook, tools ...tool.InvokableTool) *agent.UserAgentManager {
 	t.Helper()
 	opts := &agent.UserAgentManagerOptions{
@@ -175,7 +175,7 @@ type rawThreadRow struct {
 	Role      apitypes.ThreadRole
 	Content   string
 	CreatedAt int64
-	TurnID    string
+	RunID     string
 	ToolCalls string
 	ThreadID  string
 }
@@ -183,21 +183,21 @@ type rawThreadRow struct {
 func threadRows(t *testing.T, sqlDB *sql.DB, agentID string) []rawThreadRow {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, role, content, created_at, turn_id, COALESCE(tool_calls, ''), thread_id
+		`SELECT id, role, content, created_at, run_id, COALESCE(tool_calls, ''), thread_id
 		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agentID)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	var out []rawThreadRow
 	for rows.Next() {
 		var r rawThreadRow
-		require.NoError(t, rows.Scan(&r.ID, &r.Role, &r.Content, &r.CreatedAt, &r.TurnID, &r.ToolCalls, &r.ThreadID))
+		require.NoError(t, rows.Scan(&r.ID, &r.Role, &r.Content, &r.CreatedAt, &r.RunID, &r.ToolCalls, &r.ThreadID))
 		out = append(out, r)
 	}
 	require.NoError(t, rows.Err())
 	return out
 }
 
-func TestNextTurnReceivesPriorContext(t *testing.T) {
+func TestNextRunReceivesPriorContext(t *testing.T) {
 	llm := newContextLLM(t, sseChunk("answer one"), sseChunk("answer two"))
 	sqlDB, svc := contextBackend(t, "agent-ctx")
 	mgr := contextManager(t, llm, svc, nil)
@@ -213,19 +213,19 @@ func TestNextTurnReceivesPriorContext(t *testing.T) {
 	reqs := llm.requests()
 	require.Len(t, reqs, 2)
 
-	// The first turn carries its prompt alone — the committed user row
+	// The first run carries its prompt alone — the committed user row
 	// came back from the store and was not appended a second time.
 	require.Len(t, reqs[0].Messages, 1)
 	require.Equal(t, "user", reqs[0].Messages[0].Role)
 	require.Equal(t, "first", reqs[0].Messages[0].Content)
 
-	// The second turn receives A before B — prompt, answer, prompt.
+	// The second run receives A before B — prompt, answer, prompt.
 	require.Len(t, reqs[1].Messages, 3)
 	require.Equal(t, "first", reqs[1].Messages[0].Content)
 	require.Equal(t, "answer one", reqs[1].Messages[1].Content)
 	require.Equal(t, "second", reqs[1].Messages[2].Content)
 
-	// One durable row per turn message: no duplicated prompt.
+	// One durable row per run message: no duplicated prompt.
 	var users int
 	require.NoError(t, sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-ctx' AND role = 'user'`).Scan(&users))
@@ -270,18 +270,18 @@ func TestToolContextReplayedWithCallIDs(t *testing.T) {
 	require.Equal(t, "done", p2.Content)
 
 	reqs := llm.requests()
-	require.Len(t, reqs, 3, "a tool turn makes two model calls, the follow-up one")
+	require.Len(t, reqs, 3, "a tool run makes two model calls, the follow-up one")
 
-	// The react loop itself carries the round within turn one: its
+	// The react loop itself carries the turn within run one: its
 	// second model call sees the assistant call and its outcome.
-	inTurn := reqs[1].Messages
-	require.Len(t, inTurn, 3)
-	require.Equal(t, "assistant", inTurn[1].Role)
-	require.Equal(t, "call-1", inTurn[1].ToolCalls[0].ID)
-	require.Equal(t, "tool", inTurn[2].Role)
-	require.Equal(t, "call-1", inTurn[2].ToolCallID)
+	inRun := reqs[1].Messages
+	require.Len(t, inRun, 3)
+	require.Equal(t, "assistant", inRun[1].Role)
+	require.Equal(t, "call-1", inRun[1].ToolCalls[0].ID)
+	require.Equal(t, "tool", inRun[2].Role)
+	require.Equal(t, "call-1", inRun[2].ToolCallID)
 
-	// The follow-up carries the tool round before the new prompt,
+	// The follow-up carries the tool turn before the new prompt,
 	// rebuilt from the durable rows.
 	second := reqs[2].Messages
 	require.Len(t, second, 5)
@@ -301,7 +301,7 @@ func TestToolContextReplayedWithCallIDs(t *testing.T) {
 	require.Equal(t, "what did it say", second[4].Content)
 
 	// The durable rows — the tool outcome included — belong to the
-	// thread the turn wrote in, resolved by the sink at write time.
+	// thread the run wrote in, resolved by the sink at write time.
 	toolRows := 0
 	for _, row := range threadRows(t, sqlDB, "agent-tctx") {
 		require.Equal(t, "agent-tctx-t1", row.ThreadID)
@@ -354,7 +354,7 @@ func TestStopDuringReplayLoadIsQuietStop(t *testing.T) {
 	}
 	// The pre-prompt checker resolves before it reads the thread, so
 	// a first-call resolver error degrades it to a nil handoff: the
-	// parked replay load below is then the turn's own, exactly the
+	// parked replay load below is then the run's own, exactly the
 	// stop-during-load scenario under test.
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel:   failFirstResolver(llm.URL),
@@ -367,7 +367,7 @@ func TestStopDuringReplayLoadIsQuietStop(t *testing.T) {
 	mgr.Interrupt("agent-stopload")
 	close(release)
 
-	// The queue state after the turn is the deterministic signal: a
+	// The queue state after the run is the deterministic signal: a
 	// quiet stop does not arm the pause gate.
 	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
 		return p.Active == nil && len(p.Items) == 0
@@ -380,7 +380,7 @@ func TestStopDuringReplayLoadIsQuietStop(t *testing.T) {
 	require.Empty(t, llm.requests(), "the model was never called")
 }
 
-func TestToolRowPersistFailureFailsTurn(t *testing.T) {
+func TestToolRowPersistFailureFailsRun(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
 	llm := newContextLLM(t, toolCallChunk("echo_tool")+toolCallDone(), sseChunk("never shown"))
 	sqlDB, svc := contextBackend(t, "agent-tsink")
@@ -402,7 +402,7 @@ func TestToolRowPersistFailureFailsTurn(t *testing.T) {
 	require.NoError(t, err)
 
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
-	require.Contains(t, p.Message, "persist turn message")
+	require.Contains(t, p.Message, "persist run message")
 	mu.Lock()
 	require.True(t, sawTool, "the wire still reported the invocation")
 	mu.Unlock()
@@ -423,7 +423,7 @@ func TestToolRowPersistFailureFailsTurn(t *testing.T) {
 	for _, row := range threadRows(t, sqlDB, "agent-tsink") {
 		roles = append(roles, row.Role)
 		// Every row — tool group and terminal error included — belongs
-		// to the thread the turn ran in.
+		// to the thread the run ran in.
 		require.Equal(t, "agent-tsink-t1", row.ThreadID)
 	}
 	require.Equal(t, []apitypes.ThreadRole{
@@ -431,8 +431,8 @@ func TestToolRowPersistFailureFailsTurn(t *testing.T) {
 	}, roles)
 }
 
-// One turn executes per agent at a time, so a switch happens only
-// between settled turns. B enters the queue while A still executes
+// One run executes per agent at a time, so a switch happens only
+// between settled runs. B enters the queue while A still executes
 // under T1; a stop settles A quietly and holds B behind the pause
 // gate; the switch lands at that settled boundary; send-now releases
 // B, whose rows and model input resolve to the new thread — thread
@@ -488,7 +488,7 @@ func TestThreadSwitchIsolatesModelContext(t *testing.T) {
 
 	// The new thread's first model request carries its own prompt
 	// alone — A's T1 rows never reach it, and the model was never
-	// called for the stopped turn at all.
+	// called for the stopped run at all.
 	reqs := llm.requests()
 	require.Len(t, reqs, 1)
 	require.Len(t, reqs[0].Messages, 1)
@@ -505,7 +505,7 @@ func TestThreadSwitchIsolatesModelContext(t *testing.T) {
 	require.Equal(t, fresh, rows[2].ThreadID)
 }
 
-func TestAssistantSettleFailureFailsTurn(t *testing.T) {
+func TestAssistantSettleFailureFailsRun(t *testing.T) {
 	llm := newContextLLM(t, sseChunk("streamed but not durable"))
 	_, svc := contextBackend(t, "agent-asink")
 
@@ -556,7 +556,7 @@ func TestPersistFailureRacingStopIsMessageFailure(t *testing.T) {
 
 	// The stop is issued while the failing write is still parked: its
 	// cancel lands at once, so the failure below races a stop that has
-	// already taken effect on the turn.
+	// already taken effect on the run.
 	<-inWrite
 	stopped := make(chan struct{})
 	go func() {
@@ -570,7 +570,7 @@ func TestPersistFailureRacingStopIsMessageFailure(t *testing.T) {
 	<-stopped
 
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
-	require.Contains(t, p.Message, "persist turn message",
+	require.Contains(t, p.Message, "persist run message",
 		"the write failure must not be reclassified as a quiet stop")
 
 	var errorsRows int

@@ -99,7 +99,7 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 		logger.Fatal().Err(err).Msg("Model catalog load failed")
 	}
 
-	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth)
+	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("Backend init failed")
 	}
@@ -110,12 +110,12 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	apiHandler := authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute)
 
 	gw, err := gateway.New(&gateway.Config{
-		ResolveModel:         turnSvc.ResolveModel,
-		Journal:              turnSvc,
-		GetAgentConfig:       turnSvc.GetAgentConfig,
-		Tools:                turnSvc.AgentTools,
-		GetAgentThread:       turnSvc.GetAgentThread,
-		NoteDiscoveredWindow: turnSvc.RecordDiscoveredWindow,
+		ResolveModel:         runSvc.ResolveModel,
+		Journal:              runSvc,
+		GetAgentConfig:       runSvc.GetAgentConfig,
+		Tools:                runSvc.AgentTools,
+		GetAgentThread:       runSvc.GetAgentThread,
+		NoteDiscoveredWindow: runSvc.RecordDiscoveredWindow,
 	}, logger)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("Gateway init failed")
@@ -134,12 +134,12 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	// nobody reads.
 	cancel()
 
-	// The server closed its connections; give running turns a
+	// The server closed its connections; give in-progress runs a
 	// bounded moment to settle their partial answers into the
 	// thread before the process exits.
 	gw.Drain(10 * time.Second)
 
 	// Close the tool layer: live MCP clients are torn down and the audit
 	// retention ticker stops.
-	turnSvc.CloseTools()
+	runSvc.CloseTools()
 }

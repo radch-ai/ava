@@ -1,6 +1,6 @@
 package backend_test
 
-// RotateThreadMidTurn: the mid-loop rotation's durable effects —
+// RotateThreadMidRun: the mid-loop rotation's durable effects —
 // retained references, the rebind, the single refresh event — and its
 // guards, which fail closed before any write lands.
 
@@ -13,23 +13,23 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
-// midTurnItem starts one prompt item with two completed rounds in the
+// midRunItem starts one prompt item with two completed turns in the
 // active thread: prompt, group one with two parallel outcomes, group
 // two with two parallel outcomes. Returns the item id and its thread.
-func midTurnItem(t *testing.T, turns *backend.TurnService, agent, itemID string) {
+func midRunItem(t *testing.T, runs *backend.RunService, agent, itemID string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := turns.AcceptItem(ctx, agent, itemID, "run the research", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, itemID, "run the research", "prompt", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, itemID); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, itemID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := turns.AppendItemMessages(ctx, agent, itemID, []backend.ThreadMessageDraft{
-		groupDraft(t, itemID, "round one", callDecl("c1", "fetch"), callDecl("c2", "fetch")),
+	if _, err := runs.AppendItemMessages(ctx, agent, itemID, []backend.ThreadMessageDraft{
+		groupDraft(t, itemID, "turn one", callDecl("c1", "fetch"), callDecl("c2", "fetch")),
 		toolDraft(t, itemID, "c1", "fetch", `{}`, "one a", nil),
 		toolDraft(t, itemID, "c2", "fetch", `{}`, "one b", nil),
-		groupDraft(t, itemID, "round two", callDecl("c3", "fetch"), callDecl("c4", "fetch")),
+		groupDraft(t, itemID, "turn two", callDecl("c3", "fetch"), callDecl("c4", "fetch")),
 		toolDraft(t, itemID, "c3", "fetch", `{}`, "two a", nil),
 		toolDraft(t, itemID, "c4", "fetch", `{}`, "two b", nil),
 	}); err != nil {
@@ -37,31 +37,31 @@ func midTurnItem(t *testing.T, turns *backend.TurnService, agent, itemID string)
 	}
 }
 
-// midTurnRow is one stored row in the comparable shape the
+// midRunRow is one stored row in the comparable shape the
 // immutability and ordering assertions read.
-type midTurnRow struct {
+type midRunRow struct {
 	ID        string
 	Role      string
 	Content   string
 	CreatedAt int64
-	TurnID    string
+	RunID     string
 	ToolCalls string
 	ThreadID  string
 }
 
-func storedRows(t *testing.T, sqlDB *sql.DB, agent string) []midTurnRow {
+func storedRows(t *testing.T, sqlDB *sql.DB, agent string) []midRunRow {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, role, content, created_at, turn_id, COALESCE(tool_calls, ''), thread_id
+		`SELECT id, role, content, created_at, run_id, COALESCE(tool_calls, ''), thread_id
 		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agent)
 	if err != nil {
 		t.Fatalf("list rows: %v", err)
 	}
 	defer func() { _ = rows.Close() }()
-	var out []midTurnRow
+	var out []midRunRow
 	for rows.Next() {
-		var r midTurnRow
-		if err := rows.Scan(&r.ID, &r.Role, &r.Content, &r.CreatedAt, &r.TurnID, &r.ToolCalls, &r.ThreadID); err != nil {
+		var r midRunRow
+		if err := rows.Scan(&r.ID, &r.Role, &r.Content, &r.CreatedAt, &r.RunID, &r.ToolCalls, &r.ThreadID); err != nil {
 			t.Fatalf("scan row: %v", err)
 		}
 		out = append(out, r)
@@ -72,17 +72,17 @@ func storedRows(t *testing.T, sqlDB *sql.DB, agent string) []midTurnRow {
 	return out
 }
 
-func TestRotateThreadMidTurnOrdinaryRetainsWholeTurn(t *testing.T) {
-	turns, sqlDB := journalService(t)
+func TestRotateThreadMidRunOrdinaryRetainsWholeRun(t *testing.T) {
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
-	midTurnItem(t, turns, agent, item)
+	midRunItem(t, runs, agent, item)
 	source := activeThreadOf(t, sqlDB, agent)
 	before := storedRows(t, sqlDB, agent)
 
-	activated, batch, err := turns.RotateThreadMidTurn(ctx, agent, item, "the running summary", backend.RetainCurrentTurn)
+	activated, batch, err := runs.RotateThreadMidRun(ctx, agent, item, "the running summary", backend.RetainCurrentRun)
 	if err != nil {
-		t.Fatalf("RotateThreadMidTurn: %v", err)
+		t.Fatalf("RotateThreadMidRun: %v", err)
 	}
 	successor := activated.ID
 	if activated.PreviousID != source || successor == source {
@@ -101,7 +101,7 @@ func TestRotateThreadMidTurnOrdinaryRetainsWholeTurn(t *testing.T) {
 		}
 	}
 
-	// The successor references the prompt and every round, in order.
+	// The successor references the prompt and every turn, in order.
 	refs := listRefs(t, sqlDB, agent, successor)
 	if len(refs) != len(before) {
 		t.Fatalf("refs = %v, want all %d rows", refs, len(before))
@@ -145,19 +145,19 @@ func TestRotateThreadMidTurnOrdinaryRetainsWholeTurn(t *testing.T) {
 	}
 }
 
-func TestRotateThreadMidTurnRollingRetainsLatestBatch(t *testing.T) {
-	turns, sqlDB := journalService(t)
+func TestRotateThreadMidRunRollingRetainsLatestBatch(t *testing.T) {
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
-	midTurnItem(t, turns, agent, item)
+	midRunItem(t, runs, agent, item)
 	before := storedRows(t, sqlDB, agent)
 
-	activated, _, err := turns.RotateThreadMidTurn(ctx, agent, item, "folded summary", backend.RetainLatestBatch)
+	activated, _, err := runs.RotateThreadMidRun(ctx, agent, item, "folded summary", backend.RetainLatestBatch)
 	if err != nil {
-		t.Fatalf("RotateThreadMidTurn: %v", err)
+		t.Fatalf("RotateThreadMidRun: %v", err)
 	}
-	// Exactly the trailing batch: the second round's group plus both
-	// parallel outcomes — not the prompt, not round one.
+	// Exactly the trailing batch: the second turn's group plus both
+	// parallel outcomes — not the prompt, not turn one.
 	refs := listRefs(t, sqlDB, agent, activated.ID)
 	want := []string{before[4].ID, before[5].ID, before[6].ID}
 	if len(refs) != 3 || refs[0] != want[0] || refs[1] != want[1] || refs[2] != want[2] {
@@ -169,27 +169,27 @@ func TestRotateThreadMidTurnRollingRetainsLatestBatch(t *testing.T) {
 	}
 }
 
-// A second rotation after the turn wrote more rows references those
+// A second rotation after the run wrote more rows references those
 // physical rows of the middle thread directly — never a ref-to-ref.
-func TestRotateThreadMidTurnRepeatedReferencesPhysicalRows(t *testing.T) {
-	turns, sqlDB := journalService(t)
+func TestRotateThreadMidRunRepeatedReferencesPhysicalRows(t *testing.T) {
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
-	midTurnItem(t, turns, agent, item)
-	first, _, err := turns.RotateThreadMidTurn(ctx, agent, item, "first summary", backend.RetainLatestBatch)
+	midRunItem(t, runs, agent, item)
+	first, _, err := runs.RotateThreadMidRun(ctx, agent, item, "first summary", backend.RetainLatestBatch)
 	if err != nil {
 		t.Fatalf("first rotation: %v", err)
 	}
 
-	// The turn continues in the successor: one more complete round.
-	if _, err := turns.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{
-		groupDraft(t, item, "round three", callDecl("c5", "fetch")),
+	// The run continues in the successor: one more complete turn.
+	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{
+		groupDraft(t, item, "turn three", callDecl("c5", "fetch")),
 		toolDraft(t, item, "c5", "fetch", `{}`, "three", nil),
 	}); err != nil {
 		t.Fatalf("append continuation: %v", err)
 	}
 
-	second, _, err := turns.RotateThreadMidTurn(ctx, agent, item, "second summary", backend.RetainLatestBatch)
+	second, _, err := runs.RotateThreadMidRun(ctx, agent, item, "second summary", backend.RetainLatestBatch)
 	if err != nil {
 		t.Fatalf("second rotation: %v", err)
 	}
@@ -212,14 +212,14 @@ func TestRotateThreadMidTurnRepeatedReferencesPhysicalRows(t *testing.T) {
 	}
 }
 
-func TestRotateThreadMidTurnGuards(t *testing.T) {
-	turns, sqlDB := journalService(t)
+func TestRotateThreadMidRunGuards(t *testing.T) {
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent, item = "research", "item-1"
 
 	// Empty summary, before anything else: nothing lands.
-	midTurnItem(t, turns, agent, item)
-	if _, _, err := turns.RotateThreadMidTurn(ctx, agent, item, "", backend.RetainCurrentTurn); err == nil {
+	midRunItem(t, runs, agent, item)
+	if _, _, err := runs.RotateThreadMidRun(ctx, agent, item, "", backend.RetainCurrentRun); err == nil {
 		t.Fatal("empty summary rotated")
 	}
 	assertNothingRotated(t, sqlDB, agent)
@@ -230,7 +230,7 @@ func TestRotateThreadMidTurnGuards(t *testing.T) {
 		 VALUES ('inv-1', ?, ?, 'call-x', 'fetch', '{}', 0, 'open')`, agent, item); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.RotateThreadMidTurn(ctx, agent, item, "s", backend.RetainCurrentTurn); err == nil {
+	if _, _, err := runs.RotateThreadMidRun(ctx, agent, item, "s", backend.RetainCurrentRun); err == nil {
 		t.Fatal("rotation crossed an open invocation")
 	}
 	assertNothingRotated(t, sqlDB, agent)
@@ -247,7 +247,7 @@ func TestRotateThreadMidTurnGuards(t *testing.T) {
 	if _, err := sqlDB.Exec(`UPDATE agents SET active_thread_id = ? WHERE id = ?`, other, agent); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.RotateThreadMidTurn(ctx, agent, item, "s", backend.RetainCurrentTurn); err == nil {
+	if _, _, err := runs.RotateThreadMidRun(ctx, agent, item, "s", backend.RetainCurrentRun); err == nil {
 		t.Fatal("rotation onto a stale active thread")
 	}
 	if _, err := sqlDB.Exec(`UPDATE agents SET active_thread_id = ? WHERE id = ?`,
@@ -259,38 +259,38 @@ func TestRotateThreadMidTurnGuards(t *testing.T) {
 	}
 
 	// A foreign agent's rotation attempt finds no item.
-	if _, _, err := turns.RotateThreadMidTurn(ctx, "nobody", item, "s", backend.RetainCurrentTurn); err == nil {
+	if _, _, err := runs.RotateThreadMidRun(ctx, "nobody", item, "s", backend.RetainCurrentRun); err == nil {
 		t.Fatal("foreign agent rotated")
 	}
 
 	// A rolling rotation with no complete batch refuses: fresh item,
 	// prompt row only.
-	if _, err := turns.AcceptItem(ctx, agent, "item-2", "plain", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "item-2", "plain", "prompt", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "item-2"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "item-2"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.RotateThreadMidTurn(ctx, agent, "item-2", "s", backend.RetainLatestBatch); err == nil {
+	if _, _, err := runs.RotateThreadMidRun(ctx, agent, "item-2", "s", backend.RetainLatestBatch); err == nil {
 		t.Fatal("rolling rotation without a batch")
 	}
 
-	// A non-prompt item never rotates mid-turn.
-	if _, err := turns.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
+	// A non-prompt item never rotates mid-run.
+	if _, err := runs.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.StartItem(ctx, agent, "compact-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "compact-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.RotateThreadMidTurn(ctx, agent, "compact-1", "s", backend.RetainCurrentTurn); err == nil {
-		t.Fatal("compact item rotated mid-turn")
+	if _, _, err := runs.RotateThreadMidRun(ctx, agent, "compact-1", "s", backend.RetainCurrentRun); err == nil {
+		t.Fatal("compact item rotated mid-run")
 	}
 
 	// An accepted-but-unstarted item is not running.
-	if _, err := turns.AcceptItem(ctx, agent, "item-3", "later", "prompt", nil); err != nil {
+	if _, err := runs.AcceptItem(ctx, agent, "item-3", "later", "prompt", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := turns.RotateThreadMidTurn(ctx, agent, "item-3", "s", backend.RetainCurrentTurn); err == nil {
+	if _, _, err := runs.RotateThreadMidRun(ctx, agent, "item-3", "s", backend.RetainCurrentRun); err == nil {
 		t.Fatal("unstarted item rotated")
 	}
 

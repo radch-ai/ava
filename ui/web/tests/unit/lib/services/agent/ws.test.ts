@@ -689,10 +689,10 @@ describe('agent socket', () => {
 		createAgentSocket('_superagent', () => {})
 		goLive('v1:h1:9')
 
-		chunk('turn-1', 'par', 1)
-		chunk('turn-1', 'tial', 2)
+		chunk('run-1', 'par', 1)
+		chunk('run-1', 'tial', 2)
 		// A missing sequence means text was lost: never display it.
-		chunk('turn-1', ' torn', 4)
+		chunk('run-1', ' torn', 4)
 		expect(lastSocket().readyState).toBe(3)
 
 		vi.advanceTimersByTime(1000)
@@ -712,12 +712,12 @@ describe('agent socket', () => {
 		openSocket()
 		connected()
 		syncReady('v1:h1:9', {
-			item_id: 'turn-1',
+			item_id: 'run-1',
 			text: 'partial ',
 			last_seq: 2
 		})
 
-		chunk('turn-1', 'answer', 3)
+		chunk('run-1', 'answer', 3)
 		expect(
 			events.filter((event) => event.type === 'message_chunk')
 		).toHaveLength(1)
@@ -728,27 +728,27 @@ describe('agent socket', () => {
 		createAgentSocket('_superagent', (event) => events.push(event))
 		goLive()
 
-		chunk('turn-1', 'hel', 1)
-		chunk('turn-1', 'lo', 1)
+		chunk('run-1', 'hel', 1)
+		chunk('run-1', 'lo', 1)
 
 		const chunks = events.filter((event) => event.type === 'message_chunk')
 		expect(chunks.map((event) => event.data.delta)).toEqual(['hel'])
 	})
 
-	it('a new turn’s stream restarts at sequence one', () => {
+	it('a new run’s stream restarts at sequence one', () => {
 		const events: AgentSocketEvent[] = []
 		createAgentSocket('_superagent', (event) => events.push(event))
 		goLive()
 
-		chunk('turn-1', 'first ', 1)
-		chunk('turn-1', 'answer', 2)
-		chunk('turn-2', 'next answer', 1)
+		chunk('run-1', 'first ', 1)
+		chunk('run-1', 'answer', 2)
+		chunk('run-2', 'next answer', 1)
 
 		const chunks = events.filter((event) => event.type === 'message_chunk')
 		expect(chunks.map((event) => [event.data.id, event.data.delta])).toEqual([
-			['turn-1', 'first '],
-			['turn-1', 'answer'],
-			['turn-2', 'next answer']
+			['run-1', 'first '],
+			['run-1', 'answer'],
+			['run-2', 'next answer']
 		])
 	})
 
@@ -791,14 +791,14 @@ describe('agent socket', () => {
 
 		// A chunk without its sequence or identity cannot be placed in the
 		// stream, so it is dropped before it can look like applied text.
-		receive({ type: 'message_chunk', data: { id: 'turn-1', delta: 'orphan' } })
+		receive({ type: 'message_chunk', data: { id: 'run-1', delta: 'orphan' } })
 		receive({ type: 'message_chunk', data: { delta: 'no id', seq: 1 } })
 		expect(events.filter((event) => event.type === 'message_chunk')).toEqual([])
 
 		// The stream then starts cleanly, and a real gap still closes the
 		// socket instead of displaying torn text.
-		chunk('turn-1', 'first', 1)
-		chunk('turn-1', 'lost', 3)
+		chunk('run-1', 'first', 1)
+		chunk('run-1', 'lost', 3)
 		expect(
 			events.filter((event) => event.type === 'message_chunk')
 		).toHaveLength(1)
@@ -842,7 +842,7 @@ describe('agent socket', () => {
 		socket.close()
 
 		receive({ type: 'lifecycle', data: { cursor: 'v1:h1:99', events: [] } })
-		chunk('turn-1', 'stale text', 9)
+		chunk('run-1', 'stale text', 9)
 
 		expect(events.filter((event) => event.type === 'lifecycle')).toEqual([])
 	})

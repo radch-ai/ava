@@ -68,8 +68,8 @@ export interface ThreadItem {
 	content: string
 	/** True while chunks are still arriving for an assistant message. */
 	pending?: boolean
-	/** Tool rows only: the invocation's turn (queue item) id. */
-	turnId?: string
+	/** Tool rows only: the invocation's run (queue item) id. */
+	runId?: string
 	name?: string
 	args?: string
 	result?: string

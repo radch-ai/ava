@@ -256,12 +256,12 @@ func (f *fakeJournal) RotateThreadCompacted(_ context.Context, agentID, tagItemI
 		}), nil
 }
 
-// RotateThreadMidTurn mirrors the real rotation's contract on the
+// RotateThreadMidRun mirrors the real rotation's contract on the
 // in-memory store: only a running prompt rotates, the successor
 // inherits the retained tail as references derived from the item's own
 // recorded writes, and one refresh event carries a minimal page.
-func (f *fakeJournal) RotateThreadMidTurn(_ context.Context, agentID, itemID, summary string,
-	retain backend.MidTurnRetainMode) (*backend.ActivatedThread, *backend.JournalBatch, error) {
+func (f *fakeJournal) RotateThreadMidRun(_ context.Context, agentID, itemID, summary string,
+	retain backend.MidRunRetainMode) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	item := f.items[fakeKey(agentID, itemID)]

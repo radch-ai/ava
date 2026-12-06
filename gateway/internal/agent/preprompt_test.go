@@ -31,7 +31,7 @@ import (
 
 // countingThreadSource wraps the backend's thread read, counting every
 // call — the one-fetch pin and the checker-counting tests' meter.
-func countingThreadSource(svc *backend.TurnService, reads *atomic.Int32) func(context.Context, string) ([]backend.AgentThreadMessage, error) {
+func countingThreadSource(svc *backend.RunService, reads *atomic.Int32) func(context.Context, string) ([]backend.AgentThreadMessage, error) {
 	return func(ctx context.Context, agentID string) ([]backend.AgentThreadMessage, error) {
 		reads.Add(1)
 		return svc.GetAgentThread(ctx, agentID)
@@ -57,7 +57,7 @@ func laneStatusUntil(t *testing.T, c *websocket.Conn, pred func(wstypes.LaneStat
 	}
 }
 
-// parkedSummaryLLM serves streamed prompt turns immediately but parks
+// parkedSummaryLLM serves streamed prompt runs immediately but parks
 // every non-streaming (summarization) request until released — the
 // checker's model call is genuinely in flight while the test acts.
 func parkedSummaryLLM(t *testing.T, answer string) (url string, parked chan struct{}, release func()) {
@@ -101,9 +101,9 @@ func parkedSummaryLLM(t *testing.T, answer string) (url string, parked chan stru
 func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	sqlDB, svc := contextBackend(t, "agent-ppcompact")
-	seedConversation(t, sqlDB, "agent-ppcompact", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
-		{turnID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
+	seedConversation(t, sqlDB, "agent-ppcompact", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
 	llm := newCompactLLM(t, []string{sseChunk("the answer")}, []string{"auto summary"})
 	mgr := laneCompactManager(t, llm.url, svc, 1500, nil)
@@ -143,7 +143,7 @@ func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 	require.Equal(t, [2]string{"assistant", "the answer"}, rows[2])
 	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, "agent-ppcompact")[prompt])
 
-	// The provider saw the summarization first, then the turn whose
+	// The provider saw the summarization first, then the run whose
 	// transcript leads with the summary ahead of the prompt.
 	bodies := llm.received()
 	require.Len(t, bodies, 2)
@@ -151,20 +151,20 @@ func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 	require.Contains(t, bodies[1], "auto summary")
 	require.Contains(t, bodies[1], "continue")
 	require.Less(t, strings.Index(bodies[1], "auto summary"), strings.Index(bodies[1], "continue"),
-		"the turn's transcript carries summary before prompt")
+		"the run's transcript carries summary before prompt")
 }
 
 // Below the compact threshold with tool mass over the shake line, the
 // durable shake runs: old oversized rows elide, the protected newest
-// turn keeps its payload, no rotation happens, and the turn's request
+// run keeps its payload, no rotation happens, and the run's request
 // carries the restore placeholder instead of the elided payload.
 func TestPrePromptShakeBelowCompactThreshold(t *testing.T) {
 	oldBulk := strings.Repeat("measurement observation record ", 200)
 	newBulk := strings.Repeat("fresh protected payload ", 200)
 	sqlDB, svc := contextBackend(t, "agent-ppshake")
-	seedConversation(t, sqlDB, "agent-ppshake", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: oldBulk},
-		{turnID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: newBulk},
+	seedConversation(t, sqlDB, "agent-ppshake", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: oldBulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: newBulk},
 	})
 	llm := newCompactLLM(t, []string{sseChunk("answer")}, nil)
 	mgr := laneCompactManager(t, llm.url, svc, 3000, nil)
@@ -178,7 +178,7 @@ func TestPrePromptShakeBelowCompactThreshold(t *testing.T) {
 
 	require.Equal(t, map[string]int{"row-old": 1, "row-new": 0},
 		toolStates(t, sqlDB, "agent-ppshake"),
-		"the old row elides; the newest turn is protected")
+		"the old row elides; the newest run is protected")
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-ppshake"))
 	require.Nil(t, threadChangedDivider(t, svc, "agent-ppshake", before),
 		"no rotation below the compact threshold")
@@ -191,17 +191,17 @@ func TestPrePromptShakeBelowCompactThreshold(t *testing.T) {
 	require.NotContains(t, bodies[0], "measurement observation record",
 		"the elided payload must not reach the model")
 	require.Contains(t, bodies[0], "fresh protected payload",
-		"the protected newest turn keeps its payload in context")
+		"the protected newest run keeps its payload in context")
 }
 
 // Tool mass over the line with nothing elidable — the mass sits in the
-// protected newest turn — is the silent exit: the shake runs, elides
+// protected newest run — is the silent exit: the shake runs, elides
 // zero, and the prompt proceeds without events, rotation, or flags.
 func TestPrePromptShakeNoElidableIsSilent(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 400)
 	sqlDB, svc := contextBackend(t, "agent-ppsilent")
-	seedConversation(t, sqlDB, "agent-ppsilent", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-only", name: "fetch", result: bulk},
+	seedConversation(t, sqlDB, "agent-ppsilent", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-only", name: "fetch", result: bulk},
 	})
 	var shakes atomic.Int32
 	hook := &journalHook{
@@ -240,9 +240,9 @@ func TestPrePromptShakeNoElidableIsSilent(t *testing.T) {
 func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	sqlDB, svc := contextBackend(t, "agent-ppcold")
-	seedConversation(t, sqlDB, "agent-ppcold", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
-		{turnID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
+	seedConversation(t, sqlDB, "agent-ppcold", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
 	llm := newCompactLLM(t, []string{sseChunk("the answer")}, []string{"carried summary"})
 	mgr := laneCompactManager(t, llm.url, svc, 1500, nil)
@@ -267,7 +267,7 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 	require.Equal(t, "assistant", string(msgs[2].Role))
 	require.Equal(t, "the answer", msgs[2].Content)
 
-	// And the next turn on the fresh lane reasons over the summary.
+	// And the next run on the fresh lane reasons over the summary.
 	fresh := newCompactLLM(t, []string{sseChunk("cold answer")}, nil)
 	coldMgr := laneCompactManager(t, fresh.url, cold, 128<<10, nil)
 	c2, sc2 := wsPair(t)
@@ -289,8 +289,8 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 // and model.
 func TestPrePromptWindowUnresolvableSkipsAutomation(t *testing.T) {
 	sqlDB, svc := contextBackend(t, "agent-ppzero")
-	seedConversation(t, sqlDB, "agent-ppzero", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
+	seedConversation(t, sqlDB, "agent-ppzero", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
 	})
 	var reads atomic.Int32
 	llm := newCompactLLM(t, []string{sseChunk("answer")}, nil)
@@ -315,13 +315,13 @@ func TestPrePromptWindowUnresolvableSkipsAutomation(t *testing.T) {
 }
 
 // A summarization failure degrades: the prompt runs uncompacted in the
-// original thread, the provider sees the turn, and the item completes.
+// original thread, the provider sees the run, and the item completes.
 func TestPrePromptCompactFailureDegrades(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	sqlDB, svc := contextBackend(t, "agent-ppdegrade")
-	seedConversation(t, sqlDB, "agent-ppdegrade", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
-		{turnID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
+	seedConversation(t, sqlDB, "agent-ppdegrade", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
 	llm := newCompactLLM(t, []string{sseChunk("uncompacted answer")}, nil)
 	// A 400 whose phrasing matches no overflow shape: a plain failure.
@@ -340,12 +340,12 @@ func TestPrePromptCompactFailureDegrades(t *testing.T) {
 	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, "agent-ppdegrade")[prompt],
 		"an unrequested maintenance failure must not fail the prompt")
 	bodies := llm.received()
-	require.Len(t, bodies, 2, "the failed summarization and the turn")
+	require.Len(t, bodies, 2, "the failed summarization and the run")
 	require.Contains(t, bodies[0], "compressing an agent conversation",
 		"the failed request was the summarization")
 	require.Contains(t, bodies[1], "continue")
 	require.Contains(t, bodies[1], "measurement observation record",
-		"the uncompacted records still feed the turn")
+		"the uncompacted records still feed the run")
 }
 
 // A giant prompt on an empty history skips the compact branch — there
@@ -364,9 +364,9 @@ func TestPrePromptEmptyHistorySkipsCompact(t *testing.T) {
 	require.Equal(t, "answer", settled.Content)
 
 	bodies := llm.received()
-	require.Len(t, bodies, 1, "exactly one provider request: the turn")
+	require.Len(t, bodies, 1, "exactly one provider request: the run")
 	require.Contains(t, bodies[0], giant)
-	require.Contains(t, bodies[0], `"stream":true`, "the one request is the turn")
+	require.Contains(t, bodies[0], `"stream":true`, "the one request is the run")
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-ppempty"))
 	var threads int
 	require.NoError(t, sqlDB.QueryRow(
@@ -377,7 +377,7 @@ func TestPrePromptEmptyHistorySkipsCompact(t *testing.T) {
 
 // A summary-only history is ineligible for the compact branch even
 // above the threshold: the pressure sits in the prompt, not the
-// history, so the one provider request is the turn itself.
+// history, so the one provider request is the run itself.
 func TestPrePromptSummaryOnlyHistorySkipsCompact(t *testing.T) {
 	sqlDB, svc := contextBackend(t, "agent-ppsummary")
 	seedSummaryOnlyThread(t, sqlDB, "agent-ppsummary", "prior summary of earlier work")
@@ -393,9 +393,9 @@ func TestPrePromptSummaryOnlyHistorySkipsCompact(t *testing.T) {
 	require.Equal(t, "answer", settled.Content)
 
 	bodies := llm.received()
-	require.Len(t, bodies, 1, "exactly one provider request: the turn")
+	require.Len(t, bodies, 1, "exactly one provider request: the run")
 	require.Contains(t, bodies[0], giant)
-	require.Contains(t, bodies[0], `"stream":true`, "the one request is the turn")
+	require.Contains(t, bodies[0], `"stream":true`, "the one request is the run")
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-ppsummary"))
 	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, "agent-ppsummary")[prompt])
 	var changed int
@@ -412,9 +412,9 @@ func TestPrePromptSummaryOnlyHistorySkipsCompact(t *testing.T) {
 func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	sqlDB, svc := contextBackend(t, "agent-pponce")
-	seedConversation(t, sqlDB, "agent-pponce", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
-		{turnID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
+	seedConversation(t, sqlDB, "agent-pponce", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
 	giant := strings.Repeat("enormous prompt text ", 220)
 	llm := newCompactLLM(t, []string{sseChunk("the answer")}, []string{"auto summary"})
@@ -428,7 +428,7 @@ func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 	require.Equal(t, "the answer", settled.Content)
 
 	bodies := llm.received()
-	require.Len(t, bodies, 2, "one summarization request, then the turn")
+	require.Len(t, bodies, 2, "one summarization request, then the run")
 	require.Contains(t, bodies[0], "compressing an agent conversation",
 		"the first request was the summarization")
 	require.Contains(t, bodies[1], giant, "the prompt runs unmodified")
@@ -447,9 +447,9 @@ func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 func TestPrePromptStopSkipsAutomationOnce(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	sqlDB, svc := contextBackend(t, "agent-ppstop")
-	seedConversation(t, sqlDB, "agent-ppstop", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
-		{turnID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
+	seedConversation(t, sqlDB, "agent-ppstop", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
 	url, parked, release := parkedSummaryLLM(t, "the answer")
 	mgr := laneCompactManager(t, url, svc, 1500, nil)
@@ -480,13 +480,13 @@ func TestPrePromptStopSkipsAutomationOnce(t *testing.T) {
 
 // The Compacting flag rides lane_status through the checker: true
 // while the summarization runs, false after — and Working stays false
-// throughout, the checker is not a turn.
+// throughout, the checker is not a run.
 func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	sqlDB, svc := contextBackend(t, "agent-ppstatus")
-	seedConversation(t, sqlDB, "agent-ppstatus", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
-		{turnID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
+	seedConversation(t, sqlDB, "agent-ppstatus", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
 	url, parked, release := parkedSummaryLLM(t, "the answer")
 	mgr := laneCompactManager(t, url, svc, 1500, nil)
@@ -500,7 +500,7 @@ func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 	// checker's whole lifetime.
 	var during []wstypes.LaneStatus
 	compacting := laneStatusUntil(t, c, func(s wstypes.LaneStatus) bool { return s.Compacting }, &during)
-	require.False(t, compacting.Working, "the checker is not a turn")
+	require.False(t, compacting.Working, "the checker is not a run")
 	for _, s := range during {
 		require.False(t, s.Working, "Working stays false throughout the checker")
 	}
@@ -519,8 +519,8 @@ func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 // lanes' own single read.
 func TestPrePromptCommandItemsExempt(t *testing.T) {
 	sqlDB, svc := contextBackend(t, "agent-ppcmd")
-	seedConversation(t, sqlDB, "agent-ppcmd", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "payload"},
+	seedConversation(t, sqlDB, "agent-ppcmd", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "payload"},
 	})
 	var reads atomic.Int32
 	llm := newCompactLLM(t, nil, []string{"cmd summary"})
@@ -549,8 +549,8 @@ func TestPrePromptCommandItemsExempt(t *testing.T) {
 // runs unchecked; both prompts settle completed in claim order.
 func TestPrePromptSendNowOvertake(t *testing.T) {
 	sqlDB, svc := contextBackend(t, "agent-ppovertake")
-	seedConversation(t, sqlDB, "agent-ppovertake", []seedTurn{
-		{turnID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
+	seedConversation(t, sqlDB, "agent-ppovertake", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
 	})
 	release := make(chan struct{})
 	var reads atomic.Int32

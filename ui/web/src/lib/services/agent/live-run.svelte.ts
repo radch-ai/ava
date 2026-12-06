@@ -1,7 +1,7 @@
 /**
- * Live turn state: the conversation tail assembled from gateway frames while
- * turns run. Ephemeral by design — nothing here persists; a snapshot or a
- * settled turn hands the rows to the stored thread.
+ * Live run state: the conversation tail assembled from gateway frames
+ * while runs are in progress. Ephemeral by design — nothing here persists;
+ * a snapshot or a settled run hands the rows to the stored thread.
  *
  * Rows carry server identities: the user row a prompt's start committed
  * (user_message_id), the queue item id that streams the answer, and one
@@ -18,25 +18,25 @@ import type { AgentSocketEvent } from './ws'
  * thread's. */
 type LiveMessage = ThreadItem
 
-/** The runtime state a synchronization hand-off restores: the turn in
+/** The runtime state a synchronization hand-off restores: the run in
  * flight, its answer so far, and every invocation it recorded. */
 interface LiveSnapshot {
 	itemId: string
-	/** The started turn's persisted user row, when the item is a prompt. */
+	/** The started run's persisted user row, when the item is a prompt. */
 	userRow?: { id: string; content: string }
 	text: string
 	invocations: ToolInvocationState[]
 }
 
 /** Creates the live-tail store for one conversation surface. */
-export function createLiveTurns() {
+export function createLiveRuns() {
 	let messages = $state<LiveMessage[]>([])
 
 	/** Adds one invocation's row while it runs; the server's invocation
 	 * id is the row key. */
 	function beginTool(inv: {
 		invocationId: string
-		turnId: string
+		runId: string
 		name: string
 		args: string
 	}) {
@@ -46,7 +46,7 @@ export function createLiveTurns() {
 		messages.push({
 			id: inv.invocationId,
 			role: 'tool',
-			turnId: inv.turnId,
+			runId: inv.runId,
 			content: inv.name,
 			name: inv.name,
 			args: inv.args,
@@ -99,7 +99,7 @@ export function createLiveTurns() {
 			}
 			case 'error':
 				// A tool-attributed failure adds no bubble — the tool's own
-				// row shows it. The failed turn's streamed text stands: the
+				// row shows it. The failed run's streamed text stands: the
 				// terminal event replaces it with the row the backend
 				// committed, so there is nothing to unpin here.
 				if (!event.data.tool) {
@@ -113,7 +113,7 @@ export function createLiveTurns() {
 			case 'lane_status': {
 				// While the lane reports the model reasoning, a marker
 				// stands in for the answer row that does not exist yet;
-				// the lane always lowers the signal before the turn
+				// the lane always lowers the signal before the run
 				// ends, which removes it. Any empty assistant row is
 				// the marker: the gateway never streams an empty
 				// delta, and a restored prefix's empty answer row is
@@ -161,7 +161,7 @@ export function createLiveTurns() {
 	 * restored invocations keep their pending state. */
 	function replaceWith(snapshot: LiveSnapshot | undefined) {
 		if (!snapshot) {
-			// No turn runs: the tail holds nothing authoritative.
+			// No run is in progress: the tail holds nothing authoritative.
 			messages = []
 			return
 		}
@@ -177,7 +177,7 @@ export function createLiveTurns() {
 			restored.push({
 				id: inv.invocation_id,
 				role: 'tool',
-				turnId: snapshot.itemId,
+				runId: snapshot.itemId,
 				content: inv.name,
 				name: inv.name,
 				args: inv.args,
@@ -196,11 +196,11 @@ export function createLiveTurns() {
 		messages = restored
 	}
 
-	/** Settles a finished turn: its rows are committed now, so the live
-	 * copies go — the streamed answer by item id, the user rows the event
-	 * carried by their ids, and the error rows it committed. Rows of turns
-	 * still running stay. */
-	function settleTurn(
+	/** Settles a finished run: its rows are committed now, so their live
+	 * copies go — the streamed answer and its tool rows by item id, the
+	 * user rows the event carried by their ids, and the error rows it
+	 * committed. Rows of a run still in progress stay. */
+	function settleRun(
 		id: string,
 		persistedUserIds: string[],
 		persistedErrors: string[] = []
@@ -210,7 +210,7 @@ export function createLiveTurns() {
 		messages = messages.filter(
 			(m) =>
 				m.id !== id &&
-				!(m.role === 'tool' && (m.turnId ?? '') === id) &&
+				!(m.role === 'tool' && (m.runId ?? '') === id) &&
 				!(m.role === 'user' && users.has(m.id)) &&
 				!(m.role === 'error' && errors.has(m.id))
 		)
@@ -237,7 +237,7 @@ export function createLiveTurns() {
 		retireTool,
 		applyEvent,
 		replaceWith,
-		settleTurn,
+		settleRun,
 		takeRows
 	}
 }

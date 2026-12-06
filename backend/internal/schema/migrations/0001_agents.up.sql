@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS threads (
 -- Secrets never touch this table: header and env VALUES live sealed in the
 -- runtime vault under mcp-server/{slug}; only key NAMES are recorded, so
 -- the wire can render them redacted. A disabled server's tools resolve to
--- nothing at turn time (ResolveAgentToolsDetailed joins this switch) --
+-- nothing at run time (ResolveAgentToolsDetailed joins this switch) --
 -- same inertness as the global tool switch.
 CREATE TABLE IF NOT EXISTS mcp_servers (
     id           TEXT NOT NULL PRIMARY KEY,

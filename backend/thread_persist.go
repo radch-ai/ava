@@ -1,9 +1,9 @@
 package backend
 
-// The gateway's thread sink: turns land here so a conversation
+// The gateway's thread sink: runs land here so a conversation
 // survives restarts. One writer, strictly ordered — the read side walks
 // by created_at (id only breaks exact ties, and minted ids are
-// random), so equal timestamps could scramble a turn's roles.
+// random), so equal timestamps could scramble a run's roles.
 
 import (
 	"context"
@@ -71,14 +71,14 @@ type ToolEnvelope struct {
 // ThreadMessageDraft is a message queued for the thread. An empty ID
 // has the sink mint one; a supplied ID (terminal error rows, so the
 // failure's event can name its stored row) is used verbatim. The
-// timestamp stays the sink's — it owns ordering. TurnID groups the
+// timestamp stays the sink's — it owns ordering. RunID groups the
 // queue item's rows; ToolCalls is the assistant call group's JSON,
 // nil for every other row.
 type ThreadMessageDraft struct {
 	ID        string
 	Role      apitypes.ThreadRole
 	Content   string
-	TurnID    string
+	RunID     string
 	ToolCalls []byte
 	// IsSummary marks the seeded summary of a compaction successor;
 	// only the compaction rotations set it.
@@ -136,7 +136,7 @@ func validateDraft(m ThreadMessageDraft) error {
 // row that fails to decode, an outcome with no originating call, or a
 // duplicate id within one group is an error:
 // the model must never see a silently corrupt history.
-func (s *TurnService) GetAgentThread(ctx context.Context, agentID string) ([]AgentThreadMessage, error) {
+func (s *RunService) GetAgentThread(ctx context.Context, agentID string) ([]AgentThreadMessage, error) {
 	threadID, err := s.queries.GetActiveThreadID(ctx, agentID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -157,7 +157,7 @@ func (s *TurnService) GetAgentThread(ctx context.Context, agentID string) ([]Age
 // threadGroup collects one assistant call group and its outcomes as
 // the row walk encounters them.
 type threadGroup struct {
-	row     int                     // index of the assistant row within its turn
+	row     int                     // index of the assistant row within its run
 	content string                  // the assistant's accompanying text
 	calls   []AgentThreadCall       // declared order
 	outcome map[string]groupOutcome // call id -> outcome, projected
@@ -174,20 +174,20 @@ type groupOutcome struct {
 
 // projectThread turns raw rows into the model-facing thread history.
 //
-// Group pairing is positional within the originating turn: an outcome
+// Group pairing is positional within the originating run: an outcome
 // attaches to the latest preceding group that declared its call id.
 // Call ids may repeat across groups (providers mint ids per request),
-// so a turn-wide id map would conflate rounds. Groups are flushed in
+// so a run-wide id map would conflate turns. Groups are flushed in
 // row order, each preceded only by its own rows; a group whose outcome
-// rows arrive after a later row of the same turn still emits them in
+// rows arrive after a later row of the same run still emits them in
 // declared order, keeping the projection protocol-valid.
 func projectThread(rows []db.ListActiveThreadRowsRow) ([]AgentThreadMessage, error) {
 	msgs := make([]AgentThreadMessage, 0, len(rows))
 	var groups []*threadGroup
-	var pending []db.ListActiveThreadRowsRow // rows of the current turn
+	var pending []db.ListActiveThreadRowsRow // rows of the current run
 
 	flush := func() error {
-		out, err := projectTurn(pending, groups)
+		out, err := projectRun(pending, groups)
 		if err != nil {
 			return err
 		}
@@ -197,16 +197,16 @@ func projectThread(rows []db.ListActiveThreadRowsRow) ([]AgentThreadMessage, err
 		return nil
 	}
 
-	turn := ""
+	run := ""
 	for _, row := range rows {
 		if apitypes.ThreadRole(row.Role) == apitypes.ThreadRoleError {
 			continue // display-only: failures never feed the model
 		}
-		if row.TurnID != turn {
+		if row.RunID != run {
 			if err := flush(); err != nil {
 				return nil, err
 			}
-			turn = row.TurnID
+			run = row.RunID
 		}
 		if apitypes.ThreadRole(row.Role) == apitypes.ThreadRoleAssistant && row.ToolCalls.Valid {
 			var calls []AgentThreadCall
@@ -236,10 +236,10 @@ func projectThread(rows []db.ListActiveThreadRowsRow) ([]AgentThreadMessage, err
 	return msgs, nil
 }
 
-// projectTurn projects one turn's rows in order. Each assistant call
+// projectRun projects one run's rows in order. Each assistant call
 // group is emitted with the outcomes actually recorded for it, so a
 // late-arriving outcome still lands beside its originating calls.
-func projectTurn(rows []db.ListActiveThreadRowsRow, groups []*threadGroup) ([]AgentThreadMessage, error) {
+func projectRun(rows []db.ListActiveThreadRowsRow, groups []*threadGroup) ([]AgentThreadMessage, error) {
 	out := make([]AgentThreadMessage, 0, len(rows))
 	groupAt := make(map[int]*threadGroup, len(groups))
 	for _, g := range groups {
@@ -247,7 +247,7 @@ func projectTurn(rows []db.ListActiveThreadRowsRow, groups []*threadGroup) ([]Ag
 	}
 
 	// First pass: decode every outcome and attach it to the latest
-	// group of this turn that declared the id.
+	// group of this run that declared the id.
 	for i, row := range rows {
 		if apitypes.ThreadRole(row.Role) != apitypes.ThreadRoleTool {
 			continue

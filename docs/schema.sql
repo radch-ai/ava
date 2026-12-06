@@ -323,7 +323,7 @@ CREATE TABLE thread_messages (
     content    TEXT NOT NULL,
     created_at BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
-    turn_id    TEXT NOT NULL,
+    run_id     TEXT NOT NULL,
     tool_calls TEXT,
     thread_id  TEXT NOT NULL,
     -- /shake's working-context elision flag: 1 means the model replay

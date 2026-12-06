@@ -96,7 +96,7 @@ func sealOAuthGrant(t *testing.T, sqlDB *sql.DB, as *oauthtest.Server, resource 
 
 // runHelperEcho resolves the agent's tools and invokes the helper's
 // echo tool, returning its output.
-func runHelperEcho(t *testing.T, svc *backend.TurnService, agentID string) (string, *backend.Scrubber) {
+func runHelperEcho(t *testing.T, svc *backend.RunService, agentID string) (string, *backend.Scrubber) {
 	t.Helper()
 	resolved, err := svc.AgentTools(context.Background(), agentID)
 	if err != nil {

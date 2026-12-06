@@ -21,7 +21,7 @@ import (
 
 // switchThread admits and starts one command item, then runs its durable
 // switch.
-func switchThread(t *testing.T, svc *backend.TurnService, agentID, itemID string) (*backend.ActivatedThread, error) {
+func switchThread(t *testing.T, svc *backend.RunService, agentID, itemID string) (*backend.ActivatedThread, error) {
 	t.Helper()
 	ctx := context.Background()
 	if _, err := svc.AcceptItem(ctx, agentID, itemID, "/new", "new_thread", nil); err != nil {

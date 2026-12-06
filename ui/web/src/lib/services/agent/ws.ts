@@ -113,7 +113,7 @@ export interface AgentSocket {
 	 * frame so a paused queue can rebind its failed-model entries.
 	 * Resolves on the answer. */
 	sendNow(itemId: string, selection: ModelSelection): Promise<QueueOperation>
-	/** Cancels the running turn; the lane broadcasts its end. */
+	/** Cancels the active run; the lane broadcasts its end. */
 	sendInterrupt(): void
 	close(): void
 }
@@ -435,7 +435,7 @@ export function createAgentSocket(
 	}
 
 	// Connect eagerly: a freshly mounted page needs the handshake running
-	// before it can render the current turn — connecting on first send
+	// before it can render the current run — connecting on first send
 	// would be too late.
 	ensureConnected()
 

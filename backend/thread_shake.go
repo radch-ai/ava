@@ -51,12 +51,12 @@ func elidedReference(rowID string, size int) string {
 // ShakeThreadContext runs one shake item: it marks this agent's active
 // thread's old tool rows as elided, settles the item completed, and
 // journals exactly one event. The stored rows keep their content — only
-// the replay projection changes. The newest turn is protected: its
+// the replay projection changes. The newest run is protected: its
 // exchanges are the ones the model is still reasoning about. The anchor
-// is the thread's newest row's turn, so a newest turn without tool rows
+// is the thread's newest row's run, so a newest run without tool rows
 // of its own still leaves every older payload elidable. Zero eligible
 // rows is a successful no-op.
-func (s *TurnService) ShakeThreadContext(ctx context.Context, agentID, itemID string) (int, *JournalBatch, error) {
+func (s *RunService) ShakeThreadContext(ctx context.Context, agentID, itemID string) (int, *JournalBatch, error) {
 	var elided int
 	batch, err := journalTx(ctx, s, agentID, "shake context",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -78,15 +78,15 @@ func (s *TurnService) ShakeThreadContext(ctx context.Context, agentID, itemID st
 			} else if err != nil {
 				return nil, fmt.Errorf("resolve active thread: %w", err)
 			}
-			// The active exchange is the thread's newest turn, whatever
+			// The active exchange is the thread's newest run, whatever
 			// rows it carries; an empty thread has nothing to protect.
 			protected := ""
-			if latest, err := qtx.GetThreadNewestTurn(ctx, db.GetThreadNewestTurnParams{
+			if latest, err := qtx.GetThreadNewestRun(ctx, db.GetThreadNewestRunParams{
 				AgentID: agentID, ThreadID: threadID,
 			}); err == nil {
 				protected = latest
 			} else if !errors.Is(err, sql.ErrNoRows) {
-				return nil, fmt.Errorf("resolve newest turn: %w", err)
+				return nil, fmt.Errorf("resolve newest run: %w", err)
 			}
 			elided, err = s.elideOversizedToolRows(ctx, qtx, agentID, threadID, protected)
 			if err != nil {
@@ -118,8 +118,8 @@ func (s *TurnService) ShakeThreadContext(ctx context.Context, agentID, itemID st
 // ShakeAgentContext is the pre-prompt automation's durable shake: the
 // same tail-protected walk /shake runs, without an item to settle —
 // the prompt whose claim armed it is still queued. Zero events by
-// design: the turn that follows publishes everything observable.
-func (s *TurnService) ShakeAgentContext(ctx context.Context, agentID string) (int, error) {
+// design: the run that follows publishes everything observable.
+func (s *RunService) ShakeAgentContext(ctx context.Context, agentID string) (int, error) {
 	var elided int
 	_, err := journalTx(ctx, s, agentID, "shake agent context",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -130,7 +130,7 @@ func (s *TurnService) ShakeAgentContext(ctx context.Context, agentID string) (in
 				return nil, err
 			}
 			protected := ""
-			if latest, err := qtx.GetThreadNewestTurn(ctx, db.GetThreadNewestTurnParams{
+			if latest, err := qtx.GetThreadNewestRun(ctx, db.GetThreadNewestRunParams{
 				AgentID: agentID, ThreadID: threadID,
 			}); err == nil {
 				protected = latest
@@ -150,10 +150,10 @@ func (s *TurnService) ShakeAgentContext(ctx context.Context, agentID string) (in
 
 // elideOversizedToolRows is the shared shaking engine: it walks the
 // thread's oversized tool rows and flips their elided flag, skipping
-// every row of protectTurnID (an empty id protects nothing — turn ids
+// every row of protectRunID (an empty id protects nothing — run ids
 // are uuids). The caller owns the transaction; this walk only mutates
 // row state.
-func (s *TurnService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries, agentID, threadID, protectTurnID string) (int, error) {
+func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries, agentID, threadID, protectRunID string) (int, error) {
 	rows, err := qtx.ListShakeEligibleToolRows(ctx, db.ListShakeEligibleToolRowsParams{
 		AgentID:  agentID,
 		ThreadID: threadID,
@@ -164,7 +164,7 @@ func (s *TurnService) elideOversizedToolRows(ctx context.Context, qtx *db.Querie
 	}
 	elided := 0
 	for _, row := range rows {
-		if row.TurnID == protectTurnID {
+		if row.RunID == protectRunID {
 			continue
 		}
 		var env ToolEnvelope
@@ -196,7 +196,7 @@ func (s *TurnService) elideOversizedToolRows(ctx context.Context, qtx *db.Querie
 // agent-scoped, so a reference from another agent's conversation — like
 // every reference naming no elided row of this agent, empty included —
 // reads as unknown.
-func (s *TurnService) ReadToolOutput(ctx context.Context, agentID, reference string) (string, error) {
+func (s *RunService) ReadToolOutput(ctx context.Context, agentID, reference string) (string, error) {
 	content, err := s.queries.GetThreadToolRow(ctx, db.GetThreadToolRowParams{
 		AgentID: agentID,
 		ID:      reference,

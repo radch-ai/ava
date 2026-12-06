@@ -35,12 +35,12 @@ func TestServerChain(t *testing.T) {
 		t.Fatalf("sqlstore.OpenSQLite: %v", err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger,
+	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger,
 		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
-	t.Cleanup(turnSvc.CloseTools)
+	t.Cleanup(runSvc.CloseTools)
 	authMiddleware, err := auth.NewMiddleware(chainToken, authSessions)
 	if err != nil {
 		t.Fatalf("auth.NewMiddleware: %v", err)
@@ -48,7 +48,7 @@ func TestServerChain(t *testing.T) {
 	apiHandler := authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute)
 
 	wsHandler, err := gateway.New(&gateway.Config{
-		Tools: turnSvc.AgentTools,
+		Tools: runSvc.AgentTools,
 	}, logger)
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
@@ -198,17 +198,17 @@ func TestWebMode(t *testing.T) {
 		t.Fatalf("sqlstore.OpenSQLite: %v", err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	apiRouter, authSessions, turnSvc, err := backend.New(sqlDB, logger,
+	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger,
 		bytes.Repeat([]byte{0x42}, 32), backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
-	t.Cleanup(turnSvc.CloseTools)
+	t.Cleanup(runSvc.CloseTools)
 	authMiddleware, err := auth.NewMiddleware(chainToken, authSessions)
 	if err != nil {
 		t.Fatalf("auth.NewMiddleware: %v", err)
 	}
-	wsHandler, err := gateway.New(&gateway.Config{Tools: turnSvc.AgentTools}, logger)
+	wsHandler, err := gateway.New(&gateway.Config{Tools: runSvc.AgentTools}, logger)
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
 	}

@@ -1,7 +1,7 @@
 package agent_test
 
-// Drain pins: shutdown must not kill a running turn mid-persist —
-// Drain interrupts every lane, and each interrupted turn settles its
+// Drain pins: shutdown must not kill an active run mid-persist —
+// Drain interrupts every lane, and each interrupted run settles its
 // partial answer into the thread before the process is free to exit.
 
 import (
@@ -20,7 +20,7 @@ import (
 	"github.com/radch-ai/ava/gateway/wstypes"
 )
 
-func TestDrainInterruptsAndSettlesTurns(t *testing.T) {
+func TestDrainInterruptsAndSettlesRuns(t *testing.T) {
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		flusher := w.(http.Flusher)
@@ -42,7 +42,7 @@ func TestDrainInterruptsAndSettlesTurns(t *testing.T) {
 	itemID, err := admitItem(t, mgr, "agent-drain", "conn-1", sc, "hi", nil, "")
 	require.NoError(t, err)
 
-	// The turn is streaming its partial; wait for it to reach the
+	// The run is streaming its partial; wait for it to reach the
 	// wire so there is something worth settling.
 	for {
 		ev := readEvent(t, c)
@@ -53,7 +53,7 @@ func TestDrainInterruptsAndSettlesTurns(t *testing.T) {
 
 	mgr.Drain(3 * time.Second)
 
-	// The interrupted turn settled: the partial became the stopped
+	// The interrupted run settled: the partial became the stopped
 	// item's final row, and it committed before Drain returned.
 	_, p := readUntilSettled(t, c)
 	require.Equal(t, itemID, p.ID)
@@ -65,7 +65,7 @@ func TestDrainInterruptsAndSettlesTurns(t *testing.T) {
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role)
 	require.Equal(t, "par ", rows[1].Content)
-	require.Equal(t, itemID, rows[1].TurnID)
+	require.Equal(t, itemID, rows[1].RunID)
 
 	require.False(t, agent.LaneStatus(mgr, "agent-drain").Working)
 }
@@ -82,7 +82,7 @@ func TestDrainStopsWorkersWithoutRespawn(t *testing.T) {
 
 	c, sc := wsPair(t)
 
-	// The first turn fails instantly, pausing with the second item
+	// The first run fails instantly, pausing with the second item
 	// waiting: a live worker with work it can never claim.
 	submit(t, mgr, "agent-drainstop", "conn-1", sc, "hi")
 	submit(t, mgr, "agent-drainstop", "conn-1", sc, "again")

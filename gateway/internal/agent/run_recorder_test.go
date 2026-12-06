@@ -21,7 +21,7 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
-func newTestRecorder(journal LifecycleJournal) *turnRecorder {
+func newTestRecorder(journal LifecycleJournal) *runRecorder {
 	// The recorder publishes through its lane's state and reads the
 	// lane's journal, so the harness carries a bare worker: no
 	// subscribers, no claim loop.
@@ -30,14 +30,14 @@ func newTestRecorder(journal LifecycleJournal) *turnRecorder {
 		logger:  zerolog.Nop(),
 		journal: journal,
 	}
-	return newTurnRecorder(lane, "turn-1", context.Background())
+	return newRunRecorder(lane, "run-1", context.Background())
 }
 
 func assistantState(msgs ...*schema.Message) *adk.TypedChatModelAgentState[*schema.Message] {
 	return &adk.TypedChatModelAgentState[*schema.Message]{Messages: msgs}
 }
 
-func TestTurnRecorderCapturesNativeGroup(t *testing.T) {
+func TestRunRecorderCapturesNativeGroup(t *testing.T) {
 	journal := newFakeJournal()
 	rec := newTestRecorder(journal)
 
@@ -49,13 +49,13 @@ func TestTurnRecorderCapturesNativeGroup(t *testing.T) {
 	if _, _, err := rec.AfterModelRewriteState(context.Background(), assistantState(msg), nil); err != nil {
 		t.Fatalf("hook: %v", err)
 	}
-	writes := journal.writesFor("turn-1")
+	writes := journal.writesFor("run-1")
 	if len(writes) != 1 || len(writes[0].Drafts) != 1 {
 		t.Fatalf("writes = %+v, want one assistant draft", writes)
 	}
 	draft := writes[0].Drafts[0]
 	if draft.Role != apitypes.ThreadRoleAssistant || draft.Content != "looking" ||
-		draft.TurnID != "turn-1" {
+		draft.RunID != "run-1" {
 		t.Fatalf("draft = %+v", draft)
 	}
 	var calls []backend.AgentThreadCall
@@ -74,15 +74,15 @@ func TestTurnRecorderCapturesNativeGroup(t *testing.T) {
 	if _, _, err := rec.AfterModelRewriteState(context.Background(), assistantState(final), nil); err != nil {
 		t.Fatalf("hook: %v", err)
 	}
-	if got := journal.writesFor("turn-1"); len(got) != 1 {
+	if got := journal.writesFor("run-1"); len(got) != 1 {
 		t.Fatalf("terminal message persisted by the hook: %+v", got)
 	}
 	if got := rec.terminalContent("fallback"); got != "done" {
-		t.Errorf("terminalContent = %q, want the terminal round", got)
+		t.Errorf("terminalContent = %q, want the terminal turn", got)
 	}
 }
 
-func TestTurnRecorderRejectsMalformedGroup(t *testing.T) {
+func TestRunRecorderRejectsMalformedGroup(t *testing.T) {
 	rec := newTestRecorder(newFakeJournal())
 
 	noID := schema.AssistantMessage("", nil)
@@ -101,7 +101,7 @@ func TestTurnRecorderRejectsMalformedGroup(t *testing.T) {
 	}
 }
 
-func TestTurnRecorderRequiredWriteError(t *testing.T) {
+func TestRunRecorderRequiredWriteError(t *testing.T) {
 	journal := newFakeJournal()
 	journal.failAppend = errors.New("disk full")
 	rec := newTestRecorder(journal)
@@ -115,7 +115,7 @@ func TestTurnRecorderRequiredWriteError(t *testing.T) {
 	}
 }
 
-func TestTurnRecorderRefusesWritesAfterClose(t *testing.T) {
+func TestRunRecorderRefusesWritesAfterClose(t *testing.T) {
 	journal := newFakeJournal()
 	rec := newTestRecorder(journal)
 	rec.close()
@@ -128,7 +128,7 @@ func TestTurnRecorderRefusesWritesAfterClose(t *testing.T) {
 	if err := rec.recordOutcome("inv-1", "done", nil); err != nil {
 		t.Fatalf("late recordOutcome: %v", err)
 	}
-	if writes := journal.writesFor("turn-1"); len(writes) != 0 {
+	if writes := journal.writesFor("run-1"); len(writes) != 0 {
 		t.Fatalf("closed recorder wrote %+v, want nothing", writes)
 	}
 }
@@ -137,7 +137,7 @@ func TestTurnRecorderRefusesWritesAfterClose(t *testing.T) {
 // the prefix snapshot reports only what is not yet durable — a committed
 // outcome rides the journal as a tool row, so the snapshot drops it
 // instead of repeating it.
-func TestTurnRecorderTracksInvocations(t *testing.T) {
+func TestRunRecorderTracksInvocations(t *testing.T) {
 	journal := newFakeJournal()
 	rec := newTestRecorder(journal)
 
@@ -158,7 +158,7 @@ func TestTurnRecorderTracksInvocations(t *testing.T) {
 		t.Fatalf("snapshot after commit = %+v, want the committed invocation dropped", got)
 	}
 	finished := 0
-	for _, w := range journal.writesFor("turn-1") {
+	for _, w := range journal.writesFor("run-1") {
 		if w.Kind == apitypes.LifecycleToolFinished {
 			finished++
 		}
@@ -169,7 +169,7 @@ func TestTurnRecorderTracksInvocations(t *testing.T) {
 	// Repeated provider call ids never collide: identity is the
 	// invocation id.
 	if err := rec.recordStart("inv-2", "call-1", "web_search", `{"q":"b"}`); err != nil {
-		t.Fatalf("recordStart second round: %v", err)
+		t.Fatalf("recordStart second turn: %v", err)
 	}
 	got := rec.snapshotInvocations()
 	if len(got) != 1 || got[0].InvocationID != "inv-2" || !got[0].Pending {
@@ -177,7 +177,7 @@ func TestTurnRecorderTracksInvocations(t *testing.T) {
 	}
 }
 
-func TestTurnRecorderStartFailureIsRequiredWrite(t *testing.T) {
+func TestRunRecorderStartFailureIsRequiredWrite(t *testing.T) {
 	journal := newFakeJournal()
 	journal.failTool = errors.New("journal down")
 	rec := newTestRecorder(journal)

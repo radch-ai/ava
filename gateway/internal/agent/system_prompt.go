@@ -6,7 +6,7 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
-// BuildSystemPrompt renders an agent's config as a turn's system
+// BuildSystemPrompt renders an agent's config as a run's system
 // prompt: the soul under one header (personality before identity —
 // the type is one unit), operating instructions, user information,
 // and tool guidance, each under its header. Empty sections are
