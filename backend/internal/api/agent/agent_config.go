@@ -25,6 +25,7 @@ func GetAgentConfig(queries *db.Queries) api.Handler {
 
 		bundle, found, err := loadBundle(r.Context(), queries, id)
 		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
 		}
 		if !found {
@@ -36,13 +37,14 @@ func GetAgentConfig(queries *db.Queries) api.Handler {
 }
 
 // UpdateAgentConfig answers the UI's updateAgentConfig(): read the
-// row, replace the columns the patch carries, rewrite the row. No
-// name validation — renaming to anything, including other agents'
-// names, is the UI's call. System rows keep their identity: name/icon
-// patches are skipped, config patches still apply. Tool preferences
-// live behind their own per-agent endpoints, not in this save.
+// row, replace the columns the patch carries, rewrite the row. The
+// unique index on the name answers a rename onto a taken name. Tool
+// preferences live behind their own per-agent endpoints, not in this
+// save.
 func UpdateAgentConfig(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		// The same cap the subagent endpoints use: a write body is bounded.
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBodyBytes)
 		var req apitypes.AgentEditableFields
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
@@ -53,18 +55,26 @@ func UpdateAgentConfig(queries *db.Queries) api.Handler {
 		if errors.Is(err, sql.ErrNoRows) {
 			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
 		} else if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("get agent %q: %w", id, err)
 		}
 
 		// Shallow merge onto the read row; soul replaces both columns
-		// as one unit.
-		if !strings.HasPrefix(id, "_") {
-			if req.Name != nil {
-				row.Name = *req.Name
+		// as one unit. A rename is a plain column write: the unique
+		// index answers a taken name.
+		if req.Name != nil {
+			name := strings.TrimSpace(*req.Name)
+			if name == "" {
+				return api.WriteError(w, http.StatusBadRequest, "Agent name is required")
 			}
-			if req.Icon != nil {
-				row.Icon = *req.Icon
+			name, problem := api.CheckName(name)
+			if problem != "" {
+				return api.WriteError(w, http.StatusBadRequest, problem)
 			}
+			row.Name = name
+		}
+		if req.Icon != nil {
+			row.Icon = *req.Icon
 		}
 		if req.Soul != nil {
 			row.SoulPersonality = req.Soul.Personality
@@ -91,12 +101,17 @@ func UpdateAgentConfig(queries *db.Queries) api.Handler {
 			ToolsContext:          row.ToolsContext,
 			ID:                    id,
 		}); err != nil {
+			if api.IsUniqueConstraint(err) {
+				return api.WriteError(w, http.StatusConflict,
+					fmt.Sprintf("An agent named \"%s\" already exists", row.Name))
+			}
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("update agent %q: %w", id, err)
 		}
 
 		bundle, found, err := loadBundle(r.Context(), queries, id)
 		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
 		}
 		if !found {

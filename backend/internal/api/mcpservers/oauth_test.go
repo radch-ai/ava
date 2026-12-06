@@ -1530,6 +1530,36 @@ func TestOAuthExplicitManualCutover(t *testing.T) {
 	}
 }
 
+// A manual cutover bundled with a rename onto a taken name is the
+// name's conflict, like any other edit: the cutover, the rename and the
+// grant removal are one commit, so none of them lands.
+func TestOAuthManualCutoverRejectsTakenName(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	id := s.connect(s.prepare(catalogTarget))
+	before := s.row(id)
+	testdb.SeedMcpServer(t, s.sqlDB, "taken", s.mcp.URL, func(p *db.CreateMcpServerParams) {
+		p.Name = "Taken Name"
+	})
+	tokens := s.as.AccessTokens()
+	static := "Bearer " + tokens[len(tokens)-1]
+	body := `{"authMode":"manual","name":"Taken Name","headers":{"Authorization":"` + static + `"}}`
+	rec := s.request(http.MethodPatch, "/mcp/servers/"+id, body, s.sessionCookie())
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("cutover onto a taken name = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	if want := `{"message":"An MCP server named \"Taken Name\" already exists"}`; strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("body = %s, want %s", rec.Body.String(), want)
+	}
+	if after := s.row(id); after.Name != before.Name || after.AuthMode != before.AuthMode ||
+		after.OauthGeneration != before.OauthGeneration {
+		t.Errorf("row after the rejected cutover: name %q, auth %q/%q; want it unchanged",
+			after.Name, after.AuthMode, after.OauthGeneration)
+	}
+	if _, err := s.grants.Load(s.ctx, id); err != nil {
+		t.Fatalf("the rejected cutover touched the grant: %v", err)
+	}
+}
+
 // A provider that fails the exchange leaves no server, no grant, and no
 // reuseable attempt behind.
 func TestOAuthExchangeFailureLeavesNothingBehind(t *testing.T) {

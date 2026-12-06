@@ -76,6 +76,7 @@ func writeAgentTools(w http.ResponseWriter, r *http.Request, queries *db.Queries
 // answers the saved view. Bursts on the same target draw a 429.
 func ToggleAgentTool(throttle *api.Throttle, sqlDB *sql.DB, queries *db.Queries, canceler api.Canceler) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBodyBytes)
 		var req apitypes.ToggleAgentToolRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")

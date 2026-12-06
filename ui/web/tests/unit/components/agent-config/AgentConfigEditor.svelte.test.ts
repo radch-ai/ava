@@ -20,25 +20,6 @@ vi.mock('#lib/services/agent/config', () => ({
 	toggleAgentMcp: vi.fn()
 }))
 
-// Helper to create default superagent configuration
-function createDefaultSuperagentConfig(): AgentConfig &
-	Pick<AgentIdentity, 'name' | 'icon'> {
-	return {
-		name: 'ava',
-		icon: 'bot',
-		soul: { personality: 'Friendly', identity: 'Helper' },
-		userContext: 'User context test',
-		operatingInstructions: 'Be helpful',
-		toolsContext: 'Tools info',
-		heartbeat: {
-			enabled: false,
-			duration: '1hr',
-			content: '',
-			model: undefined
-		}
-	}
-}
-
 // Helper to create default agent configuration
 function createDefaultAgentConfig(): AgentConfig &
 	Pick<AgentIdentity, 'name' | 'icon'> {
@@ -70,8 +51,8 @@ function createProps(
 	}> = {}
 ) {
 	return {
-		agentId: '_superagent' as string | undefined,
-		configuration: createDefaultSuperagentConfig(),
+		agentId: 'support' as string | undefined,
+		configuration: createDefaultAgentConfig(),
 		onSave: vi.fn(),
 		onCancel: vi.fn(),
 		saveLabel: 'Save',
@@ -120,6 +101,32 @@ describe('AgentConfigEditor', () => {
 			// Content area should have overflow-y-auto class
 			const scrollableArea = container.querySelector('.overflow-y-auto')
 			expect(scrollableArea).toBeTruthy()
+		})
+	})
+
+	describe('System agent identity', () => {
+		it('disables the name and icon for the system agent', async () => {
+			render(AgentConfigEditor, createProps({ agentId: '_superagent' }))
+
+			await expect.element(page.getByLabelText(/name/i)).toBeDisabled()
+			await expect
+				.element(page.getByRole('button', { name: 'Icon: bot. Change icon.' }))
+				.toBeDisabled()
+			await expect
+				.element(page.getByText('System agent — name and icon are fixed.'))
+				.toBeVisible()
+		})
+
+		it('keeps the name and icon editable for a user agent', async () => {
+			render(AgentConfigEditor, createProps())
+
+			await expect.element(page.getByLabelText(/name/i)).toBeEnabled()
+			await expect
+				.element(page.getByRole('button', { name: 'Icon: bot. Change icon.' }))
+				.toBeEnabled()
+			expect(
+				page.getByText('System agent — name and icon are fixed.').query()
+			).toBeNull()
 		})
 	})
 
@@ -812,7 +819,7 @@ describe('AgentConfigEditor', () => {
 			await expect
 				.element(page.getByText(/no scheduled prompts/i))
 				.toBeVisible()
-			expect(deleteCronJob).toHaveBeenCalledWith('_superagent', 'test-job')
+			expect(deleteCronJob).toHaveBeenCalledWith('support', 'test-job')
 		})
 	})
 
@@ -823,7 +830,10 @@ describe('AgentConfigEditor', () => {
 
 		it('calls onSave with full configuration when Save clicked', async () => {
 			const onSave = vi.fn()
-			const config = createDefaultSuperagentConfig()
+			const config = {
+				...createDefaultAgentConfig(),
+				userContext: 'User context test'
+			}
 			render(AgentConfigEditor, createProps({ configuration: config, onSave }))
 
 			await page.getByRole('button', { name: /save/i }).click()

@@ -3,9 +3,7 @@
 package agent
 
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 
@@ -19,16 +17,15 @@ import (
 // written every time. Unknown agent fails before any write.
 func UpdateHeartbeat(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBodyBytes)
 		var req apitypes.HeartbeatConfig
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		}
 		id := r.PathValue("id")
 
-		if _, err := queries.GetAgentID(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
-			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
-		} else if err != nil {
-			return fmt.Errorf("get agent %q: %w", id, err)
+		if _, err := queries.GetAgentID(r.Context(), id); err != nil {
+			return agentLookupErr(w, id, err)
 		}
 
 		model, providerID := entryToDB(req.Model)
@@ -50,6 +47,7 @@ func UpdateHeartbeat(queries *db.Queries) api.Handler {
 
 		bundle, found, err := loadBundle(r.Context(), queries, id)
 		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
 		}
 		if !found {

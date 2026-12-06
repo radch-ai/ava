@@ -384,7 +384,7 @@ func (d OAuthDeps) complete(ctx context.Context, cb *mcpauth.Callback, cred *mcp
 				CatalogWebsiteUrl:    snap.websiteURL,
 				CatalogVersion:       snap.version,
 			}); err != nil {
-				if isDuplicateSlug(err) {
+				if isServerConflict(err) {
 					return mcpauth.ErrNameConflict
 				}
 				return fmt.Errorf("insert mcp server %q: %w", target.Slug, err)

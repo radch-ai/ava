@@ -5,6 +5,7 @@
 	import { Button } from '#components/ui/button'
 	import { Input } from '#components/ui/input'
 	import UnsavedChangesDialog from '#components/unsaved-changes/UnsavedChangesDialog.svelte'
+	import { SUPERAGENT_AGENT_ID } from '#lib/config'
 	import {
 		// biome-ignore lint/correctness/noUnusedImports: used in the generics attribute of this script tag
 		type AnyAgentConfig,
@@ -65,6 +66,10 @@
 	// Nav shows one entry per panel; icon is tracked as a field but its picker
 	// lives in the Name panel, so it gets no sidebar entry of its own.
 	const navFields = $derived(fields.filter((field) => field !== 'icon'))
+
+	// The seeded system agent's name and icon are fixed by schema
+	// triggers; the editor never offers a change the database rejects.
+	const identityLocked = $derived(agentId === SUPERAGENT_AGENT_ID)
 
 	// Local working copy of configuration, cloned once at creation. Consumers
 	// that switch the underlying record remount the editor against the new
@@ -165,7 +170,13 @@
 							value={config.name}
 							oninput={(e) => (config.name = e.currentTarget.value)}
 							placeholder={namePlaceholder}
+							disabled={identityLocked}
 						/>
+						{#if identityLocked}
+							<p class="text-muted-foreground mt-2 text-xs">
+								System agent — name and icon are fixed.
+							</p>
+						{/if}
 					</div>
 					<div>
 						<label for="agent-icon" class="mb-2 block text-sm font-medium">
@@ -175,6 +186,7 @@
 							id="agent-icon"
 							value={config.icon as AgentIconName}
 							onselect={(icon) => (config.icon = icon)}
+							disabled={identityLocked}
 						/>
 					</div>
 				</div>

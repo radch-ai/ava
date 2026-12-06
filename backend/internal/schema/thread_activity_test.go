@@ -34,7 +34,7 @@ func TestThreadMessageRoleCheck(t *testing.T) {
 	for _, role := range []string{"user", "assistant", "tool", "error"} {
 		if _, err := sqlDB.Exec(
 			`INSERT INTO thread_messages (id, agent_id, role, content, turn_id, thread_id)
-			 VALUES (?, '_superagent', ?, 'ok', '', '_superagent-thread-1')`,
+			 VALUES (?, '_superagent', ?, 'ok', '', '8198f7a6-6791-4cb4-8a32-f4834a775a05')`,
 			"role-"+role, role,
 		); err != nil {
 			t.Fatalf("insert role %q: %v", role, err)
@@ -42,7 +42,7 @@ func TestThreadMessageRoleCheck(t *testing.T) {
 	}
 	_, err := sqlDB.Exec(
 		`INSERT INTO thread_messages (id, agent_id, role, content, turn_id, thread_id)
-		 VALUES ('bad', '_superagent', 'system', 'no', '', '_superagent-thread-1')`)
+		 VALUES ('bad', '_superagent', 'system', 'no', '', '8198f7a6-6791-4cb4-8a32-f4834a775a05')`)
 	if err == nil || !strings.Contains(err.Error(), "CHECK") {
 		t.Fatalf("bad role err = %v, want CHECK constraint failure", err)
 	}
@@ -131,7 +131,7 @@ func TestThreadAndActivityCreatedAtDefault(t *testing.T) {
 	// Page order depends on every row carrying a DB-stamped created_at.
 	if _, err := sqlDB.Exec(
 		`INSERT INTO thread_messages (id, agent_id, role, content, turn_id, thread_id)
-		 VALUES ('tm2', '_superagent', 'user', 'hi', '', '_superagent-thread-1')`,
+		 VALUES ('tm2', '_superagent', 'user', 'hi', '', '8198f7a6-6791-4cb4-8a32-f4834a775a05')`,
 	); err != nil {
 		t.Fatalf("insert thread message: %v", err)
 	}

@@ -23,6 +23,7 @@ import (
 // 429, like the per-tool toggle.
 func ToggleAgentMcp(throttle *api.Throttle, sqlDB *sql.DB, queries *db.Queries, canceler api.Canceler) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBodyBytes)
 		var req apitypes.ToggleAgentMcpRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")

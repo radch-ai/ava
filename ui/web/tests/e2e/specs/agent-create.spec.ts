@@ -1,6 +1,9 @@
 // tests/e2e/specs/agent-create.spec.ts
 import { expect, test } from '../setup/fixtures'
 
+const UUID_URL =
+	/\/agent\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
 test.describe('agent creation', () => {
 	test.beforeEach(async ({ page }) => {
 		await page.goto('/agent/new')
@@ -21,10 +24,9 @@ test.describe('agent creation', () => {
 		await page.getByLabel(/name/i).fill(agentName)
 		await page.getByRole('button', { name: 'Create Agent' }).click()
 
-		// Should navigate to the id derived from the display name
-		await expect(page).toHaveURL(
-			new RegExp(`/agent/${agentName.toLowerCase().replace(/ +/g, '-')}$`)
-		)
+		// The server mints the id; the form only knows it from the 201.
+		await expect(page).toHaveURL(UUID_URL)
+		await expect(page.locator('header').first()).toContainText(agentName)
 	})
 
 	test('should create agent with full configuration', async ({ page }) => {
@@ -55,9 +57,7 @@ test.describe('agent creation', () => {
 		await page.getByRole('button', { name: 'Create Agent' }).click()
 
 		// Should navigate to agent detail page
-		await expect(page).toHaveURL(
-			new RegExp(`/agent/${agentName.toLowerCase().replace(/ +/g, '-')}$`)
-		)
+		await expect(page).toHaveURL(UUID_URL)
 	})
 
 	test('should show random icon selected by default', async ({ page }) => {
@@ -76,35 +76,37 @@ test.describe('agent creation validation', () => {
 		await page.goto('/agent/new')
 	})
 
-	test('should not submit with empty name', async ({ page }) => {
-		// Try to submit without name
+	test('surfaces the empty-name rejection from the server', async ({
+		page
+	}) => {
 		await page.getByRole('button', { name: 'Create Agent' }).click()
 
-		// Should stay on same page
+		// The form posts the blank name; the server's answer is the banner
 		await expect(page).toHaveURL(/\/agent\/new/)
+		await expect(page.getByText('Agent name is required')).toBeVisible()
 	})
 
-	test('should reject names with symbols and show a hint', async ({ page }) => {
-		await page.getByLabel(/name/i).fill('My Test Agent!')
+	test('should create agents whose names have symbols and double spaces', async ({
+		page
+	}) => {
+		const agentName = `My  Test@Agent! ${Date.now()}`
+		await page.getByLabel(/name/i).fill(agentName)
 		await page.getByRole('button', { name: 'Create Agent' }).click()
 
-		// Symbols are invalid: stay on the form and explain the rule
-		await expect(page).toHaveURL(/\/agent\/new/)
-		await expect(
-			page.getByText(/letters, digits and single spaces only/i)
-		).toBeVisible()
+		// Symbols and double spaces are stored as typed.
+		await expect(page).toHaveURL(UUID_URL)
+		await expect(page.locator('header').first()).toContainText(agentName)
 	})
 
 	test('should surface the duplicate-name error without auto-suffixing', async ({
 		page
 	}) => {
 		const baseName = `Duplicate Test ${Date.now()}`
-		const agentId = baseName.toLowerCase().replace(/ +/g, '-')
 
 		// Create first agent
 		await page.getByLabel(/name/i).fill(baseName)
 		await page.getByRole('button', { name: 'Create Agent' }).click()
-		await expect(page).toHaveURL(new RegExp(`/agent/${agentId}$`))
+		await expect(page).toHaveURL(UUID_URL)
 
 		// Create second agent with the same name
 		await page.goto('/agent/new')
@@ -121,18 +123,8 @@ test.describe('agent creation validation', () => {
 		await page.getByLabel(/name/i).fill(name)
 		await page.getByRole('button', { name: 'Create Agent' }).click()
 
-		// Should navigate to the trimmed, derived id
-		const slug = name.trim().toLowerCase().replace(/ +/g, '-')
-		await expect(page).toHaveURL(new RegExp(`/agent/${slug}$`))
-	})
-
-	test('should reject names with mixed symbols', async ({ page }) => {
-		await page.getByLabel(/name/i).fill('Test@Agent#123!')
-		await page.getByRole('button', { name: 'Create Agent' }).click()
-
-		await expect(page).toHaveURL(/\/agent\/new/)
-		await expect(
-			page.getByText(/letters, digits and single spaces only/i)
-		).toBeVisible()
+		// The server stores the trimmed spelling and mints the id.
+		await expect(page).toHaveURL(UUID_URL)
+		await expect(page.locator('header').first()).toContainText(name.trim())
 	})
 })

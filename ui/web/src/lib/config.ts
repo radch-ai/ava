@@ -4,7 +4,6 @@ export const SUPERAGENT_NAME = 'Ava'
 
 /**
  * Reserved id of the preconfigured superagent entry in the agent
- * list. The `_` prefix cannot be derived from a display name, so it
- * can never collide with user-created agents.
+ * list. The `_` prefix is what the schema's protection triggers match.
  */
 export const SUPERAGENT_AGENT_ID = '_superagent'

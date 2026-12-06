@@ -7,7 +7,10 @@
  */
 
 import { type HttpHandler, HttpResponse, http } from 'msw'
-import { deriveAgentId, isValidAgentName } from '#lib/agent-id.ts'
+import type {
+	PutSecretRequest,
+	PutSecretResponse
+} from '#lib/types/gen/apitypes.gen'
 import type { AgentIconName } from '../../components/agent-icons/index.ts'
 import type { CursorPage } from '../services/utils/cursor.ts'
 import {
@@ -94,6 +97,46 @@ function normalizeCronJob(job: CronJob): CronJob {
 	}
 }
 
+/**
+ * MCP server names: ASCII letters and digits with single spaces — the
+ * rule the backend's mcpservers package enforces. MCP servers are the
+ * only entity whose id still derives from the name.
+ */
+function isValidServerName(name: string): boolean {
+	return /^[A-Za-z0-9]+(?: [A-Za-z0-9]+)*$/.test(trimSpace(name))
+}
+
+function serverSlug(name: string): string {
+	return trimSpace(name).toLowerCase().replaceAll(' ', '-')
+}
+
+/** Display-name cap the backend's api package enforces, in characters. */
+const MAX_DISPLAY_NAME_LENGTH = 100
+
+/**
+ * The display-name rule the backend's api package enforces: stored in
+ * NFC, at most MAX_DISPLAY_NAME_LENGTH characters, no control or
+ * invisible character. Two names may differ only in a way a reader can
+ * see — a subagent name is listed to the model on one line and must be
+ * copied back exactly.
+ */
+function checkName(name: string): { name: string; problem: string } {
+	const normalized = name.normalize('NFC')
+	if ([...normalized].length > MAX_DISPLAY_NAME_LENGTH) {
+		return {
+			name: normalized,
+			problem: `Name is limited to ${MAX_DISPLAY_NAME_LENGTH} characters`
+		}
+	}
+	if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(normalized)) {
+		return {
+			name: normalized,
+			problem: 'Name cannot contain control or invisible characters'
+		}
+	}
+	return { name: normalized, problem: '' }
+}
+
 /** Install templates the mock catalog answers, keyed by canonical name:
  * the published connection definition behind a catalog entry's +. */
 const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
@@ -138,10 +181,91 @@ const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
 }
 
 /**
+ * The case fold of the schema's UNIQUE COLLATE NOCASE: ASCII letters only,
+ * so 'Éclair' and 'éclair' are two names and 'Eclair' and 'eclair' one.
+ */
+function foldCase(name: string): string {
+	return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+}
+
+/**
+ * The backend's strings.TrimSpace: it cuts Unicode White_Space, so
+ * U+0085 goes and U+FEFF stays. JS `\s` is nearly that set, with U+0085
+ * missing and U+FEFF extra, so a cut character is `\s` or U+0085 and
+ * never U+FEFF. JS `trim()` is not used where the backend trims.
+ */
+const EDGE_SPACE = /^(?:(?!\uFEFF)[\s\u0085])+|(?:(?!\uFEFF)[\s\u0085])+$/g
+
+function trimSpace(text: string): string {
+	return text.replace(EDGE_SPACE, '')
+}
+
+/**
+ * The backend reads each optional field through a pointer, so a JSON
+ * null is an absent field: it never overwrites what is stored.
+ */
+function omitNull<T extends object>(body: T): T {
+	return Object.fromEntries(
+		Object.entries(body).filter(([, value]) => value !== null)
+	) as T
+}
+
+/** The cap the backend's handlers decode their JSON bodies under. */
+const MAX_BODY_BYTES = 1 << 20
+/** The login exchange is reached before any authentication. */
+const MAX_LOGIN_BODY_BYTES = 64 << 10
+
+/**
+ * Read the body the way the backend's handler decodes it: JSON into a
+ * struct, before anything else. JSON that is not an object is not that
+ * shape and is a malformed body; `null` leaves the struct empty, so it
+ * reads as an empty object here. Past the cap nothing is decoded.
+ */
+async function readBody<T extends object>(
+	request: Request,
+	maxBytes = MAX_BODY_BYTES
+): Promise<T | HttpResponse<ErrorResponse>> {
+	let text: string
+	try {
+		text = await request.text()
+	} catch {
+		text = ''
+	}
+	let body: unknown
+	if (new TextEncoder().encode(text).byteLength <= maxBytes) {
+		try {
+			body = JSON.parse(text)
+		} catch {
+			// Not JSON: body stays undefined, which the check below rejects.
+		}
+	}
+	if (body === null) body = {}
+	if (typeof body !== 'object' || Array.isArray(body)) {
+		return HttpResponse.json<ErrorResponse>(
+			{ message: 'Invalid request body' },
+			{ status: 400 }
+		)
+	}
+	return body as T
+}
+
+/**
  * Build handlers over the given store. Handlers close over the store, so
  * each consumer gets isolated state.
  */
 export function createHandlers(store: MockStore): HttpHandler[] {
+	// Names are unique per table, ignoring case as the schema's
+	// UNIQUE COLLATE NOCASE columns do.
+	const nameTaken = <T extends { id: string; name: string }>(
+		rows: T[],
+		name: string,
+		exceptId?: string
+	): boolean =>
+		rows.some(
+			(row) =>
+				row.id !== exceptId && foldCase(row.name) === foldCase(trimSpace(name))
+		)
+
 	// AgentConfigWithIdentity. heartbeat is the saved row or the
 	// disabled default; name/icon come from the stored identity.
 	const buildDetail = (id: string): AgentConfigWithIdentity | null => {
@@ -333,12 +457,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				return 'stdio transport takes no request headers'
 			if (shape.allowPrivateNetwork || shape.allowPlaintext)
 				return 'stdio transport has no destination approvals'
-			return shape.command?.trim() ? null : 'stdio transport needs a command'
+			return trimSpace(shape.command ?? '')
+				? null
+				: 'stdio transport needs a command'
 		}
 		if (shape.transport !== 'http')
 			return `unsupported transport "${shape.transport}"`
 		if (
-			shape.command?.trim() ||
+			trimSpace(shape.command ?? '') ||
 			(shape.args ?? []).length > 0 ||
 			Object.keys(shape.env ?? {}).length > 0 ||
 			shape.inheritEnv
@@ -455,8 +581,12 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		),
 
 		http.post('*/api/auth/exchange', async ({ request }) => {
-			const { token } = (await request.json()) as { token: string }
-			if (token !== store.token) {
+			const body = await readBody<{ token: string }>(
+				request,
+				MAX_LOGIN_BODY_BYTES
+			)
+			if (body instanceof HttpResponse) return body
+			if (body.token !== store.token) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: 'Invalid token' },
 					{ status: 401 }
@@ -547,13 +677,20 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				}
 			}
 			if (!thread) {
-				// Every agent owns a thread from creation, so a known
-				// agent without a stored row still answers under that
-				// agent's own thread identity — never an empty id.
+				// Every agent owns a thread from creation; a known agent
+				// without a stored row gets one minted now, so the id it
+				// answers is stable across reads.
+				const seeded = {
+					id: crypto.randomUUID(),
+					previousId: null,
+					createdAt: new Date().toISOString(),
+					messages: []
+				}
+				store.threads.set(id, [seeded])
 				return HttpResponse.json({
 					items: [],
 					nextCursor: null,
-					threadId: `${id}-t1`
+					threadId: seeded.id
 				})
 			}
 
@@ -624,6 +761,10 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.patch('*/api/agent/:id/config', async ({ request, params }) => {
 			const id = String(params.id)
+			const body = await readBody<
+				Partial<AgentConfig> & Partial<Pick<AgentIdentity, 'name' | 'icon'>>
+			>(request)
+			if (body instanceof HttpResponse) return body
 			const current = store.configurations.get(id)
 			if (!current) {
 				return HttpResponse.json<ErrorResponse>(
@@ -633,14 +774,34 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			// name/icon update the list entry, text updates the config;
 			// heartbeat has its own endpoint.
-			const {
-				name,
-				icon,
-				soul,
-				heartbeat: _hb,
-				...configText
-			} = (await request.json()) as Partial<AgentConfig> &
-				Partial<Pick<AgentIdentity, 'name' | 'icon'>>
+			const { name, icon, soul, heartbeat: _hb, ...configText } = omitNull(body)
+			// Null is not a name: the backend treats JSON null as an absent
+			// field, so the mock does too. The name is normalised before
+			// every rule runs, and the normalised value is what is stored.
+			let nextName: string | undefined
+			if (typeof name === 'string') {
+				const trimmed = trimSpace(name)
+				if (!trimmed) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Agent name is required' },
+						{ status: 400 }
+					)
+				}
+				const checked = checkName(trimmed)
+				if (checked.problem) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: checked.problem },
+						{ status: 400 }
+					)
+				}
+				nextName = checked.name
+				if (nameTaken(store.agents, nextName, id)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `An agent named "${nextName}" already exists` },
+						{ status: 409 }
+					)
+				}
+			}
 			const next: Omit<AgentConfig, 'heartbeat'> = {
 				...current,
 				...configText,
@@ -648,16 +809,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			store.configurations.set(id, next)
 			// Keep the stored identity in sync so refetches reflect
-			// renames/icon changes. System identity stays frozen, exactly
-			// like the backend's protection.
-			const isSystem = id.startsWith('_')
+			// renames/icon changes.
 			store.agents = store.agents.map((agent) =>
 				agent.id === id
 					? {
 							...agent,
-							...(!isSystem && name !== undefined && { name }),
-							...(!isSystem &&
-								icon !== undefined && { icon: icon as AgentIconName })
+							...(nextName !== undefined && { name: nextName }),
+							...(icon !== undefined && { icon: icon as AgentIconName })
 						}
 					: agent
 			)
@@ -667,14 +825,22 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		// The heartbeat row: one per agent, written whole.
 		http.patch('*/api/agent/:id/heartbeat', async ({ request, params }) => {
 			const id = String(params.id)
+			const heartbeat = await readBody<HeartbeatConfig>(request)
+			if (heartbeat instanceof HttpResponse) return heartbeat
 			if (!store.configurations.has(id)) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: `Agent "${id}" not found` },
 					{ status: 404 }
 				)
 			}
-			const heartbeat = (await request.json()) as HeartbeatConfig
-			store.heartbeats.set(id, heartbeat)
+			// The backend stores its four columns and drops every other
+			// key; an absent field lands as its zero value.
+			store.heartbeats.set(id, {
+				model: heartbeat.model,
+				enabled: heartbeat.enabled ?? false,
+				duration: heartbeat.duration ?? '',
+				content: heartbeat.content ?? ''
+			})
 			return HttpResponse.json(buildDetail(id))
 		}),
 
@@ -695,13 +861,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.post('*/api/agent/:id/cron-jobs', async ({ request, params }) => {
 			const id = String(params.id)
+			const body = await readBody<CronJob>(request)
+			if (body instanceof HttpResponse) return body
 			if (!store.configurations.has(id)) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: `Agent "${id}" not found` },
 					{ status: 404 }
 				)
 			}
-			const body = (await request.json()) as CronJob
 			const stored = normalizeCronJob({ ...body, id: crypto.randomUUID() })
 			const jobs = store.cronJobs.get(id) ?? []
 			store.cronJobs.set(id, [...jobs, stored])
@@ -712,21 +879,16 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			'*/api/agent/:id/cron-jobs/:jobId',
 			async ({ request, params }) => {
 				const id = String(params.id)
-				if (!store.configurations.has(id)) {
-					return HttpResponse.json<ErrorResponse>(
-						{ message: `Agent "${id}" not found` },
-						{ status: 404 }
-					)
-				}
 				const jobId = String(params.jobId)
+				const job = await readBody<CronJob>(request)
+				if (job instanceof HttpResponse) return job
 				const jobs = store.cronJobs.get(id) ?? []
-				if (!jobs.some((job) => job.id === jobId)) {
+				if (!jobs.some((existing) => existing.id === jobId)) {
 					return HttpResponse.json<ErrorResponse>(
 						{ message: `Cron job "${jobId}" not found` },
 						{ status: 404 }
 					)
 				}
-				const job = (await request.json()) as CronJob
 				const stored = normalizeCronJob({ ...job, id: jobId })
 				store.cronJobs.set(
 					id,
@@ -738,12 +900,6 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.delete('*/api/agent/:id/cron-jobs/:jobId', ({ params }) => {
 			const id = String(params.id)
-			if (!store.configurations.has(id)) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: `Agent "${id}" not found` },
-					{ status: 404 }
-				)
-			}
 			const jobId = String(params.jobId)
 			const jobs = store.cronJobs.get(id) ?? []
 			if (!jobs.some((job) => job.id === jobId)) {
@@ -759,34 +915,36 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			return new HttpResponse(null, { status: 204 })
 		}),
 
-		// Create: the server owns id derivation. Invalid names are rejected
-		// with 400, colliding derived ids with 409 — never auto-suffixed.
+		// Create: the server mints the id; the name must be non-blank
+		// and free (ignoring case).
 		http.post('*/api/agent', async ({ request }) => {
-			const body = (await request.json()) as Partial<
-				Pick<AgentIdentity, 'name' | 'icon'>
-			> &
-				AgentConfig
-			const name = body.name ?? ''
-			if (!isValidAgentName(name)) {
+			const body = await readBody<
+				Partial<Pick<AgentIdentity, 'name' | 'icon'>> & AgentConfig
+			>(request)
+			if (body instanceof HttpResponse) return body
+			const name = trimSpace(body.name ?? '')
+			if (!name) {
 				return HttpResponse.json<ErrorResponse>(
-					{
-						message:
-							'Invalid agent name: use letters, digits and single spaces only'
-					},
+					{ message: 'Agent name is required' },
 					{ status: 400 }
 				)
 			}
-
-			const id = deriveAgentId(name)
-			if (
-				store.configurations.has(id) ||
-				store.agents.some((agent) => agent.id === id)
-			) {
+			const checked = checkName(name)
+			if (checked.problem) {
 				return HttpResponse.json<ErrorResponse>(
-					{ message: `An agent named "${name}" already exists` },
+					{ message: checked.problem },
+					{ status: 400 }
+				)
+			}
+			const storedName = checked.name
+			if (nameTaken(store.agents, storedName)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `An agent named "${storedName}" already exists` },
 					{ status: 409 }
 				)
 			}
+
+			const id = crypto.randomUUID()
 
 			// Create ignores heartbeat/cronJobs like the backend (they
 			// have their own endpoints); userContext persists with the
@@ -799,7 +957,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			})
 			const agent: AgentIdentity = {
 				id,
-				name,
+				name: storedName,
 				icon: body.icon as AgentIconName
 			}
 			store.agents.push(agent)
@@ -809,7 +967,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			store.agentDisabledTools.set(id, new Set())
 			store.threads.set(id, [
 				{
-					id: `${id}-t1`,
+					id: crypto.randomUUID(),
 					previousId: null,
 					createdAt: new Date().toISOString(),
 					messages: []
@@ -838,23 +996,45 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.patch('*/api/subagent/:id/config', async ({ request, params }) => {
 			const id = String(params.id)
-			let body: Partial<SubagentConfig> &
-				Partial<Pick<SubagentIdentity, 'name' | 'icon'>>
-			try {
-				body = (await request.json()) as Partial<SubagentConfig> &
+			const parsed = await readBody<
+				Partial<SubagentConfig> &
 					Partial<Pick<SubagentIdentity, 'name' | 'icon'>>
-			} catch {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: 'Invalid request body' },
-					{ status: 400 }
-				)
-			}
+			>(request)
+			if (parsed instanceof HttpResponse) return parsed
+			const body = omitNull(parsed)
 			const current = store.subagentConfigurations.get(id)
 			if (!current) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: `Subagent "${id}" not found` },
 					{ status: 404 }
 				)
+			}
+			// Null is not a name: the backend treats JSON null as an absent
+			// field, so the mock does too. The name is normalised before
+			// every rule runs, and the normalised value is what is stored.
+			let nextName: string | undefined
+			if (typeof body.name === 'string') {
+				const trimmed = trimSpace(body.name)
+				if (!trimmed) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Subagent name is required' },
+						{ status: 400 }
+					)
+				}
+				const checked = checkName(trimmed)
+				if (checked.problem) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: checked.problem },
+						{ status: 400 }
+					)
+				}
+				nextName = checked.name
+				if (nameTaken(store.subagents, nextName, id)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `A subagent named "${nextName}" already exists` },
+						{ status: 409 }
+					)
+				}
 			}
 			// Present fields overwrite; absent fields keep their stored
 			// value. soul replaces both columns as a unit.
@@ -874,7 +1054,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				subagent.id === id
 					? {
 							...subagent,
-							...(body.name !== undefined && { name: body.name }),
+							...(nextName !== undefined && { name: nextName }),
 							...(body.icon !== undefined && {
 								icon: body.icon as AgentIconName
 							})
@@ -944,15 +1124,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			async ({ request, params }) => {
 				const agentId = String(params.id)
 				const subagentId = String(params.subagentId)
-				let body: { enabled?: unknown }
-				try {
-					body = (await request.json()) as { enabled?: unknown }
-				} catch {
-					return HttpResponse.json<ErrorResponse>(
-						{ message: 'Invalid request body' },
-						{ status: 400 }
-					)
-				}
+				const body = await readBody<{ enabled?: unknown }>(request)
+				if (body instanceof HttpResponse) return body
 				if (body.enabled === undefined || body.enabled === null) {
 					return HttpResponse.json<ErrorResponse>(
 						{ message: 'enabled is required' },
@@ -991,44 +1164,37 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 		),
 
-		// Create: the server owns id derivation. Invalid names are
-		// rejected with 400, colliding derived ids with 409 — never
-		// auto-suffixed.
+		// Create: the server mints the id; the name must be non-blank
+		// and free (ignoring case).
 		http.post('*/api/subagent', async ({ request }) => {
-			let body: Partial<Pick<SubagentIdentity, 'name' | 'icon'>> &
-				Partial<SubagentConfig>
-			try {
-				body = (await request.json()) as Partial<
-					Pick<SubagentIdentity, 'name' | 'icon'>
-				> &
+			const body = await readBody<
+				Partial<Pick<SubagentIdentity, 'name' | 'icon'>> &
 					Partial<SubagentConfig>
-			} catch {
+			>(request)
+			if (body instanceof HttpResponse) return body
+			const name = trimSpace(body.name ?? '')
+			if (!name) {
 				return HttpResponse.json<ErrorResponse>(
-					{ message: 'Invalid request body' },
+					{ message: 'Subagent name is required' },
 					{ status: 400 }
 				)
 			}
-			const name = body.name ?? ''
-			if (!isValidAgentName(name)) {
+			const checked = checkName(name)
+			if (checked.problem) {
 				return HttpResponse.json<ErrorResponse>(
-					{
-						message:
-							'Invalid subagent name: use letters, digits and single spaces only'
-					},
+					{ message: checked.problem },
 					{ status: 400 }
 				)
 			}
-
-			const id = deriveAgentId(name)
-			if (
-				store.subagentConfigurations.has(id) ||
-				store.subagents.some((subagent) => subagent.id === id)
-			) {
+			const storedName = checked.name
+			if (nameTaken(store.subagents, storedName)) {
 				return HttpResponse.json<ErrorResponse>(
-					{ message: `A subagent named "${name}" already exists` },
+					{ message: `A subagent named "${storedName}" already exists` },
 					{ status: 409 }
 				)
 			}
+
+			const id = crypto.randomUUID()
 
 			store.subagentConfigurations.set(id, {
 				soul: body.soul ?? { personality: '', identity: '' },
@@ -1037,7 +1203,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			})
 			store.subagents.push({
 				id,
-				name,
+				name: storedName,
 				icon: (body.icon ?? 'bot') as AgentIconName
 			})
 			return HttpResponse.json({ id }, { status: 201 })
@@ -1124,18 +1290,26 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.patch('*/api/tools/:id', async ({ params, request }) => {
 			const id = String(params.id)
+			const body = await readBody<ToggleToolRequest>(request)
+			if (body instanceof HttpResponse) return body
+			if (body.enabled === undefined || body.enabled === null) {
+				return HttpResponse.json(
+					{ message: 'enabled is required' },
+					{ status: 400 }
+				)
+			}
+			// The backend decodes into *bool: another type is a malformed body.
+			if (typeof body.enabled !== 'boolean') {
+				return HttpResponse.json(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
 			const row = store.tools.find((tool) => tool.id === id)
 			if (!row) {
 				return HttpResponse.json(
 					{ message: `Tool "${id}" not found` },
 					{ status: 404 }
-				)
-			}
-			const body = (await request.json()) as ToggleToolRequest
-			if (typeof body.enabled !== 'boolean') {
-				return HttpResponse.json(
-					{ message: 'enabled is required' },
-					{ status: 400 }
 				)
 			}
 			row.enabled = body.enabled
@@ -1190,7 +1364,9 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			const pool =
 				source === 'featured' ? store.catalogFeatured : store.catalogServers
-			const search = (url.searchParams.get('search') ?? '').trim().toLowerCase()
+			const search = trimSpace(
+				url.searchParams.get('search') ?? ''
+			).toLowerCase()
 			if (search.length > 0 && search.length < 3) {
 				return HttpResponse.json(
 					{ message: 'Search must contain at least 3 characters' },
@@ -1277,14 +1453,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 400 }
 				)
 			}
-			const template = CATALOG_INSTALL_TEMPLATES[name]
-			if (!template) {
+			if (!Object.hasOwn(CATALOG_INSTALL_TEMPLATES, name)) {
 				return HttpResponse.json(
 					{ message: 'Server not found in registry' },
 					{ status: 404 }
 				)
 			}
-			return HttpResponse.json(template)
+			return HttpResponse.json(CATALOG_INSTALL_TEMPLATES[name])
 		}),
 
 		http.post('*/api/mcp/oauth/prepare', async ({ request }) => {
@@ -1326,13 +1501,36 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		),
 
 		http.post('*/api/mcp/servers', async ({ request }) => {
-			const body = (await request.json()) as CreateMcpServerRequest
-			if (!isValidAgentName(body.name ?? '')) {
+			const body = await readBody<CreateMcpServerRequest>(request)
+			if (body instanceof HttpResponse) return body
+			if (!isValidServerName(body.name ?? '')) {
 				return HttpResponse.json(
 					{
 						message:
 							'Invalid server name: use letters, digits and single spaces only'
 					},
+					{ status: 400 }
+				)
+			}
+			// The backend checks the timeout before the transport's shape;
+			// a null timeoutMs is an absent one, like the backend's pointer.
+			const timeoutMs = body.timeoutMs ?? undefined
+			if (timeoutMs !== undefined && (timeoutMs <= 0 || timeoutMs > 600_000)) {
+				return HttpResponse.json(
+					{ message: 'timeoutMs must be between 1 and 600000' },
+					{ status: 400 }
+				)
+			}
+			// The backend defaults an absent or empty transport to http and
+			// rejects a value it does not know, before the transport's shape.
+			if (
+				body.transport !== undefined &&
+				body.transport !== '' &&
+				body.transport !== 'http' &&
+				body.transport !== 'stdio'
+			) {
+				return HttpResponse.json(
+					{ message: `unsupported transport "${body.transport}"` },
 					{ status: 400 }
 				)
 			}
@@ -1362,24 +1560,19 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 400 }
 				)
 			}
+			const slug = serverSlug(body.name)
+			const name = trimSpace(body.name ?? '')
 			if (
-				body.timeoutMs !== undefined &&
-				(body.timeoutMs <= 0 || body.timeoutMs > 600_000)
+				store.mcpServers.some((row) => row.id === slug) ||
+				nameTaken(store.mcpServers, name)
 			) {
 				return HttpResponse.json(
-					{ message: 'timeoutMs must be between 1 and 600000' },
-					{ status: 400 }
-				)
-			}
-			const slug = deriveAgentId(body.name)
-			if (store.mcpServers.some((row) => row.id === slug)) {
-				return HttpResponse.json(
-					{ message: `An MCP server named "${body.name}" already exists` },
+					{ message: `An MCP server named "${name}" already exists` },
 					{ status: 409 }
 				)
 			}
 			const stdio = transport === 'stdio'
-			const command = (body.command ?? '').trim()
+			const command = trimSpace(body.command ?? '')
 			const args = body.args ?? []
 			// A catalog-origin install keeps the entry's display
 			// snapshot, exactly like the backend's row columns.
@@ -1395,7 +1588,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			const row: McpServerRow = {
 				id: slug,
-				name: body.name.trim(),
+				name,
 				transport,
 				...(stdio
 					? {
@@ -1421,6 +1614,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.patch('*/api/mcp/servers/:id', async ({ params, request }) => {
 			const id = String(params.id)
+			const body = await readBody<UpdateMcpServerRequest>(request)
+			if (body instanceof HttpResponse) return body
 			const row = store.mcpServers.find((server) => server.id === id)
 			if (!row) {
 				return HttpResponse.json(
@@ -1428,8 +1623,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
-			const body = (await request.json()) as UpdateMcpServerRequest
-			if (body.name !== undefined && !isValidAgentName(body.name)) {
+			if (body.name !== undefined && !isValidServerName(body.name)) {
 				return HttpResponse.json(
 					{
 						message:
@@ -1463,7 +1657,9 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			const urlChanged = body.url !== undefined && body.url !== row.url
 			let url = body.url !== undefined ? body.url : (row.url ?? '')
 			let command =
-				body.command !== undefined ? body.command.trim() : (row.command ?? '')
+				body.command !== undefined
+					? trimSpace(body.command)
+					: (row.command ?? '')
 			let args = body.args !== undefined ? body.args : (row.args ?? [])
 			let inheritEnv =
 				body.inheritEnv !== undefined
@@ -1539,6 +1735,20 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				command !== (row.command ?? '') ||
 				JSON.stringify(args) !== JSON.stringify(row.args ?? [])
 
+			// The name conflict lands after every validation and just
+			// before the row write, exactly like the backend.
+			if (
+				body.name !== undefined &&
+				nameTaken(store.mcpServers, body.name, id)
+			) {
+				return HttpResponse.json(
+					{
+						message: `An MCP server named "${trimSpace(body.name)}" already exists`
+					},
+					{ status: 409 }
+				)
+			}
+
 			// The global switch is a pure state flip: no connection
 			// check, no config rewrite (mirrors the backend) — and it
 			// lands only after every validation passed, so a rejected
@@ -1547,7 +1757,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				row.enabled = body.enabled
 				if (!row.enabled) row.lastError = undefined
 			}
-			row.name = body.name !== undefined ? body.name.trim() : row.name
+			row.name = body.name !== undefined ? trimSpace(body.name) : row.name
 			row.transport = transport
 			row.allowPrivateNetwork = allowPrivateNetwork
 			row.allowPlaintext = allowPlaintext
@@ -1727,6 +1937,21 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		// per-tool choice.
 		http.patch('*/api/agent/:id/mcp/:serverId', async ({ params, request }) => {
 			const id = String(params.id)
+			const body = await readBody<{ enabled?: boolean }>(request)
+			if (body instanceof HttpResponse) return body
+			if (body.enabled === undefined || body.enabled === null) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'enabled is required' },
+					{ status: 400 }
+				)
+			}
+			// The backend decodes into *bool: another type is a malformed body.
+			if (typeof body.enabled !== 'boolean') {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
 			if (!store.configurations.has(id)) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: `Agent "${id}" not found` },
@@ -1740,13 +1965,6 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
-			const body = (await request.json()) as { enabled?: boolean }
-			if (typeof body.enabled !== 'boolean') {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: 'enabled is required' },
-					{ status: 400 }
-				)
-			}
 			const gates = store.agentMcpGates.get(id) ?? new Map<string, boolean>()
 			gates.set(serverId, body.enabled)
 			store.agentMcpGates.set(id, gates)
@@ -1755,6 +1973,21 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.patch('*/api/agent/:id/tools/:toolId', async ({ params, request }) => {
 			const id = String(params.id)
+			const body = await readBody<ToggleAgentToolRequest>(request)
+			if (body instanceof HttpResponse) return body
+			if (body.enabled === undefined || body.enabled === null) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'enabled is required' },
+					{ status: 400 }
+				)
+			}
+			// The backend decodes into *bool: another type is a malformed body.
+			if (typeof body.enabled !== 'boolean') {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
 			if (!store.configurations.has(id)) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: `Agent "${id}" not found` },
@@ -1769,13 +2002,6 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
-			const body = (await request.json()) as ToggleAgentToolRequest
-			if (typeof body.enabled !== 'boolean') {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: 'enabled is required' },
-					{ status: 400 }
-				)
-			}
 			const disabled = store.agentDisabledTools.get(id) ?? new Set<string>()
 			// Disabling records an opt-out; enabling clears it and the tool
 			// is inherited again.
@@ -1786,12 +2012,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		}),
 
 		http.post('*/api/providers', async ({ request }) => {
-			const body = (await request.json()) as {
+			const body = await readBody<{
 				name?: string
 				baseUrl?: string
 				apiKey?: string
-			}
-			const name = (body.name ?? '').trim()
+			}>(request)
+			if (body instanceof HttpResponse) return body
+			const name = trimSpace(body.name ?? '')
 			if (name === '') {
 				return HttpResponse.json(
 					{ message: 'Provider name is required' },
@@ -1820,20 +2047,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.patch('*/api/providers/:id', async ({ request, params }) => {
 			const id = String(params.id)
-			const row = store.providers.find((provider) => provider.id === id)
-			if (!row) {
-				return HttpResponse.json(
-					{ message: `Provider "${id}" not found` },
-					{ status: 404 }
-				)
-			}
-			const body = (await request.json()) as {
+			const body = await readBody<{
 				name?: string
 				baseUrl?: string
 				apiKey?: string
 				models?: ProviderModelRow[]
-			}
-			if (body.name !== undefined && body.name.trim() === '') {
+			}>(request)
+			if (body instanceof HttpResponse) return body
+			if (body.name !== undefined && trimSpace(body.name) === '') {
 				return HttpResponse.json(
 					{ message: 'Provider name is required' },
 					{ status: 400 }
@@ -1848,7 +2069,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			if (body.models !== undefined) {
 				const kept = new Set<string>()
 				for (const model of body.models) {
-					if (model.id.trim() === '') {
+					if (trimSpace(model.id) === '') {
 						return HttpResponse.json(
 							{ message: 'Model id cannot be empty' },
 							{ status: 400 }
@@ -1868,6 +2089,15 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 						)
 					}
 				}
+			}
+			const row = store.providers.find((provider) => provider.id === id)
+			if (!row) {
+				return HttpResponse.json(
+					{ message: `Provider "${id}" not found` },
+					{ status: 404 }
+				)
+			}
+			if (body.models !== undefined) {
 				// Custom ids are globally unique across providers.
 				for (const model of body.models) {
 					const owner = store.providers.find(
@@ -1921,6 +2151,32 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				}
 			}
 			return HttpResponse.json({ message: 'Provider deleted' })
+		}),
+
+		// PUT /api/vault/{name}: the body is write-only, and no endpoint
+		// ever returns the value.
+		http.put('*/api/vault/:name', async ({ request, params }) => {
+			const body = await readBody<PutSecretRequest>(request)
+			if (body instanceof HttpResponse) return body
+			const name = trimSpace(String(params.name))
+			if (trimSpace(body.kind ?? '') === '') {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Secret kind is required' },
+					{ status: 400 }
+				)
+			}
+			if ((body.value ?? '') === '') {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Secret value is required' },
+					{ status: 400 }
+				)
+			}
+			store.vault.set(name, {
+				kind: body.kind,
+				value: body.value,
+				meta: body.meta
+			})
+			return HttpResponse.json<PutSecretResponse>({ message: 'Secret saved' })
 		})
 	]
 }

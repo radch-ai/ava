@@ -5,7 +5,6 @@
 		UnsavedChangesGuards,
 		type UnsavedChangesGuardsExports
 	} from '#components/unsaved-changes'
-	import { isValidAgentName } from '#lib/agent-id'
 	import { updateSubagentConfig } from '#lib/services/subagent'
 	import {
 		getChangedFields,
@@ -43,13 +42,6 @@
 		config: SubagentConfig & Pick<SubagentIdentity, 'name' | 'icon'>
 	) {
 		const name = config.name.trim()
-		if (!name) return
-
-		if (!isValidAgentName(name)) {
-			throw new Error(
-				'Invalid subagent name: use letters, digits and single spaces only'
-			)
-		}
 
 		// Only changed fields ride the patch: the backend keeps absent
 		// fields' stored values — no heartbeat or cron call anywhere.

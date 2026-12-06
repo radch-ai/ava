@@ -4,8 +4,9 @@
 -- agent-keyed tables, tool opt-outs in agent_disabled_tools,
 -- user-installed MCP servers in mcp_servers -- parent of the
 -- catalog's kind='mcp' rows.
---   - ids derive from display names (lowercase-hyphen); "_"-prefixed
---     ids are system-reserved and underivable from names
+--   - user agents carry UUID ids minted at creation; "_"-prefixed ids
+--     are system agents seeded by migration, and names are unique
+--     ignoring case
 --   - timestamps are BIGINT micros since epoch, stamped by the
 --     database on insert
 --   - active_thread_id names the thread the sink resolves when
@@ -14,7 +15,7 @@
 --     land in one transaction, agent first
 CREATE TABLE IF NOT EXISTS agents (
     id                     TEXT NOT NULL PRIMARY KEY,
-    name                   TEXT NOT NULL,
+    name                   TEXT NOT NULL UNIQUE COLLATE NOCASE,
     icon                   TEXT NOT NULL,
     soul_personality       TEXT NOT NULL,
     soul_identity          TEXT NOT NULL,
@@ -59,17 +60,18 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 
 -- User-installed MCP servers: the parent entity of kind='mcp' catalog
--- rows. Ids are slugs minted from the name at creation (agent
--- convention) and stay immutable while the name is editable. Two
--- transports: an http endpoint, or a stdio process ava spawns. Secrets
--- never touch this table: header and env VALUES live sealed in the
--- runtime vault under mcp-server/{slug}; only key NAMES are recorded,
--- so the wire can render them redacted. A disabled server's tools
--- resolve to nothing at turn time (ResolveAgentToolsDetailed joins
--- this switch) -- same inertness as the global tool switch.
+-- rows. Ids are slugs minted from the name at creation and stay
+-- immutable while the name is editable; the name itself is unique
+-- ignoring case.
+-- Two transports: an http endpoint, or a stdio process ava spawns.
+-- Secrets never touch this table: header and env VALUES live sealed in the
+-- runtime vault under mcp-server/{slug}; only key NAMES are recorded, so
+-- the wire can render them redacted. A disabled server's tools resolve to
+-- nothing at turn time (ResolveAgentToolsDetailed joins this switch) --
+-- same inertness as the global tool switch.
 CREATE TABLE IF NOT EXISTS mcp_servers (
     id           TEXT NOT NULL PRIMARY KEY,
-    name         TEXT NOT NULL,
+    name         TEXT NOT NULL UNIQUE COLLATE NOCASE,
     -- "http" (streamable HTTP endpoint) or "stdio" (local process).
     transport    TEXT NOT NULL DEFAULT 'http'
         CHECK (transport IN ('http', 'stdio')),

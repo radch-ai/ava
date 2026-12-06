@@ -55,10 +55,15 @@ test.describe('API integration', () => {
 	test('should handle PATCH for agent update', async ({ page }) => {
 		// Create agent first
 		const agentName = `Patch Test ${Date.now()}`
-		const agentId = agentName.toLowerCase().replace(/ +/g, '-')
 		await page.goto('/agent/new')
 		await page.getByLabel(/name/i).fill(agentName)
+		const created = page.waitForResponse(
+			(response) =>
+				response.url().endsWith('/api/agent') &&
+				response.request().method() === 'POST'
+		)
 		await page.getByRole('button', { name: 'Create Agent' }).click()
+		const { id: agentId } = (await (await created).json()) as { id: string }
 		await expect(page).toHaveURL(new RegExp(`/agent/${agentId}$`))
 
 		// Now update it

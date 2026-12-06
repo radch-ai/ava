@@ -83,3 +83,16 @@ func TestPutSecretValidation(t *testing.T) {
 		})
 	}
 }
+
+// A write body over the cap is a client error, like the agent
+// endpoints: an oversized secret fails the decode before it is sealed.
+func TestPutSecretBodyTooLarge(t *testing.T) {
+	big := `{"kind":"secret","value":"` + strings.Repeat("x", 1<<20+1-len(`{"kind":"secret","value":""}`)) + `"}`
+	rec := do(t, testdb.Open(t, true), http.MethodPut, "/vault/openai-key", big)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body %s", rec.Code, rec.Body)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"message":"Invalid request body"}` {
+		t.Errorf("body = %s, want the contract error shape", got)
+	}
+}

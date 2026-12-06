@@ -45,10 +45,8 @@ func GetCronJobs(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 
-		if _, err := queries.GetAgentID(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
-			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
-		} else if err != nil {
-			return fmt.Errorf("get agent %q: %w", id, err)
+		if _, err := queries.GetAgentID(r.Context(), id); err != nil {
+			return agentLookupErr(w, id, err)
 		}
 
 		rows, err := queries.ListCronJobs(r.Context(), id)
@@ -67,16 +65,15 @@ func GetCronJobs(queries *db.Queries) api.Handler {
 // CreateCronJob stores one new job with a server-minted id.
 func CreateCronJob(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBodyBytes)
 		var req apitypes.CronJob
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		}
 		id := r.PathValue("id")
 
-		if _, err := queries.GetAgentID(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
-			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
-		} else if err != nil {
-			return fmt.Errorf("get agent %q: %w", id, err)
+		if _, err := queries.GetAgentID(r.Context(), id); err != nil {
+			return agentLookupErr(w, id, err)
 		}
 
 		jobID := uuid.NewString()
@@ -97,6 +94,7 @@ func CreateCronJob(queries *db.Queries) api.Handler {
 
 		row, err := queries.GetCronJob(r.Context(), db.GetCronJobParams{ID: jobID, AgentID: id})
 		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("read back cron job %q for %q: %w", jobID, id, err)
 		}
 		return api.WriteJSON(w, http.StatusCreated, jobFromRow(row))
@@ -106,6 +104,7 @@ func CreateCronJob(queries *db.Queries) api.Handler {
 // UpdateCronJob rewrites a job's editable columns wholesale.
 func UpdateCronJob(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAgentBodyBytes)
 		var req apitypes.CronJob
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
@@ -113,16 +112,11 @@ func UpdateCronJob(queries *db.Queries) api.Handler {
 		id := r.PathValue("id")
 		jobID := r.PathValue("jobId")
 
-		if _, err := queries.GetAgentID(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
-			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
-		} else if err != nil {
-			return fmt.Errorf("get agent %q: %w", id, err)
-		}
-
 		jobParams := db.GetCronJobParams{ID: jobID, AgentID: id}
 		if _, err := queries.GetCronJob(r.Context(), jobParams); errors.Is(err, sql.ErrNoRows) {
 			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Cron job %q not found", jobID))
 		} else if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("get cron job %q for %q: %w", jobID, id, err)
 		}
 
@@ -143,6 +137,7 @@ func UpdateCronJob(queries *db.Queries) api.Handler {
 
 		row, err := queries.GetCronJob(r.Context(), jobParams)
 		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("read back cron job %q for %q: %w", jobID, id, err)
 		}
 		return api.WriteJSON(w, http.StatusOK, jobFromRow(row))
@@ -154,12 +149,6 @@ func DeleteCronJob(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 		jobID := r.PathValue("jobId")
-
-		if _, err := queries.GetAgentID(r.Context(), id); errors.Is(err, sql.ErrNoRows) {
-			return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Agent %q not found", id))
-		} else if err != nil {
-			return fmt.Errorf("get agent %q: %w", id, err)
-		}
 
 		n, err := queries.DeleteCronJob(r.Context(), db.DeleteCronJobParams{ID: jobID, AgentID: id})
 		if err != nil {

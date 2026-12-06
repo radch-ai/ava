@@ -8,7 +8,10 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
+
+	"modernc.org/sqlite"
 
 	"github.com/rs/zerolog"
 
@@ -44,6 +47,21 @@ func Log(logger zerolog.Logger, h Handler) http.HandlerFunc {
 				Msg("request failed")
 		}
 	}
+}
+
+// sqliteConstraintUnique is the SQLITE_CONSTRAINT extended code for a
+// UNIQUE violation.
+const sqliteConstraintUnique = 2067
+
+// IsUniqueConstraint reports whether err is a UNIQUE constraint
+// violation — the database's answer to a write that would give two rows
+// the same value.
+func IsUniqueConstraint(err error) bool {
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	return sqliteErr.Code() == sqliteConstraintUnique
 }
 
 // ServerIDPtr maps a nullable server_id column to its wire pointer.

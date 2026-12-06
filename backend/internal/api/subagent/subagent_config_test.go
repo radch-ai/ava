@@ -197,18 +197,18 @@ func TestUpdateSubagentConfigMalformedBody(t *testing.T) {
 	}
 }
 
-func TestUpdateSubagentConfigInvalidName(t *testing.T) {
+func TestUpdateSubagentConfigBlankName(t *testing.T) {
 	queries := seedLibrarian(t)
 
 	rec, err := serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
-		http.MethodPatch, "/subagent/librarian/config", `{"name":"_system"}`)
+		http.MethodPatch, "/subagent/librarian/config", `{"name":"  "}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
 	}
-	want := `{"message":"Invalid subagent name: use letters, digits and single spaces only"}`
+	want := `{"message":"Subagent name is required"}`
 	if got := strings.TrimSpace(rec.Body.String()); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -217,9 +217,8 @@ func TestUpdateSubagentConfigInvalidName(t *testing.T) {
 	}
 }
 
-// A rename keeps its stored id, so the pre-check compares derived ids:
-// a name whose slug already belongs to another subagent answers 409,
-// as create does.
+// A rename is a plain column write: the unique index answers a name
+// that already belongs to another subagent, as create does.
 func TestUpdateSubagentConfigRenameToTakenName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	for _, p := range []db.CreateSubagentParams{
@@ -266,8 +265,8 @@ func TestUpdateSubagentConfigBodyTooLarge(t *testing.T) {
 	}
 }
 
-// Store failures in the read and the patch pre-check must surface as
-// the contract 500, not net/http's implicit empty 200.
+// Store failures in the read and the update must surface as the
+// contract 500, not net/http's implicit empty 200.
 func TestSubagentConfigStoreFailure(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
@@ -299,9 +298,9 @@ func TestSubagentConfigStoreFailure(t *testing.T) {
 	}
 }
 
-// tailFailDB lets the PATCH's pre-checks (config load, id collision
-// check) succeed and the update land, then fails the post-update
-// re-read: the row was persisted but cannot be read back.
+// tailFailDB lets the PATCH's config load succeed and the update land,
+// then fails the post-update re-read: the row was persisted but cannot
+// be read back.
 type tailFailDB struct {
 	*sql.DB
 	reads int
@@ -309,7 +308,7 @@ type tailFailDB struct {
 
 func (d *tailFailDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	d.reads++
-	if d.reads == 3 {
+	if d.reads == 2 {
 		return d.DB.QueryRowContext(ctx, "SELECT no_such_column FROM subagents WHERE id = ?", args...)
 	}
 	return d.DB.QueryRowContext(ctx, query, args...)
@@ -340,5 +339,25 @@ func TestUpdateSubagentConfigTailReadFailure(t *testing.T) {
 	// The update itself landed before the read failed.
 	if row, readErr := db.New(sqlDB).GetSubagentConfig(t.Context(), "librarian"); readErr != nil || row.Name != "Ghost" {
 		t.Fatalf("stored name = %q, err = %v: the row must persist through the failed response", row.Name, readErr)
+	}
+}
+
+func TestUpdateSubagentConfigInvisibleName(t *testing.T) {
+	queries := seedLibrarian(t)
+
+	rec, err := serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
+		http.MethodPatch, "/subagent/librarian/config", `{"name":"Libra\u200Brian"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	want := `{"message":"Name cannot contain control or invisible characters"}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if row := storedConfig(t, queries); row.Name != "Librarian" {
+		t.Errorf("stored name = %q, want the patch rejected", row.Name)
 	}
 }

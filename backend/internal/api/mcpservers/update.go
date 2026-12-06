@@ -33,12 +33,17 @@ import (
 // Authorization header under a fresh managed grant (or vice versa).
 var errAuthMoved = errors.New("the credential owner changed during the edit")
 
+// errNameTaken: another server already carries the name this edit asks
+// for — the unique name column's answer to the row write.
+var errNameTaken = errors.New("the server name is taken")
+
 // Update applies one patch. Renames without connection changes skip the
 // re-verify, the vault, and discovery; anything that changes what a dial
 // looks like proves the new config connects before a single write
 // happens. grants resolves the managed OAuth grant of an oauth row.
 func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger, grants mcpserver.GrantResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxMcpBodyBytes)
 		var req apitypes.UpdateMcpServerRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
@@ -198,7 +203,9 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			req.InheritEnv != nil
 
 		// updateRow persists the whole-config replace through runner —
-		// the request's queries, or a commit transaction's.
+		// the request's queries, or a commit transaction's. A taken name
+		// is the unique column's answer, marked so the caller answers the
+		// conflict instead of a fault.
 		updateRow := func(runner *db.Queries) error {
 			if !configTouched {
 				return nil
@@ -207,7 +214,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			if catalogCleared {
 				snap = catalogSnapshot{transports: "[]"}
 			}
-			return runner.UpdateMcpServer(r.Context(), db.UpdateMcpServerParams{
+			err := runner.UpdateMcpServer(r.Context(), db.UpdateMcpServerParams{
 				Name:                 next.name,
 				Transport:            next.transport,
 				Command:              storedCommand(next.transport, next.command),
@@ -230,14 +237,19 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 				CatalogVersion:       snap.version,
 				ID:                   id,
 			})
+			if api.IsUniqueConstraint(err) {
+				return fmt.Errorf("%w: %w", errNameTaken, err)
+			}
+			return err
 		}
 
 		// writeRow seals the replaced secrets and persists the row in one
 		// transaction, fenced on the credential owner the edit read: a
 		// sign-in that switched the row to oauth meanwhile must not get
 		// a static Authorization header restored under it. The blob write
-		// shares the transaction, so a failed row write leaves it as it
-		// was.
+		// shares the transaction, so a failed row write — a rename onto a
+		// taken name included — leaves the row and the sealed values as
+		// they were.
 		writeRow := func() error {
 			tx, err := sqlDB.BeginTx(r.Context(), nil)
 			if err != nil {
@@ -263,15 +275,20 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			return tx.Commit()
 		}
 
-		// writeRowFault answers a failed row write: a fence rejection is a
-		// conflict the operator can retry, anything else is internal.
+		// writeRowFault answers a failed row write: a moved credential
+		// owner and a taken name are conflicts the operator can act on,
+		// anything else is internal.
 		writeRowFault := func(w http.ResponseWriter, err error) error {
-			if errors.Is(err, errAuthMoved) {
+			switch {
+			case errors.Is(err, errAuthMoved):
 				_ = api.WriteError(w, http.StatusConflict,
 					"The server's credentials changed while the edit was being verified — try again")
-				return err
+			case errors.Is(err, errNameTaken):
+				_ = api.WriteError(w, http.StatusConflict,
+					fmt.Sprintf("An MCP server named %q already exists", next.name))
+			default:
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			}
-			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
 		}
 
@@ -512,6 +529,11 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 					_ = api.WriteError(w, http.StatusConflict,
 						"The server's credentials changed while the edit was being verified — try again")
 					return errors.Join(err, withdraw())
+				}
+				if errors.Is(err, errNameTaken) {
+					// The cutover's row write met a taken name: nothing
+					// published, nothing moved.
+					return errors.Join(writeRowFault(w, err), withdraw())
 				}
 				_ = mcpserver.RecordPublishFailure(r.Context(), queries, id, err)
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")

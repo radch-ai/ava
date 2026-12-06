@@ -3,27 +3,22 @@
 package subagent
 
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
-	"modernc.org/sqlite"
+	"github.com/google/uuid"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
-	"github.com/radch-ai/ava/backend/internal/names"
 )
 
-// Identity follows internal/names (the UI mock mirrors it): the client
-// never derives ids — it sends a name, the server owns the mapping.
-
-// CreateSubagent answers the UI's createSubagent(): derive the id from
-// the display name, reject invalid names (400) and colliding ids (409)
-// — never auto-suffixed — then insert the configuration. No thread or
-// heartbeat rows exist for subagents, so a single insert stands alone.
+// CreateSubagent answers the UI's createSubagent(): mint an id, trim and
+// require a display name, then insert the configuration. A taken name
+// answers 409. No thread or heartbeat rows exist for subagents, so a
+// single insert stands alone.
 func CreateSubagent(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		r.Body = http.MaxBytesReader(w, r.Body, maxSubagentBodyBytes)
@@ -32,34 +27,30 @@ func CreateSubagent(queries *db.Queries) api.Handler {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		}
 
-		if !names.Valid(req.Name) {
-			return api.WriteError(w, http.StatusBadRequest,
-				"Invalid subagent name: use letters, digits and single spaces only")
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			return api.WriteError(w, http.StatusBadRequest, "Subagent name is required")
 		}
-		id := names.Slug(req.Name)
-
-		if _, err := queries.GetSubagentID(r.Context(), id); err == nil {
-			return api.WriteError(w, http.StatusConflict,
-				fmt.Sprintf("A subagent named \"%s\" already exists", req.Name))
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-			return fmt.Errorf("subagent id collision check: %w", err)
+		name, problem := api.CheckName(name)
+		if problem != "" {
+			return api.WriteError(w, http.StatusBadRequest, problem)
 		}
+		id := uuid.NewString()
 
 		if err := queries.CreateSubagent(r.Context(), db.CreateSubagentParams{
 			ID:                    id,
-			Name:                  req.Name,
+			Name:                  name,
 			Icon:                  req.Icon,
 			SoulPersonality:       req.Soul.Personality,
 			SoulIdentity:          req.Soul.Identity,
 			OperatingInstructions: req.OperatingInstructions,
 			ToolsContext:          req.ToolsContext,
 		}); err != nil {
-			// The pre-check races other writers; the constraint is the
-			// authority and answers the same 409 body.
-			if isSubagentIDConflict(err) {
+			// The unique index on the name is the authority; the
+			// driver's constraint code is the only thing read.
+			if api.IsUniqueConstraint(err) {
 				return api.WriteError(w, http.StatusConflict,
-					fmt.Sprintf("A subagent named \"%s\" already exists", req.Name))
+					fmt.Sprintf("A subagent named \"%s\" already exists", name))
 			}
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("insert subagent: %w", err)
@@ -69,25 +60,6 @@ func CreateSubagent(queries *db.Queries) api.Handler {
 	}
 }
 
-// The SQLITE_CONSTRAINT extended codes a contended subagent id insert
-// can raise (subagents.id is the primary key; TEXT keys report either).
-const (
-	sqliteConstraintPrimaryKey = 1555
-	sqliteConstraintUnique     = 2067
-)
-
 // maxSubagentBodyBytes caps the write bodies the subagent endpoints
 // decode, at the providers' 1 MiB.
 const maxSubagentBodyBytes = 1 << 20
-
-// isSubagentIDConflict reports whether a contended insert lost the id
-// race: the typed constraint code decides, never the driver's message
-// text.
-func isSubagentIDConflict(err error) bool {
-	var sqliteErr *sqlite.Error
-	if !errors.As(err, &sqliteErr) {
-		return false
-	}
-	code := sqliteErr.Code()
-	return code == sqliteConstraintPrimaryKey || code == sqliteConstraintUnique
-}

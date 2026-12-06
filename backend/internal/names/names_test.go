@@ -1,12 +1,11 @@
 package names
 
 // Identity-rule unit tests: name validation and id derivation edges the
-// endpoint tests don't reach directly (trim, multi-word, case). The
-// mock's copies live in ui/web/src/lib/agent-id.ts.
+// endpoint tests don't reach directly (trim, multi-word, case).
 
 import "testing"
 
-func TestValid(t *testing.T) {
+func TestValidServerName(t *testing.T) {
 	valid := []string{"Research", "Research Bot", "A", "Bob 2 Shoes", " Bob "} // trimmed first
 	for _, name := range valid {
 		if !Valid(name) {
@@ -21,7 +20,7 @@ func TestValid(t *testing.T) {
 	}
 }
 
-func TestSlug(t *testing.T) {
+func TestServerSlug(t *testing.T) {
 	cases := map[string]string{
 		"Research":     "research",
 		"Research Bot": "research-bot",

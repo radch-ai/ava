@@ -2,13 +2,12 @@
 -- identity plus the prompt-text fields, one typed column each.
 --   - no threads, heartbeat, cron jobs, or user_context: subagents
 --     are configurations, not conversational agents
---   - ids derive from display names (lowercase-hyphen); "_"-prefixed
---     ids stay reserved for system subagents
+--   - ids are UUIDs minted at creation; names are unique ignoring case
 --   - timestamps are BIGINT micros since epoch, stamped by the
 --     database on insert (the agents convention, 0001)
 CREATE TABLE IF NOT EXISTS subagents (
     id                     TEXT NOT NULL PRIMARY KEY,
-    name                   TEXT NOT NULL,
+    name                   TEXT NOT NULL UNIQUE COLLATE NOCASE,
     icon                   TEXT NOT NULL,
     soul_personality       TEXT NOT NULL,
     soul_identity          TEXT NOT NULL,

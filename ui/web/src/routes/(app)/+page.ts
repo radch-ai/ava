@@ -5,7 +5,7 @@ import type { PageLoad } from './$types'
 
 export const load: PageLoad = () => {
 	// The superagent lives at /agent/[agentId] like every other agent; its
-	// id is the reserved `_superagent` slug.
+	// id is the reserved `_superagent` constant.
 	redirect(
 		307,
 		resolve('/(app)/agent/[agentId]', { agentId: SUPERAGENT_AGENT_ID })

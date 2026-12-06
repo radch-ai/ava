@@ -154,6 +154,22 @@ func createServer(t *testing.T, sqlDB *sql.DB, name string, srv *mcptest.Server,
 	return out
 }
 
+// auditCount counts one server's audit records; an empty reason counts all.
+func auditCount(t *testing.T, sqlDB *sql.DB, slug, reason string) int {
+	t.Helper()
+	query := `SELECT COUNT(*) FROM tool_audit_events WHERE server_id = ?`
+	args := []any{slug}
+	if reason != "" {
+		query += ` AND reason_code = ?`
+		args = append(args, reason)
+	}
+	var n int
+	if err := sqlDB.QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatalf("count audit rows for %q/%q: %v", slug, reason, err)
+	}
+	return n
+}
+
 // A failing connection check writes nothing: no row, no sealed blob,
 // no catalog tools.
 func TestCreateVerifyFailWritesNothing(t *testing.T) {
@@ -592,6 +608,154 @@ func TestCreateValidationAndCollision(t *testing.T) {
 	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("Test Helper", srv.URL, ""))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("collision status = %d, want 409", rec.Code)
+	}
+}
+
+// A duplicate name is rejected before the install's side effects: no
+// catalog lookup, no approval record, no connection check. The insert's
+// constraints stay the authority for a concurrent install.
+func TestCreateDuplicateNameHasNoSideEffects(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	createServer(t, sqlDB, "First Server", srv, "")
+	dials, audit := srv.Initializes(), auditCount(t, sqlDB, "first-server", "")
+
+	// A dead endpoint behind a taken name answers the conflict, not a
+	// connection failure.
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers",
+		createBody("First Server", "http://127.0.0.1:1/mcp", ""))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("dead duplicate: status = %d body %s, want 409", rec.Code, body(rec))
+	}
+	want := `{"message":"An MCP server named \"First Server\" already exists"}`
+	if got := body(rec); got != want {
+		t.Errorf("dead duplicate: body = %s, want %s", got, want)
+	}
+
+	// A reachable duplicate writes and dials nothing.
+	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("first server", srv.URL, ""))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("case duplicate: status = %d body %s, want 409", rec.Code, body(rec))
+	}
+	want = `{"message":"An MCP server named \"first server\" already exists"}`
+	if got := body(rec); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if got := srv.Initializes(); got != dials {
+		t.Errorf("duplicate create dialed %d times, want 0", got-dials)
+	}
+	if got := auditCount(t, sqlDB, "first-server", ""); got != audit {
+		t.Errorf("duplicate create wrote %d audit rows, want 0", got-audit)
+	}
+}
+
+// A rename onto another server's display name is the unique column's
+// answer: 409, with the row and its sealed secrets untouched.
+func TestUpdateRenameToTakenName(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	createServer(t, sqlDB, "First Server", srv, "")
+	second := createServer(t, sqlDB, "Second Server", srv, `,"headers":{"X-Key":"second-secret"}`)
+
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+second.Server.ID,
+		`{"name":"first server"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body %s, want 409", rec.Code, body(rec))
+	}
+	want := `{"message":"An MCP server named \"first server\" already exists"}`
+	if got := body(rec); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), second.Server.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Name != "Second Server" {
+		t.Errorf("stored name = %q, want the rename rejected", row.Name)
+	}
+	if got := unsealedHeaders(t, sqlDB, second.Server.ID)["X-Key"]; got != "second-secret" {
+		t.Errorf("sealed X-Key = %q, want the stored credential", got)
+	}
+}
+
+// A rejected rename bundled with a secret replacement leaves no trace:
+// the blob and the row are one transaction, which the taken name rolls
+// back.
+func TestUpdateConflictRestoresSealedSecrets(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	createServer(t, sqlDB, "First Server", srv, "")
+	second := createServer(t, sqlDB, "Second Server", srv, `,"headers":{"X-Key":"second-secret"}`)
+	queries := db.New(sqlDB)
+
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+second.Server.ID,
+		`{"name":"first server","headers":{"X-Key":"replacement"}}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body %s, want 409", rec.Code, body(rec))
+	}
+
+	row, err := queries.GetMcpServer(t.Context(), second.Server.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Name != "Second Server" {
+		t.Errorf("stored name = %q, want the rename rejected", row.Name)
+	}
+	if got := unsealedHeaders(t, sqlDB, second.Server.ID)["X-Key"]; got != "second-secret" {
+		t.Errorf("sealed X-Key = %q, want the stored credential", got)
+	}
+}
+
+// A conflict that would have granted new authority withdraws it: nothing
+// of the patch reaches the row or the trail.
+func TestUpdateConflictWithdrawsNewAuthority(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	createServer(t, sqlDB, "First Server", srv, "")
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers",
+		`{"name":"Second Server","url":"`+srv.URL+`","allowPrivateNetwork":true,"allowPlaintext":false,"timeoutMs":8000}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create second: status = %d body %s", rec.Code, body(rec))
+	}
+
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/second-server",
+		`{"name":"first server","allowPlaintext":true}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body %s, want 409", rec.Code, body(rec))
+	}
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "second-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Name != "Second Server" || row.AllowPlaintext != 0 {
+		t.Errorf("row changed: name=%q plaintext=%d", row.Name, row.AllowPlaintext)
+	}
+	if got := auditCount(t, sqlDB, "second-server", "plaintext_approved"); got != 1 {
+		t.Errorf("plaintext_approved = %d, want 1", got)
+	}
+	if got := auditCount(t, sqlDB, "second-server", "plaintext_not_activated"); got != 1 {
+		t.Errorf("plaintext_not_activated = %d, want 1", got)
+	}
+}
+
+// A rejected rename bundled with a withdrawal stays a conflict: the row
+// keeps both its name and its switch.
+func TestUpdateConflictRejectsBundledWithdrawal(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	createServer(t, sqlDB, "First Server", srv, "")
+	createServer(t, sqlDB, "Second Server", srv, "")
+
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/second-server",
+		`{"name":"First Server","enabled":false}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d body %s, want 409", rec.Code, body(rec))
+	}
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "second-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Name != "Second Server" || row.Enabled != 1 {
+		t.Errorf("rejected patch applied: name=%q enabled=%d", row.Name, row.Enabled)
 	}
 }
 
@@ -1207,7 +1371,7 @@ func TestCreateRollsBackWhenDiscoveryFails(t *testing.T) {
 }
 
 // Concurrent installs of the same name: one wins, the other reads 409
-// (pre-check or the insert's unique constraint) — never a 500.
+// (the name check or the insert's constraint) — never a 500.
 func TestCreateDuplicateNameRace(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
@@ -2555,5 +2719,30 @@ WHERE server_id = ? ORDER BY id DESC LIMIT 1`, id).Scan(&decision, &reason); err
 	}
 	if decision != "approve" || reason != "server_enabled" {
 		t.Fatalf("enable record = %s/%s, want approve/server_enabled", decision, reason)
+	}
+}
+
+// overCapBody spreads head and tail apart so the body is exactly one
+// byte over the 1 MiB body cap; the padding sits inside a string the
+// decoder must read to the end.
+func overCapBody(head, tail string) string {
+	return head + strings.Repeat("x", 1<<20+1-len(head)-len(tail)) + tail
+}
+
+// A write body over the cap is a client error, like the agent
+// endpoints: the decode fails before the server is read, verified or
+// written.
+func TestMcpBodiesTooLarge(t *testing.T) {
+	big := overCapBody(`{"name":"`, `"}`)
+	for _, tc := range []struct{ name, method, target string }{
+		{"create", http.MethodPost, "/mcp/servers"},
+		{"update", http.MethodPatch, "/mcp/servers/github"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(t, testdb.Open(t, true), tc.method, tc.target, big)
+			if rec.Code != http.StatusBadRequest || body(rec) != `{"message":"Invalid request body"}` {
+				t.Errorf("status = %d body %s, want 400 Invalid request body", rec.Code, body(rec))
+			}
+		})
 	}
 }

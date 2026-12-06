@@ -21,6 +21,10 @@ import (
 // sessionCookie is the HttpOnly credential set by exchange.
 const sessionCookie = "ava_session"
 
+// maxAuthBodyBytes caps the login exchange's body at 64 KiB: a token is
+// a short string, and the cap runs before any authentication.
+const maxAuthBodyBytes = 64 << 10
+
 // Middleware guards the API: token exchange up front, a session
 // demanded everywhere else.
 type Middleware struct {
@@ -92,6 +96,7 @@ func exactMethod(pattern string, h http.Handler) http.Handler {
 // mismatch.
 func exchange(token string, sessions Sessions) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAuthBodyBytes)
 		var req apitypes.ExchangeRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "Invalid request body")

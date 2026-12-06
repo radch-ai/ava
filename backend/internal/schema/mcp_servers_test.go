@@ -403,6 +403,23 @@ func TestMcpServerTransportChecked(t *testing.T) {
 	}
 }
 
+// The server display name is unique ignoring case; the id stays a slug.
+func TestMcpServerNameUniqueIgnoringCase(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	seedMcpServer(t, sqlDB, "notes-mcp")
+
+	for _, name := range []string{"notes-mcp", "Notes-MCP", "NOTES-MCP"} {
+		_, err := sqlDB.Exec(
+			`INSERT INTO mcp_servers (id, name, transport, args, env_keys, header_keys,
+			                          catalog_transports, allow_private_network, allow_plaintext, url)
+			 VALUES (?, ?, 'http', '[]', '[]', '[]', '[]', 1, 1, 'https://x.example/mcp')`,
+			"u-"+name, name)
+		if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: mcp_servers.name") {
+			t.Errorf("insert %q err = %v, want mcp_servers.name UNIQUE rejection", name, err)
+		}
+	}
+}
+
 // Catalog provenance is all-or-nothing on the name: the DB refuses a
 // snapshot payload without its registry name, while a named entry may
 // keep optional facts absent.

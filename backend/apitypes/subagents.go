@@ -9,8 +9,8 @@ import "github.com/radch-ai/ava/backend/internal/db"
 // SubagentIdentity is the id plus display fields; list entries and
 // detail bodies both carry it.
 type SubagentIdentity struct {
-	// SubagentID is the subagent id used in URLs and API paths;
-	// `_`-prefixed ids are reserved for optional system subagents.
+	// ID is the subagent id used in URLs and API paths; user subagents
+	// carry a UUID.
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	// Icon is an icon name; the UI narrows it to its AgentIconName

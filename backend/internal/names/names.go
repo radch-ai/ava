@@ -1,8 +1,11 @@
-// Package names holds the repo's display-name convention, shared by
-// every entity whose id derives from a user-facing name (agents, MCP
-// servers): ASCII letters and digits with single spaces between words,
-// slugged to a lowercase-hyphen id. One rule, one place — the create
-// endpoints must accept and reject the same shapes.
+// Package names holds the MCP server display-name convention, shared by
+// the two install paths, the create endpoint and the OAuth sign-in:
+// ASCII letters and digits with single spaces between words, slugged to
+// a lowercase-hyphen id. One rule, one place — both must accept and
+// reject the same shapes. Only MCP servers derive their id from the
+// name: the slug keys vault entries, catalog tool ids and the client
+// manager. Agents and subagents carry UUID ids and their own rule
+// (api.CheckName).
 package names
 
 import (

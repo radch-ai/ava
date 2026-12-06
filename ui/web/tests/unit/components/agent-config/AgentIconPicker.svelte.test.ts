@@ -91,6 +91,27 @@ describe('AgentIconPicker', () => {
 		expect(dropdownIconButtons).toHaveLength(0)
 	})
 
+	it('is inert when disabled', async () => {
+		render(AgentIconPicker, {
+			value: 'bot' as AgentIconName,
+			onselect: () => {},
+			disabled: true
+		})
+
+		const trigger = page.getByRole('button', {
+			name: 'Icon: bot. Change icon.'
+		})
+		await expect.element(trigger).toBeDisabled()
+
+		// A real press skips the disabled control (pointer-events: none),
+		// so the menu never opens.
+		await trigger.click({ force: true })
+		const dropdownIconButtons = await page
+			.getByRole('button', { name: 'message-square' })
+			.elements()
+		expect(dropdownIconButtons).toHaveLength(0)
+	})
+
 	it('drops the panel under the trigger inside a containing block (bits-ui sheet sets contain: layout style)', async () => {
 		render(AgentIconPicker, {
 			value: 'bot',

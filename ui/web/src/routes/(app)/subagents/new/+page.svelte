@@ -5,7 +5,6 @@
 		UnsavedChangesGuards,
 		type UnsavedChangesGuardsExports
 	} from '#components/unsaved-changes'
-	import { isValidAgentName } from '#lib/agent-id'
 	import { createSubagent } from '#lib/services/subagent'
 	import {
 		createDefaultSubagentConfig,
@@ -36,16 +35,9 @@
 		config: SubagentConfig & Pick<SubagentIdentity, 'name' | 'icon'>
 	) {
 		const name = config.name.trim()
-		if (!name) return
 
-		if (!isValidAgentName(name)) {
-			throw new Error(
-				'Invalid subagent name: use letters, digits and single spaces only'
-			)
-		}
-
-		// The server derives the id from the display name and rejects
-		// invalid or duplicate names; the client never invents an id.
+		// The server mints the id and rejects blank or duplicate names;
+		// the client never invents an id.
 		const created = await createSubagent({ ...config, name })
 		// Refresh the subagent list so the sidebar shows the new row. Awaited
 		// so the detail page's layout data already includes it.

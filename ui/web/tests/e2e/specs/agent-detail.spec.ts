@@ -12,8 +12,7 @@ test.describe('agent detail page', () => {
 		await expect(header).toBeVisible()
 		const agentLabel = header.locator('span').first()
 		await expect(agentLabel).toBeVisible()
-		const expectedLabel = uniqueName.replace(/-/g, ' ')
-		await expect(agentLabel).toContainText(new RegExp(expectedLabel, 'i'))
+		await expect(agentLabel).toContainText(new RegExp(uniqueName, 'i'))
 	})
 
 	test('should show agent header with visible label text', async ({ page }) => {
@@ -24,8 +23,7 @@ test.describe('agent detail page', () => {
 		await expect(header).toBeVisible()
 		const agentLabel = header.locator('span').first()
 		await expect(agentLabel).toBeVisible()
-		const expectedLabel = agentName.replace(/-/g, ' ')
-		await expect(agentLabel).toContainText(new RegExp(expectedLabel, 'i'))
+		await expect(agentLabel).toContainText(new RegExp(agentName, 'i'))
 	})
 
 	test('should show configuration button with accessible name', async ({
@@ -71,12 +69,7 @@ test.describe('agent detail page', () => {
 		})
 		await expect(firstTooltipContent).toBeVisible({ timeout: 5000 })
 
-		await page.goto('/agent/new')
-		await page.getByRole('textbox', { name: /name/i }).fill(secondName)
-		await page.getByRole('button', { name: /create|submit/i }).click()
-		await expect(page).toHaveURL(
-			new RegExp(`/agent/${secondName.toLowerCase().replace(/ +/g, '-')}$`)
-		)
+		await createAgentViaUi(page, secondName)
 
 		const secondButton = page.getByRole('button', {
 			name: 'Open agent configuration'

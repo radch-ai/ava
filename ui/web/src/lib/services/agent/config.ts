@@ -105,9 +105,8 @@ export async function toggleAgentMcp(
 }
 
 /**
- * Create an agent. The server derives the id from the display name
- * (`deriveAgentId`) and rejects invalid or duplicate names; fields
- * that aren't columns are ignored.
+ * Create an agent. The server mints the id and rejects blank or
+ * duplicate names; fields that aren't columns are ignored.
  */
 export async function createAgent(
 	configuration: AgentConfig & Pick<AgentIdentity, 'name' | 'icon'>

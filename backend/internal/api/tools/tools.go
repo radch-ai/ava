@@ -41,6 +41,7 @@ func GetTool(queries *db.Queries) api.Handler {
 // Bursts on the same tool draw a 429.
 func ToggleTool(throttle *api.Throttle, sqlDB *sql.DB, queries *db.Queries, canceler api.Canceler) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
+		r.Body = http.MaxBytesReader(w, r.Body, maxToolBodyBytes)
 		var req apitypes.ToggleToolRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
@@ -123,3 +124,7 @@ func ToolFromRow(row db.Tool) apitypes.Tool {
 		ServerID:          api.ServerIDPtr(row.ServerID),
 	}
 }
+
+// maxToolBodyBytes caps the write body the tool endpoints decode — the
+// global switch — at the providers' 1 MiB.
+const maxToolBodyBytes = 1 << 20

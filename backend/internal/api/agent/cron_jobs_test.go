@@ -5,6 +5,8 @@ package agent
 // cronJobs key. Route mounting is pinned in backend's tests.
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -183,7 +185,7 @@ func TestUpdateCronJobUnknowns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serve: %v", err)
 	}
-	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `Agent \"ghost\" not found`) {
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `Cron job \"j1\" not found`) {
 		t.Errorf("unknown agent = %d %s, want 404", rec.Code, rec.Body)
 	}
 
@@ -227,6 +229,60 @@ func TestDeleteCronJob(t *testing.T) {
 	}
 }
 
+// A job belongs to its agent: A's job deleted through B's path is a
+// 404, and the job stays A's.
+func TestDeleteCronJobIsAgentScoped(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	for _, id := range []string{"research", "scribe"} {
+		testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: id, Name: id, Icon: "globe"})
+	}
+	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
+		`{"time":"09:00","frequency":"daily","prompt":"x"}`)
+	if err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("seed: %d %v", rec.Code, err)
+	}
+	var seeded apitypes.CronJob
+	if err := json.Unmarshal(rec.Body.Bytes(), &seeded); err != nil {
+		t.Fatalf("decode seed: %v", err)
+	}
+
+	rec, err = serve(t, "DELETE /agent/{id}/cron-jobs/{jobId}", DeleteCronJob(queries),
+		http.MethodDelete, "/agent/scribe/cron-jobs/"+seeded.ID, "")
+	if err != nil {
+		t.Fatalf("cross-agent delete: %v", err)
+	}
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("cross-agent delete = %d, want 404 (body %s)", rec.Code, rec.Body)
+	}
+	want := `{"message":"Cron job \"` + seeded.ID + `\" not found"}`
+	if got := strings.TrimSpace(rec.Body.String()); got != want {
+		t.Errorf("cross-agent delete body = %s, want %s", got, want)
+	}
+
+	// The job still exists for its own agent.
+	rec, err = serve(t, "GET /agent/{id}/cron-jobs", GetCronJobs(queries),
+		http.MethodGet, "/agent/research/cron-jobs", "")
+	if err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("list: %d %v", rec.Code, err)
+	}
+	var out struct {
+		CronJobs []apitypes.CronJob `json:"cronJobs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	found := false
+	for _, job := range out.CronJobs {
+		if job.ID == seeded.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("research's cron jobs after the cross-agent delete = %+v, want %q still listed", out.CronJobs, seeded.ID)
+	}
+}
+
 func TestDetailBundleHasNoCronJobs(t *testing.T) {
 	queries := cronStore(t)
 	rec, err := serve(t, "GET /agent/{id}/config", GetAgentConfig(queries), http.MethodGet, "/agent/research/config", "")
@@ -239,4 +295,135 @@ func TestDetailBundleHasNoCronJobs(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "cronJobs") {
 		t.Errorf("bundle carries cronJobs: %s", rec.Body)
 	}
+}
+
+// readBackFaultDB fails the N-th single-row read, so a handler's
+// read-back can break while the write before it succeeds.
+type readBackFaultDB struct {
+	*sql.DB
+	failAt int
+	reads  int
+}
+
+func (d *readBackFaultDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	d.reads++
+	if d.reads == d.failAt {
+		// A Row cannot carry an error, so the read runs a query that
+		// cannot succeed.
+		return d.DB.QueryRowContext(ctx, `SELECT prompt FROM no_such_table`)
+	}
+	return d.DB.QueryRowContext(ctx, query, args...)
+}
+
+// expectWriteLanded confirms the fault hit the read-back — the second
+// single-row read of either write handler — and that research's one
+// stored job carries the prompt the write sent.
+func expectWriteLanded(t *testing.T, sqlDB *sql.DB, fault *readBackFaultDB) {
+	t.Helper()
+	if fault.reads != 2 {
+		t.Fatalf("single-row reads = %d, want 2: the lookup, then the read-back", fault.reads)
+	}
+	var n int
+	var prompt string
+	if err := sqlDB.QueryRow(
+		`SELECT COUNT(*), MIN(prompt) FROM cron_jobs WHERE agent_id = 'research'`,
+	).Scan(&n, &prompt); err != nil {
+		t.Fatalf("read stored jobs: %v", err)
+	}
+	if n != 1 || prompt != "new" {
+		t.Errorf("stored jobs = %d with prompt %q, want one with prompt new: the write must land before the read-back fails", n, prompt)
+	}
+}
+
+// A store failure in the agent-row read is the contract 500, never
+// net/http's implicit empty 200.
+func TestGetCronJobsStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	breakAgentStore(t, sqlDB)
+
+	rec, err := serve(t, "GET /agent/{id}/cron-jobs", GetCronJobs(db.New(sqlDB)),
+		http.MethodGet, "/agent/research/cron-jobs", "")
+	expectInternalError(t, rec, err)
+}
+
+func TestCreateCronJobStoreFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	breakAgentStore(t, sqlDB)
+
+	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(db.New(sqlDB)),
+		http.MethodPost, "/agent/research/cron-jobs", `{"time":"09:00","frequency":"daily","prompt":"x"}`)
+	expectInternalError(t, rec, err)
+}
+
+// A store failure in the job-row read is the contract 500 too; the 404
+// is reserved for an absent row.
+func TestUpdateCronJobLookupFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	// Break the job table under the handler: the lookup faults, it
+	// does not miss.
+	if _, err := sqlDB.Exec(`DROP TABLE cron_jobs`); err != nil {
+		t.Fatalf("drop cron_jobs: %v", err)
+	}
+
+	rec, err := serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(db.New(sqlDB)),
+		http.MethodPatch, "/agent/research/cron-jobs/j1", `{"time":"09:00","frequency":"daily","prompt":"x"}`)
+	expectInternalError(t, rec, err)
+}
+
+// A failed read-back after a successful write is the contract 500,
+// and the write stays landed.
+func TestCreateCronJobReadBackFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+	})
+	// The agent read passes; the read-back after the insert fails.
+	fault := &readBackFaultDB{DB: sqlDB, failAt: 2}
+
+	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(db.New(fault)),
+		http.MethodPost, "/agent/research/cron-jobs", `{"time":"09:00","frequency":"daily","prompt":"new"}`)
+	expectInternalError(t, rec, err)
+	expectWriteLanded(t, sqlDB, fault)
+}
+
+func TestUpdateCronJobReadBackFailure(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+	})
+	if err := queries.CreateCronJob(t.Context(), db.CreateCronJobParams{
+		ID: "j1", AgentID: "research", Time: "09:00", Frequency: "daily", Prompt: "old",
+	}); err != nil {
+		t.Fatalf("seed cron job: %v", err)
+	}
+	// The lookup passes; the read-back after the update fails.
+	fault := &readBackFaultDB{DB: sqlDB, failAt: 2}
+
+	rec, err := serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(db.New(fault)),
+		http.MethodPatch, "/agent/research/cron-jobs/j1", `{"time":"09:00","frequency":"daily","prompt":"new"}`)
+	expectInternalError(t, rec, err)
+	expectWriteLanded(t, sqlDB, fault)
+}
+
+// A write body over the cap is a client error, like the subagent endpoints.
+func TestCreateCronJobBodyTooLarge(t *testing.T) {
+	queries := cronStore(t)
+
+	big := overCapBody(`{"time":"09:00","frequency":"daily","prompt":"`, "x", `"}`)
+	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs", big)
+	expectInvalidBody(t, rec, err)
+}
+
+func TestUpdateCronJobBodyTooLarge(t *testing.T) {
+	queries := cronStore(t)
+	if err := queries.CreateCronJob(t.Context(), db.CreateCronJobParams{
+		ID: "j1", AgentID: "research", Time: "09:00", Frequency: "daily", Prompt: "old",
+	}); err != nil {
+		t.Fatalf("seed cron job: %v", err)
+	}
+
+	big := overCapBody(`{"time":"09:00","frequency":"daily","prompt":"`, "x", `"}`)
+	rec, err := serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(queries), http.MethodPatch, "/agent/research/cron-jobs/j1", big)
+	expectInvalidBody(t, rec, err)
 }

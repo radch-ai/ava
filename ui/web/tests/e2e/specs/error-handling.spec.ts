@@ -7,8 +7,13 @@ test.describe('error handling', () => {
 
 		await page.goto('/agent/new')
 		await page.getByLabel(/name/i).fill(agentName)
+		const created = page.waitForResponse(
+			(response) =>
+				response.url().endsWith('/api/agent') &&
+				response.request().method() === 'POST'
+		)
 		await page.getByRole('button', { name: 'Create Agent' }).click()
-		const agentId = agentName.toLowerCase().replace(/ +/g, '-')
+		const { id: agentId } = (await (await created).json()) as { id: string }
 		await expect(page).toHaveURL(new RegExp(`/agent/${agentId}$`))
 
 		const context2 = await browser.newContext()

@@ -54,8 +54,8 @@ SELECT active_thread_id FROM agents WHERE id = ?;
 UPDATE agents SET active_thread_id = ? WHERE id = ?;
 
 -- name: GetAgentID :one
--- Collision check for CreateAgent's 409 response; sql.ErrNoRows
--- means the id is free.
+-- Existence check for the 404s on agent-scoped endpoints; sql.ErrNoRows
+-- means the agent does not exist.
 SELECT id FROM agents WHERE id = ?;
 
 -- name: GetAgentConfig :one

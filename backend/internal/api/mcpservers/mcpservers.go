@@ -33,22 +33,22 @@ const (
 	// maxTimeoutMs is the administrator's call ceiling in
 	// milliseconds — one source for the bound.
 	maxTimeoutMs = int64(tooladmission.MaxCallTimeout / time.Millisecond)
-	// sqliteConstraintPrimaryKey / sqliteConstraintUnique are the two
-	// SQLITE_CONSTRAINT extended codes a duplicate slug insert can raise
-	// (mcp_servers.id is the primary key; TEXT keys report either).
+	// sqliteConstraintPrimaryKey is the SQLITE_CONSTRAINT extended code
+	// a duplicate slug insert raises (mcp_servers.id is the primary key).
 	sqliteConstraintPrimaryKey = 1555
-	sqliteConstraintUnique     = 2067
 )
 
-// isDuplicateSlug reports whether err is the insert's slug conflict — a
-// concurrent create must answer the same 409 as the pre-check, never 500.
-func isDuplicateSlug(err error) bool {
+// isServerConflict reports whether err is the insert's slug or name
+// conflict — the same 409 either way, never a 500.
+func isServerConflict(err error) bool {
+	if api.IsUniqueConstraint(err) {
+		return true
+	}
 	var sqliteErr *sqlite.Error
 	if !errors.As(err, &sqliteErr) {
 		return false
 	}
-	code := sqliteErr.Code()
-	return code == sqliteConstraintPrimaryKey || code == sqliteConstraintUnique
+	return sqliteErr.Code() == sqliteConstraintPrimaryKey
 }
 
 // boolInt maps a policy flag to its 0/1 column form.
