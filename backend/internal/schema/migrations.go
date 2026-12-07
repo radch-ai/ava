@@ -1,9 +1,8 @@
 // Package schema holds the SQL migrations (schema/migrations,
 // golang-migrate up/down file layout) and applies the pending up steps at
-// startup through the golang-migrate library over the embedded files. Same
-// engine and schema_migrations version table as the migrate CLI (just
-// migrate-cli), so startup migrations and manual CLI rollbacks
-// interoperate on one database.
+// startup through the golang-migrate library over the embedded files.
+// Startup is the only applier; there is no CLI rollback recipe, and
+// docs/schema.sql is a generated review snapshot of the same chain.
 package schema
 
 import (

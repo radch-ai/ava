@@ -24,11 +24,10 @@ default:
 
 ## --- tools / codegen ---
 
-# Install dev tools (sqlc, golang-migrate, goimports, tygo, golangci-lint) to ~/.local/bin.
+# Install dev tools (sqlc, goimports, tygo, golangci-lint) to ~/.local/bin.
 install-tools:
     @mkdir -p ~/.local/bin
     GOBIN=~/.local/bin go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
-    GOBIN=~/.local/bin go install -tags sqlite github.com/golang-migrate/migrate/v4/cmd/migrate@latest
     GOBIN=~/.local/bin go install golang.org/x/tools/cmd/goimports@latest
     GOBIN=~/.local/bin go install github.com/gzuidhof/tygo@latest
     @if ! command -v golangci-lint >/dev/null 2>&1; then \
@@ -36,12 +35,21 @@ install-tools:
     fi
     @echo "Tools installed. Ensure ~/.local/bin is in your PATH."
 
+# Regenerate the sqlc db layer (gitignored) and the committed docs/schema.sql.
+generate: sqlc-generate schema-generate
+
 # Regenerate the sqlc db layer (backend/internal/queries + backend/internal/schema/migrations → backend/internal/db).
 # Functional once queries land; sqlc rejects empty query paths.
 # Gated into validate/build/test when they do.
+[private]
 sqlc-generate:
     @just require_tool sqlc
     @cd backend && sqlc generate
+
+# Replay migrations into a scratch database and export its catalog.
+[private]
+schema-generate:
+    go run ./backend/cmd/schema-snapshot -output docs/schema.sql
 
 # Run sqlc-generate, but only for services that use it (see sqlc_services).
 [private]
@@ -143,20 +151,6 @@ test service test_path="": (validate_service service) (sqlc-generate-for service
     CGO_ENABLED=1 go test -race -coverprofile="coverage.$1.out" ${2:-./...}
     go tool cover -html="coverage.$1.out" -o "coverage.$1.html"
     echo "Coverage report: coverage.$1.html"
-
-## --- migrate ---
-
-# Run migrations via golang-migrate CLI (manual rollbacks; startup runs them
-# embedded). Usage: just migrate-cli <up|down|version> [steps|all] — down
-# needs a step count or 'all' (e.g. just migrate-cli down 1). Database:
-# sqlite://$AVA_DB.
-migrate-cli direction n="":
-    @just require_tool migrate
-    @test "$1" = "up" -o "$1" = "down" -o "$1" = "version" || { echo "Error: direction must be one of: up down version (got: $1)"; exit 1; }
-    @test "$1" != "down" -o "${2:-}" != "" || { echo "Error: down needs a step count or 'all'. Usage: just migrate-cli down 1 | just migrate-cli down all"; exit 1; }
-    @test -n "${AVA_DB:-}" || { echo "Error: AVA_DB is required"; exit 1; }
-    @mkdir -p "$(dirname "$AVA_DB")"
-    @step=""; if [ "${2:-}" = "all" ]; then step=-all; elif [ -n "${2:-}" ]; then step="${2:-}"; fi; migrate -database "sqlite://$AVA_DB" -path backend/internal/schema/migrations "$1" $step
 
 ## --- validate ---
 

@@ -7,8 +7,11 @@ coverage.*
 *.coverprofile
 profile.cov
 
-# sqlc-generated query layer (regenerate via `just sqlc-generate`)
+# sqlc-generated query layer (regenerate via `just generate`)
 backend/internal/db/
+
+# schema-snapshot temp file (only if a run is killed mid-write)
+docs/.schema-snapshot-*
 
 # OS
 .DS_Store

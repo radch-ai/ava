@@ -16,6 +16,8 @@ Single module `github.com/radch-ai/ava`. The justfile is the only way to build a
 
 **SQL tests** — `backend/internal/schema` tests cover SQL-level invariants only: seed guarantees and DB-enforced rules (e.g. `superagent_test.go`: seed row + delete trigger), named by concern, not by migration number. All other DB behavior is verified through `internal/api` endpoint tests — never re-pinned in schema.
 
+**Migrations** — handwritten SQL in `backend/internal/schema/migrations/` is the source of truth for schema, seed, and data changes; ava applies it at startup with golang-migrate, and there is no manual rollback recipe. After editing, run `just generate`: it regenerates the sqlc layer (gitignored) and the review snapshot `docs/schema.sql` (generated, never hand-edit it). Commit the snapshot with the migration. Every new up migration is exercised against the populated `0014` checkpoint in `upgrade_test.go`; add a targeted populated fixture for any new relationship whose rows must survive, and assert the intended values for every backfill, copy, or intentional deletion.
+
 **Cross-pkg** — the gateway consumes backend through `package backend`'s exported surface (e.g. `TurnService.ResolveModel`), never `backend/internal/*` — internal stays backend-private.
 
 ## Layout
