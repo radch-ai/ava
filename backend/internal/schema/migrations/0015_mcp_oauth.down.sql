@@ -8,7 +8,3 @@ WHERE vault = 'runtime'
 DROP TRIGGER IF EXISTS mcp_servers_drop_oauth_grant;
 DROP TRIGGER IF EXISTS mcp_oauth_attempts_drop_payload;
 DROP TABLE IF EXISTS mcp_oauth_attempts;
-
--- Generation first: its CHECK reads auth_mode, which goes next.
-ALTER TABLE mcp_servers DROP COLUMN oauth_generation;
-ALTER TABLE mcp_servers DROP COLUMN auth_mode;

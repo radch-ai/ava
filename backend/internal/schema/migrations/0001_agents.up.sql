@@ -122,6 +122,17 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     catalog_version        TEXT NULL,
     created_at   BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)),
+    -- auth_mode names the owner of the connection's Authorization
+    -- header: 'manual' (the sealed static headers) or 'oauth' (the
+    -- managed grant sealed at runtime/mcp-oauth/{slug}); never both
+    auth_mode    TEXT NOT NULL DEFAULT 'manual'
+        CHECK (auth_mode IN ('manual', 'oauth')),
+    -- oauth_generation is the opaque generation the managed grant was
+    -- activated under. Every sign-in mints a fresh one, so a delayed
+    -- refresh or a reused slug cannot write over a newer grant. The
+    -- CHECK ties the two: only an oauth row carries a generation
+    oauth_generation TEXT NOT NULL DEFAULT ''
+        CHECK ((auth_mode = 'oauth') = (oauth_generation <> '')),
     -- A name-less row has no provenance to display: every snapshot
     -- fact stays absent unless the registry name is set. Optional
     -- facts may remain absent on a catalog row.

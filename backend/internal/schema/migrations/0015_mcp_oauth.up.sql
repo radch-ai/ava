@@ -1,15 +1,4 @@
 -- OAuth for HTTP MCP servers.
---   - auth_mode names the owner of the connection's Authorization
---     header: 'manual' (the sealed static headers) or 'oauth' (the
---     managed grant sealed at runtime/mcp-oauth/{slug}); never both
---   - oauth_generation is the opaque generation the managed grant was
---     activated under. Every sign-in mints a fresh one, so a delayed
---     refresh or a reused slug cannot write over a newer grant. The
---     CHECK ties the two: only an oauth row carries a generation
-ALTER TABLE mcp_servers ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'manual'
-    CHECK (auth_mode IN ('manual', 'oauth'));
-ALTER TABLE mcp_servers ADD COLUMN oauth_generation TEXT NOT NULL DEFAULT ''
-    CHECK ((auth_mode = 'oauth') = (oauth_generation <> ''));
 
 -- Pending sign-ins, one row per prepare. The row carries digests and
 -- lifecycle only; the sensitive payload (PKCE verifier, client secret,

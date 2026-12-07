@@ -66,9 +66,10 @@ func seedGuardRows(t *testing.T, db *sql.DB) {
 	seed := []string{
 		`INSERT INTO mcp_servers
 			(id, name, transport, command, args, env_keys, header_keys,
-			 enabled, catalog_state)
+			 enabled, catalog_state, auth_mode, oauth_generation)
 		 VALUES ('guard-server', 'Guard Server', 'stdio', 'guard-binary',
-			'["--flag"]', '["GUARD_TOKEN"]', '["X-Guard"]', 0, 'paused')`,
+			'["--flag"]', '["GUARD_TOKEN"]', '["X-Guard"]', 0, 'paused',
+			'oauth', 'guard-generation')`,
 		`INSERT INTO tools
 			(id, name, description, enabled, kind, server_id,
 			 definition_json, definition_digest, reviewed_digest)
@@ -90,30 +91,32 @@ func seedGuardRows(t *testing.T, db *sql.DB) {
 
 // assertGuardRows reads each row back by full column value; a cascade or a
 // table rebuild that loses rows or resets defaults fails here. It checks
-// every column seeded at 0014; columns added by later migrations are
-// asserted by the test that upgrades past them.
+// every column it seeds.
 func assertGuardRows(t *testing.T, db *sql.DB) {
 	t.Helper()
 
 	var (
 		name, transport, command, args, envKeys, headerKeys string
+		authMode, oauthGeneration                           string
 		catalogState                                        string
 		enabled                                             int
 	)
 	err := db.QueryRow(
 		`SELECT name, transport, command, args, env_keys, header_keys,
-		        enabled, catalog_state
+		        enabled, catalog_state, auth_mode, oauth_generation
 		   FROM mcp_servers WHERE id = ?`, guardServerID,
 	).Scan(&name, &transport, &command, &args, &envKeys, &headerKeys,
-		&enabled, &catalogState)
+		&enabled, &catalogState, &authMode, &oauthGeneration)
 	if err != nil {
 		t.Fatalf("server row: %v", err)
 	}
 	if name != "Guard Server" || transport != "stdio" || command != "guard-binary" ||
 		args != `["--flag"]` || envKeys != `["GUARD_TOKEN"]` || headerKeys != `["X-Guard"]` ||
-		enabled != 0 || catalogState != "paused" {
-		t.Fatalf("server row changed: name=%q transport=%q command=%q args=%q env=%q headers=%q enabled=%d state=%q",
-			name, transport, command, args, envKeys, headerKeys, enabled, catalogState)
+		enabled != 0 || catalogState != "paused" ||
+		authMode != "oauth" || oauthGeneration != "guard-generation" {
+		t.Fatalf("server row changed: name=%q transport=%q command=%q args=%q env=%q headers=%q enabled=%d state=%q auth=%q generation=%q",
+			name, transport, command, args, envKeys, headerKeys, enabled, catalogState,
+			authMode, oauthGeneration)
 	}
 
 	var (
@@ -168,17 +171,6 @@ func TestUpgradeFromCheckpointPreservesPopulatedRows(t *testing.T) {
 
 	assertGuardRows(t, upgraded)
 
-	// 0015 adds these; the defaults must apply to the preserved row.
-	var authMode, oauthGeneration string
-	if err := upgraded.QueryRow(
-		`SELECT auth_mode, oauth_generation FROM mcp_servers WHERE id = ?`, guardServerID,
-	).Scan(&authMode, &oauthGeneration); err != nil {
-		t.Fatalf("server OAuth columns after upgrade: %v", err)
-	}
-	if authMode != "manual" || oauthGeneration != "" {
-		t.Fatalf("server OAuth columns = (%q, %q), want (manual, \"\")", authMode, oauthGeneration)
-	}
-
 	var foreignKeys int
 	if err := upgraded.QueryRow(`PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
 		t.Fatalf("read foreign_keys: %v", err)
@@ -213,28 +205,27 @@ func TestUpgradeFromCheckpointPreservesPopulatedRows(t *testing.T) {
 }
 
 func TestUpgradeFailureRollsBackPartialChanges(t *testing.T) {
-	// The rollback proof needs 0015 to run its ALTERs before the failing
-	// index; a reorder or squash would silently reduce it to an absence
-	// check.
+	// The rollback proof needs 0015 to create mcp_oauth_attempts before
+	// the failing index; a reorder would silently reduce it to an
+	// absence check.
 	body, err := os.ReadFile(filepath.Join("migrations", "0015_mcp_oauth.up.sql"))
 	if err != nil {
 		t.Fatalf("read 0015: %v", err)
 	}
-	alter := strings.Index(string(body), "ALTER TABLE mcp_servers ADD COLUMN oauth_generation")
-	failing := strings.Index(string(body), "ON mcp_oauth_attempts (expires_at)")
-	if alter < 0 || failing < alter {
-		t.Fatal("0015 no longer reaches its ALTERs before the expires_at index; rework TestUpgradeFailureRollsBackPartialChanges")
+	created := strings.Index(string(body), "CREATE TABLE IF NOT EXISTS mcp_oauth_attempts")
+	failing := strings.Index(string(body), "CREATE INDEX IF NOT EXISTS idx_mcp_oauth_attempts_expiry")
+	if created < 0 || failing < created {
+		t.Fatal("0015 no longer creates its table before the expires_at index; rework TestUpgradeFailureRollsBackPartialChanges")
 	}
 
 	path := filepath.Join(t.TempDir(), "ava.db")
 
 	db := openAtCheckpoint(t, path, 14)
 	seedGuardRows(t, db)
-	// 0015 creates this table IF NOT EXISTS with an expires_at index. The
-	// stub makes the CREATE a no-op so the index fails *after* the two
-	// ALTER TABLE mcp_servers statements already ran.
-	if _, err := db.Exec(`CREATE TABLE mcp_oauth_attempts (id TEXT NOT NULL PRIMARY KEY)`); err != nil {
-		t.Fatalf("stub oauth table: %v", err)
+	// A table cannot share a name with an index: 0015 creates its table,
+	// then fails on the index that carries this name.
+	if _, err := db.Exec(`CREATE TABLE idx_mcp_oauth_attempts_expiry (stub)`); err != nil {
+		t.Fatalf("stub index name: %v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close seed handle: %v", err)
@@ -244,8 +235,8 @@ func TestUpgradeFailureRollsBackPartialChanges(t *testing.T) {
 	if err == nil {
 		t.Fatal("startup succeeded; want the 0015 index to fail")
 	}
-	if !strings.Contains(err.Error(), "expires_at") {
-		t.Fatalf("startup error = %v, want it to name expires_at", err)
+	if !strings.Contains(err.Error(), "there is already a table named idx_mcp_oauth_attempts_expiry") {
+		t.Fatalf("startup error = %v, want the index-name collision", err)
 	}
 
 	// Inspect without migrating.
@@ -255,13 +246,13 @@ func TestUpgradeFailureRollsBackPartialChanges(t *testing.T) {
 	}
 	defer func() { _ = after.Close() }()
 
-	var added int
-	if err := after.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('mcp_servers')
-		WHERE name IN ('auth_mode', 'oauth_generation')`).Scan(&added); err != nil {
-		t.Fatalf("table_info(mcp_servers): %v", err)
+	var objects int
+	if err := after.QueryRow(`SELECT COUNT(*) FROM sqlite_schema
+		WHERE tbl_name = 'mcp_oauth_attempts'`).Scan(&objects); err != nil {
+		t.Fatalf("sqlite_schema: %v", err)
 	}
-	if added != 0 {
-		t.Fatalf("%d OAuth column(s) survived the failed migration; want rollback", added)
+	if objects != 0 {
+		t.Fatalf("%d mcp_oauth_attempts object(s) survived the failed migration; want rollback", objects)
 	}
 	assertGuardRows(t, after)
 

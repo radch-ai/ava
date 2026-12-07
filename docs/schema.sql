@@ -223,9 +223,18 @@ CREATE TABLE mcp_servers (
     catalog_website_url    TEXT NULL,
     catalog_version        TEXT NULL,
     created_at   BIGINT NOT NULL
-        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)), auth_mode TEXT NOT NULL DEFAULT 'manual'
-    CHECK (auth_mode IN ('manual', 'oauth')), oauth_generation TEXT NOT NULL DEFAULT ''
-    CHECK ((auth_mode = 'oauth') = (oauth_generation <> '')),
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)),
+    -- auth_mode names the owner of the connection's Authorization
+    -- header: 'manual' (the sealed static headers) or 'oauth' (the
+    -- managed grant sealed at runtime/mcp-oauth/{slug}); never both
+    auth_mode    TEXT NOT NULL DEFAULT 'manual'
+        CHECK (auth_mode IN ('manual', 'oauth')),
+    -- oauth_generation is the opaque generation the managed grant was
+    -- activated under. Every sign-in mints a fresh one, so a delayed
+    -- refresh or a reused slug cannot write over a newer grant. The
+    -- CHECK ties the two: only an oauth row carries a generation
+    oauth_generation TEXT NOT NULL DEFAULT ''
+        CHECK ((auth_mode = 'oauth') = (oauth_generation <> '')),
     -- A name-less row has no provenance to display: every snapshot
     -- fact stays absent unless the registry name is set. Optional
     -- facts may remain absent on a catalog row.
@@ -320,7 +329,10 @@ CREATE TABLE thread_messages (
     -- /shake's working-context elision flag: 1 means the model replay
     -- projection replaces this row's payload with a placeholder naming
     -- it. The stored content is never rewritten.
-    elided     INTEGER NOT NULL DEFAULT 0 CHECK (elided IN (0, 1)), is_summary INTEGER NOT NULL DEFAULT 0 CHECK (is_summary IN (0,1)),
+    elided     INTEGER NOT NULL DEFAULT 0 CHECK (elided IN (0, 1)),
+    -- Marks a compaction thread's seeded summary row — the identity
+    -- range detection and the successor projection's sort band key on.
+    is_summary INTEGER NOT NULL DEFAULT 0 CHECK (is_summary IN (0,1)),
     -- Composite ownership: a row can never name another agent's
     -- thread. Cascade on agent deletion, like the direct FK above.
     FOREIGN KEY (agent_id, thread_id) REFERENCES threads(agent_id, id)
