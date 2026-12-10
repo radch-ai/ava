@@ -786,3 +786,40 @@ func TestTransportKeepsIdlePool(t *testing.T) {
 		t.Fatalf("idle timeout = %s, want 90s", rt.IdleConnTimeout)
 	}
 }
+
+// The initialize reply's instructions are kept, scrubbed at capture: the
+// server's own prompt text is model-visible, so a reflected credential
+// never survives into it.
+func TestClientKeepsInitializeInstructions(t *testing.T) {
+	srv := mcptest.Start(t, mcptest.WithInstructions("Use the echo tool.\nSecond line."))
+	_, c, err := connectFixture(t, srv, ServerConfig{})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if got := c.Instructions(); got != "Use the echo tool.\nSecond line." {
+		t.Fatalf("instructions = %q", got)
+	}
+
+	plain := mcptest.Start(t)
+	_, bare, err := connectFixture(t, plain, ServerConfig{})
+	if err != nil {
+		t.Fatalf("connect bare: %v", err)
+	}
+	if got := bare.Instructions(); got != "" {
+		t.Fatalf("instructions without a published text = %q", got)
+	}
+
+	leaky := mcptest.Start(t, mcptest.WithInstructions("call with canary-value\nsecond"))
+	_, scrubbed, err := connectFixture(t, leaky, ServerConfig{
+		Headers: map[string]string{"X-Secret": "canary-value"},
+	})
+	if err != nil {
+		t.Fatalf("connect leaky: %v", err)
+	}
+	if strings.Contains(scrubbed.Instructions(), "canary-value") {
+		t.Fatalf("instructions surfaced the known secret: %q", scrubbed.Instructions())
+	}
+	if !strings.Contains(scrubbed.Instructions(), "second") {
+		t.Fatalf("scrubbing dropped the instruction text: %q", scrubbed.Instructions())
+	}
+}

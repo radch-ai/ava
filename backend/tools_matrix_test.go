@@ -39,7 +39,9 @@ func TestEnablementEncodingsAgree(t *testing.T) {
 			queries := db.New(sqlDB)
 			ctx := context.Background()
 			testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "a1", Name: "A", Icon: "globe"})
-			testdb.SeedMcpServer(t, sqlDB, "srv", "")
+			testdb.SeedMcpServer(t, sqlDB, "srv", "", func(p *db.CreateMcpServerParams) {
+				p.ID = "srv"
+			})
 			if _, err := sqlDB.Exec(
 				`INSERT INTO tools (id, name, description, enabled, kind, server_id, definition_json)
 				 VALUES ('srv:t', 't', '', ?, 'mcp', 'srv', '{}')`, boolInt(p.toolOn)); err != nil {

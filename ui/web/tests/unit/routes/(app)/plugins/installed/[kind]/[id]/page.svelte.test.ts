@@ -2,6 +2,7 @@ import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
+import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import * as mcpService from '#lib/services/mcp'
 import * as toolsService from '#lib/services/tools'
 import type { McpServer } from '#lib/types/mcp'
@@ -40,7 +41,7 @@ vi.mock('#routes/plugins/oauth-flow', async (importOriginal) => ({
 
 const { urlState } = vi.hoisted(() => ({
 	urlState: {
-		pathname: '/plugins/installed/mcp/notes-mcp',
+		pathname: '/plugins/installed/mcp/71db25de-e64b-49c1-b580-22b160ae00af',
 		searchParams: new URLSearchParams()
 	}
 }))
@@ -54,7 +55,7 @@ vi.mock('$app/state', () => ({
 }))
 
 const server: McpServer = {
-	id: 'notes-mcp',
+	id: NOTES_SERVER_ID,
 	name: 'Notes MCP',
 	authMode: 'manual',
 	transport: 'http',
@@ -76,7 +77,7 @@ const tools: Tool[] = [
 		enabled: true,
 		definitionChanged: false,
 		kind: 'mcp',
-		serverId: 'notes-mcp'
+		serverId: NOTES_SERVER_ID
 	},
 	{
 		id: 't2',
@@ -85,7 +86,7 @@ const tools: Tool[] = [
 		enabled: false,
 		definitionChanged: true,
 		kind: 'mcp',
-		serverId: 'notes-mcp'
+		serverId: NOTES_SERVER_ID
 	}
 ]
 
@@ -203,7 +204,7 @@ describe('installed MCP page', () => {
 
 		await vi.waitFor(() =>
 			expect(mcpService.updateMcpServer).toHaveBeenCalledWith(
-				'notes-mcp',
+				NOTES_SERVER_ID,
 				expect.objectContaining({ name: 'Renamed Notes' })
 			)
 		)
@@ -230,7 +231,7 @@ describe('installed MCP page', () => {
 
 		await vi.waitFor(() =>
 			expect(mcpService.updateMcpServer).toHaveBeenCalledWith(
-				'notes-mcp',
+				NOTES_SERVER_ID,
 				expect.objectContaining({ timeoutMs: 5000 })
 			)
 		)
@@ -271,7 +272,7 @@ describe('installed MCP page', () => {
 		await page.getByRole('button', { name: 'Refresh Notes MCP' }).click()
 
 		await vi.waitFor(() =>
-			expect(mcpService.refreshMcpServer).toHaveBeenCalledWith('notes-mcp')
+			expect(mcpService.refreshMcpServer).toHaveBeenCalledWith(NOTES_SERVER_ID)
 		)
 		await vi.waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('plugins:page')
@@ -291,7 +292,7 @@ describe('installed MCP page', () => {
 			.click()
 
 		await vi.waitFor(() =>
-			expect(mcpService.updateMcpServer).toHaveBeenCalledWith('notes-mcp', {
+			expect(mcpService.updateMcpServer).toHaveBeenCalledWith(NOTES_SERVER_ID, {
 				enabled: false
 			})
 		)
@@ -315,7 +316,7 @@ describe('installed MCP page', () => {
 
 		await page.getByRole('button', { name: 'Delete server' }).click()
 		await vi.waitFor(() =>
-			expect(mcpService.deleteMcpServer).toHaveBeenCalledWith('notes-mcp')
+			expect(mcpService.deleteMcpServer).toHaveBeenCalledWith(NOTES_SERVER_ID)
 		)
 		await vi.waitFor(() => expect(goto).toHaveBeenCalled())
 	})
@@ -409,11 +410,11 @@ describe('definition inspection', () => {
 		await expect.element(page.getByText('"type": "object"')).toBeVisible()
 
 		expect(mcpService.getMcpToolDefinition).toHaveBeenCalledWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			't2'
 		)
 		expect(mcpService.markMcpToolDefinitionViewed).toHaveBeenCalledWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			't2'
 		)
 		await expect
@@ -572,9 +573,9 @@ describe('installed sign-in action', () => {
 
 		await vi.waitFor(() =>
 			expect(connectOAuth).toHaveBeenCalledWith(
-				{ serverId: 'notes-mcp' },
+				{ serverId: NOTES_SERVER_ID },
 				expect.objectContaining({
-					returnTo: '/plugins/installed/mcp/notes-mcp',
+					returnTo: `/plugins/installed/mcp/${NOTES_SERVER_ID}`,
 					name: 'Notes MCP'
 				})
 			)
@@ -600,7 +601,7 @@ describe('installed sign-in action', () => {
 		const view = renderMcp()
 
 		await page.getByRole('button', { name: 'Connect OAuth' }).click()
-		options?.onNotice({
+		options?.onNotice?.({
 			kind: 'error',
 			message: 'Connecting Notes MCP failed: Sign-in failed.'
 		})
@@ -671,7 +672,7 @@ describe('installed sign-in action', () => {
 				tools: []
 			}
 		})
-		options?.onNotice({
+		options?.onNotice?.({
 			kind: 'error',
 			message: 'Connecting Notes MCP failed: Sign-in failed.'
 		})

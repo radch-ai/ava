@@ -7,9 +7,12 @@ package schema_test
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
 
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
@@ -21,11 +24,11 @@ import (
 // schemaTestKey seals the discovery fence's vault reads in these tests.
 var schemaTestKey = []byte("0123456789abcdef0123456789abcdef")
 
-// seedMcpServer inserts one server row; the id is the slug. Approvals
+// seedMcpServer inserts one server row and returns its id. Approvals
 // stay off — these tests toggle them per scenario.
-func seedMcpServer(t *testing.T, sqlDB *sql.DB, id string) {
+func seedMcpServer(t *testing.T, sqlDB *sql.DB, name string) string {
 	t.Helper()
-	testdb.SeedMcpServer(t, sqlDB, id, "https://"+id+".example/mcp",
+	return testdb.SeedMcpServer(t, sqlDB, name, "https://"+name+".example/mcp",
 		func(arg *db.CreateMcpServerParams) {
 			arg.AllowPrivateNetwork = 0
 			arg.AllowPlaintext = 0
@@ -34,7 +37,7 @@ func seedMcpServer(t *testing.T, sqlDB *sql.DB, id string) {
 
 // upsertMcpTool lands one server-owned catalog row through the
 // discovery sync path (mcpserver.UpsertListing) -- composite id
-// {slug}:{remoteName}. The production writer is the only path: the
+// {id}:{remoteName}. The production writer is the only path: the
 // insert's SQL constants live there, not in a test twin.
 func upsertMcpTool(t *testing.T, sqlDB *sql.DB, id, serverID string) {
 	t.Helper()
@@ -81,7 +84,7 @@ func upsertMcpTool(t *testing.T, sqlDB *sql.DB, id, serverID string) {
 		})
 	}
 	listed = append(listed, mcp.ListedTool{Remote: remote, Description: "", DefinitionJSON: "{}"})
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, serverID, cfg, listed, true); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, serverID, cfg, listed, "", true); err != nil {
 		t.Fatalf("upsert mcp tool %q: %v", id, err)
 	}
 }
@@ -110,33 +113,41 @@ func resolveIDs(t *testing.T, sqlDB *sql.DB, agentID string) []string {
 	return ids
 }
 
+// sameIDs compares two id sets: ids are opaque, so the query's row order
+// is not part of the contract.
+func sameIDs(got []string, want ...string) bool {
+	slices.Sort(got)
+	slices.Sort(want)
+	return slices.Equal(got, want)
+}
+
 // Deleting a server uninstalls it completely: its catalog rows and,
 // through them, every agent opt-out -- two cascade hops.
 func TestServerDeleteCascadesToolsAndOptOuts(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
-	seedMcpServer(t, sqlDB, "github")
+	id := seedMcpServer(t, sqlDB, "github")
 	seedBuiltinAndAgent(t, sqlDB, "ddg", "a1")
-	upsertMcpTool(t, sqlDB, "github:search", "github")
-	upsertMcpTool(t, sqlDB, "github:issues", "github")
+	upsertMcpTool(t, sqlDB, id+":search", id)
+	upsertMcpTool(t, sqlDB, id+":issues", id)
 
-	for _, tool := range []string{"github:search", "github:issues"} {
+	for _, tool := range []string{id + ":search", id + ":issues"} {
 		disableTool(t, sqlDB, "a1", tool)
 	}
 
-	if n, err := queries.DeleteMcpServer(t.Context(), "github"); err != nil || n != 1 {
+	if n, err := queries.DeleteMcpServer(t.Context(), id); err != nil || n != 1 {
 		t.Fatalf("delete server: rows=%d err=%v", n, err)
 	}
-	if n, err := queries.CountMcpServerTools(t.Context(), sql.NullString{String: "github", Valid: true}); err != nil || n != 0 {
+	if n, err := queries.CountMcpServerTools(t.Context(), sql.NullString{String: id, Valid: true}); err != nil || n != 0 {
 		t.Errorf("server tools survived delete: count=%d err=%v", n, err)
 	}
-	if isDisabled(t, sqlDB, "a1", "github:search") || isDisabled(t, sqlDB, "a1", "github:issues") {
+	if isDisabled(t, sqlDB, "a1", id+":search") || isDisabled(t, sqlDB, "a1", id+":issues") {
 		t.Error("opt-outs survived server delete")
 	}
 	if countAgentOptOuts(t, sqlDB, "a1") != 0 {
 		t.Errorf("opt-outs left behind: %d, want 0", countAgentOptOuts(t, sqlDB, "a1"))
 	}
-	if _, err := queries.GetMcpServer(t.Context(), "github"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := queries.GetMcpServer(t.Context(), id); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("server row survived delete: err=%v", err)
 	}
 	if countAgentMcps(t, sqlDB, "a1") != 0 {
@@ -149,18 +160,18 @@ func TestServerDeleteCascadesToolsAndOptOuts(t *testing.T) {
 func TestVanishedToolPruneCascadesOptOuts(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
-	seedMcpServer(t, sqlDB, "github")
+	id := seedMcpServer(t, sqlDB, "github")
 	seedBuiltinAndAgent(t, sqlDB, "ddg", "a1")
-	upsertMcpTool(t, sqlDB, "github:search", "github")
-	upsertMcpTool(t, sqlDB, "github:issues", "github")
-	for _, tool := range []string{"github:search", "github:issues"} {
+	upsertMcpTool(t, sqlDB, id+":search", id)
+	upsertMcpTool(t, sqlDB, id+":issues", id)
+	for _, tool := range []string{id + ":search", id + ":issues"} {
 		disableTool(t, sqlDB, "a1", tool)
 	}
 
 	prune := func(kept string) int64 {
 		t.Helper()
 		n, err := queries.DeleteVanishedMcpTools(t.Context(), db.DeleteVanishedMcpToolsParams{
-			ServerID: sql.NullString{String: "github", Valid: true}, KeptIds: kept,
+			ServerID: sql.NullString{String: id, Valid: true}, KeptIds: kept,
 		})
 		if err != nil {
 			t.Fatalf("prune: %v", err)
@@ -168,20 +179,20 @@ func TestVanishedToolPruneCascadesOptOuts(t *testing.T) {
 		return n
 	}
 
-	if n := prune(`["github:search"]`); n != 1 {
+	if n := prune(fmt.Sprintf("[%q]", id+":search")); n != 1 {
 		t.Fatalf("prune removed %d rows, want 1", n)
 	}
-	if isDisabled(t, sqlDB, "a1", "github:issues") {
+	if isDisabled(t, sqlDB, "a1", id+":issues") {
 		t.Error("pruned tool's opt-out survived")
 	}
-	if !isDisabled(t, sqlDB, "a1", "github:search") {
+	if !isDisabled(t, sqlDB, "a1", id+":search") {
 		t.Error("kept tool's opt-out was disturbed")
 	}
 
 	if n := prune(`[]`); n != 1 {
 		t.Fatalf("final prune removed %d rows, want 1", n)
 	}
-	if isDisabled(t, sqlDB, "a1", "github:search") {
+	if isDisabled(t, sqlDB, "a1", id+":search") {
 		t.Error("empty kept-list left a tool behind")
 	}
 }
@@ -192,28 +203,28 @@ func TestVanishedToolPruneCascadesOptOuts(t *testing.T) {
 func TestDisabledServerResolvesNothing(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
-	seedMcpServer(t, sqlDB, "github")
+	id := seedMcpServer(t, sqlDB, "github")
 	seedBuiltinAndAgent(t, sqlDB, "ddg", "a1")
-	upsertMcpTool(t, sqlDB, "github:search", "github")
-	enableTool(t, sqlDB, "github:search")
-	approveAgentMcp(t, sqlDB, "a1", "github")
+	upsertMcpTool(t, sqlDB, id+":search", id)
+	enableTool(t, sqlDB, id+":search")
+	approveAgentMcp(t, sqlDB, "a1", id)
 
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg", "github:search"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve before toggle: %v, want %v", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg", id+":search") {
+		t.Fatalf("resolve before toggle: %v, want ddg and %s:search", got, id)
 	}
 
-	if _, err := queries.ToggleMcpServerEnabled(t.Context(), db.ToggleMcpServerEnabledParams{Enabled: 0, ID: "github"}); err != nil {
+	if _, err := queries.ToggleMcpServerEnabled(t.Context(), db.ToggleMcpServerEnabledParams{Enabled: 0, ID: id}); err != nil {
 		t.Fatalf("disable server: %v", err)
 	}
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve while disabled: %v, want %v", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg") {
+		t.Fatalf("resolve while disabled: %v, want ddg", got)
 	}
 
-	if _, err := queries.ToggleMcpServerEnabled(t.Context(), db.ToggleMcpServerEnabledParams{Enabled: 1, ID: "github"}); err != nil {
+	if _, err := queries.ToggleMcpServerEnabled(t.Context(), db.ToggleMcpServerEnabledParams{Enabled: 1, ID: id}); err != nil {
 		t.Fatalf("enable server: %v", err)
 	}
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg", "github:search"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve after re-enable: %v, want %v", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg", id+":search") {
+		t.Fatalf("resolve after re-enable: %v, want ddg and %s:search", got, id)
 	}
 }
 
@@ -245,45 +256,45 @@ func countAgentMcps(t *testing.T, sqlDB *sql.DB, agentID string) int {
 func TestResolveHonorsParentGate(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
-	seedMcpServer(t, sqlDB, "github")
+	id := seedMcpServer(t, sqlDB, "github")
 	seedBuiltinAndAgent(t, sqlDB, "ddg", "a1")
-	upsertMcpTool(t, sqlDB, "github:search", "github")
-	upsertMcpTool(t, sqlDB, "github:issues", "github")
-	enableTool(t, sqlDB, "github:search")
-	enableTool(t, sqlDB, "github:issues")
+	upsertMcpTool(t, sqlDB, id+":search", id)
+	upsertMcpTool(t, sqlDB, id+":issues", id)
+	enableTool(t, sqlDB, id+":search")
+	enableTool(t, sqlDB, id+":issues")
 
 	// Gate absent: the server's tools resolve to nothing.
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve without a gate row: %v, want %v", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg") {
+		t.Fatalf("resolve without a gate row: %v, want ddg", got)
 	}
 
 	// Gate on: both globally enabled tools inherit, no per-tool rows.
-	approveAgentMcp(t, sqlDB, "a1", "github")
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg", "github:issues", "github:search"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve with gate on: %v, want %v", got, want)
+	approveAgentMcp(t, sqlDB, "a1", id)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg", id+":issues", id+":search") {
+		t.Fatalf("resolve with gate on: %v, want ddg and both tools", got)
 	}
 	// One tool opted out, then gate off/on: the opt-out stays.
-	disableTool(t, sqlDB, "a1", "github:issues")
-	if _, err := queries.SetAgentMcpEnabled(t.Context(), db.SetAgentMcpEnabledParams{AgentID: "a1", ServerID: "github", Enabled: 0}); err != nil {
+	disableTool(t, sqlDB, "a1", id+":issues")
+	if _, err := queries.SetAgentMcpEnabled(t.Context(), db.SetAgentMcpEnabledParams{AgentID: "a1", ServerID: id, Enabled: 0}); err != nil {
 		t.Fatalf("gate off: %v", err)
 	}
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve with gate off: %v, want %v", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg") {
+		t.Fatalf("resolve with gate off: %v, want ddg", got)
 	}
-	if _, err := queries.SetAgentMcpEnabled(t.Context(), db.SetAgentMcpEnabledParams{AgentID: "a1", ServerID: "github", Enabled: 1}); err != nil {
+	if _, err := queries.SetAgentMcpEnabled(t.Context(), db.SetAgentMcpEnabledParams{AgentID: "a1", ServerID: id, Enabled: 1}); err != nil {
 		t.Fatalf("gate on: %v", err)
 	}
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg", "github:search"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve after gate re-enable: %v, want %v (the opt-out must survive)", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg", id+":search") {
+		t.Fatalf("resolve after gate re-enable: %v, want ddg and the kept tool (the opt-out must survive)", got)
 	}
 }
 
 // Deleting an agent takes its parent gates with it.
 func TestAgentDeleteCascadesMcpGates(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	seedMcpServer(t, sqlDB, "github")
+	id := seedMcpServer(t, sqlDB, "github")
 	seedBuiltinAndAgent(t, sqlDB, "ddg", "a1")
-	approveAgentMcp(t, sqlDB, "a1", "github")
+	approveAgentMcp(t, sqlDB, "a1", id)
 
 	if _, err := sqlDB.ExecContext(t.Context(), `DELETE FROM agents WHERE id = 'a1'`); err != nil {
 		t.Fatalf("delete agent: %v", err)
@@ -298,30 +309,30 @@ func TestAgentDeleteCascadesMcpGates(t *testing.T) {
 func TestPausedCatalogResolvesNothing(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
-	seedMcpServer(t, sqlDB, "github")
+	id := seedMcpServer(t, sqlDB, "github")
 	seedBuiltinAndAgent(t, sqlDB, "ddg", "a1")
-	upsertMcpTool(t, sqlDB, "github:search", "github")
-	enableTool(t, sqlDB, "github:search")
-	approveAgentMcp(t, sqlDB, "a1", "github")
+	upsertMcpTool(t, sqlDB, id+":search", id)
+	enableTool(t, sqlDB, id+":search")
+	approveAgentMcp(t, sqlDB, "a1", id)
 
 	if _, err := queries.SetMcpServerState(t.Context(), db.SetMcpServerStateParams{
-		CatalogState: "paused", ID: "github",
+		CatalogState: "paused", ID: id,
 	}); err != nil {
 		t.Fatalf("pause catalog: %v", err)
 	}
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve with a paused catalog: %v, want %v", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg") {
+		t.Fatalf("resolve with a paused catalog: %v, want ddg", got)
 	}
-	if n, err := queries.CountMcpServerTools(t.Context(), sql.NullString{String: "github", Valid: true}); err != nil || n != 1 {
+	if n, err := queries.CountMcpServerTools(t.Context(), sql.NullString{String: id, Valid: true}); err != nil || n != 1 {
 		t.Fatalf("paused catalog lost its rows: count=%d err=%v", n, err)
 	}
 	if _, err := queries.SetMcpServerState(t.Context(), db.SetMcpServerStateParams{
-		CatalogState: "active", ID: "github",
+		CatalogState: "active", ID: id,
 	}); err != nil {
 		t.Fatalf("unpause catalog: %v", err)
 	}
-	if got, want := resolveIDs(t, sqlDB, "a1"), []string{"ddg", "github:search"}; !slices.Equal(got, want) {
-		t.Fatalf("resolve after unpause: %v, want %v", got, want)
+	if got := resolveIDs(t, sqlDB, "a1"); !sameIDs(got, "ddg", id+":search") {
+		t.Fatalf("resolve after unpause: %v, want ddg and %s:search", got, id)
 	}
 }
 
@@ -329,9 +340,9 @@ func TestPausedCatalogResolvesNothing(t *testing.T) {
 // stored, so no reader has to guess what it means.
 func TestMcpServerCatalogStateChecked(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	seedMcpServer(t, sqlDB, "github")
+	id := seedMcpServer(t, sqlDB, "github")
 	if _, err := db.New(sqlDB).SetMcpServerState(t.Context(), db.SetMcpServerStateParams{
-		CatalogState: "broken", ID: "github",
+		CatalogState: "broken", ID: id,
 	}); err == nil {
 		t.Error("catalog_state 'broken' accepted, want CHECK rejection")
 	}
@@ -342,8 +353,8 @@ func TestMcpServerCatalogStateChecked(t *testing.T) {
 // starts with an active catalog.
 func TestMcpServerPolicyDefaults(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	seedMcpServer(t, sqlDB, "github")
-	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "github")
+	id := seedMcpServer(t, sqlDB, "github")
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("get server: %v", err)
 	}
@@ -364,6 +375,7 @@ func TestMcpServerTransportChecked(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	insert := func(id string, arg db.CreateMcpServerParams) error {
 		arg.ID, arg.Name, arg.HeaderKeys = id, id, "[]"
+		arg.ToolPrefix = mcp.ServerPrefix(arg.Name)
 		return db.New(sqlDB).CreateMcpServer(t.Context(), arg)
 	}
 
@@ -389,7 +401,7 @@ func TestMcpServerTransportChecked(t *testing.T) {
 	}
 
 	if _, err := sqlDB.ExecContext(t.Context(),
-		`INSERT INTO mcp_servers (id, name, url) VALUES ('defaults', 'defaults', 'https://d.example/mcp')`); err != nil {
+		`INSERT INTO mcp_servers (id, name, tool_prefix, url) VALUES ('defaults', 'defaults', 'defaults', 'https://d.example/mcp')`); err != nil {
 		t.Fatalf("insert row with defaulted columns: %v", err)
 	}
 	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "defaults")
@@ -403,20 +415,46 @@ func TestMcpServerTransportChecked(t *testing.T) {
 	}
 }
 
-// The server display name is unique ignoring case; the id stays a slug.
+// The server display name is unique ignoring case; the tool prefix is
+// unique ignoring case too, and the id is opaque.
 func TestMcpServerNameUniqueIgnoringCase(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedMcpServer(t, sqlDB, "notes-mcp")
 
-	for _, name := range []string{"notes-mcp", "Notes-MCP", "NOTES-MCP"} {
+	for i, name := range []string{"notes-mcp", "Notes-MCP", "NOTES-MCP"} {
 		_, err := sqlDB.Exec(
-			`INSERT INTO mcp_servers (id, name, transport, args, env_keys, header_keys,
+			`INSERT INTO mcp_servers (id, name, tool_prefix, transport, args, env_keys, header_keys,
 			                          catalog_transports, allow_private_network, allow_plaintext, url)
-			 VALUES (?, ?, 'http', '[]', '[]', '[]', '[]', 1, 1, 'https://x.example/mcp')`,
-			"u-"+name, name)
+			 VALUES (?, ?, ?, 'http', '[]', '[]', '[]', '[]', 1, 1, 'https://x.example/mcp')`,
+			fmt.Sprintf("u%d", i), name, fmt.Sprintf("p%d", i))
 		if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: mcp_servers.name") {
 			t.Errorf("insert %q err = %v, want mcp_servers.name UNIQUE rejection", name, err)
 		}
+	}
+}
+
+// The tool prefix is unique ignoring case: two servers never advertise
+// tools under one prefix, and the column is required.
+func TestMcpServerToolPrefixUniqueIgnoringCase(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	seedMcpServer(t, sqlDB, "Notes MCP")
+
+	for _, prefix := range []string{"notes_mcp", "Notes_MCP", "NOTES_MCP"} {
+		_, err := sqlDB.Exec(
+			`INSERT INTO mcp_servers (id, name, tool_prefix, transport, args, env_keys, header_keys,
+			                          catalog_transports, allow_private_network, allow_plaintext, url)
+			 VALUES (?, ?, ?, 'http', '[]', '[]', '[]', '[]', 0, 0, 'https://x.example/mcp')`,
+			uuid.NewString(), "Other "+prefix, prefix)
+		if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: mcp_servers.tool_prefix") {
+			t.Errorf("insert prefix %q err = %v, want mcp_servers.tool_prefix UNIQUE rejection", prefix, err)
+		}
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT INTO mcp_servers (id, name, transport, args, env_keys, header_keys,
+		                          catalog_transports, allow_private_network, allow_plaintext, url)
+		 VALUES (?, 'No Prefix', 'http', '[]', '[]', '[]', '[]', 0, 0, 'https://x.example/mcp')`,
+		uuid.NewString()); err == nil || !strings.Contains(err.Error(), "NOT NULL constraint failed: mcp_servers.tool_prefix") {
+		t.Errorf("insert without tool_prefix err = %v, want NOT NULL rejection", err)
 	}
 }
 
@@ -427,7 +465,7 @@ func TestCatalogSnapshotColumnsRequireRegistryName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	base := func(id string) db.CreateMcpServerParams {
 		return db.CreateMcpServerParams{
-			ID: id, Name: id, Transport: "http",
+			ID: id, Name: id, ToolPrefix: mcp.ServerPrefix(id), Transport: "http",
 			Args: "[]", EnvKeys: "[]", HeaderKeys: "[]",
 			Url: sql.NullString{String: "https://" + id + ".example/mcp", Valid: true},
 		}

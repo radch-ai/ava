@@ -9,7 +9,6 @@ package mcpservers
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -97,8 +96,8 @@ func TestStdioCreateRequiresAcknowledgement(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), "acknowledge required") {
 		t.Fatalf("create without ack = %d body %s", rec.Code, body(rec))
 	}
-	if _, err := queries.GetMcpServer(t.Context(), "local-notes"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("unacknowledged install wrote a row: err=%v", err)
+	if servers, err := queries.ListMcpServers(t.Context()); err != nil || len(servers) != 0 {
+		t.Fatalf("unacknowledged install wrote %d rows (err %v)", len(servers), err)
 	}
 	if _, err := os.Stat(pidfile); err == nil {
 		t.Fatal("unacknowledged install spawned the process")
@@ -123,12 +122,18 @@ func TestProcessAckFingerprintIsInjective(t *testing.T) {
 // acknowledged process that does not exist.
 func TestStdioAckAuditTrail(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
+	// count names one server's records, or every server's when id is ""
+	// (a failed install's minted id is not knowable).
 	count := func(id, reason string) int {
 		t.Helper()
+		query := `SELECT COUNT(*) FROM tool_audit_events WHERE reason_code = ?`
+		args := []any{reason}
+		if id != "" {
+			query += ` AND server_id = ?`
+			args = append(args, id)
+		}
 		var n int
-		if err := sqlDB.QueryRow(
-			`SELECT COUNT(*) FROM tool_audit_events WHERE server_id = ? AND reason_code = ?`,
-			id, reason).Scan(&n); err != nil {
+		if err := sqlDB.QueryRow(query, args...).Scan(&n); err != nil {
 			t.Fatalf("count %s: %v", reason, err)
 		}
 		return n
@@ -139,10 +144,14 @@ func TestStdioAckAuditTrail(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
-	if n := count("local-notes", "process_acknowledged"); n != 1 {
+	var out apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	if n := count(out.Server.ID, "process_acknowledged"); n != 1 {
 		t.Fatalf("acknowledged records = %d, want 1", n)
 	}
-	if n := count("local-notes", "process_ack_not_activated"); n != 0 {
+	if n := count(out.Server.ID, "process_ack_not_activated"); n != 0 {
 		t.Fatalf("withdrawal records = %d, want 0", n)
 	}
 
@@ -154,10 +163,10 @@ func TestStdioAckAuditTrail(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("dead create status = %d body %s", rec.Code, body(rec))
 	}
-	if n := count("dead-process", "process_acknowledged"); n != 1 {
-		t.Fatalf("dead acknowledged records = %d, want 1", n)
+	if n := count("", "process_acknowledged"); n != 2 {
+		t.Fatalf("dead acknowledged records = %d, want 2", n)
 	}
-	if n := count("dead-process", "process_ack_not_activated"); n != 1 {
+	if n := count("", "process_ack_not_activated"); n != 1 {
 		t.Fatalf("dead withdrawal records = %d, want 1", n)
 	}
 }
@@ -184,6 +193,7 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
 		t.Fatalf("decode create body: %v", err)
 	}
+	id := out.Server.ID
 	if out.Server.Transport != "stdio" || out.Server.Command != stdioBin ||
 		!equalStrings(out.Server.Args, args) {
 		t.Fatalf("server shape = %+v", out.Server)
@@ -203,18 +213,18 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 	}
 	// The over-long name persists globally on, its row keyed by the
 	// exact remote name while the model alias stays provider-safe.
-	toolRow, err := queries.GetTool(t.Context(), mcp.CatalogID("local-notes", long))
+	toolRow, err := queries.GetTool(t.Context(), mcp.CatalogID(id, long))
 	if err != nil {
 		t.Fatalf("over-long tool missing from the catalog: %v", err)
 	}
 	if toolRow.Enabled != 1 {
 		t.Fatalf("over-long tool enabled = %d, want 1", toolRow.Enabled)
 	}
-	if alias := mcp.ModelName("local-notes", long); !safeModelName.MatchString(alias) {
+	if alias := mcp.ToolName(mcp.ServerPrefix(out.Server.Name), long); !safeModelName.MatchString(alias) {
 		t.Fatalf("model name %q is not provider-safe", alias)
 	}
 
-	row, err := queries.GetMcpServer(t.Context(), "local-notes")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -225,7 +235,7 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 		t.Fatal("stdio install stored no acknowledgment fingerprint")
 	}
 	// The definition response is the stored definition only.
-	rec = do(t, sqlDB, http.MethodGet, "/mcp/servers/local-notes/tools/local-notes:echo/definition", "")
+	rec = do(t, sqlDB, http.MethodGet, "/mcp/servers/"+id+"/tools/"+id+":echo/definition", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("definition status = %d body %s", rec.Code, body(rec))
 	}
@@ -250,25 +260,30 @@ func TestStdioCommandChangeRePrompts(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
-	before, err := queries.GetMcpServer(t.Context(), "local-notes")
+	var created apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &created); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	id := created.Server.ID
+	before, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
 
 	// Unchanged command and args: no re-prompt (a rename stays cheap).
-	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Name: ptr("Local Notes Renamed")})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("rename status = %d body %s", rec.Code, body(rec))
 	}
 
 	newArgs := []string{"-pidfile", pidfile, "-stderr-flood", "4096"}
-	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Args: newArgs})
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), "acknowledge required") {
 		t.Fatalf("args change without ack = %d body %s", rec.Code, body(rec))
 	}
-	unchanged, err := queries.GetMcpServer(t.Context(), "local-notes")
+	unchanged, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -276,12 +291,12 @@ func TestStdioCommandChangeRePrompts(t *testing.T) {
 		t.Fatalf("rejected patch moved the row: %+v", unchanged)
 	}
 
-	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Args: newArgs, AcknowledgeProcessExecution: true})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("acknowledged args change = %d body %s", rec.Code, body(rec))
 	}
-	after, err := queries.GetMcpServer(t.Context(), "local-notes")
+	after, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -351,6 +366,11 @@ func TestTransportFieldMatrix(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	var created apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &created); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	id := created.Server.ID
 	for _, tc := range []struct {
 		name    string
 		payload apitypes.UpdateMcpServerRequest
@@ -361,20 +381,20 @@ func TestTransportFieldMatrix(t *testing.T) {
 		{"stdio patch with plaintext", apitypes.UpdateMcpServerRequest{AllowPlaintext: ptr(true)},
 			"no destination approvals"},
 	} {
-		rec := sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes", tc.payload)
+		rec := sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, tc.payload)
 		if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), tc.want) {
 			t.Errorf("%s = %d body %s, want 400 %q", tc.name, rec.Code, body(rec), tc.want)
 		}
 	}
 	// The loopback fixture needs the destination approvals a transport
 	// switch resets: the same patch may re-approve them.
-	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Transport: ptr("http"), URL: ptr(srv.URL),
 			AllowPrivateNetwork: ptr(true), AllowPlaintext: ptr(true)})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("transport switch to http = %d body %s", rec.Code, body(rec))
 	}
-	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "local-notes")
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -384,25 +404,25 @@ func TestTransportFieldMatrix(t *testing.T) {
 	}
 	// The acknowledgment flag is stdio-only on the patch path too: the
 	// now-http row rejects it instead of silently dropping it.
-	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{AcknowledgeProcessExecution: true})
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), ackNotApplicable) {
 		t.Fatalf("http patch with process ack = %d body %s", rec.Code, body(rec))
 	}
 	// Switching into a process re-prompts too: the NULL→hash arm needs
 	// the acknowledgment before anything spawns.
-	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Transport: ptr("stdio"), Command: ptr(stdioBin)})
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), ackRequired) {
 		t.Fatalf("switch to stdio without ack = %d body %s", rec.Code, body(rec))
 	}
-	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Transport: ptr("stdio"), Command: ptr(stdioBin),
 			AcknowledgeProcessExecution: true})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("switch to stdio with ack = %d body %s", rec.Code, body(rec))
 	}
-	row, err = db.New(sqlDB).GetMcpServer(t.Context(), "local-notes")
+	row, err = db.New(sqlDB).GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -431,19 +451,24 @@ func TestStdioDisableKillsProcess(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	var created apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &created); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	id := created.Server.ID
 	pids := waitPids(t, pidfile)
 
 	// The command is gone: only a pure flip (no verify) can still succeed.
 	if err := os.Remove(command); err != nil {
 		t.Fatalf("remove command: %v", err)
 	}
-	rec = sendJSONWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSONWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Enabled: ptr(false)})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("disable status = %d body %s", rec.Code, body(rec))
 	}
 	waitPidsGone(t, pids)
-	row, err := queries.GetMcpServer(t.Context(), "local-notes")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -452,12 +477,12 @@ func TestStdioDisableKillsProcess(t *testing.T) {
 	}
 
 	// Re-enabling degrades: the stored listing answers, diagnostics say why.
-	rec = sendJSONWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/local-notes",
+	rec = sendJSONWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+id,
 		apitypes.UpdateMcpServerRequest{Enabled: ptr(true)})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("enable status = %d body %s", rec.Code, body(rec))
 	}
-	row, err = queries.GetMcpServer(t.Context(), "local-notes")
+	row, err = queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -476,7 +501,12 @@ func TestStdioRefresh(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
-	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers/local-notes/refresh", "")
+	var created apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &created); err != nil {
+		t.Fatalf("decode create body: %v", err)
+	}
+	id := created.Server.ID
+	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
 	}
@@ -487,7 +517,7 @@ func TestStdioRefresh(t *testing.T) {
 	if len(out.Tools) != 3 || out.Server.Transport != "stdio" {
 		t.Fatalf("refresh listing = %+v", out)
 	}
-	if row, err := queries.GetMcpServer(t.Context(), "local-notes"); err != nil ||
+	if row, err := queries.GetMcpServer(t.Context(), id); err != nil ||
 		row.CatalogState != "active" {
 		t.Fatalf("catalog state after refresh: %+v err=%v", row, err)
 	}
@@ -498,7 +528,7 @@ func TestStdioRefresh(t *testing.T) {
 func TestHTTPPatchRejectsStdioFields(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "Notes MCP", srv, "")
+	created := createServer(t, sqlDB, "Notes MCP", srv, "")
 	for _, tc := range []struct {
 		name    string
 		payload apitypes.UpdateMcpServerRequest
@@ -510,7 +540,7 @@ func TestHTTPPatchRejectsStdioFields(t *testing.T) {
 		{"env", apitypes.UpdateMcpServerRequest{Env: map[string]string{"A": "1"}}},
 		{"inheritEnv", apitypes.UpdateMcpServerRequest{InheritEnv: ptr(true)}},
 	} {
-		rec := sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/notes-mcp", tc.payload)
+		rec := sendJSON(t, sqlDB, http.MethodPatch, "/mcp/servers/"+created.Server.ID, tc.payload)
 		if rec.Code != http.StatusBadRequest ||
 			!strings.Contains(body(rec), "takes no command, args or environment") {
 			t.Errorf("%s on http row = %d body %s", tc.name, rec.Code, body(rec))
@@ -568,7 +598,12 @@ func TestProcessEditsClearCatalogSnapshot(t *testing.T) {
 			if rec.Code != http.StatusCreated {
 				t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
 			}
-			row, err := db.New(sqlDB).GetMcpServer(t.Context(), "catalog-local")
+			var created apitypes.McpServerWithToolsResponse
+			if err := json.Unmarshal([]byte(body(rec)), &created); err != nil {
+				t.Fatalf("decode create body: %v", err)
+			}
+			id := created.Server.ID
+			row, err := db.New(sqlDB).GetMcpServer(t.Context(), id)
 			if err != nil {
 				t.Fatalf("read created row: %v", err)
 			}
@@ -581,11 +616,11 @@ func TestProcessEditsClearCatalogSnapshot(t *testing.T) {
 				t.Fatalf("encode patch: %v", err)
 			}
 			rec = doWithCatalog(t, sqlDB, stubCatalog{detail: catalogDetailFixture()},
-				http.MethodPatch, "/mcp/servers/catalog-local", string(raw))
+				http.MethodPatch, "/mcp/servers/"+id, string(raw))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("patch status = %d (body %s)", rec.Code, body(rec))
 			}
-			row, err = db.New(sqlDB).GetMcpServer(t.Context(), "catalog-local")
+			row, err = db.New(sqlDB).GetMcpServer(t.Context(), id)
 			if err != nil {
 				t.Fatalf("read patched row: %v", err)
 			}

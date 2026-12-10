@@ -1,3 +1,4 @@
+import { HTTPError } from 'ky'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { OAuthNotice } from '#lib/services/oauth'
 import type { OAuthClientSetup } from '#lib/types/oauth'
@@ -7,8 +8,13 @@ vi.mock('#lib/services/oauth', () => ({
 	startOAuth: vi.fn()
 }))
 
+import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import { prepareOAuth, startOAuth } from '#lib/services/oauth'
-import { connectOAuth, startOAuthSetup } from '#routes/plugins/oauth-flow'
+import {
+	connectOAuth,
+	isPrefixConflict,
+	startOAuthSetup
+} from '#routes/plugins/oauth-flow'
 
 const setup: OAuthClientSetup = {
 	callbackUrl: 'https://ava.test/api/mcp/oauth/callback',
@@ -34,8 +40,7 @@ describe('connectOAuth', () => {
 		const o = options()
 		vi.mocked(prepareOAuth).mockResolvedValue({
 			attemptId: 'a1',
-			authorizeUrl: 'https://provider.example/authorize?state=x',
-			name: 'GitHub'
+			authorizeUrl: 'https://provider.example/authorize?state=x'
 		})
 
 		await connectOAuth({ catalogName: 'io.demo/x' }, o)
@@ -55,8 +60,7 @@ describe('connectOAuth', () => {
 		const o = { ...options(), mayProceed: () => false }
 		vi.mocked(prepareOAuth).mockResolvedValue({
 			attemptId: 'a5',
-			authorizeUrl: 'https://provider.example/authorize?state=x',
-			name: 'GitHub'
+			authorizeUrl: 'https://provider.example/authorize?state=x'
 		})
 
 		await connectOAuth({ catalogName: 'io.demo/x' }, o)
@@ -70,11 +74,10 @@ describe('connectOAuth', () => {
 		const o = options()
 		vi.mocked(prepareOAuth).mockResolvedValue({
 			attemptId: 'a2',
-			setup,
-			name: 'Notes'
+			setup
 		})
 
-		await connectOAuth({ serverId: 'notes-mcp' }, o)
+		await connectOAuth({ serverId: NOTES_SERVER_ID }, o)
 
 		expect(o.onSetup).toHaveBeenCalledWith(setup, 'a2')
 		expect(o.navigate).not.toHaveBeenCalled()
@@ -168,5 +171,51 @@ describe('startOAuthSetup', () => {
 		)
 
 		expect(o.navigate).not.toHaveBeenCalled()
+	})
+})
+
+describe('connectOAuth draft targets', () => {
+	const request = {
+		name: 'Draft Helper',
+		url: 'https://draft.example/mcp',
+		headers: { Authorization: '' }
+	}
+
+	it('sends the dialog body as the request target', async () => {
+		const o = options()
+		vi.mocked(prepareOAuth).mockResolvedValue({
+			attemptId: 'a6',
+			authorizeUrl: 'https://provider.example/authorize?state=x'
+		})
+
+		await connectOAuth({ request }, o)
+
+		expect(prepareOAuth).toHaveBeenCalledWith({
+			request,
+			returnTo: '/plugins/catalog'
+		})
+	})
+
+	it('rethrows a prefix conflict so the dialog can prefill it', async () => {
+		const o = options()
+		const conflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		vi.mocked(prepareOAuth).mockRejectedValue(conflict)
+
+		await expect(connectOAuth({ request }, o)).rejects.toBe(conflict)
+		expect(isPrefixConflict(conflict)).toBe(true)
+		expect(o.notices).toEqual([])
+	})
+
+	it('rejects when there is no banner to own the failure', async () => {
+		const failure = new Error('Sign-in failed')
+		vi.mocked(prepareOAuth).mockRejectedValue(failure)
+
+		await expect(
+			connectOAuth({ request }, { ...options(), onNotice: undefined })
+		).rejects.toBe(failure)
 	})
 })

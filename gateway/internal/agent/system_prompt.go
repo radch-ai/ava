@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 
+	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
@@ -54,4 +55,59 @@ func ptrText(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+// mcpInstructionsCut is the per-server ceiling on prompt instructions:
+// past this many code points the text is cut and marked, so one chatty
+// server cannot crowd out the rest of the prompt.
+const mcpInstructionsCut = 4096
+
+// McpServersSection renders the run's MCP servers as one prompt
+// section: each server's stored name, the prefix its tools carry, and
+// the instructions it published at discovery — cut at
+// mcpInstructionsCut code points. No servers, no section.
+func McpServersSection(servers []backend.RunServer) string {
+	if len(servers) == 0 {
+		return ""
+	}
+	entries := make([]string, 0, len(servers))
+	for _, srv := range servers {
+		entry := "- " + srv.Name + ", prefix `" + srv.Prefix + "__`"
+		text, cut := cutInstructions(srv.Instructions)
+		if text != "" {
+			for _, line := range strings.Split(text, "\n") {
+				entry += "\n  " + line
+			}
+			if cut {
+				entry += "\n  …[truncated: server instructions exceed 4096 characters]"
+			}
+		}
+		entries = append(entries, entry)
+	}
+	return "## Attached MCP Servers\n\n" +
+		"Tools from a server are named with the server's prefix, then the tool's own name.\n\n" +
+		strings.Join(entries, "\n\n")
+}
+
+// cutInstructions applies the per-server ceiling: the first
+// mcpInstructionsCut code points, with cut set when anything followed.
+func cutInstructions(text string) (string, bool) {
+	runes := []rune(text)
+	if len(runes) <= mcpInstructionsCut {
+		return text, false
+	}
+	return string(runes[:mcpInstructionsCut]), true
+}
+
+// appendMcpServers adds the section to a run's instruction, after a
+// blank line; no servers leave the instruction untouched.
+func appendMcpServers(instruction string, servers []backend.RunServer) string {
+	section := McpServersSection(servers)
+	if section == "" {
+		return instruction
+	}
+	if instruction == "" {
+		return section
+	}
+	return instruction + "\n\n" + section
 }

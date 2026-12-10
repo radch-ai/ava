@@ -1,14 +1,15 @@
 package backend_test
 
 // End-to-end admission through the backend's public surface: the budget
-// code paths, cancellation of admitted calls, the advertised-definition
-// ceiling, and the audit rows the chain leaves behind. The chain's unit
-// behavior lives in internal/tooladmission; this file proves it is
+// code paths, cancellation of admitted calls, a toolset too large for the
+// former budget, and the audit rows the chain leaves behind. The chain's
+// unit behavior lives in internal/tooladmission; this file proves it is
 // composed where runs resolve tools.
 
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,7 @@ func newAdmissionSetup(t *testing.T, limits backend.ToolLimits, opts ...mcptest.
 		ID: "research", Name: "Research", Icon: "globe",
 	})
 	testdb.SeedMcpServer(t, sqlDB, "helper", srv.URL, func(params *db.CreateMcpServerParams) {
+		params.ID = "helper"
 		params.TimeoutMs = sql.NullInt64{Int64: 5000, Valid: true}
 	})
 	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, limits, "", nil, backend.OAuthConfig{})
@@ -71,7 +73,7 @@ func (s *admissionSetup) toolNamed(t *testing.T, remote string) tool.InvokableTo
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
-	modelName := mcp.ModelName("helper", remote)
+	modelName := mcp.ToolName("helper", remote)
 	for i, impl := range resolved.Impls {
 		if resolved.Infos[i].Name == modelName {
 			return impl
@@ -181,18 +183,36 @@ func TestRevocationCancelsInFlight(t *testing.T) {
 	}
 }
 
-// The per-run advertised-definition ceiling fails visibly and names the
-// largest offenders: tools are never silently hidden.
-func TestToolsetBudgetExceeded(t *testing.T) {
-	// 40 tools × 4 KiB descriptions ≈ 160 KiB, over the 128 KiB budget.
+// A toolset's size never fails a run: the same 160 KiB the former
+// budget rejected resolves whole. Whether it fits the model's request
+// is the provider's answer, not a setup failure.
+func TestLargeToolsetResolves(t *testing.T) {
+	// 40 tools × 4 KiB descriptions ≈ 160 KiB, over the former 128 KiB budget.
 	setup := newAdmissionSetup(t, backend.DefaultToolLimits(),
 		mcptest.WithDescribedTools(40, 4<<10))
 
-	_, err := setup.svc.AgentTools(t.Context(), "research")
-	if err == nil || !strings.Contains(err.Error(), "toolset budget exceeded") {
-		t.Fatalf("agent tools err = %v, want the toolset budget failure", err)
+	resolved, err := setup.svc.AgentTools(t.Context(), "research")
+	if err != nil {
+		t.Fatalf("agent tools: %v", err)
 	}
-	if !strings.Contains(err.Error(), "described-") {
-		t.Fatalf("error %q does not name the largest definitions", err)
+	if len(resolved.Impls) != len(resolved.Infos) {
+		t.Fatalf("%d implementations for %d definitions", len(resolved.Impls), len(resolved.Infos))
+	}
+	described, total := 0, 0
+	for _, info := range resolved.Infos {
+		if strings.HasPrefix(info.Desc, "described-") {
+			described++
+		}
+		encoded, err := json.Marshal(info)
+		if err != nil {
+			t.Fatalf("encode %q: %v", info.Name, err)
+		}
+		total += len(encoded)
+	}
+	if described != 40 {
+		t.Fatalf("resolved %d of the 40 described tools", described)
+	}
+	if total <= 128<<10 {
+		t.Fatalf("the fixture advertises %d bytes, want over the former 128 KiB budget", total)
 	}
 }

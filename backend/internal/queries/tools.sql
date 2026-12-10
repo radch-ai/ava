@@ -81,13 +81,6 @@ ON CONFLICT(agent_id, server_id) DO UPDATE SET enabled = excluded.enabled;
 -- switches (absent server = off).
 SELECT * FROM agent_mcp_preferences WHERE agent_id = ? ORDER BY server_id;
 
--- name: ListOtherServerToolNames :many
--- Every other server's tool names, for the model-name collision check at
--- publish time: two servers whose composites collide cannot both be
--- advertised.
-SELECT t.name, t.server_id FROM tools t
-WHERE t.server_id IS NOT NULL AND t.server_id != ?;
-
 -- name: AuthorizeToolCall :one
 -- The per-invocation authorization fold: the current global switches,
 -- the owning server's switch and catalog state, the agent's parent gate

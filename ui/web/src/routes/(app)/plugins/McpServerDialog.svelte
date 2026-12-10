@@ -8,6 +8,7 @@
 	import { createMcpServer, updateMcpServer } from '#lib/services/mcp'
 	import type { CatalogInstallTemplate } from '#lib/types/catalog'
 	import type {
+		CreateMcpServerRequest,
 		McpServer,
 		McpServerWithToolsResponse,
 		UpdateMcpServerRequest
@@ -18,6 +19,9 @@
 		open = $bindable(false),
 		server = undefined,
 		template = undefined,
+		connect = false,
+		notice = undefined,
+		onsignin = undefined,
 		onsaved,
 		onclose = undefined
 	}: {
@@ -27,6 +31,13 @@
 		/** Catalog install template: prefills a new-server draft. Ignored
 		 * when editing a stored server — the two never coexist. */
 		template?: CatalogInstallTemplate
+		/** Present = the draft signs in instead of saving: the fields stay,
+		 * the flow owns the browser, and a failure comes back here. */
+		connect?: boolean
+		/** The banner the open carries — a prefilled conflict notice. */
+		notice?: string
+		/** Signs the draft in; the page owns the provider flow. */
+		onsignin?: (body: CreateMcpServerRequest) => Promise<void>
 		onsaved: (result?: McpServerWithToolsResponse) => void
 		/** Reports how the dialog closed: true = saved, false = not. */
 		onclose?: (saved: boolean) => void
@@ -93,7 +104,7 @@
 	// stay blank = keep).
 	function resetDraft(): void {
 		if (!server && template) {
-			name = template.title || template.name
+			name = template.installName || template.name
 			transport = template.remote ? 'http' : template.stdio ? 'stdio' : 'http'
 			url = template.remote?.url ?? ''
 			command = template.stdio?.command ?? ''
@@ -113,7 +124,9 @@
 			acknowledgeProcess = false
 			clearHeaders = false
 			clearEnv = false
-			error = null
+			// The open's banner (a prefilled conflict) outlives the reset;
+			// a later failure replaces it.
+			error = notice ?? null
 			return
 		}
 
@@ -218,6 +231,35 @@
 		allowPlaintext = false
 	}
 
+	// The create body: exactly the fields on screen, tagged with the
+	// catalog entry only while the draft still targets its connection.
+	function draftBody(): CreateMcpServerRequest {
+		const timeoutMs = parsedTimeout()
+		const stdio = transport === 'stdio'
+		return {
+			name: name.trim(),
+			// The backend resolves the entry and stores its display
+			// snapshot; a manual Add or a draft edited away sends none.
+			...(fromCatalog && template ? { catalogName: template.name } : {}),
+			...(stdio
+				? {
+						transport,
+						command: command.trim(),
+						args: parseArgs(argsText),
+						env: parsePairs(envText, 'Environment'),
+						...(inheritEnv && { inheritEnv }),
+						acknowledgeProcessExecution: true
+					}
+				: {
+						url: url.trim(),
+						...(allowPrivateNetwork && { allowPrivateNetwork }),
+						...(allowPlaintext && { allowPlaintext }),
+						headers: parsePairs(headersText, 'Headers')
+					}),
+			...(timeoutMs !== undefined && { timeoutMs })
+		}
+	}
+
 	// The edit patch carries only fields that actually changed: a rename
 	// stays a rename — no connection re-verify, no reconnect, no
 	// re-discovery.
@@ -274,6 +316,12 @@
 		}
 		saving = true
 		try {
+			if (connect) {
+				// The sign-in owns the redirect: success unmounts the page,
+				// failure returns here with every field and the message.
+				await onsignin?.(draftBody())
+				return
+			}
 			let result: McpServerWithToolsResponse | undefined
 			if (server) {
 				const patch = buildPatch()
@@ -284,34 +332,14 @@
 				}
 				result = await updateMcpServer(server.id, patch)
 			} else {
-				const timeoutMs = parsedTimeout()
-				const stdio = transport === 'stdio'
-				result = await createMcpServer({
-					name: name.trim(),
-					// The backend resolves the entry and stores its display
-					// snapshot; a manual Add or a draft edited away sends none.
-					...(fromCatalog && template ? { catalogName: template.name } : {}),
-					...(stdio
-						? {
-								transport,
-								command: command.trim(),
-								args: parseArgs(argsText),
-								env: parsePairs(envText, 'Environment'),
-								...(inheritEnv && { inheritEnv }),
-								acknowledgeProcessExecution: true
-							}
-						: {
-								url: url.trim(),
-								...(allowPrivateNetwork && { allowPrivateNetwork }),
-								...(allowPlaintext && { allowPlaintext }),
-								headers: parsePairs(headersText, 'Headers')
-							}),
-					...(timeoutMs !== undefined && { timeoutMs })
-				})
+				result = await createMcpServer(draftBody())
 			}
 			saved(result)
 		} catch (e) {
-			error = errorMessage(e, 'Failed to save server')
+			error = errorMessage(
+				e,
+				connect ? 'Sign-in failed' : 'Failed to save server'
+			)
 		} finally {
 			saving = false
 		}
@@ -330,7 +358,11 @@
 	>
 		<Dialog.Header>
 			<Dialog.Title
-				>{server ? 'Edit MCP server' : 'Add MCP server'}</Dialog.Title
+				>{connect
+					? 'Connect MCP server'
+					: server
+						? 'Edit MCP server'
+						: 'Add MCP server'}</Dialog.Title
 			>
 			<Dialog.Description>
 				{server
@@ -566,9 +598,11 @@
 				<Button type="submit" disabled={saving}>
 					{saving
 						? 'Checking connection…'
-						: editing
-							? 'Save changes'
-							: 'Add server'}
+						: connect
+							? 'Sign in and connect'
+							: editing
+								? 'Save changes'
+								: 'Add server'}
 				</Button>
 			</Dialog.Footer>
 		</form>

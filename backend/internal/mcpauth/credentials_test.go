@@ -26,16 +26,17 @@ import (
 type grantFixture struct {
 	*fixture
 	cred *Credential
+	id   string
 }
 
-// newGrantFixture installs a grant for server "helper" under its first
+// newGrantFixture installs a grant for one server under its first
 // generation, exchanged against the fixture provider.
 func newGrantFixture(t *testing.T) *grantFixture {
 	t.Helper()
 	f := newFixture(t, oauthtest.WithTokenLifetime(time.Hour))
-	f.seedServer("helper")
+	id := f.seedServer("Helper")
 	svc := f.service(nil)
-	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/catalog")
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/catalog")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,12 +50,12 @@ func newGrantFixture(t *testing.T) *grantFixture {
 		t.Fatal(err)
 	}
 	f.install(cred, mcp.AuthModeManual, "")
-	return &grantFixture{fixture: f, cred: cred}
+	return &grantFixture{fixture: f, cred: cred, id: id}
 }
 
 func (g *grantFixture) row() db.McpServer {
 	g.t.Helper()
-	row, err := g.queries.GetMcpServer(g.ctx, "helper")
+	row, err := g.queries.GetMcpServer(g.ctx, g.id)
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestTokenSourceRefreshesAndPersistsRotation(t *testing.T) {
 	if tok == g.cred.AccessToken || !g.as.IsValidAccessToken(tok) || g.as.RefreshCount() != 1 {
 		t.Fatal("the expiring token was not replaced by one refreshed one")
 	}
-	stored, err := g.grants.Load(ctx, "helper")
+	stored, err := g.grants.Load(ctx, g.id)
 	if err != nil || stored.AccessToken != tok || stored.RefreshToken == g.cred.RefreshToken || stored.Generation != g.cred.Generation {
 		t.Fatalf("rotated credential not persisted under its generation: %v", err)
 	}
@@ -110,7 +111,7 @@ func TestTokenSourceKeepsScopeWhenRefreshOmitsIt(t *testing.T) {
 	g := newGrantFixture(t)
 	g.cred.Scope = "mcp:tools"
 	g.install(g.cred, mcp.AuthModeOAuth, g.cred.Generation)
-	g.grants.Retire("helper")
+	g.grants.Retire(g.id)
 	source, _, err := g.grants.Resolve(context.Background(), g.row())
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
@@ -119,7 +120,7 @@ func TestTokenSourceKeepsScopeWhenRefreshOmitsIt(t *testing.T) {
 	if _, err := source.Token(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	stored, err := g.grants.Load(context.Background(), "helper")
+	stored, err := g.grants.Load(context.Background(), g.id)
 	if err != nil {
 		t.Fatalf("load the rotated grant: %v", err)
 	}
@@ -203,28 +204,28 @@ func TestTokenSourceConcurrentCallersShareOneRefresh(t *testing.T) {
 func TestRefreshIsFencedOnTheCredentialGeneration(t *testing.T) {
 	cases := []struct {
 		name   string
-		mutate func(t *testing.T, sqlDB execer)
+		mutate func(t *testing.T, sqlDB execer, id string)
 	}{
-		{"reauthorized", func(t *testing.T, db execer) {
-			_, err := db.Exec(`UPDATE mcp_servers SET oauth_generation = 'newer' WHERE id = 'helper'`)
+		{"reauthorized", func(t *testing.T, db execer, id string) {
+			_, err := db.Exec(`UPDATE mcp_servers SET oauth_generation = 'newer' WHERE id = ?`, id)
 			if err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"switched to manual", func(t *testing.T, db execer) {
-			_, err := db.Exec(`UPDATE mcp_servers SET auth_mode = 'manual', oauth_generation = '' WHERE id = 'helper'`)
+		{"switched to manual", func(t *testing.T, db execer, id string) {
+			_, err := db.Exec(`UPDATE mcp_servers SET auth_mode = 'manual', oauth_generation = '' WHERE id = ?`, id)
 			if err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"deleted", func(t *testing.T, db execer) {
-			_, err := db.Exec(`DELETE FROM mcp_servers WHERE id = 'helper'`)
+		{"deleted", func(t *testing.T, db execer, id string) {
+			_, err := db.Exec(`DELETE FROM mcp_servers WHERE id = ?`, id)
 			if err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"another destination", func(t *testing.T, db execer) {
-			_, err := db.Exec(`UPDATE mcp_servers SET url = 'https://elsewhere.example/mcp' WHERE id = 'helper'`)
+		{"another destination", func(t *testing.T, db execer, id string) {
+			_, err := db.Exec(`UPDATE mcp_servers SET url = 'https://elsewhere.example/mcp' WHERE id = ?`, id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -237,13 +238,13 @@ func TestRefreshIsFencedOnTheCredentialGeneration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tc.mutate(t, g.sqlDB)
+			tc.mutate(t, g.sqlDB, g.id)
 			g.clock.Advance(time.Hour)
 			if _, err := source.Token(context.Background()); !errors.Is(err, ErrGrantStale) {
 				t.Fatalf("refresh against a moved row = %v, want ErrGrantStale", err)
 			}
 			// The stored grant is untouched and the source is finished.
-			if _, err := g.grants.Load(context.Background(), "helper"); tc.name != "deleted" && err != nil {
+			if _, err := g.grants.Load(context.Background(), g.id); tc.name != "deleted" && err != nil {
 				t.Fatalf("a stale refresh disturbed the stored grant: %v", err)
 			}
 			calls := g.as.RefreshCount()
@@ -299,7 +300,7 @@ func TestTokenWithoutRefreshTokenExpiresQuietly(t *testing.T) {
 	g := newGrantFixture(t)
 	g.cred.RefreshToken = ""
 	g.install(g.cred, mcp.AuthModeOAuth, g.cred.Generation)
-	g.grants.Retire("helper")
+	g.grants.Retire(g.id)
 	g.clock.Advance(time.Hour)
 	source, _, err := g.grants.Resolve(context.Background(), g.row())
 	if err != nil {
@@ -319,7 +320,7 @@ func TestTokenWithoutExpiryIsNeverRefreshed(t *testing.T) {
 	g := newGrantFixture(t)
 	g.cred.ExpiresAtMicros = 0
 	g.install(g.cred, mcp.AuthModeOAuth, g.cred.Generation)
-	g.grants.Retire("helper")
+	g.grants.Retire(g.id)
 	source, _, err := g.grants.Resolve(context.Background(), g.row())
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +332,7 @@ func TestTokenWithoutExpiryIsNeverRefreshed(t *testing.T) {
 	if g.as.RefreshCount() != 0 {
 		t.Fatal("a token without an expiry was refreshed")
 	}
-	g.grants.Retire("helper")
+	g.grants.Retire(g.id)
 	if _, err := source.Token(context.Background()); !errors.Is(err, ErrGrantRetired) {
 		t.Fatalf("retired source = %v, want ErrGrantRetired", err)
 	}
@@ -359,7 +360,7 @@ func TestGrantApprovalSurvivesSealingAndRefresh(t *testing.T) {
 		},
 		Now: g.clock.Now,
 	})
-	stored, err := reopened.Load(g.ctx, "helper")
+	stored, err := reopened.Load(g.ctx, g.id)
 	if err != nil || !stored.AllowPrivateNetwork {
 		t.Fatalf("sealed grant approval = %+v, %v; want it carried", stored, err)
 	}
@@ -374,7 +375,7 @@ func TestGrantApprovalSurvivesSealingAndRefresh(t *testing.T) {
 	if len(seen) != 1 || seen[0].destination != g.cred.TokenEndpoint || !seen[0].allow {
 		t.Fatalf("refresh requests = %+v; want the token endpoint under the approval", seen)
 	}
-	rotated, err := reopened.Load(g.ctx, "helper")
+	rotated, err := reopened.Load(g.ctx, g.id)
 	if err != nil || !rotated.AllowPrivateNetwork {
 		t.Fatalf("rotated grant approval = %+v, %v; want it carried", rotated, err)
 	}
@@ -403,7 +404,7 @@ func TestGrantApprovalRevocation(t *testing.T) {
 	}
 	revoke := func(t *testing.T, g *grantFixture) {
 		t.Helper()
-		if _, err := g.sqlDB.Exec(`UPDATE mcp_servers SET allow_private_network = 0 WHERE id = 'helper'`); err != nil {
+		if _, err := g.sqlDB.Exec(`UPDATE mcp_servers SET allow_private_network = 0 WHERE id = ?`, g.id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -427,7 +428,7 @@ func TestGrantApprovalRevocation(t *testing.T) {
 		if len(seen) != 1 || seen[0].allow {
 			t.Fatalf("refresh requests = %+v; want the token endpoint without the approval", seen)
 		}
-		rotated, err := store.Load(g.ctx, "helper")
+		rotated, err := store.Load(g.ctx, g.id)
 		if err != nil || rotated.AllowPrivateNetwork {
 			t.Fatalf("rotated grant approval = %+v, %v; want the withdrawal sealed", rotated, err)
 		}
@@ -452,7 +453,7 @@ func TestGrantApprovalRevocation(t *testing.T) {
 		if len(seen) != 1 || !seen[0].allow {
 			t.Fatalf("refresh requests = %+v; want the one approved dial", seen)
 		}
-		after, err := store.Load(g.ctx, "helper")
+		after, err := store.Load(g.ctx, g.id)
 		if err != nil || !after.AllowPrivateNetwork {
 			t.Fatalf("the refused refresh disturbed the stored grant: %+v, %v", after, err)
 		}
@@ -495,7 +496,7 @@ func TestGrantApprovalRevocation(t *testing.T) {
 		if after := len(g.as.Requests()); after != before {
 			t.Fatalf("provider requests = %d, want %d: the refused refresh never left", after, before)
 		}
-		sealed, err := store.Load(g.ctx, "helper")
+		sealed, err := store.Load(g.ctx, g.id)
 		if err != nil || !sealed.AllowPrivateNetwork {
 			t.Fatalf("the refused refresh disturbed the stored grant: %+v, %v", sealed, err)
 		}
@@ -508,7 +509,7 @@ func TestGrantApprovalRevocation(t *testing.T) {
 func TestGrantCallbackBinding(t *testing.T) {
 	t.Run("binding survives sealing and refresh", func(t *testing.T) {
 		g := newGrantFixture(t)
-		sealed, err := g.grants.Load(g.ctx, "helper")
+		sealed, err := g.grants.Load(g.ctx, g.id)
 		if err != nil {
 			t.Fatalf("load the sealed grant: %v", err)
 		}
@@ -528,7 +529,7 @@ func TestGrantCallbackBinding(t *testing.T) {
 		if _, err := source.Token(g.ctx); err != nil {
 			t.Fatalf("refresh: %v", err)
 		}
-		rotated, err := reopened.Load(g.ctx, "helper")
+		rotated, err := reopened.Load(g.ctx, g.id)
 		if err != nil {
 			t.Fatalf("load the rotated grant: %v", err)
 		}
@@ -538,7 +539,7 @@ func TestGrantCallbackBinding(t *testing.T) {
 		}
 		// The rotated grant still holds a client usable at its own
 		// callback: a fresh prepare neither registers nor asks again.
-		prep, err := g.service(nil).Prepare(g.ctx, g.session, testCallback, "", "helper", "/plugins/catalog")
+		prep, err := g.service(nil).Prepare(g.ctx, g.session, testCallback, "", g.id, "/plugins/catalog")
 		if err != nil {
 			t.Fatalf("prepare after rotation: %v", err)
 		}
@@ -566,7 +567,7 @@ func TestGrantCallbackBinding(t *testing.T) {
 		if _, err := source.Token(g.ctx); err != nil {
 			t.Fatalf("legacy grant refresh: %v", err)
 		}
-		refreshed, err := reopened.Load(g.ctx, "helper")
+		refreshed, err := reopened.Load(g.ctx, g.id)
 		if err != nil {
 			t.Fatalf("load the refreshed legacy grant: %v", err)
 		}
@@ -578,13 +579,13 @@ func TestGrantCallbackBinding(t *testing.T) {
 		// saved client: it registers its own, leaving the working grant
 		// untouched until a replacement commits.
 		svc := g.service(nil)
-		if _, err := svc.Prepare(g.ctx, g.session, testCallback, "", "helper", "/plugins/catalog"); err != nil {
+		if _, err := svc.Prepare(g.ctx, g.session, testCallback, "", g.id, "/plugins/catalog"); err != nil {
 			t.Fatalf("prepare over a legacy grant: %v", err)
 		}
 		if len(g.as.Clients()) != 2 {
 			t.Fatalf("dynamic registrations = %d; want the new sign-in to register its own client", len(g.as.Clients()))
 		}
-		after, err := reopened.Load(g.ctx, "helper")
+		after, err := reopened.Load(g.ctx, g.id)
 		if err != nil {
 			t.Fatalf("load the grant after the new sign-in: %v", err)
 		}

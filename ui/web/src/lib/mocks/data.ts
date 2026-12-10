@@ -208,6 +208,11 @@ export const PROVIDER_SEED_DATA: Array<{
 	}
 ]
 
+/** The seeded MCP servers' ids: UUIDs, as the backend mints them. */
+export const NOTES_SERVER_ID = '71db25de-e64b-49c1-b580-22b160ae00af'
+export const GITHUB_SERVER_ID = '85377062-c9e4-472d-adda-21938c62940d'
+export const LOCAL_NOTES_SERVER_ID = '972f1d36-c54b-485d-bdf5-26bd29ac43d4'
+
 /** The installed catalog: built-in search defaults ON; the seeded MCP
  * tools are explicitly disabled to exercise saved global opt-outs. */
 const TOOL_SEEDS: ToolRow[] = [
@@ -219,32 +224,32 @@ const TOOL_SEEDS: ToolRow[] = [
 		kind: 'builtin'
 	},
 	{
-		id: 'notes-mcp:search_notes',
+		id: `${NOTES_SERVER_ID}:search_notes`,
 		name: 'search_notes',
 		description: 'Full-text search across the local notes store.',
 		enabled: false,
 		kind: 'mcp',
-		serverId: 'notes-mcp',
+		serverId: NOTES_SERVER_ID,
 		definitionJson:
 			'{"name":"search_notes","description":"Full-text search across the local notes store.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}'
 	},
 	{
-		id: 'notes-mcp:fetch_note',
+		id: `${NOTES_SERVER_ID}:fetch_note`,
 		name: 'fetch_note',
 		description: 'Reads one note by id.',
 		enabled: false,
 		kind: 'mcp',
-		serverId: 'notes-mcp',
+		serverId: NOTES_SERVER_ID,
 		definitionJson:
 			'{"name":"fetch_note","description":"Reads one note by id.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}'
 	},
 	{
-		id: 'local-notes:echo',
+		id: `${LOCAL_NOTES_SERVER_ID}:echo`,
 		name: 'echo',
 		description: 'Echoes its input text.',
 		enabled: false,
 		kind: 'mcp',
-		serverId: 'local-notes',
+		serverId: LOCAL_NOTES_SERVER_ID,
 		definitionJson:
 			'{"name":"echo","description":"Echoes its input text.","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}'
 	}
@@ -256,6 +261,8 @@ const TOOL_SEEDS: ToolRow[] = [
 export interface McpServerRow {
 	id: string
 	name: string
+	/** The model-facing tool prefix, generated from the name. */
+	toolPrefix: string
 	/** "http" | "stdio" */
 	transport: 'http' | 'stdio'
 	url?: string
@@ -293,8 +300,9 @@ const CATALOG_ROW_SNAPSHOT: CatalogServerDetail = {
 
 const MCP_SERVER_SEEDS: McpServerRow[] = [
 	{
-		id: 'notes-mcp',
+		id: NOTES_SERVER_ID,
 		name: 'Notes MCP',
+		toolPrefix: 'Notes_MCP',
 		transport: 'http',
 		url: 'http://127.0.0.1:3333/mcp',
 		headerKeys: ['Authorization'],
@@ -304,8 +312,9 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		allowPlaintext: true
 	},
 	{
-		id: 'github-mcp',
+		id: GITHUB_SERVER_ID,
 		name: 'GitHub',
+		toolPrefix: 'GitHub',
 		transport: 'http',
 		url: 'https://api.githubcopilot.com/mcp/',
 		headerKeys: ['Authorization'],
@@ -316,8 +325,9 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		catalog: CATALOG_ROW_SNAPSHOT
 	},
 	{
-		id: 'local-notes',
+		id: LOCAL_NOTES_SERVER_ID,
 		name: 'Local Notes',
+		toolPrefix: 'Local_Notes',
 		transport: 'stdio',
 		command: 'npx',
 		args: ['-y', '@modelcontextprotocol/server-filesystem', '/tmp/notes'],
@@ -343,6 +353,10 @@ const CATALOG_SEEDS: CatalogServerDetail[] = [
 		description:
 			'Repos, issues and pull requests from the official GitHub MCP server.',
 		transports: ['http', 'stdio'],
+		// The published remote advertises OAuth sign-in, so its card
+		// offers Connect — and the seeded GitHub server makes the prefix
+		// taken, the mock's own conflict path.
+		oauthSupported: true,
 		iconUrl: 'https://github.com/favicon.ico',
 		repositoryUrl: 'https://github.com/github/github-mcp-server'
 	},
@@ -664,9 +678,9 @@ export function createSeedData(): MockStore {
 
 	// One explicit opt-out: scribe disabled fetch_note, so enabling that
 	// tool globally must still leave this agent without it.
-	store.agentDisabledTools.get('scribe')?.add('notes-mcp:fetch_note')
+	store.agentDisabledTools.get('scribe')?.add(`${NOTES_SERVER_ID}:fetch_note`)
 	// Scribe also uses the notes server, so the opt-out is visible in an
 	// otherwise usable group.
-	store.agentMcpGates.get('scribe')?.set('notes-mcp', true)
+	store.agentMcpGates.get('scribe')?.set(NOTES_SERVER_ID, true)
 	return store
 }

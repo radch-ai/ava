@@ -31,7 +31,7 @@ func (r *Registry) Catalog() []apitypes.Tool { return r.catalog }
 func (r *Registry) MCP() *mcp.Manager { return r.mcpManager }
 
 // Invokable returns the executable registered under a tool id.
-// Built-in ids hit the static map; MCP catalog ids — "{slug}:{remote}",
+// Built-in ids hit the static map; MCP catalog ids — "{id}:{remote}",
 // the colon never reaches a model — route to the owning server's cached
 // client. An unknown or unsynced id is a miss, not a failure: callers
 // treat it as an inert listing.
@@ -39,11 +39,11 @@ func (r *Registry) Invokable(id string) (tool.InvokableTool, bool) {
 	if impl, ok := r.invokables[id]; ok {
 		return impl, true
 	}
-	slug, remote, found := strings.Cut(id, ":")
+	serverID, remote, found := strings.Cut(id, ":")
 	if !found {
 		return nil, false
 	}
-	client, ok := r.mcpManager.Get(slug)
+	client, ok := r.mcpManager.Get(serverID)
 	if !ok {
 		return nil, false
 	}

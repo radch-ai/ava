@@ -21,7 +21,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpauth"
 	"github.com/radch-ai/ava/backend/internal/mcptest"
-	"github.com/radch-ai/ava/backend/internal/names"
 	"github.com/radch-ai/ava/backend/internal/oauthtest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
@@ -96,14 +95,14 @@ func sealOAuthGrant(t *testing.T, sqlDB *sql.DB, as *oauthtest.Server, resource 
 
 // runHelperEcho resolves the agent's tools and invokes the helper's
 // echo tool, returning its output.
-func runHelperEcho(t *testing.T, svc *backend.RunService, agentID string) (string, *backend.Scrubber) {
+func runHelperEcho(t *testing.T, svc *backend.RunService, agentID, serverID string) (string, *backend.Scrubber) {
 	t.Helper()
 	resolved, err := svc.AgentTools(context.Background(), agentID)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
 	for i, info := range resolved.Infos {
-		if info.Name == mcp.ModelName("helper", "echo") {
+		if info.Name == mcp.ToolName("Helper", "echo") {
 			out, err := resolved.Impls[i].InvokableRun(context.Background(), `{"text":"oauth round"}`)
 			if err != nil {
 				t.Fatalf("echo through the stored grant: %v", err)
@@ -122,28 +121,25 @@ func TestMcpOAuthGrantServesAgentToolsAcrossRestart(t *testing.T) {
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "research", Name: "Research", Icon: "globe"})
 	as := oauthtest.Start(t)
 	resource := mcptest.Start(t, mcptest.WithOAuth(as.URL, as.IsValidAccessToken))
-	testdb.SeedMcpServer(t, sqlDB, "helper", resource.URL)
-	if !names.Valid("helper") {
-		t.Fatal("fixture id must be a valid server name")
-	}
-	cred := sealOAuthGrant(t, sqlDB, as, resource, "helper", "gen-1")
+	helperID := testdb.SeedMcpServer(t, sqlDB, "Helper", resource.URL)
+	cred := sealOAuthGrant(t, sqlDB, as, resource, helperID, "gen-1")
 
 	// Boot discovers the protected server through the sealed grant.
 	svc := bootBackend(t, sqlDB)
-	if _, err := queries.GetTool(ctx, "helper:echo"); err != nil {
+	if _, err := queries.GetTool(ctx, mcp.CatalogID(helperID, "echo")); err != nil {
 		t.Fatalf("boot did not publish the protected server's tools: %v", err)
 	}
-	for _, id := range []string{"helper:echo"} {
+	for _, id := range []string{mcp.CatalogID(helperID, "echo")} {
 		if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{Enabled: 1, ID: id}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
-		AgentID: "research", ServerID: "helper", Enabled: 1,
+		AgentID: "research", ServerID: helperID, Enabled: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	out, scrubber := runHelperEcho(t, svc, "research")
+	out, scrubber := runHelperEcho(t, svc, "research", helperID)
 	if out != "oauth round" {
 		t.Fatalf("echo = %q through the stored grant", out)
 	}
@@ -154,13 +150,13 @@ func TestMcpOAuthGrantServesAgentToolsAcrossRestart(t *testing.T) {
 	// A restart loses nothing: boot serves the sealed credential again.
 	svc.CloseTools()
 	svc = bootBackend(t, sqlDB)
-	if out, _ := runHelperEcho(t, svc, "research"); out != "oauth round" {
+	if out, _ := runHelperEcho(t, svc, "research", helperID); out != "oauth round" {
 		t.Fatalf("echo after restart = %q", out)
 	}
 
 	// The server switch still gates the tools.
 	svc.CloseTools()
-	if _, err := queries.ToggleMcpServerEnabled(ctx, db.ToggleMcpServerEnabledParams{Enabled: 0, ID: "helper"}); err != nil {
+	if _, err := queries.ToggleMcpServerEnabled(ctx, db.ToggleMcpServerEnabledParams{Enabled: 0, ID: helperID}); err != nil {
 		t.Fatal(err)
 	}
 	svc = bootBackend(t, sqlDB)
@@ -169,7 +165,7 @@ func TestMcpOAuthGrantServesAgentToolsAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, info := range resolved.Infos {
-		if info.Name == mcp.ModelName("helper", "echo") {
+		if info.Name == mcp.ToolName("Helper", "echo") {
 			t.Fatal("a disabled server's tool entered the turn set")
 		}
 	}
@@ -177,14 +173,14 @@ func TestMcpOAuthGrantServesAgentToolsAcrossRestart(t *testing.T) {
 	// Without the grant the protected server refuses the connection:
 	// the token, not the row, is what unlocked it.
 	svc.CloseTools()
-	if _, err := queries.ToggleMcpServerEnabled(ctx, db.ToggleMcpServerEnabledParams{Enabled: 1, ID: "helper"}); err != nil {
+	if _, err := queries.ToggleMcpServerEnabled(ctx, db.ToggleMcpServerEnabledParams{Enabled: 1, ID: helperID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sqlDB.Exec(`UPDATE mcp_servers SET auth_mode = 'manual', oauth_generation = '' WHERE id = 'helper'`); err != nil {
+	if _, err := sqlDB.Exec(`UPDATE mcp_servers SET auth_mode = 'manual', oauth_generation = '' WHERE id = ?`, helperID); err != nil {
 		t.Fatal(err)
 	}
 	bootBackend(t, sqlDB)
-	row, err := queries.GetMcpServer(ctx, "helper")
+	row, err := queries.GetMcpServer(ctx, helperID)
 	if err != nil || !row.LastError.Valid {
 		t.Fatalf("a manual row connected to the protected server: %+v %v", row, err)
 	}

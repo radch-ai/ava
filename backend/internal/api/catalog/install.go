@@ -87,9 +87,12 @@ func (s *Service) install(ctx context.Context, name string) (apitypes.CatalogIns
 func installTemplate(entry registryEntry) apitypes.CatalogInstallTemplate {
 	server := entry.Server
 	tpl := apitypes.CatalogInstallTemplate{
-		Name:       server.Name,
-		Title:      boundText(server.Title, maxTemplateString),
-		Transports: transportsOf(server),
+		Name:        server.Name,
+		InstallName: boundText(server.Title, maxTemplateString),
+		Transports:  transportsOf(server),
+	}
+	if strings.TrimSpace(tpl.InstallName) == "" {
+		tpl.InstallName = server.Name
 	}
 	if remote, ok := firstHTTPRemote(server); ok {
 		// A bulk wall of header names is omitted wholesale — the

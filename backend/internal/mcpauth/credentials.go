@@ -21,7 +21,7 @@ import (
 // blob so a token refresh never rewrites a settings edit. The record is
 // bound to the server id, the canonical resource, the issuer and the
 // credential generation the row carries; use and writes check that
-// binding, so a reused slug or a delayed refresh cannot cross grants.
+// binding, so a reused id or a delayed refresh cannot cross grants.
 
 // Grant entry address and kind in the runtime vault.
 const (

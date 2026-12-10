@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
@@ -63,11 +62,10 @@ func UpdateAgentConfig(queries *db.Queries) api.Handler {
 		// as one unit. A rename is a plain column write: the unique
 		// index answers a taken name.
 		if req.Name != nil {
-			name := strings.TrimSpace(*req.Name)
+			name, problem := api.CheckName(*req.Name)
 			if name == "" {
 				return api.WriteError(w, http.StatusBadRequest, "Agent name is required")
 			}
-			name, problem := api.CheckName(name)
 			if problem != "" {
 				return api.WriteError(w, http.StatusBadRequest, problem)
 			}

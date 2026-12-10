@@ -34,9 +34,11 @@ func bootBackend(t *testing.T, sqlDB *sql.DB) *backend.RunService {
 
 // seedMcpServer inserts one HTTP server row pointing at url; the fixture
 // listens on loopback, so the destination approval is part of the row.
+// The id is the fixture's opaque label: boot discovery never parses it.
 func seedMcpServer(t *testing.T, sqlDB *sql.DB, id, url string, timeoutMs int64) {
 	t.Helper()
 	testdb.SeedMcpServer(t, sqlDB, id, url, func(arg *db.CreateMcpServerParams) {
+		arg.ID = id
 		arg.Name = "Test " + id
 		arg.TimeoutMs = sql.NullInt64{Int64: timeoutMs, Valid: true}
 	})
@@ -94,7 +96,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	}
 	for _, remote := range []string{"echo", long} {
 		for _, info := range gated.Infos {
-			if info.Name == mcp.ModelName("helper", remote) {
+			if info.Name == mcp.ToolName("Test_helper", remote) {
 				t.Fatalf("globally disabled tool %q entered the run set", remote)
 			}
 		}
@@ -111,7 +113,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	for _, remote := range []string{"echo", long} {
 		var found tool.InvokableTool
 		for i, impl := range resolved.Impls {
-			if resolved.Infos[i].Name == mcp.ModelName("helper", remote) {
+			if resolved.Infos[i].Name == mcp.ToolName("Test_helper", remote) {
 				found = impl
 			}
 		}
@@ -162,6 +164,91 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 			t.Fatal("stale tool still in the agent's list after prune")
 		}
 	}
+}
+
+// A rename reaches the very next prompt: names are built per turn from
+// the stored prefix, not fixed at discovery.
+func TestRenameChangesTheNextPromptNames(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	ctx := t.Context()
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "research", Name: "Research", Icon: "globe"})
+	srv := mcptest.Start(t)
+	seedMcpServer(t, sqlDB, "helper", srv.URL, 5000)
+	svc := bootBackend(t, sqlDB)
+
+	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
+		AgentID: "research", ServerID: "helper", Enabled: 1,
+	}); err != nil {
+		t.Fatalf("approve mcp gate: %v", err)
+	}
+	if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
+		Enabled: 1, ID: mcp.CatalogID("helper", "echo"),
+	}); err != nil {
+		t.Fatalf("enable echo: %v", err)
+	}
+
+	resolved, err := svc.AgentTools(ctx, "research")
+	if err != nil {
+		t.Fatalf("agent tools: %v", err)
+	}
+	if !advertises(resolved, "Test_helper__echo") {
+		t.Fatalf("first-prompt names = %v, want Test_helper__echo", advertisedNames(resolved))
+	}
+	if len(resolved.Servers) != 1 || resolved.Servers[0] != (backend.RunServer{
+		ID: "helper", Name: "Test helper", Prefix: "Test_helper",
+	}) {
+		t.Fatalf("servers = %+v", resolved.Servers)
+	}
+
+	row, err := queries.GetMcpServer(ctx, "helper")
+	if err != nil {
+		t.Fatalf("get server: %v", err)
+	}
+	if err := queries.UpdateMcpServer(ctx, db.UpdateMcpServerParams{
+		ID: row.ID, Name: "Renamed Helper", ToolPrefix: mcp.ServerPrefix("Renamed Helper"),
+		Transport: row.Transport, Command: row.Command, Args: row.Args, EnvKeys: row.EnvKeys,
+		InheritEnv: row.InheritEnv, ProcessAck: row.ProcessAck, Url: row.Url,
+		HeaderKeys: row.HeaderKeys, TimeoutMs: row.TimeoutMs,
+		AllowPrivateNetwork: row.AllowPrivateNetwork, AllowPlaintext: row.AllowPlaintext,
+		CatalogName: row.CatalogName, CatalogTitle: row.CatalogTitle,
+		CatalogDescription: row.CatalogDescription, CatalogIconUrl: row.CatalogIconUrl,
+		CatalogTransports: row.CatalogTransports, CatalogRepositoryUrl: row.CatalogRepositoryUrl,
+		CatalogWebsiteUrl: row.CatalogWebsiteUrl, CatalogVersion: row.CatalogVersion,
+	}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	renamed, err := svc.AgentTools(ctx, "research")
+	if err != nil {
+		t.Fatalf("agent tools after rename: %v", err)
+	}
+	if !advertises(renamed, "Renamed_Helper__echo") {
+		t.Fatalf("post-rename names = %v, want Renamed_Helper__echo", advertisedNames(renamed))
+	}
+	if renamed.Servers[0].Name != "Renamed Helper" || renamed.Servers[0].Prefix != "Renamed_Helper" {
+		t.Fatalf("post-rename servers = %+v", renamed.Servers)
+	}
+	if _, err := queries.GetTool(ctx, mcp.CatalogID("helper", "echo")); err != nil {
+		t.Fatalf("rename moved the catalog id: %v", err)
+	}
+}
+
+func advertises(tts backend.RunTools, name string) bool {
+	for _, info := range tts.Infos {
+		if info.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func advertisedNames(tts backend.RunTools) []string {
+	names := make([]string, 0, len(tts.Infos))
+	for _, info := range tts.Infos {
+		names = append(names, info.Name)
+	}
+	return names
 }
 
 // A dead server never fails boot: its row explains itself, and no tools

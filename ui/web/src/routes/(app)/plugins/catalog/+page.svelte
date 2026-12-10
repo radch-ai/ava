@@ -9,12 +9,17 @@
 		CatalogInstallTemplate,
 		CatalogServer
 	} from '#lib/types/catalog'
+	import type { CreateMcpServerRequest } from '#lib/types/mcp'
 	import { errorMessage } from '#lib/utils/errors'
 	import { invalidate, snapshot } from '$app/navigation'
 	import { resolve } from '$app/paths'
 	import CatalogEntry from '../CatalogEntry.svelte'
 	import McpServerDialog from '../McpServerDialog.svelte'
-	import { CATALOG_OAUTH_KEY, type CatalogOAuthContext } from '../oauth-flow'
+	import {
+		CATALOG_OAUTH_KEY,
+		type CatalogOAuthContext,
+		isPrefixConflict
+	} from '../oauth-flow'
 
 	// One heading per listing; the buttons above choose which is live.
 	const SOURCE_HEADERS: Record<
@@ -64,6 +69,10 @@
 	// state and the one-shot template that prefills it.
 	let setupOpen = $state(false)
 	let setupTemplate = $state<CatalogInstallTemplate | undefined>(undefined)
+	// Connect mode: a card's Connect found its prefix taken, so the dialog
+	// opens as the Add form that signs in instead of saving.
+	let connectMode = $state(false)
+	let connectNotice = $state<string | null>(null)
 
 	// Connect is the layout's flow: it owns the banner and the setup dialog.
 	const oauth = getContext<CatalogOAuthContext | undefined>(CATALOG_OAUTH_KEY)
@@ -214,29 +223,44 @@
 		void load()
 	}
 
-	// A + resolves the entry's published connection definition and hands
-	// it to the setup dialog as a new-server draft. Failure stays on the
-	// page: no blank form, no server created.
-	async function install(entry: CatalogServer): Promise<void> {
-		if (installingName || connectingName) return
+	// One template read, stale-guarded across a source change: failure
+	// reports above the browsable grid — no blank form, no server created.
+	async function loadTemplate(
+		entry: CatalogServer
+	): Promise<CatalogInstallTemplate | null> {
 		const generation = loadGeneration
 		installingName = entry.name
 		installError = null
 		try {
 			const template = await getCatalogInstall(entry.name)
-			if (generation !== loadGeneration) return
-			setupTemplate = template
-			setupOpen = true
+			if (generation !== loadGeneration) return null
+			return template
 		} catch (e) {
-			if (generation !== loadGeneration) return
+			if (generation !== loadGeneration) return null
 			installError = errorMessage(e, 'Failed to load the catalog template')
+			return null
 		} finally {
 			installingName = null
 		}
 	}
 
+	// A + resolves the entry's published connection definition and hands
+	// it to the setup dialog as a new-server draft.
+	async function install(entry: CatalogServer): Promise<void> {
+		if (installingName || connectingName) return
+		connectMode = false
+		connectNotice = null
+		setupTemplate = undefined
+		const template = await loadTemplate(entry)
+		if (!template) return
+		setupTemplate = template
+		setupOpen = true
+	}
+
 	// A failed preparation reports through the layout's banner; a
-	// successful one replaces this page with the provider.
+	// successful one replaces this page with the provider. A taken tool
+	// prefix is the one failure the dialog owns: it opens as the Add form,
+	// prefilled from the template, signing in instead of saving.
 	async function connect(entry: CatalogServer): Promise<void> {
 		if (connectingName || installingName) return
 		connectingName = entry.name
@@ -246,9 +270,29 @@
 				entry.title || entry.name,
 				resolve('/(app)/plugins/catalog')
 			)
+		} catch (e) {
+			if (!isPrefixConflict(e)) return
+			const template = await loadTemplate(entry)
+			if (!template) return
+			connectMode = true
+			connectNotice = errorMessage(
+				e,
+				'Another server already uses that tool prefix.'
+			)
+			setupTemplate = template
+			setupOpen = true
 		} finally {
 			connectingName = null
 		}
+	}
+
+	// The dialog's draft signs in with exactly the fields on screen; the
+	// layout owns the provider flow and the setup dialog.
+	function signIn(body: CreateMcpServerRequest): Promise<void> {
+		return (
+			oauth?.signIn(body, body.name, resolve('/(app)/plugins/catalog')) ??
+			Promise.resolve()
+		)
 	}
 </script>
 
@@ -389,6 +433,13 @@
 <McpServerDialog
 	bind:open={setupOpen}
 	template={setupTemplate}
+	connect={connectMode}
+	notice={connectNotice ?? undefined}
+	onsignin={signIn}
 	onsaved={() => void invalidate('plugins:sidebar')}
-	onclose={() => (setupTemplate = undefined)}
+	onclose={() => {
+		setupTemplate = undefined
+		connectMode = false
+		connectNotice = null
+	}}
 />

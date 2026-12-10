@@ -6,9 +6,14 @@
 		type CatalogOAuthContext
 	} from '#routes/plugins/oauth-flow'
 
-	let { connect }: CatalogOAuthContext = $props()
+	let {
+		connect,
+		signIn = async () => {}
+	}: Partial<CatalogOAuthContext> & Pick<CatalogOAuthContext, 'connect'> =
+		$props()
 	setContext<CatalogOAuthContext>(CATALOG_OAUTH_KEY, {
-		connect: (target, name, returnTo) => connect(target, name, returnTo)
+		connect: (target, name, returnTo) => connect(target, name, returnTo),
+		signIn: (request, name, returnTo) => signIn(request, name, returnTo)
 	})
 </script>
 

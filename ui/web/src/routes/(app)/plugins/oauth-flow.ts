@@ -4,12 +4,16 @@
  * Callers own their busy state; this module owns the redirect guard.
  */
 
+import { HTTPError } from 'ky'
 import type { OAuthNotice } from '#lib/services/oauth'
 import { prepareOAuth, startOAuth } from '#lib/services/oauth'
+import type { CreateMcpServerRequest } from '#lib/types/mcp'
 import type { OAuthClientSetup, StartOAuthRequest } from '#lib/types/oauth'
 import { errorMessage } from '#lib/utils/errors'
 
 export type OAuthTarget = { catalogName: string } | { serverId: string }
+/** The Add dialog's unsaved install: signed in before anything is stored. */
+export type SignInTarget = OAuthTarget | { request: CreateMcpServerRequest }
 
 /** The catalog layout's contract with the grid and every detail page. */
 export interface CatalogOAuthContext {
@@ -18,6 +22,18 @@ export interface CatalogOAuthContext {
 		name: string,
 		returnTo: string
 	) => Promise<void>
+	/** Sign in the Add dialog's own draft; any failure rejects with the
+	 * backend's message, so the dialog stays open and shows it. */
+	signIn: (
+		request: CreateMcpServerRequest,
+		name: string,
+		returnTo: string
+	) => Promise<void>
+}
+
+/** A taken tool prefix: the one failure a caller may turn into a prefill. */
+export function isPrefixConflict(e: unknown): boolean {
+	return e instanceof HTTPError && e.response.status === 409
 }
 
 export const CATALOG_OAUTH_KEY = 'plugins:catalog-oauth'
@@ -28,7 +44,8 @@ export interface ConnectOptions {
 	/** The plugin label shown when the attempt fails. */
 	name: string
 	onSetup: (setup: OAuthClientSetup, attemptId: string) => void
-	onNotice: (notice: OAuthNotice) => void
+	/** Owns the failure banner; absent, failures reject to the caller. */
+	onNotice?: (notice: OAuthNotice) => void
 	/** Defaults to a full-page navigation. */
 	navigate?: (url: string) => void
 	/** Asked before any navigation. When the user moved to another page
@@ -67,14 +84,15 @@ function follow(raw: string, navigate?: (url: string) => void): void {
 
 /** Open a sign-in attempt and either redirect or ask for client setup. */
 export async function connectOAuth(
-	target: OAuthTarget,
+	target: SignInTarget,
 	options: ConnectOptions
 ): Promise<void> {
 	try {
-		const prepared = await prepareOAuth({
-			...target,
-			returnTo: options.returnTo
-		})
+		const prepared = await prepareOAuth(
+			'request' in target
+				? { request: target.request, returnTo: options.returnTo }
+				: { ...target, returnTo: options.returnTo }
+		)
 		if (prepared.setup) {
 			options.onSetup(prepared.setup, prepared.attemptId)
 			return
@@ -83,7 +101,15 @@ export async function connectOAuth(
 		if (options.mayProceed && !options.mayProceed()) return
 		follow(prepared.authorizeUrl, options.navigate)
 	} catch (e) {
-		options.onNotice(oauthFailure(options.name, e))
+		// A taken prefix is the caller's decision — the dialog opens with
+		// the conflict and its own prefilled fields; the banner would
+		// steal it.
+		if (isPrefixConflict(e)) throw e
+		if (options.onNotice) {
+			options.onNotice(oauthFailure(options.name, e))
+			return
+		}
+		throw e
 	}
 }
 

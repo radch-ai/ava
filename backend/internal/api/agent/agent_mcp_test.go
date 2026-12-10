@@ -28,7 +28,9 @@ func mcpStore(t *testing.T) (*db.Queries, *sql.DB) {
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "research", Name: "Research", Icon: "globe",
 	})
-	testdb.SeedMcpServer(t, sqlDB, "github", "https://github.example/mcp")
+	testdb.SeedMcpServer(t, sqlDB, "github", "https://github.example/mcp", func(p *db.CreateMcpServerParams) {
+		p.ID = "github"
+	})
 	for _, id := range []string{"github:search", "github:issues"} {
 		if _, err := sqlDB.Exec(
 			`INSERT INTO tools (id, name, description, enabled, kind, server_id, definition_json) VALUES (?, ?, '', 0, 'mcp', 'github', '{}')`,

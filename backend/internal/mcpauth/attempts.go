@@ -34,6 +34,10 @@ const (
 const (
 	TargetCatalog = "catalog"
 	TargetServer  = "server"
+	// TargetDraft signs in a dialog's unsaved install: the target
+	// carries the dialog's own fields, and nothing is stored until the
+	// callback commits.
+	TargetDraft = "draft"
 )
 
 // AttemptLifetime is exactly how long a prepared sign-in stays usable,
@@ -59,13 +63,18 @@ type Target struct {
 	Ref  string `json:"ref"`  // catalog name or installed server id
 	// Endpoint is the MCP endpoint the grant must bind to.
 	Endpoint string `json:"endpoint"`
-	// A new install: its display name, slug, catalog snapshot and
-	// destination approvals.
+	// A new install: its display name, the tool prefix generated from
+	// that name at prepare, the catalog snapshot and the destination
+	// approvals.
 	Name                string                        `json:"name,omitempty"`
-	Slug                string                        `json:"slug,omitempty"`
+	ToolPrefix          string                        `json:"toolPrefix,omitempty"`
 	Detail              *apitypes.CatalogServerDetail `json:"detail,omitempty"`
 	AllowPrivateNetwork bool                          `json:"allowPrivateNetwork,omitempty"`
 	AllowPlaintext      bool                          `json:"allowPlaintext,omitempty"`
+	// A draft install: the dialog's own connection fields, carried
+	// through the sealed attempt to the commit that writes them.
+	Headers   map[string]string `json:"headers,omitempty"`
+	TimeoutMs *int64            `json:"timeoutMs,omitempty"`
 	// An installed server: the stored auth the commit is fenced on.
 	// Its static headers are read at commit time, never sealed into the
 	// pending attempt.

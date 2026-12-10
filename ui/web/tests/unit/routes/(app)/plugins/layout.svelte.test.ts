@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
+import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import * as mcpService from '#lib/services/mcp'
 import * as toolsService from '#lib/services/tools'
 import type {
@@ -10,6 +11,8 @@ import type {
 } from '#lib/types/installed'
 import { goto, invalidate } from '$app/navigation'
 import LayoutHost from './LayoutHost.svelte'
+
+const OFF_SERVER_ID = 'd67985ae-af5d-40da-aec8-c9a5377c9252'
 
 // The layout's sidebar never hits the network; the service layer is a
 // spy. Its data is the lean installed listing: id, name, switch.
@@ -56,13 +59,13 @@ vi.mock('$app/paths', () => ({
 }))
 
 const healthy: InstalledServerRef = {
-	id: 'notes-mcp',
+	id: NOTES_SERVER_ID,
 	name: 'Notes MCP',
 	enabled: true
 }
 
 const disabledServer: InstalledServerRef = {
-	id: 'off-mcp',
+	id: OFF_SERVER_ID,
 	name: 'Off MCP',
 	enabled: false
 }
@@ -113,7 +116,7 @@ describe('plugins layout sidebar structure', () => {
 		await expect.element(link).toBeVisible()
 		await expect
 			.element(link)
-			.toHaveAttribute('href', '/plugins/installed/mcp/notes-mcp')
+			.toHaveAttribute('href', `/plugins/installed/mcp/${NOTES_SERVER_ID}`)
 	})
 
 	it('the search pill filters only matching installed rows', async () => {
@@ -188,7 +191,7 @@ describe('plugins layout sidebar row actions', () => {
 		await page.getByRole('button', { name: 'Actions for Notes MCP' }).click()
 		await page.getByRole('menuitem', { name: 'Disable' }).click()
 
-		expect(mcpService.updateMcpServer).toHaveBeenCalledWith('notes-mcp', {
+		expect(mcpService.updateMcpServer).toHaveBeenCalledWith(NOTES_SERVER_ID, {
 			enabled: false
 		})
 		await vi.waitFor(() =>
@@ -200,9 +203,9 @@ describe('plugins layout sidebar row actions', () => {
 
 	it('also refreshes an open detail page when its own row is toggled', async () => {
 		routeState.id = installedRoute
-		urlState.pathname = '/plugins/installed/mcp/notes-mcp'
+		urlState.pathname = `/plugins/installed/mcp/${NOTES_SERVER_ID}`
 		paramsState.kind = 'mcp'
-		paramsState.id = 'notes-mcp'
+		paramsState.id = NOTES_SERVER_ID
 		try {
 			render(LayoutHost, { installed: listing([healthy]) })
 
@@ -246,7 +249,7 @@ describe('plugins layout sidebar row actions', () => {
 		expect(mcpService.deleteMcpServer).not.toHaveBeenCalled()
 
 		await page.getByRole('button', { name: 'Delete server' }).click()
-		expect(mcpService.deleteMcpServer).toHaveBeenCalledWith('notes-mcp')
+		expect(mcpService.deleteMcpServer).toHaveBeenCalledWith(NOTES_SERVER_ID)
 		await vi.waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
 		)
@@ -254,9 +257,9 @@ describe('plugins layout sidebar row actions', () => {
 
 	it('leaves for the index when the open server is deleted from the sidebar', async () => {
 		routeState.id = installedRoute
-		urlState.pathname = '/plugins/installed/mcp/notes-mcp'
+		urlState.pathname = `/plugins/installed/mcp/${NOTES_SERVER_ID}`
 		paramsState.kind = 'mcp'
-		paramsState.id = 'notes-mcp'
+		paramsState.id = NOTES_SERVER_ID
 		try {
 			render(LayoutHost, { installed: listing([healthy]) })
 
@@ -265,7 +268,7 @@ describe('plugins layout sidebar row actions', () => {
 			await page.getByRole('button', { name: 'Delete server' }).click()
 
 			await vi.waitFor(() =>
-				expect(mcpService.deleteMcpServer).toHaveBeenCalledWith('notes-mcp')
+				expect(mcpService.deleteMcpServer).toHaveBeenCalledWith(NOTES_SERVER_ID)
 			)
 			await vi.waitFor(() =>
 				expect(goto).toHaveBeenCalledWith('/plugins/catalog')

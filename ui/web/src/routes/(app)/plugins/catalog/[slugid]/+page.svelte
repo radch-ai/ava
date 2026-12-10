@@ -2,7 +2,10 @@
 	import { getContext } from 'svelte'
 	import { getCatalogInstall } from '#lib/services/catalog'
 	import type { CatalogInstallTemplate } from '#lib/types/catalog'
-	import type { McpServerWithToolsResponse } from '#lib/types/mcp'
+	import type {
+		CreateMcpServerRequest,
+		McpServerWithToolsResponse
+	} from '#lib/types/mcp'
 	import { errorMessage } from '#lib/utils/errors'
 	import { goto, invalidate } from '$app/navigation'
 	import { resolve } from '$app/paths'
@@ -13,7 +16,11 @@
 	import InfoGrid from '../../detail/InfoGrid.svelte'
 	import PluginHeader from '../../detail/PluginHeader.svelte'
 	import McpServerDialog from '../../McpServerDialog.svelte'
-	import { CATALOG_OAUTH_KEY, type CatalogOAuthContext } from '../../oauth-flow'
+	import {
+		CATALOG_OAUTH_KEY,
+		type CatalogOAuthContext,
+		isPrefixConflict
+	} from '../../oauth-flow'
 	import type { PageData } from './$types'
 
 	let { data }: { data: PageData } = $props()
@@ -46,25 +53,41 @@
 	let addError = $state<string | null>(null)
 	let setupOpen = $state(false)
 	let setupTemplate = $state<CatalogInstallTemplate | undefined>(undefined)
+	// Connect mode: Connect found its prefix taken, so the dialog opens as
+	// the Add form that signs in instead of saving.
+	let connectMode = $state(false)
+	let connectNotice = $state<string | null>(null)
 
 	// Connect is the layout's flow: the banner and setup dialog live there.
 	const oauth = getContext<CatalogOAuthContext | undefined>(CATALOG_OAUTH_KEY)
 	let connecting = $state(false)
 
-	async function add(): Promise<void> {
-		if (installing) return
+	async function loadTemplate(): Promise<CatalogInstallTemplate | null> {
 		installing = true
 		addError = null
 		try {
-			setupTemplate = await getCatalogInstall(detail.name)
-			setupOpen = true
+			return await getCatalogInstall(detail.name)
 		} catch (e) {
 			addError = errorMessage(e, 'Failed to load the catalog template')
+			return null
 		} finally {
 			installing = false
 		}
 	}
 
+	async function add(): Promise<void> {
+		if (installing) return
+		connectMode = false
+		connectNotice = null
+		setupTemplate = undefined
+		const template = await loadTemplate()
+		if (!template) return
+		setupTemplate = template
+		setupOpen = true
+	}
+
+	// A taken prefix opens the Add form prefilled, signing in instead of
+	// saving; every other failure reports through the layout's banner.
 	async function connect(): Promise<void> {
 		if (connecting || installing) return
 		connecting = true
@@ -74,9 +97,26 @@
 				label,
 				page.url.pathname
 			)
+		} catch (e) {
+			if (!isPrefixConflict(e)) return
+			const template = await loadTemplate()
+			if (!template) return
+			connectMode = true
+			connectNotice = errorMessage(
+				e,
+				'Another server already uses that tool prefix.'
+			)
+			setupTemplate = template
+			setupOpen = true
 		} finally {
 			connecting = false
 		}
+	}
+
+	function signIn(body: CreateMcpServerRequest): Promise<void> {
+		return (
+			oauth?.signIn(body, body.name, page.url.pathname) ?? Promise.resolve()
+		)
 	}
 
 	// A save from this page lands on the new server's own page: its
@@ -136,6 +176,13 @@
 <McpServerDialog
 	bind:open={setupOpen}
 	template={setupTemplate}
+	connect={connectMode}
+	notice={connectNotice ?? undefined}
+	onsignin={signIn}
 	{onsaved}
-	onclose={() => (setupTemplate = undefined)}
+	onclose={() => {
+		setupTemplate = undefined
+		connectMode = false
+		connectNotice = null
+	}}
 />

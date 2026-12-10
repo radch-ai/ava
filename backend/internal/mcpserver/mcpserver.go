@@ -41,7 +41,7 @@ type Secrets struct {
 }
 
 // EntryName is the runtime-vault entry holding a server's secrets.
-func EntryName(slug string) string { return "mcp-server/" + slug }
+func EntryName(id string) string { return "mcp-server/" + id }
 
 // bootDiscoveryParallel bounds concurrent boot dials: one hung or slow
 // server costs its own handshake timeout, never a serial queue of them.
@@ -225,7 +225,7 @@ func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 			return nil, fmt.Errorf("%w: %w", errStaging, err)
 		}
 	}
-	if err := upsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed, enableNewTools, commit); err != nil {
+	if err := upsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed, client.Instructions(), enableNewTools, commit); err != nil {
 		// Nothing was committed: the live generation keeps serving.
 		client.Discard()
 		return nil, err
@@ -238,7 +238,7 @@ func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 // catalog transaction, and the manager install advance as one critical
 // section, so the published definition and the live implementation
 // never come from different generations. Entries persist for the
-// process lifetime, bounded by distinct server slugs (same trade as
+// process lifetime, bounded by distinct server ids (same trade as
 // api.Throttle's key map).
 var pubLocks = keyedMutex{keys: map[string]*sync.Mutex{}}
 
@@ -298,14 +298,14 @@ const (
 
 // UpsertListing publishes one server's listing: it revalidates the
 // server's current configuration and authority inside the write
-// transaction (the discovery fence), rejects a model name another
-// server already owns (the alias digest's residual hash-collision
-// guard), then upserts every tool with its definition, prunes what
-// the server no longer reports, and marks the
+// transaction (the discovery fence), then upserts every tool with its
+// definition, prunes what the server no longer reports, and marks the
 // catalog active — one transaction, so readers (the catalog page, a
 // run's tool resolution) never see a torn or half-published listing.
-func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool) error {
-	return upsertListing(ctx, sqlDB, vaultStore, serverID, cfg, listed, enableNewTools, listingCommit{})
+// instructions is the scrubbed initialize reply, stored beside the
+// generation it was discovered with.
+func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, enableNewTools bool) error {
+	return upsertListing(ctx, sqlDB, vaultStore, serverID, cfg, listed, instructions, enableNewTools, listingCommit{})
 }
 
 // listingCommit is what a publication transaction does around the
@@ -320,13 +320,13 @@ type listingCommit struct {
 
 // upsertListing is UpsertListing with the commit's row write and
 // credential cutover inside the same transaction.
-func upsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool, commit listingCommit) error {
+func upsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, enableNewTools bool, commit listingCommit) error {
 	tx, err := sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin listing sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := upsertListingTx(ctx, tx, vaultStore, serverID, cfg, listed, enableNewTools, commit); err != nil {
+	if err := upsertListingTx(ctx, tx, vaultStore, serverID, cfg, listed, instructions, enableNewTools, commit); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -336,7 +336,7 @@ func upsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 // transaction: the row write and the credential cutover land first, so
 // the fence below reads exactly the state the client was verified
 // against.
-func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, enableNewTools bool, commit listingCommit) error {
+func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, enableNewTools bool, commit listingCommit) error {
 	queries := db.New(tx)
 	if commit.before != nil {
 		if err := commit.before(ctx, queries); err != nil {
@@ -378,28 +378,6 @@ func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, s
 	}
 	if !maps.Equal(storedHeaders, cfg.Headers) || !maps.Equal(storedEnv, cfg.Env) {
 		return errStaleGeneration{serverID: serverID, reason: "credentials changed during discovery"}
-	}
-
-	others, err := queries.ListOtherServerToolNames(ctx, sql.NullString{String: serverID, Valid: true})
-	if err != nil {
-		return fmt.Errorf("list sibling tool names: %w", err)
-	}
-	taken := make(map[string]string, len(others))
-	for _, other := range others {
-		if !other.ServerID.Valid {
-			continue
-		}
-		server := other.ServerID.String
-		taken[mcp.ModelName(server, other.Name)] = server
-	}
-	for _, tool := range listed {
-		if owner, clash := taken[mcp.ModelName(serverID, tool.Remote)]; clash {
-			return &mcp.CatalogError{
-				Code: mcp.CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("model tool name %q already belongs to server %q",
-					mcp.ModelName(serverID, tool.Remote), owner),
-			}
-		}
 	}
 
 	// Chunked multi-row upsert: 1,024 single inserts cost ~50ms of
@@ -454,6 +432,11 @@ func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, s
 		CatalogState: CatalogActive, ID: serverID,
 	}); err != nil {
 		return fmt.Errorf("activate catalog %q: %w", serverID, err)
+	}
+	if err := queries.SetMcpServerInstructions(ctx, db.SetMcpServerInstructionsParams{
+		Instructions: instructions, ID: serverID,
+	}); err != nil {
+		return fmt.Errorf("store instructions for %q: %w", serverID, err)
 	}
 	return nil
 }

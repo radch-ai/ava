@@ -40,7 +40,9 @@ func TestGetInstalledEmptyIsNonNull(t *testing.T) {
 func TestGetInstalledListsServersThenBuiltins(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
-	testdb.SeedMcpServer(t, sqlDB, "srv", "http://127.0.0.1:9/mcp")
+	testdb.SeedMcpServer(t, sqlDB, "srv", "http://127.0.0.1:9/mcp", func(p *db.CreateMcpServerParams) {
+		p.ID = "srv"
+	})
 	if _, err := sqlDB.Exec(`UPDATE mcp_servers SET enabled = 0 WHERE id = 'srv'`); err != nil {
 		t.Fatalf("disable server: %v", err)
 	}

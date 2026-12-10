@@ -305,9 +305,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "github remote header and oci package",
 			json: githubServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.github.github/github-mcp-server",
-				Title:      "GitHub",
-				Transports: []string{"http", "stdio"},
+				Name:        "io.github.github/github-mcp-server",
+				InstallName: "GitHub",
+				Transports:  []string{"http", "stdio"},
 				Remote: &apitypes.CatalogRemoteInstall{
 					URL:         "https://api.githubcopilot.com/mcp/",
 					HeaderNames: []string{"Authorization"},
@@ -323,9 +323,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "context7 remote and npm env",
 			json: context7ServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.github.upstash/context7",
-				Title:      "Context7",
-				Transports: []string{"http", "stdio"},
+				Name:        "io.github.upstash/context7",
+				InstallName: "Context7",
+				Transports:  []string{"http", "stdio"},
 				Remote: &apitypes.CatalogRemoteInstall{
 					URL: "https://mcp.context7.com/mcp",
 				},
@@ -340,9 +340,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "firebase positional runtime argument",
 			json: firebaseServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.google/firebase",
-				Title:      "Firebase",
-				Transports: []string{"stdio"},
+				Name:        "io.google/firebase",
+				InstallName: "Firebase",
+				Transports:  []string{"stdio"},
 				Stdio: &apitypes.CatalogStdioInstall{
 					Command: "npx",
 					Args:    []string{"-y", "firebase-tools", "mcp"},
@@ -353,9 +353,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "chrome devtools stdio only",
 			json: chromeDevtoolsServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.google.chrome-devtools/chrome-devtools-mcp",
-				Title:      "Chrome DevTools",
-				Transports: []string{"stdio"},
+				Name:        "io.google.chrome-devtools/chrome-devtools-mcp",
+				InstallName: "Chrome DevTools",
+				Transports:  []string{"stdio"},
 				Stdio: &apitypes.CatalogStdioInstall{
 					Command: "npx",
 					Args:    []string{"-y", "chrome-devtools-mcp"},
@@ -366,9 +366,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "stripe remote without headers",
 			json: stripeServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.stripe.stripe-mcp",
-				Title:      "Stripe",
-				Transports: []string{"http"},
+				Name:        "io.stripe.stripe-mcp",
+				InstallName: "Stripe",
+				Transports:  []string{"http"},
 				Remote: &apitypes.CatalogRemoteInstall{
 					URL: "https://mcp.stripe.com",
 				},
@@ -378,18 +378,18 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "sse remote and unknown runner configure manually",
 			json: sseOnlyServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/sse-only",
-				Title:      "SSE Only",
-				Transports: []string{"stdio", "sse"},
+				Name:        "io.demo/sse-only",
+				InstallName: "SSE Only",
+				Transports:  []string{"stdio", "sse"},
 			},
 		},
 		{
 			name: "mongodb bulk env wall omitted",
 			json: mongodbServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.mongodb.mongodb/mcp-server",
-				Title:      "MongoDB",
-				Transports: []string{"stdio"},
+				Name:        "io.mongodb.mongodb/mcp-server",
+				InstallName: "MongoDB",
+				Transports:  []string{"stdio"},
 				Stdio: &apitypes.CatalogStdioInstall{
 					Command: "npx",
 					Args:    []string{"-y", "mongodb-mcp-server"},
@@ -400,9 +400,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "bulk env wall keeps token-derived names",
 			json: envWallServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/env-wall",
-				Title:      "Env Wall",
-				Transports: []string{"stdio"},
+				Name:        "io.demo/env-wall",
+				InstallName: "Env Wall",
+				Transports:  []string{"stdio"},
 				Stdio: &apitypes.CatalogStdioInstall{
 					Command:  "docker",
 					Args:     []string{"run", "-i", "--rm", "-e", "DEMO_TOKEN", "ghcr.io/demo/wall:1"},
@@ -414,9 +414,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "names outside their grammar are dropped",
 			json: badNamesServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/bad-names",
-				Title:      "Bad Names",
-				Transports: []string{"http", "stdio"},
+				Name:        "io.demo/bad-names",
+				InstallName: "Bad Names",
+				Transports:  []string{"http", "stdio"},
 				Remote: &apitypes.CatalogRemoteInstall{
 					URL:         "https://names.example/mcp",
 					HeaderNames: []string{"Authorization"},
@@ -432,8 +432,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "header wall deduped and capped",
 			json: headerWallServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/header-wall",
-				Transports: []string{"http"},
+				Name:        "io.demo/header-wall",
+				InstallName: "io.demo/header-wall",
+				Transports:  []string{"http"},
 				Remote: &apitypes.CatalogRemoteInstall{
 					URL: "https://wall.example/mcp",
 				},
@@ -443,9 +444,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "package-argument env placeholder forwards to docker",
 			json: envPackageServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/env-in-package",
-				Title:      "Env In Package",
-				Transports: []string{"stdio"},
+				Name:        "io.demo/env-in-package",
+				InstallName: "Env In Package",
+				Transports:  []string{"stdio"},
 				Stdio: &apitypes.CatalogStdioInstall{
 					Command: "docker",
 					Args: []string{
@@ -460,18 +461,18 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "argument dump skipped as unambiguous garbage",
 			json: argDumpServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/arg-dump",
-				Title:      "Arg Dump",
-				Transports: []string{"stdio"},
+				Name:        "io.demo/arg-dump",
+				InstallName: "Arg Dump",
+				Transports:  []string{"stdio"},
 			},
 		},
 		{
 			name: "oversized strings dropped, long title cut",
 			json: longStringsServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/long-strings",
-				Title:      strings.Repeat("T", 256),
-				Transports: []string{"stdio"},
+				Name:        "io.demo/long-strings",
+				InstallName: strings.Repeat("T", 256),
+				Transports:  []string{"stdio"},
 				Stdio: &apitypes.CatalogStdioInstall{
 					Command: "npx",
 					Args:    []string{"-y", "long-server", "ok"},
@@ -482,9 +483,9 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 			name: "oversized identifier skips the package",
 			json: oversizedIdentifierServerJSON,
 			want: apitypes.CatalogInstallTemplate{
-				Name:       "io.demo/long-identifier",
-				Title:      "Long Identifier",
-				Transports: []string{"stdio"},
+				Name:        "io.demo/long-identifier",
+				InstallName: "Long Identifier",
+				Transports:  []string{"stdio"},
 			},
 		},
 	}
@@ -509,6 +510,22 @@ func TestInstallMapsRegistryEntry(t *testing.T) {
 	}
 }
 
+// An entry without a published title installs under its registry name.
+func TestInstallNameFallsBackToTheRegistryName(t *testing.T) {
+	fake := newFakeRegistry(t, entryJSON(headerWallServerJSON))
+	svc, err := New(fake.srv.URL, time.Hour, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doInstall(t, svc, "/catalog/install?name="+url.QueryEscape("io.demo/header-wall"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, body(rec))
+	}
+	if got := decodeTemplate(t, rec); got.InstallName != "io.demo/header-wall" {
+		t.Fatalf("installName = %q, want the registry name", got.InstallName)
+	}
+}
+
 // The github fixture pins the exact wire shape the UI typegen
 // consumes: blank-value names only, never published secrets.
 func TestInstallWireShape(t *testing.T) {
@@ -522,12 +539,16 @@ func TestInstallWireShape(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rec.Code, body(rec))
 	}
-	want := `{"name":"io.github.github/github-mcp-server","title":"GitHub","transports":["http","stdio"],` +
+	want := `{"name":"io.github.github/github-mcp-server","installName":"GitHub","transports":["http","stdio"],` +
 		`"remote":{"url":"https://api.githubcopilot.com/mcp/","headerNames":["Authorization"]},` +
 		`"stdio":{"command":"docker","args":["run","-i","--rm","-e","GITHUB_PERSONAL_ACCESS_TOKEN","-p","127.0.0.1:8085:8085","-e","GITHUB_OAUTH_CALLBACK_PORT=8085","ghcr.io/github/github-mcp-server:2.3.0"],` +
 		`"envNames":["GITHUB_PERSONAL_ACCESS_TOKEN"]}}`
 	if body(rec) != want {
 		t.Fatalf("wire body = %s\nwant %s", body(rec), want)
+	}
+	// Without a published title the install name is the registry name.
+	if !strings.Contains(want, `"installName":"GitHub"`) {
+		t.Fatal("fixture lost its title")
 	}
 	// The lookup path carries the full name as one encoded segment.
 	if got := fake.URLsHit(); len(got) != 1 || !strings.HasSuffix(got[0], "/v0.1/servers/io.github.github%2Fgithub-mcp-server/versions/latest") {

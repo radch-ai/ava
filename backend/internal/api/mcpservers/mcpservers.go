@@ -18,8 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"modernc.org/sqlite"
-
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
@@ -33,22 +31,11 @@ const (
 	// maxTimeoutMs is the administrator's call ceiling in
 	// milliseconds — one source for the bound.
 	maxTimeoutMs = int64(tooladmission.MaxCallTimeout / time.Millisecond)
-	// sqliteConstraintPrimaryKey is the SQLITE_CONSTRAINT extended code
-	// a duplicate slug insert raises (mcp_servers.id is the primary key).
-	sqliteConstraintPrimaryKey = 1555
 )
 
-// isServerConflict reports whether err is the insert's slug or name
-// conflict — the same 409 either way, never a 500.
-func isServerConflict(err error) bool {
-	if api.IsUniqueConstraint(err) {
-		return true
-	}
-	var sqliteErr *sqlite.Error
-	if !errors.As(err, &sqliteErr) {
-		return false
-	}
-	return sqliteErr.Code() == sqliteConstraintPrimaryKey
+// prefixConflictBody is the one 409 of a taken prefix.
+func prefixConflictBody(prefix string) string {
+	return fmt.Sprintf("Another server already uses the tool prefix %q. Change the name.", prefix)
 }
 
 // boolInt maps a policy flag to its 0/1 column form.
@@ -281,11 +268,11 @@ func maskedURL(raw string) string {
 }
 
 // discoveredTools renders a listing for create/refresh responses.
-func discoveredTools(slug string, listed []mcp.ListedTool) []apitypes.McpDiscoveredTool {
+func discoveredTools(id string, listed []mcp.ListedTool) []apitypes.McpDiscoveredTool {
 	out := make([]apitypes.McpDiscoveredTool, 0, len(listed))
 	for _, t := range listed {
 		out = append(out, apitypes.McpDiscoveredTool{
-			ID:          mcp.CatalogID(slug, t.Remote),
+			ID:          mcp.CatalogID(id, t.Remote),
 			Name:        t.Remote,
 			Description: t.Description,
 		})
@@ -296,22 +283,22 @@ func discoveredTools(slug string, listed []mcp.ListedTool) []apitypes.McpDiscove
 // sealSecrets seals the one runtime blob for a server. Called
 // with the full effective secrets: a patch that replaces only the
 // header map clears the rest.
-func sealSecrets(ctx context.Context, vaultStore *vault.Store, slug string, secrets mcpserver.Secrets) error {
-	return sealSecretsVia(ctx, slug, secrets, func(kind string, blob []byte) error {
-		return vaultStore.Put(ctx, vault.NameRuntime, mcpserver.EntryName(slug), kind, blob, nil)
+func sealSecrets(ctx context.Context, vaultStore *vault.Store, id string, secrets mcpserver.Secrets) error {
+	return sealSecretsVia(ctx, id, secrets, func(kind string, blob []byte) error {
+		return vaultStore.Put(ctx, vault.NameRuntime, mcpserver.EntryName(id), kind, blob, nil)
 	})
 }
 
 // sealSecretsThrough is sealSecrets inside the caller's open transaction,
 // so the blob commits with the row it belongs to.
-func sealSecretsThrough(ctx context.Context, vaultStore *vault.Store, queries *db.Queries, slug string, secrets mcpserver.Secrets) error {
-	return sealSecretsVia(ctx, slug, secrets, func(kind string, blob []byte) error {
-		return vaultStore.PutThrough(ctx, queries, vault.NameRuntime, mcpserver.EntryName(slug), kind, blob, nil)
+func sealSecretsThrough(ctx context.Context, vaultStore *vault.Store, queries *db.Queries, id string, secrets mcpserver.Secrets) error {
+	return sealSecretsVia(ctx, id, secrets, func(kind string, blob []byte) error {
+		return vaultStore.PutThrough(ctx, queries, vault.NameRuntime, mcpserver.EntryName(id), kind, blob, nil)
 	})
 }
 
 // sealSecretsVia encodes the blob and hands it to put.
-func sealSecretsVia(ctx context.Context, slug string, secrets mcpserver.Secrets, put func(kind string, blob []byte) error) error {
+func sealSecretsVia(ctx context.Context, id string, secrets mcpserver.Secrets, put func(kind string, blob []byte) error) error {
 	blob, err := json.Marshal(secrets)
 	if err != nil {
 		return fmt.Errorf("encode secrets: %w", err)
@@ -321,8 +308,8 @@ func sealSecretsVia(ctx context.Context, slug string, secrets mcpserver.Secrets,
 
 // storedSecretsThrough reads a server's static blob inside the caller's
 // transaction: a cutover fences the snapshot it verified against.
-func storedSecretsThrough(ctx context.Context, vaultStore *vault.Store, queries *db.Queries, slug string) (mcpserver.Secrets, bool, error) {
-	blob, _, err := vaultStore.GetThrough(ctx, queries, vault.NameRuntime, mcpserver.EntryName(slug))
+func storedSecretsThrough(ctx context.Context, vaultStore *vault.Store, queries *db.Queries, id string) (mcpserver.Secrets, bool, error) {
+	blob, _, err := vaultStore.GetThrough(ctx, queries, vault.NameRuntime, mcpserver.EntryName(id))
 	if errors.Is(err, vault.ErrNotFound) {
 		return mcpserver.Secrets{}, false, nil
 	}

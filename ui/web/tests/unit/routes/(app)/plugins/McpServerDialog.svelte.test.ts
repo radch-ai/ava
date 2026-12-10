@@ -9,6 +9,7 @@ import {
 } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
+import { LOCAL_NOTES_SERVER_ID, NOTES_SERVER_ID } from '#lib/mocks/data'
 import * as mcpService from '#lib/services/mcp'
 import type { CatalogInstallTemplate } from '#lib/types/catalog'
 import type { McpServer, McpServerWithToolsResponse } from '#lib/types/mcp'
@@ -23,7 +24,7 @@ vi.mock('#lib/services/mcp', () => ({
 // One HTTP server with a loopback endpoint and both approvals granted:
 // the state an operator reaches by editing the flags.
 const server: McpServer = {
-	id: 'notes-mcp',
+	id: NOTES_SERVER_ID,
 	authMode: 'manual',
 	name: 'Notes MCP',
 	transport: 'http',
@@ -70,7 +71,7 @@ describe('McpServerDialog edit patch', () => {
 
 		// The patch shape is the claim: a rename carries no connection
 		// fields, whatever the shared browser page's render count.
-		expect(mcpService.updateMcpServer).toHaveBeenCalledWith('notes-mcp', {
+		expect(mcpService.updateMcpServer).toHaveBeenCalledWith(NOTES_SERVER_ID, {
 			name: 'Notes MCP Renamed'
 		})
 		expect(onsaved).toHaveBeenCalledOnce()
@@ -96,7 +97,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{ headers: { Authorization: 'Bearer abc' } }
 		)
 
@@ -108,7 +109,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{ headers: {} }
 		)
 	})
@@ -125,7 +126,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{ headers: {} }
 		)
 	})
@@ -143,7 +144,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{ clearTimeoutMs: true }
 		)
 	})
@@ -206,7 +207,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{ allowPrivateNetwork: false }
 		)
 
@@ -220,7 +221,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{ allowPlaintext: true }
 		)
 	})
@@ -234,7 +235,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{
 				url: 'https://mcp.example.com/mcp',
 				allowPrivateNetwork: false,
@@ -252,7 +253,7 @@ describe('McpServerDialog edit patch', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{
 				url: 'https://mcp.example.com/mcp',
 				allowPrivateNetwork: true,
@@ -320,7 +321,7 @@ describe('McpServerDialog create', () => {
 // One stdio server with a sealed env value: the state an operator
 // reaches by installing a local process.
 const stdioServer: McpServer = {
-	id: 'local-notes',
+	id: LOCAL_NOTES_SERVER_ID,
 	name: 'Local Notes',
 	authMode: 'manual',
 	transport: 'stdio',
@@ -405,7 +406,7 @@ describe('McpServerDialog stdio', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'local-notes',
+			LOCAL_NOTES_SERVER_ID,
 			{ env: { NOTES_TOKEN: 'abc' } }
 		)
 
@@ -422,7 +423,7 @@ describe('McpServerDialog stdio', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'local-notes',
+			LOCAL_NOTES_SERVER_ID,
 			{ env: {} }
 		)
 	})
@@ -450,7 +451,7 @@ describe('McpServerDialog stdio', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'local-notes',
+			LOCAL_NOTES_SERVER_ID,
 			{ command: 'uvx', acknowledgeProcessExecution: true }
 		)
 	})
@@ -471,7 +472,7 @@ describe('McpServerDialog stdio', () => {
 			.getByRole('button', { name: 'Save changes' })
 			.click({ force: true })
 		expect(mcpService.updateMcpServer).toHaveBeenCalledExactlyOnceWith(
-			'notes-mcp',
+			NOTES_SERVER_ID,
 			{ transport: 'stdio', command: 'npx', acknowledgeProcessExecution: true }
 		)
 	})
@@ -531,7 +532,7 @@ function templateSaved(): McpServerWithToolsResponse {
 
 const remoteTemplate: CatalogInstallTemplate = {
 	name: 'io.github.github/github-mcp-server',
-	title: 'GitHub',
+	installName: 'GitHub',
 	transports: ['http', 'stdio'],
 	remote: {
 		url: 'https://api.githubcopilot.com/mcp/',
@@ -541,7 +542,7 @@ const remoteTemplate: CatalogInstallTemplate = {
 
 const stdioOnlyTemplate: CatalogInstallTemplate = {
 	name: 'io.google.chrome-devtools/chrome-devtools-mcp',
-	title: 'Chrome DevTools',
+	installName: 'Chrome DevTools',
 	transports: ['stdio'],
 	stdio: {
 		command: 'npx',
@@ -771,5 +772,111 @@ describe('McpServerDialog catalog template', () => {
 
 		await expect.element(page.getByLabelText('Name')).toHaveValue('')
 		await expect.element(page.getByLabelText('URL')).toHaveValue('')
+	})
+})
+
+describe('McpServerDialog connect mode', () => {
+	beforeEach(() => {
+		vi.clearAllMocks()
+	})
+
+	afterEach(() => {
+		cleanup()
+	})
+
+	it('renders the connect title, the banner and the submit action', async () => {
+		const notice =
+			'Another server already uses the tool prefix "GitHub". Change the name.'
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			connect: true,
+			notice,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('button', { name: 'Sign in and connect' }))
+			.toBeVisible()
+		await expect.element(page.getByText(notice)).toBeVisible()
+		// Every field stays editable: the user fixes the name here.
+		await expect.element(page.getByLabelText('Name')).toHaveValue('GitHub')
+		await expect.element(page.getByLabelText('URL')).toBeEnabled()
+	})
+
+	it('submits the dialog body to the sign-in', async () => {
+		const onsignin = vi.fn().mockResolvedValue(undefined)
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			connect: true,
+			onsignin,
+			onsaved: vi.fn(),
+			onclose: vi.fn()
+		})
+
+		await page.getByLabelText('Name').fill('My GitHub')
+		await page.getByRole('button', { name: 'Sign in and connect' }).click()
+
+		await vi.waitFor(() => expect(onsignin).toHaveBeenCalledTimes(1))
+		expect(onsignin).toHaveBeenCalledWith(
+			expect.objectContaining({
+				name: 'My GitHub',
+				url: 'https://api.githubcopilot.com/mcp/',
+				catalogName: remoteTemplate.name,
+				headers: { Authorization: '' }
+			})
+		)
+		expect(mcpService.createMcpServer).not.toHaveBeenCalled()
+	})
+
+	it('keeps the dialog open with the failure and the fields', async () => {
+		const onsignin = vi
+			.fn()
+			.mockRejectedValue(new Error('The sign-in provider refused the request'))
+		const onsaved = vi.fn()
+		const onclose = vi.fn()
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			connect: true,
+			onsignin,
+			onsaved,
+			onclose
+		})
+
+		await page.getByLabelText('Name').fill('My GitHub')
+		await page.getByRole('button', { name: 'Sign in and connect' }).click()
+
+		await expect
+			.element(page.getByText('The sign-in provider refused the request'))
+			.toBeVisible()
+		await expect.element(page.getByLabelText('Name')).toHaveValue('My GitHub')
+		expect(mcpService.createMcpServer).not.toHaveBeenCalled()
+		expect(onsaved).not.toHaveBeenCalled()
+		expect(onclose).not.toHaveBeenCalled()
+	})
+
+	it('never reports a save when the sign-in starts', async () => {
+		const onsignin = vi.fn().mockResolvedValue(undefined)
+		const onsaved = vi.fn()
+		render(McpServerDialog, {
+			open: true,
+			template: remoteTemplate,
+			connect: true,
+			onsignin,
+			onsaved,
+			onclose: vi.fn()
+		})
+
+		await page.getByRole('button', { name: 'Sign in and connect' }).click()
+
+		await vi.waitFor(() => expect(onsignin).toHaveBeenCalledTimes(1))
+		expect(onsaved).not.toHaveBeenCalled()
+		expect(mcpService.createMcpServer).not.toHaveBeenCalled()
 	})
 })

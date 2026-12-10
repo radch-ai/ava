@@ -10,12 +10,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
-	"github.com/radch-ai/ava/backend/internal/names"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
@@ -33,10 +34,9 @@ const (
 
 // Flow errors: static text; the API layer maps them to answers.
 var (
-	ErrNoTarget       = errors.New("exactly one of catalogName or serverId is required")
+	ErrNoTarget       = errors.New("exactly one of catalogName, serverId or request is required")
 	ErrTargetNotFound = errors.New("the server or catalog entry was not found")
 	ErrNoEndpoint     = errors.New("this entry has no HTTP endpoint a sign-in can use; add it manually")
-	ErrNameConflict   = errors.New("a server with this name already exists")
 	ErrNoOAuth        = errors.New("this server does not advertise OAuth sign-in")
 	ErrIssuer         = errors.New("the sign-in response did not identify its issuer")
 	ErrIssuerMismatch = errors.New("the sign-in response came from a different issuer")
@@ -46,6 +46,24 @@ var (
 	ErrServerTarget   = errors.New("only HTTP servers support sign-in")
 	ErrSessionLost    = errors.New("the session that started this sign-in is no longer active")
 )
+
+// InvalidName is the name rule's answer for the name a catalog entry
+// gives: Problem is the message the API layer answers with.
+type InvalidName struct{ Problem string }
+
+func (e *InvalidName) Error() string {
+	return "the server name breaks the name rule: " + e.Problem
+}
+
+// PrefixConflict is the one conflict of a sign-in: another server already
+// uses the tool prefix this sign-in's name generates. Prepare raises it
+// before any sign-in work; the commit's insert raises it for the race
+// that read cannot see.
+type PrefixConflict struct{ Prefix string }
+
+func (e *PrefixConflict) Error() string {
+	return fmt.Sprintf("another server already uses the tool prefix %q", e.Prefix)
+}
 
 // SessionStore is the session check the sign-in flow needs.
 type SessionStore interface {
@@ -147,7 +165,13 @@ func (s *Service) Prepare(ctx context.Context, sessionID string, callback Callba
 	if err != nil {
 		return nil, err
 	}
+	return s.prepareTarget(ctx, sessionID, callback, target, returnTo)
+}
 
+// prepareTarget runs the provider half of a preparation for one resolved
+// target: resource and authorization-server discovery, client setup and
+// the sealed attempt row. Nothing is installed here.
+func (s *Service) prepareTarget(ctx context.Context, sessionID string, callback CallbackTarget, target Target, returnTo string) (*Preparation, error) {
 	ctx, cancel := context.WithTimeout(ctx, prepareBudget)
 	defer cancel()
 	probe := mcp.ProbeClient(target.Endpoint, target.AllowPrivateNetwork, target.AllowPlaintext)
@@ -255,6 +279,69 @@ func (s *Service) Prepare(ctx context.Context, sessionID string, callback Callba
 		return nil, err
 	}
 	return prep, nil
+}
+
+// Draft is the Add dialog's own install, signed in before anything is
+// stored: the fields exactly as the dialog holds them.
+type Draft struct {
+	ID          string
+	Name        string
+	CatalogName string
+	Endpoint    string
+	Headers     map[string]string
+	TimeoutMs   *int64
+	// AllowPrivateNetwork and AllowPlaintext are the approvals the
+	// dialog submitted with.
+	AllowPrivateNetwork bool
+	AllowPlaintext      bool
+}
+
+// ErrDraftCatalog marks a draft whose catalog entry cannot be resolved
+// now: the API answers it as the catalog's own unavailability.
+var ErrDraftCatalog = errors.New("draft catalog entry unusable")
+
+// PrepareDraft opens a sign-in for an unsaved install: the name rule and
+// the prefix check run first — a taken prefix must not cost a provider
+// round-trip — then the catalog snapshot resolves when the draft names
+// an entry, and the provider work runs like any other target.
+func (s *Service) PrepareDraft(ctx context.Context, sessionID string, callback CallbackTarget, d Draft, returnTo string) (*Preparation, error) {
+	if !callback.valid() {
+		return nil, ErrNoCallback
+	}
+	returnTo, err := ValidateReturnTo(returnTo)
+	if err != nil {
+		return nil, err
+	}
+	s.sweep(ctx)
+	name, problem := api.CheckServerName(d.Name)
+	if problem != "" {
+		return nil, &InvalidName{Problem: problem}
+	}
+	prefix := mcp.ServerPrefix(name)
+	taken, err := s.queries.McpServerPrefixTaken(ctx, prefix)
+	if err != nil {
+		return nil, fmt.Errorf("check tool prefix %q: %w", prefix, err)
+	}
+	if taken {
+		return nil, &PrefixConflict{Prefix: prefix}
+	}
+	var detail *apitypes.CatalogServerDetail
+	if d.CatalogName != "" {
+		if s.cfg.Catalog == nil {
+			return nil, fmt.Errorf("%w: no catalog configured", ErrDraftCatalog)
+		}
+		snap, err := s.cfg.Catalog.Metadata(ctx, d.CatalogName)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDraftCatalog, err)
+		}
+		detail = &snap
+	}
+	target := Target{
+		Kind: TargetDraft, Ref: d.ID, Endpoint: d.Endpoint, Name: name, ToolPrefix: prefix,
+		Detail: detail, Headers: d.Headers, TimeoutMs: d.TimeoutMs,
+		AllowPrivateNetwork: d.AllowPrivateNetwork, AllowPlaintext: d.AllowPlaintext,
+	}
+	return s.prepareTarget(ctx, sessionID, callback, target, returnTo)
 }
 
 // Start completes an advanced client setup for an owned setup attempt
@@ -376,7 +463,9 @@ func (s *Service) Exchange(ctx context.Context, cb *Callback, code, iss string) 
 	target := cb.Payload.Target
 	serverID := target.Ref
 	if target.Kind == TargetCatalog {
-		serverID = target.Slug
+		// A new install takes a fresh id, minted here — where a catalog
+		// target first becomes a server — and everything after keys by it.
+		serverID = uuid.NewString()
 	}
 	cred := &Credential{
 		ServerID:        serverID,
@@ -527,19 +616,29 @@ func (s *Service) resolveTarget(ctx context.Context, catalogName, serverID strin
 	if u, err := url.Parse(tpl.Remote.URL); err == nil && u.Scheme == "http" && !plain {
 		return Target{}, ErrNoEndpoint
 	}
-	name := displayName(tpl.Title, catalogName)
-	if !names.Valid(name) {
-		return Target{}, ErrNoEndpoint
+	// The catalog's own name, as given: the entry's title, else its
+	// registry name — the template carries exactly that choice.
+	name := tpl.InstallName
+	if strings.TrimSpace(name) == "" {
+		name = catalogName
 	}
-	slug := names.Slug(name)
-	if _, err := s.queries.GetMcpServer(ctx, slug); err == nil {
-		return Target{}, ErrNameConflict
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return Target{}, fmt.Errorf("check server %q: %w", slug, err)
+	name, problem := api.CheckServerName(name)
+	if problem != "" {
+		return Target{}, &InvalidName{Problem: problem}
+	}
+	// The prefix is read before any sign-in work: a taken one must not
+	// cost a provider discovery or an attempt.
+	prefix := mcp.ServerPrefix(name)
+	taken, err := s.queries.McpServerPrefixTaken(ctx, prefix)
+	if err != nil {
+		return Target{}, fmt.Errorf("check tool prefix %q: %w", prefix, err)
+	}
+	if taken {
+		return Target{}, &PrefixConflict{Prefix: prefix}
 	}
 	return Target{
 		Kind: TargetCatalog, Ref: catalogName, Endpoint: tpl.Remote.URL,
-		Name: name, Slug: slug, Detail: &detail,
+		Name: name, ToolPrefix: prefix, Detail: &detail,
 		AllowPrivateNetwork: private, AllowPlaintext: plain,
 	}, nil
 }
@@ -550,43 +649,4 @@ func usableEndpoint(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.Host != "" && u.User == nil &&
 		(u.Scheme == "https" || u.Scheme == "http") && !strings.ContainsAny(raw, "{}")
-}
-
-// displayName derives a valid server name from a catalog title — ASCII
-// letters and digits with single spaces — falling back to the words of
-// the registry name when the title yields nothing usable.
-func displayName(title, fallback string) string {
-	name := squeeze(title)
-	if name == "" {
-		name = squeeze(strings.NewReplacer("/", " ", ".", " ", "-", " ", "_", " ").Replace(fallback))
-	}
-	const limit = 80
-	if len(name) > limit {
-		cut := name[:limit]
-		if i := strings.LastIndexByte(cut, ' '); i > 0 {
-			cut = cut[:i]
-		}
-		name = cut
-	}
-	return name
-}
-
-// squeeze keeps letters and digits and collapses everything else to
-// single spaces.
-func squeeze(s string) string {
-	var b strings.Builder
-	space := false
-	for _, r := range s {
-		switch {
-		case r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
-			if space && b.Len() > 0 {
-				b.WriteByte(' ')
-			}
-			space = false
-			b.WriteRune(r)
-		default:
-			space = true
-		}
-	}
-	return b.String()
 }

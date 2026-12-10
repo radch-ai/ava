@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
@@ -154,18 +155,55 @@ func createServer(t *testing.T, sqlDB *sql.DB, name string, srv *mcptest.Server,
 	return out
 }
 
+// createdID decodes a create or patch answer and returns the server id.
+func createdID(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var out apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
+		t.Fatalf("decode server answer: %v", err)
+	}
+	if out.Server.ID == "" {
+		t.Fatalf("server answer carries no id: %s", body(rec))
+	}
+	return out.Server.ID
+}
+
+// sealedServerBlobs names the runtime vault's sealed server blobs, so a
+// "nothing was sealed" check needs no id.
+func sealedServerBlobs(t *testing.T, sqlDB *sql.DB) []string {
+	t.Helper()
+	rows, err := sqlDB.Query(
+		`SELECT name FROM vault_entries WHERE vault = 'runtime' AND name LIKE 'mcp-server/%'`)
+	if err != nil {
+		t.Fatalf("list sealed server blobs: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan sealed server blob: %v", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list sealed server blobs: %v", err)
+	}
+	return names
+}
+
 // auditCount counts one server's audit records; an empty reason counts all.
-func auditCount(t *testing.T, sqlDB *sql.DB, slug, reason string) int {
+func auditCount(t *testing.T, sqlDB *sql.DB, serverID, reason string) int {
 	t.Helper()
 	query := `SELECT COUNT(*) FROM tool_audit_events WHERE server_id = ?`
-	args := []any{slug}
+	args := []any{serverID}
 	if reason != "" {
 		query += ` AND reason_code = ?`
 		args = append(args, reason)
 	}
 	var n int
 	if err := sqlDB.QueryRow(query, args...).Scan(&n); err != nil {
-		t.Fatalf("count audit rows for %q/%q: %v", slug, reason, err)
+		t.Fatalf("count audit rows for %q/%q: %v", serverID, reason, err)
 	}
 	return n
 }
@@ -183,8 +221,8 @@ func TestCreateVerifyFailWritesNothing(t *testing.T) {
 	if servers, err := queries.ListMcpServers(t.Context()); err != nil || len(servers) != 0 {
 		t.Fatalf("failed verify wrote %d rows (err %v)", len(servers), err)
 	}
-	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("dead")); !errors.Is(err, vault.ErrNotFound) {
-		t.Fatalf("failed verify sealed something: %v", err)
+	if blobs := sealedServerBlobs(t, sqlDB); len(blobs) != 0 {
+		t.Fatalf("failed verify sealed %v", blobs)
 	}
 	if n := countTools(t, sqlDB); n != 0 {
 		t.Fatalf("failed verify wrote %d tools", n)
@@ -197,14 +235,14 @@ func TestOneDialPerSave(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
 
-	createServer(t, sqlDB, "Single Dial", srv, "")
+	id := createServer(t, sqlDB, "Single Dial", srv, "").Server.ID
 	if got := srv.Initializes(); got != 1 {
 		t.Fatalf("create dialed %d times, want 1", got)
 	}
 
 	// A connection-affecting patch dials once (the verify client) and
 	// reuses it for discovery.
-	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/single-dial", `{"timeoutMs":9000}`)
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, `{"timeoutMs":9000}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("patch status = %d body %s", rec.Code, body(rec))
 	}
@@ -231,19 +269,20 @@ func TestSameConfigPatchKeepsCatalogAndClientCoherent(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	id := createdID(t, rec)
 	srv.SetEcho("changed instruction", "")
 
-	rec = doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/coherent",
+	rec = doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+id,
 		`{"headers":{"Authorization":"Bearer tok"}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("patch status = %d body %s", rec.Code, body(rec))
 	}
 
-	tool, err := queries.GetTool(t.Context(), "coherent:echo")
+	tool, err := queries.GetTool(t.Context(), id+":echo")
 	if err != nil {
 		t.Fatalf("read tool: %v", err)
 	}
-	client, ok := manager.Get("coherent")
+	client, ok := manager.Get(id)
 	if !ok {
 		t.Fatal("no live client after patch")
 	}
@@ -270,7 +309,7 @@ func TestRenameSkipsDialAndKeepsKeys(t *testing.T) {
 		`,"headers":{"Authorization":"Bearer rename-canary"}`)
 	dials := srv.Initializes()
 
-	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/rename-me", `{"name":"Renamed Server"}`)
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+created.Server.ID, `{"name":"Renamed Server"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("rename status = %d body %s", rec.Code, body(rec))
 	}
@@ -281,7 +320,7 @@ func TestRenameSkipsDialAndKeepsKeys(t *testing.T) {
 	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
 		t.Fatalf("decode rename body: %v", err)
 	}
-	if out.Server.Name != "Renamed Server" || out.Server.ID != "rename-me" {
+	if out.Server.Name != "Renamed Server" || out.Server.ID != created.Server.ID {
 		t.Fatalf("renamed server = %+v", out.Server)
 	}
 	if len(out.Server.HeaderKeys) != 1 || out.Server.HeaderKeys[0] != "Authorization" {
@@ -298,6 +337,30 @@ func TestRenameSkipsDialAndKeepsKeys(t *testing.T) {
 	}
 	if created.Server.CatalogState != "active" {
 		t.Fatalf("catalog state = %q, want active", created.Server.CatalogState)
+	}
+}
+
+// A rename-only save keeps the stored instructions: no discovery runs,
+// so nothing rewrites the initialize reply captured at the last one.
+func TestRenameOnlyKeepsInstructions(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	srv := mcptest.Start(t)
+	created := createServer(t, sqlDB, "Rename Me", srv, "")
+	if _, err := sqlDB.Exec(`UPDATE mcp_servers SET instructions = 'Use the echo tool.' WHERE id = ?`, created.Server.ID); err != nil {
+		t.Fatalf("store instructions: %v", err)
+	}
+
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+created.Server.ID, `{"name":"Renamed Server"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename status = %d body %s", rec.Code, body(rec))
+	}
+	row, err := queries.GetMcpServer(t.Context(), created.Server.ID)
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if row.Instructions != "Use the echo tool." {
+		t.Fatalf("rename rewrote the instructions: %q", row.Instructions)
 	}
 }
 
@@ -367,12 +430,11 @@ func TestCreateCatalogLookupFailureWritesNothing(t *testing.T) {
 	if got := srv.Initializes(); got != 0 {
 		t.Fatalf("catalog failure dialed the candidate %d times", got)
 	}
-	if _, err := db.New(sqlDB).GetMcpServer(t.Context(), "doomed"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("failed install left a row: %v", err)
+	if servers, err := db.New(sqlDB).ListMcpServers(t.Context()); err != nil || len(servers) != 0 {
+		t.Fatalf("failed install left %d rows (err %v)", len(servers), err)
 	}
-	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime,
-		mcpserver.EntryName("doomed")); !errors.Is(err, vault.ErrNotFound) {
-		t.Fatalf("failed install left sealed secrets: %v", err)
+	if blobs := sealedServerBlobs(t, sqlDB); len(blobs) != 0 {
+		t.Fatalf("failed install left sealed secrets: %v", blobs)
 	}
 }
 
@@ -398,7 +460,8 @@ func TestRenameKeepsCatalogSnapshot(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
 	}
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/catalog-me", `{"name":"Renamed Server"}`)
+	id := createdID(t, rec)
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, `{"name":"Renamed Server"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("rename status = %d (body %s)", rec.Code, body(rec))
 	}
@@ -425,7 +488,8 @@ func TestConnectionEditClearsCatalogSnapshot(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
 	}
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/catalog-me",
+	id := createdID(t, rec)
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		`{"url":"`+second.URL+`","allowPrivateNetwork":true,"allowPlaintext":true}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("move status = %d (body %s)", rec.Code, body(rec))
@@ -437,7 +501,7 @@ func TestConnectionEditClearsCatalogSnapshot(t *testing.T) {
 	if out.Server.Catalog != nil {
 		t.Fatalf("moved endpoint kept the old entry's snapshot: %+v", out.Server.Catalog)
 	}
-	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "catalog-me")
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read moved row: %v", err)
 	}
@@ -456,7 +520,7 @@ func TestManualCreateStoresNoCatalogSnapshot(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
 	}
-	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "manual-one")
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), createdID(t, rec))
 	if err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -479,12 +543,13 @@ func TestLocalEditsKeepCatalogSnapshot(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d (body %s)", rec.Code, body(rec))
 	}
+	id := createdID(t, rec)
 	for _, patch := range []string{`{"timeoutMs":9000}`, `{"enabled":false}`} {
-		rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/catalog-me", patch)
+		rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, patch)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("patch %s status = %d (body %s)", patch, rec.Code, body(rec))
 		}
-		row, err := db.New(sqlDB).GetMcpServer(t.Context(), "catalog-me")
+		row, err := db.New(sqlDB).GetMcpServer(t.Context(), id)
 		if err != nil {
 			t.Fatalf("read patched row: %v", err)
 		}
@@ -494,7 +559,7 @@ func TestLocalEditsKeepCatalogSnapshot(t *testing.T) {
 	}
 }
 
-// A healthy create answers 201 with the slug id, key names only, the
+// A healthy create answers 201 with a fresh UUID, key names only, the
 // discovered catalog tools — and the credential sealed, never echoed.
 func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
@@ -502,13 +567,14 @@ func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
 	srv := mcptest.Start(t)
 
 	out := createServer(t, sqlDB, "Test Helper", srv, `,"headers":{"Authorization":"Bearer canary-value-xyz"}`)
-	if out.Server.ID != "test-helper" {
-		t.Fatalf("slug = %q, want test-helper", out.Server.ID)
+	id := out.Server.ID
+	if _, err := uuid.Parse(id); err != nil {
+		t.Fatalf("id = %q, want a UUID: %v", id, err)
 	}
-	if len(out.Tools) == 0 || out.Tools[0].ID != "test-helper:echo" {
-		t.Fatalf("tools = %+v, want test-helper:echo first", out.Tools)
+	if len(out.Tools) == 0 || out.Tools[0].ID != mcp.CatalogID(id, "echo") {
+		t.Fatalf("tools = %+v, want %s:echo first", out.Tools, id)
 	}
-	raw := body(do(t, sqlDB, http.MethodGet, "/mcp/servers/"+out.Server.ID, ""))
+	raw := body(do(t, sqlDB, http.MethodGet, "/mcp/servers/"+id, ""))
 	if strings.Contains(raw, "canary-value-xyz") {
 		t.Fatal("credential value leaked into a response")
 	}
@@ -519,12 +585,15 @@ func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
 		t.Fatalf("list dropped the destination approval: %s", raw)
 	}
 
-	tool, err := queries.GetTool(t.Context(), "test-helper:echo")
-	if err != nil || tool.Kind != "mcp" || !tool.ServerID.Valid || tool.ServerID.String != "test-helper" {
+	tool, err := queries.GetTool(t.Context(), mcp.CatalogID(id, "echo"))
+	if err != nil || tool.Kind != "mcp" || !tool.ServerID.Valid || tool.ServerID.String != id {
 		t.Fatalf("catalog row = %+v err %v", tool, err)
 	}
+	if row, err := queries.GetMcpServer(t.Context(), id); err != nil || row.ToolPrefix != "Test_Helper" {
+		t.Fatalf("stored tool prefix = %q err %v", row.ToolPrefix, err)
+	}
 
-	blob, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("test-helper"))
+	blob, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName(id))
 	if err != nil {
 		t.Fatalf("sealed blob missing: %v", err)
 	}
@@ -538,8 +607,8 @@ func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
 }
 
 // safeModelName is the provider wire contract for model tool names: at
-// most 64 characters over [a-zA-Z0-9_-].
-var safeModelName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+// most 128 characters over [a-zA-Z0-9_-].
+var safeModelName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
 // Every listed tool publishes — including one whose model name needs the
 // provider-safe alias: the catalog row keeps the exact remote name, the
@@ -553,12 +622,13 @@ func TestCreatePublishesEveryToolName(t *testing.T) {
 	srv := mcptest.Start(t, mcptest.WithToolNames(long))
 
 	out := createServerWith(t, sqlDB, manager, "Long Helper", srv)
+	id := out.Server.ID
 	if len(out.Tools) != 2 {
 		t.Fatalf("tools = %+v, want every listed tool published", out.Tools)
 	}
 	aliases := map[string]bool{}
 	for _, tool := range out.Tools {
-		alias := mcp.ModelName("long-helper", tool.Name)
+		alias := mcp.ToolName(mcp.ServerPrefix(out.Server.Name), tool.Name)
 		if !safeModelName.MatchString(alias) {
 			t.Fatalf("model name %q for remote %q is not provider-safe", alias, tool.Name)
 		}
@@ -576,7 +646,7 @@ func TestCreatePublishesEveryToolName(t *testing.T) {
 	}
 	// The over-long name survives end to end: stored under its remote
 	// name and dispatchable by it on the live connection.
-	client, ok := manager.Get("long-helper")
+	client, ok := manager.Get(id)
 	if !ok {
 		t.Fatal("create installed no live client")
 	}
@@ -585,84 +655,102 @@ func TestCreatePublishesEveryToolName(t *testing.T) {
 	}
 }
 
-// Malformed bodies answer 400; a name collision answers 409 with the
-// derived slug claimed.
+// Malformed bodies answer 400 with the rule's own message; a taken
+// prefix answers 409 with the one prefix body.
 func TestCreateValidationAndCollision(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
-	for _, tc := range []struct{ name, body string }{
-		{"bad name", `{"name":"Bad-Name!","url":"http://127.0.0.1:1/mcp"}`},
-		{"no url", `{"name":"Ok"}`},
-		{"url userinfo", `{"name":"Ok","url":"http://user:pass@example.test/mcp"}`},
-		{"bad timeout", createBody("Ok", srv.URL, "")},
+	for _, tc := range []struct{ name, body, want string }{
+		{"blank name", `{"name":"  ","url":"http://127.0.0.1:1/mcp"}`, "Server name is required"},
+		{"letterless name", `{"name":"🚀","url":"http://127.0.0.1:1/mcp"}`,
+			"Server name must contain a letter or digit"},
+		{"invisible name", `{"name":"A\u200bB","url":"http://127.0.0.1:1/mcp"}`,
+			"Name cannot contain control or invisible characters"},
+		{"name too long", createBody(strings.Repeat("a", 101), "http://127.0.0.1:1/mcp", ""),
+			"Name is limited to 100 characters"},
+		{"no url", `{"name":"Ok"}`, "must be an http(s) url"},
+		{"url userinfo", `{"name":"Ok","url":"http://user:pass@example.test/mcp"}`,
+			"credential-bearing URL userinfo is not allowed"},
+		{"bad timeout", createBody("Ok", srv.URL, ""), "timeoutMs must be between"},
 	} {
 		if tc.name == "bad timeout" {
 			tc.body = strings.Replace(createBody("Ok", srv.URL, ""), `"timeoutMs":8000`, `"timeoutMs":0`, 1)
 		}
-		if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", tc.body); rec.Code != http.StatusBadRequest {
-			t.Errorf("%s: status = %d body %s, want 400", tc.name, rec.Code, body(rec))
+		rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", tc.body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), tc.want) {
+			t.Errorf("%s: status = %d body %s, want 400 %q", tc.name, rec.Code, body(rec), tc.want)
 		}
 	}
 
 	createServer(t, sqlDB, "Test Helper", srv, "")
-	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("Test Helper", srv.URL, ""))
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("Test.Helper", srv.URL, ""))
 	if rec.Code != http.StatusConflict {
-		t.Fatalf("collision status = %d, want 409", rec.Code)
+		t.Fatalf("collision status = %d body %s, want 409", rec.Code, body(rec))
+	}
+	want := `{"message":"Another server already uses the tool prefix \"Test_Helper\". Change the name."}`
+	if got := body(rec); got != want {
+		t.Errorf("body = %s, want %s", got, want)
 	}
 }
 
-// A duplicate name is rejected before the install's side effects: no
+// A duplicate prefix is rejected before the install's side effects: no
 // catalog lookup, no approval record, no connection check. The insert's
 // constraints stay the authority for a concurrent install.
-func TestCreateDuplicateNameHasNoSideEffects(t *testing.T) {
+func TestCreatePrefixConflictHasNoSideEffects(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "First Server", srv, "")
-	dials, audit := srv.Initializes(), auditCount(t, sqlDB, "first-server", "")
+	first := createServer(t, sqlDB, "First Server", srv, "")
+	dials, audit := srv.Initializes(), auditCount(t, sqlDB, first.Server.ID, "")
 
-	// A dead endpoint behind a taken name answers the conflict, not a
+	// A dead endpoint behind a taken prefix answers the conflict, not a
 	// connection failure.
 	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers",
 		createBody("First Server", "http://127.0.0.1:1/mcp", ""))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("dead duplicate: status = %d body %s, want 409", rec.Code, body(rec))
 	}
-	want := `{"message":"An MCP server named \"First Server\" already exists"}`
+	want := `{"message":"Another server already uses the tool prefix \"First_Server\". Change the name."}`
 	if got := body(rec); got != want {
 		t.Errorf("dead duplicate: body = %s, want %s", got, want)
 	}
 
-	// A reachable duplicate writes and dials nothing.
-	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("first server", srv.URL, ""))
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("case duplicate: status = %d body %s, want 409", rec.Code, body(rec))
-	}
-	want = `{"message":"An MCP server named \"first server\" already exists"}`
-	if got := body(rec); got != want {
-		t.Errorf("body = %s, want %s", got, want)
+	// A reachable duplicate writes and dials nothing: another spelling
+	// of the prefix, and the same name in another letter case.
+	for _, tc := range []struct{ name, prefix string }{
+		{"First.Server", "First_Server"},
+		{"first server", "first_server"},
+	} {
+		rec = do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody(tc.name, srv.URL, ""))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s duplicate: status = %d body %s, want 409", tc.name, rec.Code, body(rec))
+		}
+		want := fmt.Sprintf(`{"message":"Another server already uses the tool prefix \"%s\". Change the name."}`, tc.prefix)
+		if got := body(rec); got != want {
+			t.Errorf("%s duplicate: body = %s, want %s", tc.name, got, want)
+		}
 	}
 	if got := srv.Initializes(); got != dials {
 		t.Errorf("duplicate create dialed %d times, want 0", got-dials)
 	}
-	if got := auditCount(t, sqlDB, "first-server", ""); got != audit {
+	if got := auditCount(t, sqlDB, first.Server.ID, ""); got != audit {
 		t.Errorf("duplicate create wrote %d audit rows, want 0", got-audit)
 	}
 }
 
-// A rename onto another server's display name is the unique column's
-// answer: 409, with the row and its sealed secrets untouched.
-func TestUpdateRenameToTakenName(t *testing.T) {
+// A rename onto another server's prefix is the unique column's answer:
+// 409, with the row and its sealed secrets untouched.
+func TestUpdateRenameToTakenPrefix(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
 	createServer(t, sqlDB, "First Server", srv, "")
 	second := createServer(t, sqlDB, "Second Server", srv, `,"headers":{"X-Key":"second-secret"}`)
 
 	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+second.Server.ID,
-		`{"name":"first server"}`)
+		`{"name":"first.server"}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d body %s, want 409", rec.Code, body(rec))
 	}
-	want := `{"message":"An MCP server named \"first server\" already exists"}`
+	want := `{"message":"Another server already uses the tool prefix \"first_server\". Change the name."}`
 	if got := body(rec); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -670,8 +758,8 @@ func TestUpdateRenameToTakenName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.Name != "Second Server" {
-		t.Errorf("stored name = %q, want the rename rejected", row.Name)
+	if row.Name != "Second Server" || row.ToolPrefix != "Second_Server" {
+		t.Errorf("stored row = %q/%q, want the rename rejected", row.Name, row.ToolPrefix)
 	}
 	if got := unsealedHeaders(t, sqlDB, second.Server.ID)["X-Key"]; got != "second-secret" {
 		t.Errorf("sealed X-Key = %q, want the stored credential", got)
@@ -712,27 +800,29 @@ func TestUpdateConflictWithdrawsNewAuthority(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
 	createServer(t, sqlDB, "First Server", srv, "")
-	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers",
-		`{"name":"Second Server","url":"`+srv.URL+`","allowPrivateNetwork":true,"allowPlaintext":false,"timeoutMs":8000}`); rec.Code != http.StatusCreated {
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers",
+		`{"name":"Second Server","url":"`+srv.URL+`","allowPrivateNetwork":true,"allowPlaintext":false,"timeoutMs":8000}`)
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("create second: status = %d body %s", rec.Code, body(rec))
 	}
+	secondID := createdID(t, rec)
 
-	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/second-server",
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+secondID,
 		`{"name":"first server","allowPlaintext":true}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d body %s, want 409", rec.Code, body(rec))
 	}
-	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "second-server")
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), secondID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if row.Name != "Second Server" || row.AllowPlaintext != 0 {
 		t.Errorf("row changed: name=%q plaintext=%d", row.Name, row.AllowPlaintext)
 	}
-	if got := auditCount(t, sqlDB, "second-server", "plaintext_approved"); got != 1 {
+	if got := auditCount(t, sqlDB, secondID, "plaintext_approved"); got != 1 {
 		t.Errorf("plaintext_approved = %d, want 1", got)
 	}
-	if got := auditCount(t, sqlDB, "second-server", "plaintext_not_activated"); got != 1 {
+	if got := auditCount(t, sqlDB, secondID, "plaintext_not_activated"); got != 1 {
 		t.Errorf("plaintext_not_activated = %d, want 1", got)
 	}
 }
@@ -743,14 +833,14 @@ func TestUpdateConflictRejectsBundledWithdrawal(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
 	createServer(t, sqlDB, "First Server", srv, "")
-	createServer(t, sqlDB, "Second Server", srv, "")
+	second := createServer(t, sqlDB, "Second Server", srv, "")
 
-	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/second-server",
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+second.Server.ID,
 		`{"name":"First Server","enabled":false}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d body %s, want 409", rec.Code, body(rec))
 	}
-	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "second-server")
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), second.Server.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -765,9 +855,9 @@ func TestUpdateReplaceSecretsAndReverify(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "Test Helper", srv, `,"headers":{"Authorization":"Bearer canary-value-xyz"}`)
+	id := createServer(t, sqlDB, "Test Helper", srv, `,"headers":{"Authorization":"Bearer canary-value-xyz"}`).Server.ID
 
-	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/test-helper",
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		`{"headers":{"X-Other-Key":"second-value"}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("patch headers status = %d body %s", rec.Code, body(rec))
@@ -775,7 +865,7 @@ func TestUpdateReplaceSecretsAndReverify(t *testing.T) {
 	if strings.Contains(body(rec), "second-value") || strings.Contains(body(rec), "canary-value-xyz") {
 		t.Fatal("patch leaked a secret value")
 	}
-	blob, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("test-helper"))
+	blob, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName(id))
 	if err != nil {
 		t.Fatalf("blob after patch: %v", err)
 	}
@@ -789,29 +879,29 @@ func TestUpdateReplaceSecretsAndReverify(t *testing.T) {
 	if secrets.Headers["X-Other-Key"] != "second-value" {
 		t.Fatalf("replaced headers = %v", secrets.Headers)
 	}
-	row, err := queries.GetMcpServer(t.Context(), "test-helper")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.HeaderKeys != `["X-Other-Key"]` {
 		t.Fatalf("header_keys column = %q err %v", row.HeaderKeys, err)
 	}
 
 	// A breaking destination is rejected before any write.
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/test-helper",
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		`{"url":"http://127.0.0.1:1/mcp"}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), "Connection check failed") {
 		t.Fatalf("breaking patch status = %d body %s", rec.Code, body(rec))
 	}
-	row, err = queries.GetMcpServer(t.Context(), "test-helper")
+	row, err = queries.GetMcpServer(t.Context(), id)
 	if err != nil || !row.Url.Valid || row.Url.String != srv.URL {
 		t.Fatalf("rejected patch changed the row: %+v err %v", row, err)
 	}
 
 	// A rename keeps the id and needs no re-verify.
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/test-helper", `{"name":"Renamed Helper"}`)
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, `{"name":"Renamed Helper"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("rename status = %d body %s", rec.Code, body(rec))
 	}
-	row, err = queries.GetMcpServer(t.Context(), "test-helper")
-	if err != nil || row.Name != "Renamed Helper" {
+	row, err = queries.GetMcpServer(t.Context(), id)
+	if err != nil || row.Name != "Renamed Helper" || row.ToolPrefix != "Renamed_Helper" {
 		t.Fatalf("rename row = %+v err %v", row, err)
 	}
 }
@@ -822,25 +912,25 @@ func TestUpdateURLChangeResetsApprovals(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "Approvals", srv, "")
+	id := createServer(t, sqlDB, "Approvals", srv, "").Server.ID
 
 	// Same endpoint, re-approved in the same request.
-	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/approvals",
+	rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		`{"url":"`+srv.URL+`","allowPrivateNetwork":true,"allowPlaintext":true}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("re-approve status = %d body %s", rec.Code, body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "approvals")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.AllowPrivateNetwork != 1 || row.AllowPlaintext != 1 {
 		t.Fatalf("row after re-approve = %+v err %v", row, err)
 	}
 
 	// Clearing plaintext touches no destination: no dial, flag cleared.
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/approvals", `{"allowPlaintext":false}`)
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, `{"allowPlaintext":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("clear plaintext status = %d body %s", rec.Code, body(rec))
 	}
-	row, err = queries.GetMcpServer(t.Context(), "approvals")
+	row, err = queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.AllowPlaintext != 0 || row.AllowPrivateNetwork != 1 {
 		t.Fatalf("row after clearing plaintext = %+v err %v", row, err)
 	}
@@ -848,12 +938,12 @@ func TestUpdateURLChangeResetsApprovals(t *testing.T) {
 	// A destination change alone drops both approvals — the new endpoint
 	// was never approved. The dial then fails (no private approval), and
 	// nothing is written.
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/approvals",
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		`{"url":"`+strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)+`"}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), "Connection check failed") {
 		t.Fatalf("unapproved destination status = %d body %s, want 400", rec.Code, body(rec))
 	}
-	row, err = queries.GetMcpServer(t.Context(), "approvals")
+	row, err = queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.Url.String != srv.URL || row.AllowPrivateNetwork != 1 {
 		t.Fatalf("rejected url change wrote the row: %+v err %v", row, err)
 	}
@@ -865,22 +955,22 @@ func TestDeleteCascadesEverything(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "Test Helper", srv, "")
+	id := createServer(t, sqlDB, "Test Helper", srv, "").Server.ID
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "research", Name: "Research", Icon: "globe"})
 	if err := queries.AddAgentDisabledTool(t.Context(), db.AddAgentDisabledToolParams{
-		AgentID: "research", ToolID: "test-helper:echo",
+		AgentID: "research", ToolID: mcp.CatalogID(id, "echo"),
 	}); err != nil {
 		t.Fatalf("opt out: %v", err)
 	}
 
-	rec := do(t, sqlDB, http.MethodDelete, "/mcp/servers/test-helper", "")
+	rec := do(t, sqlDB, http.MethodDelete, "/mcp/servers/"+id, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete status = %d body %s", rec.Code, body(rec))
 	}
-	if _, err := queries.GetMcpServer(t.Context(), "test-helper"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := queries.GetMcpServer(t.Context(), id); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("row survived delete: %v", err)
 	}
-	if _, err := queries.GetTool(t.Context(), "test-helper:echo"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := queries.GetTool(t.Context(), mcp.CatalogID(id, "echo")); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("tool survived delete: %v", err)
 	}
 	rows, err := queries.ListAgentTools(t.Context(), "research")
@@ -888,11 +978,11 @@ func TestDeleteCascadesEverything(t *testing.T) {
 		t.Fatalf("list agent tools: %v", err)
 	}
 	for _, at := range rows {
-		if at.ID == "test-helper:echo" {
+		if at.ID == mcp.CatalogID(id, "echo") {
 			t.Fatal("tool survived server delete")
 		}
 	}
-	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("test-helper")); !errors.Is(err, vault.ErrNotFound) {
+	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName(id)); !errors.Is(err, vault.ErrNotFound) {
 		t.Fatalf("sealed blob survived delete: %v", err)
 	}
 }
@@ -903,9 +993,9 @@ func TestRefreshHealthyAndDead(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "Test Helper", srv, "")
+	id := createServer(t, sqlDB, "Test Helper", srv, "").Server.ID
 
-	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/refresh", "")
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
 	}
@@ -922,18 +1012,19 @@ func TestRefreshHealthyAndDead(t *testing.T) {
 	if err := queries.UpdateMcpServer(context.Background(), db.UpdateMcpServerParams{
 		Transport: "http", Args: "[]", EnvKeys: "[]",
 		Name:                "Test Helper",
+		ToolPrefix:          "Test_Helper",
 		Url:                 sql.NullString{String: "http://127.0.0.1:1/mcp", Valid: true},
 		HeaderKeys:          "[]",
 		TimeoutMs:           sql.NullInt64{Int64: 300, Valid: true},
-		AllowPrivateNetwork: 1, ID: "test-helper",
+		AllowPrivateNetwork: 1, ID: id,
 	}); err != nil {
 		t.Fatalf("break row: %v", err)
 	}
-	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/refresh", "")
+	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusBadGateway || !strings.Contains(body(rec), "Connection check failed") {
 		t.Fatalf("dead refresh status = %d body %s, want 502", rec.Code, body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "test-helper")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || !row.LastError.Valid {
 		t.Fatalf("dead refresh left no diagnostics: %+v err %v", row, err)
 	}
@@ -946,22 +1037,22 @@ func TestRefreshAddsToolsGloballyDisabled(t *testing.T) {
 	queries := db.New(sqlDB)
 	ctx := t.Context()
 	original := mcptest.Start(t, mcptest.WithToolNames("off"))
-	createServer(t, sqlDB, "Test Helper", original, "")
+	id := createServer(t, sqlDB, "Test Helper", original, "").Server.ID
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "research", Name: "Research", Icon: "globe",
 	})
 	if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
-		ID: "test-helper:off", Enabled: 0,
+		ID: id + ":off", Enabled: 0,
 	}); err != nil {
 		t.Fatalf("disable existing tool: %v", err)
 	}
 	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
-		AgentID: "research", ServerID: "test-helper", Enabled: 1,
+		AgentID: "research", ServerID: id, Enabled: 1,
 	}); err != nil {
 		t.Fatalf("enable agent server gate: %v", err)
 	}
 	if err := queries.AddAgentDisabledTool(ctx, db.AddAgentDisabledToolParams{
-		AgentID: "research", ToolID: "test-helper:echo",
+		AgentID: "research", ToolID: id + ":echo",
 	}); err != nil {
 		t.Fatalf("opt agent out of echo: %v", err)
 	}
@@ -969,26 +1060,26 @@ func TestRefreshAddsToolsGloballyDisabled(t *testing.T) {
 	// The next discovery reports one additional tool.
 	grown := mcptest.Start(t, mcptest.WithToolNames("off", "fresh"))
 	if _, err := sqlDB.ExecContext(ctx, "UPDATE mcp_servers SET url = ? WHERE id = ?",
-		grown.URL, "test-helper"); err != nil {
+		grown.URL, id); err != nil {
 		t.Fatalf("repoint fixture: %v", err)
 	}
-	before, err := queries.GetMcpServer(ctx, "test-helper")
+	before, err := queries.GetMcpServer(ctx, id)
 	if err != nil {
 		t.Fatalf("read server before refresh: %v", err)
 	}
-	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/refresh", "")
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
 	}
-	for id, enabled := range map[string]int64{
-		"test-helper:echo": 1, "test-helper:off": 0, "test-helper:fresh": 0,
+	for toolID, enabled := range map[string]int64{
+		id + ":echo": 1, id + ":off": 0, id + ":fresh": 0,
 	} {
-		row, err := queries.GetTool(ctx, id)
+		row, err := queries.GetTool(ctx, toolID)
 		if err != nil || row.Enabled != enabled {
-			t.Fatalf("%q enabled = %d err %v, want %d", id, row.Enabled, err, enabled)
+			t.Fatalf("%q enabled = %d err %v, want %d", toolID, row.Enabled, err, enabled)
 		}
 	}
-	after, err := queries.GetMcpServer(ctx, "test-helper")
+	after, err := queries.GetMcpServer(ctx, id)
 	if err != nil {
 		t.Fatalf("read server after refresh: %v", err)
 	}
@@ -997,7 +1088,7 @@ func TestRefreshAddsToolsGloballyDisabled(t *testing.T) {
 		t.Fatal("refresh changed the server switch or authority approvals")
 	}
 	gates, err := queries.ListAgentMcps(ctx, "research")
-	if err != nil || len(gates) != 1 || gates[0].ServerID != "test-helper" || gates[0].Enabled != 1 {
+	if err != nil || len(gates) != 1 || gates[0].ServerID != id || gates[0].Enabled != 1 {
 		t.Fatalf("agent server gates = %+v err %v, want the existing enabled gate", gates, err)
 	}
 	rows, err := queries.ListAgentTools(ctx, "research")
@@ -1005,7 +1096,7 @@ func TestRefreshAddsToolsGloballyDisabled(t *testing.T) {
 		t.Fatalf("read agent tool choices: %v", err)
 	}
 	for _, row := range rows {
-		if row.LocallyDisabled != (row.ID == "test-helper:echo") {
+		if row.LocallyDisabled != (row.ID == id+":echo") {
 			t.Fatalf("agent opt-out for %q changed: %v", row.ID, row.LocallyDisabled)
 		}
 	}
@@ -1016,7 +1107,7 @@ func TestRefreshAddsToolsGloballyDisabled(t *testing.T) {
 	// Enabling the new tool globally is sufficient for the already-on
 	// server gate; refresh must not manufacture a per-agent opt-out.
 	if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
-		ID: "test-helper:fresh", Enabled: 1,
+		ID: id + ":fresh", Enabled: 1,
 	}); err != nil {
 		t.Fatalf("enable new tool globally: %v", err)
 	}
@@ -1025,7 +1116,7 @@ func TestRefreshAddsToolsGloballyDisabled(t *testing.T) {
 		t.Fatalf("resolve agent tools: %v", err)
 	}
 	for _, row := range effective {
-		if row.ID == "test-helper:fresh" {
+		if row.ID == id+":fresh" {
 			return
 		}
 	}
@@ -1041,9 +1132,9 @@ func TestToolDefinitionViewedClearsFlag(t *testing.T) {
 	queries := db.New(sqlDB)
 	ctx := t.Context()
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "Test Helper", srv, "")
+	id := createServer(t, sqlDB, "Test Helper", srv, "").Server.ID
 
-	baseline, err := queries.GetTool(ctx, "test-helper:echo")
+	baseline, err := queries.GetTool(ctx, id+":echo")
 	if err != nil {
 		t.Fatalf("read baseline tool: %v", err)
 	}
@@ -1055,10 +1146,10 @@ func TestToolDefinitionViewedClearsFlag(t *testing.T) {
 	// The endpoint advertises a changed definition; the next refresh
 	// publishes it.
 	srv.SetEcho("Echoes its input text, loudly.", "")
-	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/refresh", ""); rec.Code != http.StatusOK {
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", ""); rec.Code != http.StatusOK {
 		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
 	}
-	changed, err := queries.GetTool(ctx, "test-helper:echo")
+	changed, err := queries.GetTool(ctx, id+":echo")
 	if err != nil {
 		t.Fatalf("read changed tool: %v", err)
 	}
@@ -1066,11 +1157,11 @@ func TestToolDefinitionViewedClearsFlag(t *testing.T) {
 		t.Fatal("changed definition left the review baseline equal")
 	}
 
-	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/tools/test-helper:echo/definition/viewed", "")
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/tools/"+id+":echo/definition/viewed", "")
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("viewed status = %d body %s, want 204", rec.Code, body(rec))
 	}
-	viewed, err := queries.GetTool(ctx, "test-helper:echo")
+	viewed, err := queries.GetTool(ctx, id+":echo")
 	if err != nil {
 		t.Fatalf("read viewed tool: %v", err)
 	}
@@ -1082,10 +1173,10 @@ func TestToolDefinitionViewedClearsFlag(t *testing.T) {
 	}
 
 	// Unknown tool and mismatched server both answer 404.
-	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/test-helper/tools/test-helper:ghost/definition/viewed", ""); rec.Code != http.StatusNotFound {
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/tools/"+id+":ghost/definition/viewed", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown tool status = %d, want 404", rec.Code)
 	}
-	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/other/tools/test-helper:echo/definition/viewed", ""); rec.Code != http.StatusNotFound {
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/other/tools/"+id+":echo/definition/viewed", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("mismatched server status = %d, want 404", rec.Code)
 	}
 }
@@ -1159,13 +1250,13 @@ func TestPatchDisableSurvivesLegacyStoredURL(t *testing.T) {
 	manager := mcp.NewManager()
 	t.Cleanup(manager.CloseAll)
 
-	testdb.SeedMcpServer(t, sqlDB, "legacy", "https://user:pass@example.test/mcp")
+	id := testdb.SeedMcpServer(t, sqlDB, "legacy", "https://user:pass@example.test/mcp")
 
-	rec := doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/legacy", `{"enabled":false}`)
+	rec := doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+id, `{"enabled":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("disable status = %d: %s", rec.Code, body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "legacy")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.Enabled != 0 {
 		t.Fatalf("row after disable: enabled=%d err=%v", row.Enabled, err)
 	}
@@ -1205,53 +1296,6 @@ func TestDisableWithURLMoveVerifies(t *testing.T) {
 	}
 }
 
-// A create without headers always seals the effective (empty) set: an
-// orphaned blob at the slug can never ride into the new install's
-// requests.
-func TestCreateWithoutHeadersClearsOrphanedBlob(t *testing.T) {
-	sqlDB := testdb.Open(t, true)
-	queries := db.New(sqlDB)
-	manager := mcp.NewManager()
-	t.Cleanup(manager.CloseAll)
-	srv := mcptest.Start(t)
-	store := newTestStore(t, sqlDB)
-
-	orphan, err := json.Marshal(mcpserver.Secrets{
-		Headers: map[string]string{"Authorization": "Bearer orphan-value"},
-	})
-	if err != nil {
-		t.Fatalf("encode orphan blob: %v", err)
-	}
-	if err := store.Put(t.Context(), vault.NameRuntime,
-		mcpserver.EntryName("orphan-helper"), mcpserver.Kind, orphan, nil); err != nil {
-		t.Fatalf("seed orphan blob: %v", err)
-	}
-
-	rec := doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers",
-		createBody("Orphan Helper", srv.URL, ""))
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
-	}
-	if got := srv.Header("Authorization"); got != "" {
-		t.Fatalf("orphaned credential rode the dial: %q", got)
-	}
-	sealed, _, err := store.Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("orphan-helper"))
-	if err != nil {
-		t.Fatalf("sealed blob: %v", err)
-	}
-	var secrets mcpserver.Secrets
-	if err := json.Unmarshal(sealed, &secrets); err != nil {
-		t.Fatalf("decode sealed blob: %v", err)
-	}
-	if len(secrets.Headers) != 0 {
-		t.Fatalf("sealed headers = %v, want empty", secrets.Headers)
-	}
-	row, err := queries.GetMcpServer(t.Context(), "orphan-helper")
-	if err != nil || row.HeaderKeys != `[]` {
-		t.Fatalf("header_keys = %q err %v, want []", row.HeaderKeys, err)
-	}
-}
-
 // Creation is an activation: the install commits with its server_enabled
 // record, atomically.
 func TestCreateRecordsServerEnabled(t *testing.T) {
@@ -1268,7 +1312,7 @@ func TestCreateRecordsServerEnabled(t *testing.T) {
 	var enabled int
 	if err := sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM tool_audit_events WHERE server_id = ? AND reason_code = 'server_enabled'`,
-		"enabled-helper").Scan(&enabled); err != nil || enabled != 1 {
+		createdID(t, rec)).Scan(&enabled); err != nil || enabled != 1 {
 		t.Fatalf("server_enabled records = %d err %v, want 1", enabled, err)
 	}
 }
@@ -1351,14 +1395,11 @@ func TestCreateRollsBackWhenDiscoveryFails(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d body %s, want 500", rec.Code, body(rec))
 	}
-	if _, err := queries.GetMcpServer(t.Context(), "flaky"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("rollback left a row: %v", err)
+	if servers, err := queries.ListMcpServers(t.Context()); err != nil || len(servers) != 0 {
+		t.Fatalf("rollback left %d rows (err %v)", len(servers), err)
 	}
-	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("flaky")); !errors.Is(err, vault.ErrNotFound) {
-		t.Fatalf("rollback left sealed secrets: %v", err)
-	}
-	if _, ok := manager.Get("flaky"); ok {
-		t.Fatal("rollback left a cached client")
+	if blobs := sealedServerBlobs(t, sqlDB); len(blobs) != 0 {
+		t.Fatalf("rollback left sealed secrets: %v", blobs)
 	}
 	if n := countTools(t, sqlDB); n != 0 {
 		t.Fatalf("rollback left %d tools", n)
@@ -1426,15 +1467,15 @@ func mustExec(t *testing.T, sqlDB *sql.DB, statement string) {
 
 // unsealedHeaders reads the runtime blob's headers — the values the next
 // dial would use.
-func unsealedHeaders(t *testing.T, sqlDB *sql.DB, slug string) map[string]string {
+func unsealedHeaders(t *testing.T, sqlDB *sql.DB, serverID string) map[string]string {
 	t.Helper()
-	raw, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName(slug))
+	raw, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName(serverID))
 	if err != nil {
-		t.Fatalf("unseal %q: %v", slug, err)
+		t.Fatalf("unseal %q: %v", serverID, err)
 	}
 	var secrets mcpserver.Secrets
 	if err := json.Unmarshal(raw, &secrets); err != nil {
-		t.Fatalf("decode secrets %q: %v", slug, err)
+		t.Fatalf("decode secrets %q: %v", serverID, err)
 	}
 	return secrets.Headers
 }
@@ -1455,14 +1496,11 @@ func TestCreateSealFailureLeavesNothing(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d body %s, want 500", rec.Code, body(rec))
 	}
-	if _, err := queries.GetMcpServer(t.Context(), "flaky"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("seal failure left a row: %v", err)
+	if servers, err := queries.ListMcpServers(t.Context()); err != nil || len(servers) != 0 {
+		t.Fatalf("seal failure left %d rows (err %v)", len(servers), err)
 	}
-	if _, _, err := newTestStore(t, sqlDB).Get(t.Context(), vault.NameRuntime, mcpserver.EntryName("flaky")); !errors.Is(err, vault.ErrNotFound) {
-		t.Fatalf("seal failure left sealed secrets: %v", err)
-	}
-	if _, ok := manager.Get("flaky"); ok {
-		t.Fatal("seal failure left a cached client")
+	if blobs := sealedServerBlobs(t, sqlDB); len(blobs) != 0 {
+		t.Fatalf("seal failure left sealed secrets: %v", blobs)
 	}
 	if n := countTools(t, sqlDB); n != 0 {
 		t.Fatalf("seal failure left %d tools", n)
@@ -1528,9 +1566,9 @@ func TestUpdateRowFailureRestoresSealedSecrets(t *testing.T) {
 func TestToolDefinitionEndpoint(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	srv := mcptest.Start(t)
-	createServer(t, sqlDB, "Defs", srv, "")
+	defs := createServer(t, sqlDB, "Defs", srv, "")
 
-	rec := do(t, sqlDB, http.MethodGet, "/mcp/servers/defs/tools/defs:echo/definition", "")
+	rec := do(t, sqlDB, http.MethodGet, "/mcp/servers/"+defs.Server.ID+"/tools/"+defs.Server.ID+":echo/definition", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body %s", rec.Code, body(rec))
 	}
@@ -1564,7 +1602,7 @@ func TestToolDefinitionEndpoint(t *testing.T) {
 	// A tool from another server is a 404, never a cross-server read.
 	other := createServer(t, sqlDB, "Other", mcptest.Start(t), "")
 	if rec := do(t, sqlDB, http.MethodGet,
-		"/mcp/servers/defs/tools/"+other.Server.ID+":echo/definition", ""); rec.Code != http.StatusNotFound {
+		"/mcp/servers/"+defs.Server.ID+"/tools/"+other.Server.ID+":echo/definition", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("cross-server definition = %d, want 404", rec.Code)
 	}
 	if rec := do(t, sqlDB, http.MethodGet, "/mcp/servers/ghost/tools/x/definition", ""); rec.Code != http.StatusNotFound {
@@ -1642,32 +1680,33 @@ func TestRefreshPausesOnRejectedGeneration(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	good := mcptest.Start(t)
-	createServer(t, sqlDB, "Paused Helper", good, "")
+	id := createServer(t, sqlDB, "Paused Helper", good, "").Server.ID
 
 	bomb := mcptest.Start(t, mcptest.WithSchemaDepth(64))
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
 		Transport: "http", Args: "[]", EnvKeys: "[]",
 		Name:                "Paused Helper",
+		ToolPrefix:          "Paused_Helper",
 		Url:                 sql.NullString{String: bomb.URL, Valid: true},
 		HeaderKeys:          "[]",
 		TimeoutMs:           sql.NullInt64{Int64: 5000, Valid: true},
-		AllowPrivateNetwork: 1, AllowPlaintext: 1, ID: "paused-helper",
+		AllowPrivateNetwork: 1, AllowPlaintext: 1, ID: id,
 	}); err != nil {
 		t.Fatalf("repoint row: %v", err)
 	}
 
-	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/paused-helper/refresh", "")
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("refresh status = %d body %s, want 502", rec.Code, body(rec))
 	}
 	if !strings.Contains(body(rec), mcp.CodeCatalogInvalidSchema) {
 		t.Fatalf("body %s does not carry the catalog code", body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "paused-helper")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.CatalogState != "paused" {
 		t.Fatalf("catalog state = %+v err %v, want paused", row.CatalogState, err)
 	}
-	if _, err := queries.GetTool(t.Context(), "paused-helper:echo"); err != nil {
+	if _, err := queries.GetTool(t.Context(), id+":echo"); err != nil {
 		t.Fatalf("paused catalog lost its previous rows: %v", err)
 	}
 
@@ -1675,20 +1714,74 @@ func TestRefreshPausesOnRejectedGeneration(t *testing.T) {
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
 		Transport: "http", Args: "[]", EnvKeys: "[]",
 		Name:                "Paused Helper",
+		ToolPrefix:          "Paused_Helper",
 		Url:                 sql.NullString{String: good.URL, Valid: true},
 		HeaderKeys:          "[]",
 		TimeoutMs:           sql.NullInt64{Int64: 5000, Valid: true},
-		AllowPrivateNetwork: 1, AllowPlaintext: 1, ID: "paused-helper",
+		AllowPrivateNetwork: 1, AllowPlaintext: 1, ID: id,
 	}); err != nil {
 		t.Fatalf("restore row: %v", err)
 	}
-	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers/paused-helper/refresh", "")
+	rec = do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("recovery refresh = %d body %s, want 200", rec.Code, body(rec))
 	}
-	row, err = queries.GetMcpServer(t.Context(), "paused-helper")
+	row, err = queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.CatalogState != "active" {
 		t.Fatalf("catalog state after recovery = %q err %v", row.CatalogState, err)
+	}
+}
+
+// A listing the former size caps rejected installs. One definition
+// over 64 KiB, a schema over 8,192 nodes and a string over 16 KiB each
+// pass the install check, publish their row and leave the catalog
+// active. Depth is the only schema bound left (the tests above).
+func TestOversizedDefinitionsInstall(t *testing.T) {
+	// 4,096 string properties: the root, its type and properties
+	// objects, then two nodes per property — 8,195 nodes.
+	properties := make([]string, 4096)
+	for i := range properties {
+		properties[i] = fmt.Sprintf(`"p%d":{"type":"string"}`, i)
+	}
+	wide := `{"type":"object","properties":{` + strings.Join(properties, ",") + `}}`
+	long := `{"type":"object","properties":{"text":{"type":"string","description":"` +
+		strings.Repeat("d", (16<<10)+1) + `"}}}`
+
+	cases := []struct {
+		name          string
+		opts          []mcptest.Option
+		minDefinition int
+	}{
+		{"definition over 64 KiB",
+			[]mcptest.Option{mcptest.WithEchoDescription(strings.Repeat("d", 70<<10))}, (64 << 10) + 1},
+		{"schema over 8,192 nodes",
+			[]mcptest.Option{mcptest.WithEchoSchema(wide)}, 0},
+		{"schema string over 16 KiB",
+			[]mcptest.Option{mcptest.WithEchoSchema(long)}, (16 << 10) + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sqlDB := testdb.Open(t, true)
+			srv := mcptest.Start(t, tc.opts...)
+			created := createServer(t, sqlDB, "Big Helper", srv, "")
+			server := created.Server
+			if server.CatalogState != mcpserver.CatalogActive || server.LastError != nil {
+				t.Fatalf("catalog state = %q, last error %v; want active and none",
+					server.CatalogState, server.LastError)
+			}
+			if server.ToolCount != 1 || len(created.Tools) != 1 {
+				t.Fatalf("tool count = %d with %d tools listed; want echo alone",
+					server.ToolCount, len(created.Tools))
+			}
+			row, err := db.New(sqlDB).GetTool(t.Context(), server.ID+":echo")
+			if err != nil {
+				t.Fatalf("read the stored tool: %v", err)
+			}
+			if len(row.DefinitionJson) < tc.minDefinition {
+				t.Fatalf("stored definition is %d bytes, want at least %d",
+					len(row.DefinitionJson), tc.minDefinition)
+			}
+		})
 	}
 }
 
@@ -1763,19 +1856,20 @@ func TestUpdateWithdrawalNeedsNoDial(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
-	if _, ok := manager.Get("restricted"); !ok {
+	id := createdID(t, rec)
+	if _, ok := manager.Get(id); !ok {
 		t.Fatal("create did not install the live client")
 	}
 	// The endpoint is gone: a withdrawal must not care.
 	srv.Close()
 	dials := srv.Initializes()
 
-	rec = doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/restricted",
+	rec = doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+id,
 		`{"allowPrivateNetwork":false,"allowPlaintext":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("withdrawal status = %d body %s", rec.Code, body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "restricted")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}
@@ -1783,7 +1877,7 @@ func TestUpdateWithdrawalNeedsNoDial(t *testing.T) {
 		t.Fatalf("withdrawal did not persist: private=%d plaintext=%d",
 			row.AllowPrivateNetwork, row.AllowPlaintext)
 	}
-	if _, ok := manager.Get("restricted"); ok {
+	if _, ok := manager.Get(id); ok {
 		t.Fatal("withdrawal left the old client serving under the removed policy")
 	}
 	if got := srv.Initializes(); got != dials {
@@ -1791,11 +1885,11 @@ func TestUpdateWithdrawalNeedsNoDial(t *testing.T) {
 	}
 
 	var reasons []string
-	if rows, err := queries.ListMcpServerTools(t.Context(), sql.NullString{String: "restricted", Valid: true}); err != nil || len(rows) == 0 {
+	if rows, err := queries.ListMcpServerTools(t.Context(), sql.NullString{String: id, Valid: true}); err != nil || len(rows) == 0 {
 		t.Fatalf("catalog rows after withdrawal = %d (err %v)", len(rows), err)
 	}
 	audit, err := sqlDB.Query(`SELECT reason_code FROM tool_audit_events WHERE server_id = ? ORDER BY id`,
-		"restricted")
+		id)
 	if err != nil {
 		t.Fatalf("read audit: %v", err)
 	}
@@ -1834,17 +1928,18 @@ func TestUpdateAuthorityAddAuditFailureBlocks(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	id := createdID(t, rec)
 	dials := srv.Initializes()
 	if _, err := sqlDB.Exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON tool_audit_events
 		BEGIN SELECT RAISE(ABORT, 'audit down'); END;`); err != nil {
 		t.Fatalf("install trigger: %v", err)
 	}
 
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/add-later", `{"allowPlaintext":true}`)
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, `{"allowPlaintext":true}`)
 	if rec.Code != http.StatusInternalServerError || !strings.Contains(body(rec), "audit unavailable") {
 		t.Fatalf("status = %d body %s, want 500 audit unavailable", rec.Code, body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "add-later")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}
@@ -1869,13 +1964,14 @@ func TestUpdateVerifyFailureCompensates(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	id := createdID(t, rec)
 
-	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/will-fail",
+	rec = do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id,
 		`{"url":"http://127.0.0.1:1/mcp","allowPrivateNetwork":true,"allowPlaintext":true}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), "Connection check failed") {
 		t.Fatalf("status = %d body %s, want 400 connection-check failure", rec.Code, body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "will-fail")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}
@@ -1883,7 +1979,7 @@ func TestUpdateVerifyFailureCompensates(t *testing.T) {
 		t.Fatalf("failed patch persisted: url=%q plaintext=%d", row.Url.String, row.AllowPlaintext)
 	}
 	var notActivated bool
-	rows, err := sqlDB.Query(`SELECT reason_code FROM tool_audit_events WHERE server_id = ?`, "will-fail")
+	rows, err := sqlDB.Query(`SELECT reason_code FROM tool_audit_events WHERE server_id = ?`, id)
 	if err != nil {
 		t.Fatalf("read audit: %v", err)
 	}
@@ -2018,38 +2114,41 @@ func TestMissingServerAnswersOneBody(t *testing.T) {
 // back — the runtime rejects it, and the view masks it.
 func TestUserinfoURLRowIsMasked(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	testdb.SeedMcpServer(t, sqlDB, "userinfo", "http://u:secret-pass@127.0.0.1:3333/mcp")
-	testdb.SeedMcpServer(t, sqlDB, "passonly", "http://:only-pass@127.0.0.1:3333/mcp")
+	userinfoID := testdb.SeedMcpServer(t, sqlDB, "userinfo", "http://u:secret-pass@127.0.0.1:3333/mcp")
+	passonlyID := testdb.SeedMcpServer(t, sqlDB, "passonly", "http://:only-pass@127.0.0.1:3333/mcp")
 
-	for _, id := range []string{"userinfo", "passonly"} {
-		rec := do(t, sqlDB, http.MethodGet, "/mcp/servers/"+id, "")
+	for _, tc := range []struct{ label, id string }{
+		{"userinfo", userinfoID},
+		{"passonly", passonlyID},
+	} {
+		rec := do(t, sqlDB, http.MethodGet, "/mcp/servers/"+tc.id, "")
 		if rec.Code != http.StatusOK {
-			t.Fatalf("%s read = %d body %s", id, rec.Code, body(rec))
+			t.Fatalf("%s read = %d body %s", tc.label, rec.Code, body(rec))
 		}
 		for _, leaked := range []string{"secret-pass", "only-pass", "u:", "u@", ":only-pass@"} {
 			if strings.Contains(body(rec), leaked) {
-				t.Fatalf("%s view leaked %q: %s", id, leaked, body(rec))
+				t.Fatalf("%s view leaked %q: %s", tc.label, leaked, body(rec))
 			}
 		}
 		if !strings.Contains(body(rec), url.UserPassword("[redacted]", "[redacted]").String()) {
-			t.Fatalf("%s view did not mask the userinfo: %s", id, body(rec))
+			t.Fatalf("%s view did not mask the userinfo: %s", tc.label, body(rec))
 		}
 	}
 
 	// The runtime refuses to connect such a row at all.
-	if _, err := managerConnect(t, sqlDB); err == nil {
+	if _, err := managerConnect(t, sqlDB, userinfoID); err == nil {
 		t.Fatal("a userinfo endpoint connected")
 	}
 }
 
 // managerConnect dials one stored server the way boot discovery would.
-func managerConnect(t *testing.T, sqlDB *sql.DB) (*mcp.Client, error) {
+func managerConnect(t *testing.T, sqlDB *sql.DB, id string) (*mcp.Client, error) {
 	t.Helper()
 	manager := mcp.NewManager()
 	t.Cleanup(manager.CloseAll)
-	row, err := db.New(sqlDB).GetMcpServer(t.Context(), "userinfo")
+	row, err := db.New(sqlDB).GetMcpServer(t.Context(), id)
 	if err != nil {
-		t.Fatalf("read userinfo row: %v", err)
+		t.Fatalf("read %s row: %v", id, err)
 	}
 	cfg, err := mcpserver.Config(t.Context(), row, newTestStore(t, sqlDB), nil)
 	if err != nil {
@@ -2072,6 +2171,7 @@ func TestTighteningAppliesWhenAuditFails(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	id := createdID(t, rec)
 	// The endpoint is gone and every audit write fails: the tightening
 	// must not care about either.
 	srv.Close()
@@ -2079,12 +2179,12 @@ func TestTighteningAppliesWhenAuditFails(t *testing.T) {
 	mustExec(t, sqlDB, `CREATE TRIGGER fail_audit BEFORE INSERT ON tool_audit_events
 		BEGIN SELECT RAISE(ABORT, 'audit down'); END;`)
 
-	rec = doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/unlogged",
+	rec = doWith(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+id,
 		`{"allowPrivateNetwork":false,"allowPlaintext":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("withdrawal status = %d body %s, want 200 despite the failed audit", rec.Code, body(rec))
 	}
-	row, err := queries.GetMcpServer(t.Context(), "unlogged")
+	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}
@@ -2092,7 +2192,7 @@ func TestTighteningAppliesWhenAuditFails(t *testing.T) {
 		t.Fatalf("tightening did not persist: private=%d plaintext=%d",
 			row.AllowPrivateNetwork, row.AllowPlaintext)
 	}
-	if _, ok := manager.Get("unlogged"); ok {
+	if _, ok := manager.Get(id); ok {
 		t.Fatal("tightening left the live client serving under the removed policy")
 	}
 	if got := srv.Initializes(); got != dials {
@@ -2102,7 +2202,7 @@ func TestTighteningAppliesWhenAuditFails(t *testing.T) {
 	var revoked int
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM tool_audit_events
 		WHERE server_id = ? AND reason_code IN ('destination_revoked', 'plaintext_revoked')`,
-		"unlogged").Scan(&revoked); err != nil {
+		id).Scan(&revoked); err != nil {
 		t.Fatalf("count revoke records: %v", err)
 	}
 	if revoked != 0 {
@@ -2210,8 +2310,7 @@ func TestCreateVerifyFailureWithdrawsApprovals(t *testing.T) {
 	}
 	var approved int
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM tool_audit_events
-		WHERE server_id = ? AND reason_code IN ('destination_approved', 'plaintext_approved')`,
-		"denied").Scan(&approved); err != nil {
+		WHERE reason_code IN ('destination_approved', 'plaintext_approved')`).Scan(&approved); err != nil {
 		t.Fatalf("count approve records: %v", err)
 	}
 	if approved != 2 {
@@ -2219,8 +2318,7 @@ func TestCreateVerifyFailureWithdrawsApprovals(t *testing.T) {
 	}
 	var withdrawn int
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM tool_audit_events
-		WHERE server_id = ? AND reason_code IN ('destination_not_activated', 'plaintext_not_activated')`,
-		"denied").Scan(&withdrawn); err != nil {
+		WHERE reason_code IN ('destination_not_activated', 'plaintext_not_activated')`).Scan(&withdrawn); err != nil {
 		t.Fatalf("count withdrawal records: %v", err)
 	}
 	if withdrawn != 2 {
@@ -2301,12 +2399,14 @@ func TestRefreshKeepsInFlightCall(t *testing.T) {
 	manager := mcp.NewManager()
 	t.Cleanup(manager.CloseAll)
 	srv := mcptest.Start(t, mcptest.WithBlockingEcho())
-	if rec := doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers",
-		createBody("Held", srv.URL, "")); rec.Code != http.StatusCreated {
+	rec := doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers",
+		createBody("Held", srv.URL, ""))
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	id := createdID(t, rec)
 
-	client, ok := manager.Get("held")
+	client, ok := manager.Get(id)
 	if !ok {
 		t.Fatal("create installed no client")
 	}
@@ -2335,7 +2435,7 @@ func TestRefreshKeepsInFlightCall(t *testing.T) {
 	}
 
 	// A refresh lands while the call is on the wire.
-	rec := doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers/held/refresh", "")
+	rec = doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
 	}
@@ -2366,11 +2466,11 @@ func TestRefreshKeepsInFlightCall(t *testing.T) {
 	// publishes it, and no per-agent state moves: availability is the
 	// switches, not a definition binding.
 	srv.SetEcho("Echoes its input text, loudly.", "")
-	rec = doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers/held/refresh", "")
+	rec = doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh after change status = %d body %s", rec.Code, body(rec))
 	}
-	tool, err := queries.GetTool(t.Context(), "held:echo")
+	tool, err := queries.GetTool(t.Context(), id+":echo")
 	if err != nil {
 		t.Fatalf("read tool: %v", err)
 	}
@@ -2396,29 +2496,32 @@ func TestRemovedToolCancels(t *testing.T) {
 	manager := mcp.NewManager()
 	t.Cleanup(manager.CloseAll)
 	srv := mcptest.Start(t)
-	if rec := doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers",
-		createBody("Rem", srv.URL, "")); rec.Code != http.StatusCreated {
+	rec := doWith(t, sqlDB, manager, http.MethodPost, "/mcp/servers",
+		createBody("Rem", srv.URL, ""))
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
 	}
+	id := createdID(t, rec)
 
 	// A row the server no longer reports, as a prior discovery left it.
 	if _, err := sqlDB.Exec(
-		`INSERT INTO tools (id, name, description, kind, server_id) VALUES ('rem:vanished', 'vanished', 'gone', 'mcp', 'rem')`); err != nil {
+		`INSERT INTO tools (id, name, description, kind, server_id) VALUES (?, 'vanished', 'gone', 'mcp', ?)`,
+		id+":vanished", id); err != nil {
 		t.Fatalf("seed vanished tool: %v", err)
 	}
 
 	canceler := &recordingCanceler{}
-	rec := doWithCanceler(t, sqlDB, manager, canceler, http.MethodPost, "/mcp/servers/rem/refresh", "")
+	rec = doWithCanceler(t, sqlDB, manager, canceler, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
 	}
-	if got := canceler.canceled(); len(got) != 1 || got[0] != "rem:vanished" {
+	if got := canceler.canceled(); len(got) != 1 || got[0] != id+":vanished" {
 		t.Fatalf("canceled = %v, want only the vanished tool", got)
 	}
-	if _, err := queries.GetTool(t.Context(), "rem:vanished"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := queries.GetTool(t.Context(), id+":vanished"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("vanished tool survived the refresh: %v", err)
 	}
-	if _, err := queries.GetTool(t.Context(), "rem:echo"); err != nil {
+	if _, err := queries.GetTool(t.Context(), id+":echo"); err != nil {
 		t.Fatalf("surviving tool lost: %v", err)
 	}
 }

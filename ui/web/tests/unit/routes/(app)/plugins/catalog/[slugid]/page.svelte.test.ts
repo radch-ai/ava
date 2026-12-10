@@ -1,3 +1,4 @@
+import { HTTPError } from 'ky'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
@@ -11,6 +12,8 @@ import type { McpServerWithToolsResponse } from '#lib/types/mcp'
 import CatalogDetailPage from '#routes/plugins/catalog/[slugid]/+page.svelte'
 import { goto, invalidate } from '$app/navigation'
 import DetailHost from '../DetailHost.svelte'
+
+const SAVED_SERVER_ID = '3f2b9c1e-8a4d-4c7e-9f1a-2b5d8e6c0a3f'
 
 vi.mock('#lib/services/catalog', () => ({
 	getCatalogServer: vi.fn(),
@@ -60,7 +63,7 @@ const detail: CatalogServerDetail = {
 
 const template: CatalogInstallTemplate = {
 	name: detail.name,
-	title: 'Context7',
+	installName: 'Context7',
 	transports: ['http'],
 	remote: {
 		url: 'https://mcp.context7.com/mcp',
@@ -83,7 +86,7 @@ function renderDetail(value: CatalogServerDetail = detail) {
 function saved(): McpServerWithToolsResponse {
 	return {
 		server: {
-			id: 'context7',
+			id: SAVED_SERVER_ID,
 			name: 'Context7',
 			authMode: 'manual',
 			transport: 'http',
@@ -211,7 +214,9 @@ describe('catalog plugin detail page', () => {
 			)
 		)
 		await vi.waitFor(() =>
-			expect(goto).toHaveBeenCalledWith('/plugins/installed/mcp/context7')
+			expect(goto).toHaveBeenCalledWith(
+				`/plugins/installed/mcp/${SAVED_SERVER_ID}`
+			)
 		)
 		expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
 	})
@@ -245,6 +250,74 @@ describe('catalog detail sign-in', () => {
 			}
 		})
 		expect(page.getByRole('button', { name: 'Connect' }).query()).toBeNull()
+	})
+
+	it('opens the prefilled Add dialog when the prefix is taken', async () => {
+		vi.mocked(getCatalogInstall).mockClear()
+		vi.mocked(getCatalogInstall).mockResolvedValue(template)
+		const conflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		conflict.message =
+			'Another server already uses the tool prefix "Context7". Change the name.'
+		render(DetailHost, {
+			connect: vi.fn().mockRejectedValue(conflict),
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				detail: { ...detail, oauthSupported: true }
+			}
+		})
+
+		await page.getByRole('button', { name: 'Connect' }).click()
+
+		expect(getCatalogInstall).toHaveBeenCalledExactlyOnceWith(detail.name)
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.toBeVisible()
+		await expect.element(page.getByLabelText('Name')).toHaveValue('Context7')
+		await expect
+			.element(
+				page.getByText(
+					'Another server already uses the tool prefix "Context7". Change the name.'
+				)
+			)
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('button', { name: 'Sign in and connect' }))
+			.toBeVisible()
+	})
+
+	it('reports a failed template lookup from a conflicted Connect', async () => {
+		vi.mocked(getCatalogInstall).mockRejectedValue(new Error('registry down'))
+		const conflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		render(DetailHost, {
+			connect: vi.fn().mockRejectedValue(conflict),
+			data: {
+				agents: [],
+				agentsError: null,
+				installed: null,
+				installedError: null,
+				detail: { ...detail, oauthSupported: true }
+			}
+		})
+
+		await page.getByRole('button', { name: 'Connect' }).click()
+
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent('registry down')
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.not.toBeInTheDocument()
 	})
 
 	it('connects with the entry and the detail return path', async () => {

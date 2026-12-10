@@ -71,7 +71,9 @@ func newHarness(t *testing.T, limits tooladmission.Limits) *harness {
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "a1", Name: "Agent", Icon: "globe",
 	})
-	testdb.SeedMcpServer(t, sqlDB, "gh", "https://example.test/mcp")
+	testdb.SeedMcpServer(t, sqlDB, "gh", "https://example.test/mcp", func(p *db.CreateMcpServerParams) {
+		p.ID = "gh"
+	})
 	if _, err := sqlDB.Exec(
 		`INSERT INTO tools (id, name, description, kind, server_id, definition_json) VALUES ('gh:search', 'search', 'search', 'mcp', 'gh', '{}')`); err != nil {
 		t.Fatalf("seed tool: %v", err)
@@ -1176,7 +1178,9 @@ func TestTwoServersConcurrentSlots(t *testing.T) {
 	h := newHarness(t, limits)
 
 	// A second server with its own globally enabled tool, gated for a1.
-	testdb.SeedMcpServer(t, h.sqlDB, "gl", "https://example.test/gl")
+	testdb.SeedMcpServer(t, h.sqlDB, "gl", "https://example.test/gl", func(p *db.CreateMcpServerParams) {
+		p.ID = "gl"
+	})
 	if _, err := h.sqlDB.Exec(
 		`INSERT INTO tools (id, name, description, kind, server_id, definition_json) VALUES ('gl:search', 'search', 'search', 'mcp', 'gl', '{}')`); err != nil {
 		t.Fatalf("seed second tool: %v", err)

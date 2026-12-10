@@ -17,9 +17,9 @@ import (
 )
 
 // remoteTool is one listed MCP tool as an eino invokable. Its Info carries
-// the provider-safe alias and schema captured at listing time; the
-// remote name is kept for tools/call dispatch. The dispatch target is
-// resolved through the owner's manager at call time,
+// the remote name and schema captured at listing time; the turn layer
+// builds the model-facing name from the server's stored prefix. The
+// dispatch target is resolved through the owner's manager at call time,
 // so a refresh that replaces the connection never leaves a live tool
 // holding a dead client — and a listing staged before adoption (the
 // install-time verification pass) still dispatches on the owner.
@@ -31,12 +31,12 @@ type remoteTool struct {
 
 var _ tool.InvokableTool = (*remoteTool)(nil)
 
-// newRemoteTool builds the adapter for one raw listing entry. model is the
-// advertised name — a built-in is advertised under its own, an MCP tool
-// under ModelName(slug, remote). A schema that cannot become eino's
+// newRemoteTool builds the adapter for one raw listing entry. The Info
+// carries the remote name — the turn layer renames its per-turn copy from
+// the stored prefix — and the schema. A schema that cannot become eino's
 // JSON-schema form is a security-invalid generation: the tool would be
 // advertised without its argument contract.
-func newRemoteTool(owner *Client, remote rawTool, description string, inputTree any, model string) (*remoteTool, error) {
+func newRemoteTool(owner *Client, remote rawTool, description string, inputTree any) (*remoteTool, error) {
 	raw := remote.InputSchema
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{"type":"object","properties":{}}`)
@@ -58,7 +58,7 @@ func newRemoteTool(owner *Client, remote rawTool, description string, inputTree 
 		owner: owner,
 		name:  remote.Name,
 		info: &schema.ToolInfo{
-			Name:        model,
+			Name:        remote.Name,
 			Desc:        description,
 			ParamsOneOf: schema.NewParamsOneOfByJSONSchema(js),
 		},

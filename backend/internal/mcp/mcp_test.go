@@ -3,7 +3,6 @@ package mcp
 import (
 	"context"
 	"errors"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -151,8 +150,6 @@ func TestSyncKeepsRemoteNamesAndCallsEveryTool(t *testing.T) {
 	if len(listed) != len(names) {
 		t.Fatalf("listing = %+v, want every remote tool", listed)
 	}
-	valid := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
-	advertised := make(map[string]string, len(names))
 	for _, name := range names {
 		inv, ok := c.InvokableByRemote(name)
 		if !ok {
@@ -162,13 +159,11 @@ func TestSyncKeepsRemoteNamesAndCallsEveryTool(t *testing.T) {
 		if err != nil {
 			t.Fatalf("info %q: %v", name, err)
 		}
-		if !valid.MatchString(info.Name) {
-			t.Fatalf("provider cannot carry alias %q for %q", info.Name, name)
+		// The adapter carries the remote identity; the turn layer builds
+		// the model-facing name from the stored prefix.
+		if info.Name != name {
+			t.Fatalf("info name = %q for remote %q", info.Name, name)
 		}
-		if previous, exists := advertised[info.Name]; exists {
-			t.Fatalf("alias %q shared by %q and %q", info.Name, previous, name)
-		}
-		advertised[info.Name] = name
 		out, err := inv.InvokableRun(t.Context(), `{}`)
 		if err != nil || out != name {
 			t.Fatalf("call %q = %q, %v; want original remote tool", name, out, err)
@@ -191,24 +186,24 @@ func TestNameHelpers(t *testing.T) {
 	}
 }
 
-func TestModelNamesDisambiguateRemoteIdentities(t *testing.T) {
-	identities := [][2]string{
-		{"a", "b_c"},
-		{"a_b", "c"},
-		{"a", "search"},
-		{"b", "search"},
-		{"a", "notes.search"},
-		{"a", "notes_search"},
-		{"a", strings.Repeat("x", 100)},
-		{"a", strings.Repeat("x", 100) + "y"},
-	}
-	seen := make(map[string][2]string, len(identities))
-	for _, identity := range identities {
-		name := ModelName(identity[0], identity[1])
-		if previous, exists := seen[name]; exists {
-			t.Fatalf("alias %q shared by %q and %q", name, previous, identity)
+func TestServerPrefix(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"GitHub MCP", "GitHub_MCP"},
+		{"GitHub MCP (work)", "GitHub_MCP_work"},
+		{"Résumé", "R_sum"},
+		{"com.stripe/mcp", "com_stripe_mcp"},
+		{"🚀 Launchpad", "Launchpad"},
+		{"日本語 MCP", "MCP"},
+		{"  -  GitHub  -  ", "-_GitHub_-"},
+		{"a_ b", "a_b"},
+		{"iOS", "iOS"},
+		{strings.Repeat("a", 40), strings.Repeat("a", maxServerPrefixLen)},
+		{strings.Repeat("- ", 16) + "a", strings.Repeat("-_", 15) + "-"},
+		{strings.Repeat("é", 40) + "a", "a"},
+	} {
+		if got := ServerPrefix(tc.name); got != tc.want {
+			t.Errorf("ServerPrefix(%q) = %q, want %q", tc.name, got, tc.want)
 		}
-		seen[name] = identity
 	}
 }
 

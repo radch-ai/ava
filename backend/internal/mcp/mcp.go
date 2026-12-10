@@ -4,7 +4,7 @@
 // Two transports: streamable HTTP, and stdio — a local process ava spawns
 // and owns (minimal environment by default, process group killed on
 // teardown). The model sees provider-safe aliases; the catalog id
-// {slug}:{remoteName} retains the remote identity; secrets arrive already
+// {id}:{remoteName} retains the remote identity; secrets arrive already
 // unsealed and are handed only to the transport. A server that is down is
 // an error the caller records — never a boot failure and never a retry
 // loop owned by this package.
@@ -12,8 +12,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -45,9 +43,9 @@ const (
 	// closeGrace bounds how long transport Close may block.
 	closeGrace = 3 * time.Second
 	// maxModelNameLen keeps a minted tool name inside every supported
-	// provider's cap: Anthropic rejects names over 64 characters, so a
-	// name valid here is valid on all of them.
-	maxModelNameLen = 64
+	// provider's cap: Anthropic Messages accepts names up to 128
+	// characters, so a name valid here is valid on all of them.
+	maxModelNameLen = 128
 	// MaxResponseBytes bounds one logical call's decoded response body,
 	// protocol framing included.
 	MaxResponseBytes = 2 << 20
@@ -85,7 +83,7 @@ type TokenSource interface {
 // recorded on the row — nothing model-supplied reaches them — and are
 // http-only: a stdio server has no endpoint to classify.
 type ServerConfig struct {
-	ID        string            // slug (immutable)
+	ID        string            // the server's id (immutable)
 	Transport string            // TransportHTTP | TransportStdio
 	URL       string            // http: streamable HTTP endpoint
 	Command   string            // stdio: executable
@@ -118,30 +116,62 @@ type ServerConfig struct {
 	TokenSecrets *security.SecretSet
 }
 
-// CatalogID is the DB-only catalog id: "{slug}:{remoteName}".
-func CatalogID(slug, remote string) string { return slug + ":" + remote }
+// CatalogID is the DB-only catalog id: "{id}:{remoteName}".
+func CatalogID(serverID, remote string) string { return serverID + ":" + remote }
 
-// ModelName is a stable provider-safe alias. The readable remote prefix
-// is bounded; the digest covers the full catalog identity, disambiguating
-// servers, normalized characters and names that share a truncated prefix.
-// Only this alias reaches the model; tools/call keeps the original name.
-func ModelName(slug, remote string) string {
-	sum := sha256.Sum256([]byte(CatalogID(slug, remote)))
-	var name [maxModelNameLen]byte
-	n := copy(name[:], "mcp_")
-	const suffixLen = 1 + 32 // separator plus a 128-bit hexadecimal digest
-	for i := 0; i < len(remote) && n < len(name)-suffixLen; i++ {
-		ch := remote[i]
-		if !(ch == '_' || ch == '-' ||
-			(ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
-			ch = '_'
-		}
-		name[n] = ch
-		n++
+// maxServerPrefixLen caps a server's model-facing tool prefix, so the
+// prefix, "__" and a tool's own name stay inside the providers'
+// 128-character tool-name limit.
+const maxServerPrefixLen = 32
+
+// ServerPrefix derives a server's tool prefix from its stored name: each
+// character outside A-Z a-z 0-9 _ - becomes "_", a run of them — an
+// allowed "_" included — is one "_", the ends are trimmed of "_", case
+// is kept, and the result is cut to maxServerPrefixLen and trimmed
+// again. A name that passed api.CheckServerName never yields "".
+func ServerPrefix(name string) string {
+	prefix := sanitizeRunes(name)
+	if len(prefix) > maxServerPrefixLen {
+		prefix = strings.TrimRight(prefix[:maxServerPrefixLen], "_")
 	}
-	name[n] = '_'
-	hex.Encode(name[n+1:n+suffixLen], sum[:16])
-	return string(name[:n+suffixLen])
+	return prefix
+}
+
+// sanitizeRunes replaces every character outside A-Z a-z 0-9 - with "_",
+// collapses every run of them — an allowed "_" included — to one "_",
+// and trims "_" from both ends. Case and "-" are kept.
+func sanitizeRunes(s string) string {
+	var b strings.Builder
+	filler := false // the previous character already wrote its "_"
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
+			b.WriteRune(r)
+			filler = false
+		default:
+			if !filler {
+				b.WriteByte('_')
+			}
+			filler = true
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+// ToolName is the model-facing name of one remote tool: the server's
+// stored prefix, "__", and the sanitised remote name cut so the whole
+// stays within maxModelNameLen. A remote that sanitises to nothing is
+// advertised as "<prefix>__".
+func ToolName(prefix, remote string) string {
+	room := maxModelNameLen - len(prefix) - 2
+	if room < 0 {
+		room = 0
+	}
+	tool := sanitizeRunes(remote)
+	if len(tool) > room {
+		tool = tool[:room]
+	}
+	return prefix + "__" + tool
 }
 
 func (c ServerConfig) timeout() time.Duration {

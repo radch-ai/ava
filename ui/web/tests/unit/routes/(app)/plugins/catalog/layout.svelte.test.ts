@@ -2,6 +2,7 @@ import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
+import type { OAuthNotice } from '#lib/services/oauth'
 import { type ConnectOptions, connectOAuth } from '#routes/plugins/oauth-flow'
 import CatalogLayoutHost from './CatalogLayoutHost.svelte'
 import { pageUrl } from './url-state.svelte.ts'
@@ -88,7 +89,7 @@ describe('catalog layout feedback', () => {
 
 	it('shows a failure the flow reports before leaving', async () => {
 		vi.mocked(connectOAuth).mockImplementationOnce(async (_target, options) => {
-			options.onNotice({
+			options.onNotice?.({
 				kind: 'error',
 				message: 'Connecting Alpha failed: Sign-in failed.'
 			})
@@ -104,7 +105,7 @@ describe('catalog layout feedback', () => {
 
 	it('drops a local failure when the location changes', async () => {
 		vi.mocked(connectOAuth).mockImplementationOnce(async (_target, options) => {
-			options.onNotice({
+			options.onNotice?.({
 				kind: 'error',
 				message: 'Connecting Alpha failed: Sign-in failed.'
 			})
@@ -123,7 +124,7 @@ describe('catalog layout feedback', () => {
 	})
 
 	it('ignores a failure that lands after the location changed', async () => {
-		let report!: ConnectOptions['onNotice']
+		let report: ((notice: OAuthNotice) => void) | undefined
 		vi.mocked(connectOAuth).mockImplementationOnce(async (_target, options) => {
 			report = options.onNotice
 		})
@@ -132,7 +133,7 @@ describe('catalog layout feedback', () => {
 
 		pageUrl.url = new URL('http://ava.test/plugins/catalog/stripe')
 		await tick()
-		report({
+		report?.({
 			kind: 'error',
 			message: 'Connecting Alpha failed: Sign-in failed.'
 		})
@@ -202,5 +203,30 @@ describe('catalog layout feedback', () => {
 		await expect
 			.element(page.getByText('https://provider.example', { exact: true }))
 			.toBeVisible()
+	})
+})
+
+describe('catalog layout signIn', () => {
+	it('signs the dialog draft in and surfaces the rejection', async () => {
+		vi.mocked(connectOAuth).mockRejectedValue(new Error('Sign-in failed'))
+
+		render(CatalogLayoutHost)
+		await page.getByRole('button', { name: 'probe sign-in' }).click()
+
+		await vi.waitFor(() =>
+			expect(connectOAuth).toHaveBeenCalledWith(
+				{ request: expect.objectContaining({ name: 'Draft Helper' }) },
+				expect.objectContaining({
+					returnTo: '/plugins/catalog',
+					name: 'Draft Helper',
+					mayProceed: expect.any(Function)
+				})
+			)
+		)
+		const options = vi.mocked(connectOAuth).mock.calls.at(-1)?.[1]
+		expect(options?.onNotice).toBeUndefined()
+		await expect
+			.element(page.getByTestId('signin-failure'))
+			.toHaveTextContent('Sign-in failed')
 	})
 })

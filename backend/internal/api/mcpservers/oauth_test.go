@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
@@ -27,7 +28,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/mcpauth"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
 	"github.com/radch-ai/ava/backend/internal/mcptest"
-	"github.com/radch-ai/ava/backend/internal/names"
 	"github.com/radch-ai/ava/backend/internal/oauthtest"
 	"github.com/radch-ai/ava/backend/internal/security"
 	"github.com/radch-ai/ava/backend/internal/testdb"
@@ -76,9 +76,28 @@ func (c oauthCatalog) Metadata(_ context.Context, name string) (apitypes.Catalog
 
 func (c oauthCatalog) Install(_ context.Context, name string) (apitypes.CatalogInstallTemplate, error) {
 	return apitypes.CatalogInstallTemplate{
-		Name: name, Title: "Fixture Remote", Transports: []string{"http"},
+		Name: name, InstallName: "Fixture Remote", Transports: []string{"http"},
 		Remote: &apitypes.CatalogRemoteInstall{URL: c.url},
 	}, nil
+}
+
+// titledCatalog answers the same entry as inner, with another title
+// (empty = none), so a test can pin how a catalog name reaches a row.
+type titledCatalog struct {
+	inner mcpauth.CatalogResolver
+	title string
+}
+
+func (c titledCatalog) Metadata(ctx context.Context, name string) (apitypes.CatalogServerDetail, error) {
+	detail, err := c.inner.Metadata(ctx, name)
+	detail.Title = c.title
+	return detail, err
+}
+
+func (c titledCatalog) Install(ctx context.Context, name string) (apitypes.CatalogInstallTemplate, error) {
+	tpl, err := c.inner.Install(ctx, name)
+	tpl.InstallName = c.title
+	return tpl, err
 }
 
 type oauthStack struct {
@@ -344,6 +363,13 @@ func (s *oauthStack) connect(p prepared) string {
 	return strings.TrimPrefix(loc.Path, "/plugins/installed/mcp/")
 }
 
+// seedServer inserts one installed HTTP server pointing at the protected
+// fixture and returns its id.
+func (s *oauthStack) seedServer(name, url string, opts ...func(*db.CreateMcpServerParams)) string {
+	s.t.Helper()
+	return testdb.SeedMcpServer(s.t, s.sqlDB, name, url, opts...)
+}
+
 func (s *oauthStack) row(id string) db.McpServer {
 	s.t.Helper()
 	row, err := s.queries.GetMcpServer(s.ctx, id)
@@ -368,7 +394,7 @@ func (s *oauthStack) serverCount() int {
 func TestOAuthConnectInstallsCatalogServer(t *testing.T) {
 	s := newOAuthStack(t, nil)
 	p := s.prepare(catalogTarget)
-	if p.Setup != nil || p.AuthorizeURL == "" || p.Name != "Fixture Remote" {
+	if p.Setup != nil || p.AuthorizeURL == "" {
 		t.Fatalf("preparation = %+v; want an authorization URL for a new install", p.PrepareOAuthResponse)
 	}
 	if c := p.binding; !c.HttpOnly || c.SameSite != http.SameSiteLaxMode ||
@@ -381,7 +407,11 @@ func TestOAuthConnectInstallsCatalogServer(t *testing.T) {
 
 	id := s.connect(p)
 	row := s.row(id)
-	if id != "fixture-remote" || row.AuthMode != mcp.AuthModeOAuth || row.OauthGeneration == "" ||
+	if _, err := uuid.Parse(id); err != nil {
+		t.Fatalf("installed id = %q, want a UUID: %v", id, err)
+	}
+	if row.Name != "Fixture Remote" || row.ToolPrefix != "Fixture_Remote" ||
+		row.AuthMode != mcp.AuthModeOAuth || row.OauthGeneration == "" ||
 		row.Url.String != s.mcp.URL || row.Enabled == 0 || !row.CatalogName.Valid {
 		t.Fatalf("installed row = %+v", row)
 	}
@@ -489,9 +519,9 @@ func TestOAuthFailuresLeaveNothingBehind(t *testing.T) {
 	})
 	t.Run("a server target's denial carries no catalog name", func(t *testing.T) {
 		s := newOAuthStack(t, nil)
-		testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-		loc := s.redirect(s.consented(s.prepare(serverTarget("helper")), true))
-		if loc.Path != "/plugins/installed/mcp/helper" || loc.Query().Get("oauth_error") != mcpauth.ReasonDenied ||
+		helperID := s.seedServer("Helper", s.mcp.URL)
+		loc := s.redirect(s.consented(s.prepare(serverTarget(helperID)), true))
+		if loc.Path != "/plugins/installed/mcp/"+helperID || loc.Query().Get("oauth_error") != mcpauth.ReasonDenied ||
 			loc.Query().Get("oauth_name") != "" {
 			t.Fatalf("server-target denial = %s", loc)
 		}
@@ -604,9 +634,132 @@ func TestOAuthPrepareRefusals(t *testing.T) {
 	if len(s.as.Requests()) != 0 || s.mcp.Calls() != 0 {
 		t.Fatalf("a refused sign-in contacted the provider (%d) or the server (%d)", len(s.as.Requests()), s.mcp.Calls())
 	}
-	testdb.SeedMcpServer(t, s.sqlDB, "fixture-remote", "https://taken.example/mcp")
-	if rec := s.request(http.MethodPost, "/mcp/oauth/prepare", catalogTarget, s.sessionCookie()); rec.Code != http.StatusConflict {
-		t.Fatalf("prepare over a taken name = %d, want 409", rec.Code)
+	// The target count is one rule with one message, request included.
+	for _, body := range []string{
+		`{"catalogName":"a","serverId":"b","returnTo":"/plugins/catalog"}`,
+		`{"catalogName":"a","request":{"name":"x","transport":"http","url":"https://x.example/mcp"},"returnTo":"/plugins/catalog"}`,
+		`{"returnTo":"/plugins/catalog"}`,
+	} {
+		rec := s.request(http.MethodPost, "/mcp/oauth/prepare", body, s.sessionCookie())
+		if rec.Code != http.StatusBadRequest ||
+			!strings.Contains(rec.Body.String(), "Provide exactly one of catalogName, serverId or request") {
+			t.Fatalf("prepare %s = %d %s; want the one-target refusal", body, rec.Code, rec.Body.String())
+		}
+	}
+	// A catalog prepare answers no display name: the caller prefills the
+	// dialog from the install template instead.
+	ok := s.request(http.MethodPost, "/mcp/oauth/prepare", catalogTarget, s.sessionCookie())
+	if ok.Code != http.StatusOK {
+		t.Fatalf("catalog prepare = %d %s", ok.Code, ok.Body.String())
+	}
+	if strings.Contains(ok.Body.String(), `"name"`) {
+		t.Fatalf("prepare body carries a name: %s", ok.Body.String())
+	}
+	testdb.SeedMcpServer(t, s.sqlDB, "Fixture.Remote", "https://taken.example/mcp")
+	rec = s.request(http.MethodPost, "/mcp/oauth/prepare", catalogTarget, s.sessionCookie())
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("prepare over a taken prefix = %d, want 409", rec.Code)
+	}
+	if want := `{"message":"Another server already uses the tool prefix \"Fixture_Remote\". Change the name."}`; strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("body = %s, want %s", rec.Body.String(), want)
+	}
+}
+
+// draftPrepareBody renders one dialog draft as prepare's body.
+func draftPrepareBody(t *testing.T, req apitypes.CreateMcpServerRequest) string {
+	t.Helper()
+	body, err := json.Marshal(apitypes.PrepareOAuthRequest{
+		Request: &req, ReturnTo: "/plugins/catalog",
+	})
+	if err != nil {
+		t.Fatalf("encode draft: %v", err)
+	}
+	return string(body)
+}
+
+// A stdio draft has no sign-in path: the transport rule answers before
+// any provider work.
+func TestOAuthPrepareDraftRefusesANonHttpTransport(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	rec := s.request(http.MethodPost, "/mcp/oauth/prepare", draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", Transport: "stdio", Command: "echo",
+		AcknowledgeProcessExecution: true,
+	}), s.sessionCookie())
+	if rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "Only HTTP servers support sign-in") {
+		t.Fatalf("stdio draft = %d %s; want the transport refusal", rec.Code, rec.Body.String())
+	}
+	if n := s.attemptCount(); n != 0 {
+		t.Fatalf("a refused draft left %d attempts", n)
+	}
+}
+
+// The Add dialog's prefill carries a blank Authorization line: it is
+// dropped so an unchanged form connects.
+func TestOAuthPrepareDraftDropsABlankAuthorization(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	yes := true
+	rec := s.request(http.MethodPost, "/mcp/oauth/prepare", draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", URL: s.mcp.URL,
+		Headers:             map[string]string{"Authorization": ""},
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}), s.sessionCookie())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("blank-Authorization draft = %d %s", rec.Code, rec.Body.String())
+	}
+	var resp apitypes.PrepareOAuthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.AttemptID == "" || resp.AuthorizeURL == "" {
+		t.Fatalf("draft preparation = %+v; want an authorization URL", resp)
+	}
+}
+
+// A filled Authorization header competes with the managed grant: refused
+// before any provider contact.
+func TestOAuthPrepareDraftRejectsAFilledAuthorization(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	yes := true
+	rec := s.request(http.MethodPost, "/mcp/oauth/prepare", draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", URL: s.mcp.URL,
+		Headers:             map[string]string{"Authorization": "Bearer x"},
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}), s.sessionCookie())
+	if rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "The sign-in manages the Authorization header; remove it from the request.") {
+		t.Fatalf("filled-Authorization draft = %d %s", rec.Code, rec.Body.String())
+	}
+	if reqs := s.as.Requests(); len(reqs) != 0 {
+		t.Fatalf("a refused draft contacted the provider: %+v", reqs)
+	}
+}
+
+// The draft is validated as a create is: a bad endpoint answers the
+// config's own message, a taken prefix answers the one 409 body.
+func TestOAuthPrepareDraftValidatesShape(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	yes := true
+	rec := s.request(http.MethodPost, "/mcp/oauth/prepare", draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", URL: "ftp://x.example/mcp",
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}), s.sessionCookie())
+	if rec.Code != http.StatusBadRequest ||
+		!strings.Contains(rec.Body.String(), "streamable HTTP endpoint must be an http(s) url") {
+		t.Fatalf("bad-url draft = %d %s", rec.Code, rec.Body.String())
+	}
+
+	testdb.SeedMcpServer(t, s.sqlDB, "Fixture.Remote", s.mcp.URL)
+	rec = s.request(http.MethodPost, "/mcp/oauth/prepare", draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Fixture Remote", URL: s.mcp.URL,
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}), s.sessionCookie())
+	var refusal struct{ Message string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &refusal); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusConflict || refusal.Message != prefixConflictBody("Fixture_Remote") {
+		t.Fatalf("taken-prefix draft = %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -624,8 +777,8 @@ func TestOAuthCatalogProviderFailureHasOneMessage(t *testing.T) {
 		!strings.Contains(rec.Body.String(), "ava cannot sign in to this provider automatically") {
 		t.Fatalf("catalog prepare over a failing provider = %d %s; want 502 with the one message", rec.Code, rec.Body.String())
 	}
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-	rec = s.request(http.MethodPost, "/mcp/oauth/prepare", serverTarget("helper"), s.sessionCookie())
+	helperID := s.seedServer("Helper", s.mcp.URL)
+	rec = s.request(http.MethodPost, "/mcp/oauth/prepare", serverTarget(helperID), s.sessionCookie())
 	if rec.Code != http.StatusBadGateway ||
 		!strings.Contains(rec.Body.String(), "could not be reached or refused the request") {
 		t.Fatalf("server prepare over a failing provider = %d %s; want the specific provider message", rec.Code, rec.Body.String())
@@ -641,8 +794,8 @@ func TestOAuthRegistrationRefusalOpensSetup(t *testing.T) {
 	if p.Setup == nil || p.AuthorizeURL != "" {
 		t.Fatalf("catalog preparation = %+v; want advanced setup after a refused registration", p.PrepareOAuthResponse)
 	}
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-	if p = s.prepare(serverTarget("helper")); p.Setup == nil || p.AuthorizeURL != "" {
+	helperID := s.seedServer("Helper", s.mcp.URL)
+	if p = s.prepare(serverTarget(helperID)); p.Setup == nil || p.AuthorizeURL != "" {
 		t.Fatalf("server preparation = %+v; want advanced setup after a refused registration", p.PrepareOAuthResponse)
 	}
 }
@@ -660,8 +813,8 @@ func TestOAuthCatalogNoOAuthHasOneMessage(t *testing.T) {
 		!strings.Contains(rec.Body.String(), "ava cannot sign in to this provider automatically") {
 		t.Fatalf("catalog prepare over an endpoint without OAuth = %d %s; want 502 with the one message", rec.Code, rec.Body.String())
 	}
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", plain.URL)
-	rec = s.request(http.MethodPost, "/mcp/oauth/prepare", serverTarget("helper"), s.sessionCookie())
+	helperID := s.seedServer("Helper", plain.URL)
+	rec = s.request(http.MethodPost, "/mcp/oauth/prepare", serverTarget(helperID), s.sessionCookie())
 	if rec.Code != http.StatusBadRequest ||
 		!strings.Contains(rec.Body.String(), "does not advertise OAuth sign-in") {
 		t.Fatalf("server prepare over an endpoint without OAuth = %d %s; want the specific message", rec.Code, rec.Body.String())
@@ -673,8 +826,8 @@ func TestOAuthCatalogNoOAuthHasOneMessage(t *testing.T) {
 // with it — the secret never echoed.
 func TestOAuthAdvancedSetupFlow(t *testing.T) {
 	s := newOAuthStack(t, nil, oauthtest.WithoutRegistration(), oauthtest.WithStaticClient("app-1", "s3cr3t-value"))
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-	p := s.prepare(serverTarget("helper"))
+	helperID := s.seedServer("Helper", s.mcp.URL)
+	p := s.prepare(serverTarget(helperID))
 	if p.Setup == nil || p.AuthorizeURL != "" ||
 		p.Setup.CallbackURL != oauthOrigin+"/api/mcp/oauth/callback" || p.Setup.Issuer != s.as.URL {
 		t.Fatalf("preparation = %+v; want advanced setup with the exact callback", p.PrepareOAuthResponse)
@@ -706,19 +859,19 @@ func TestOAuthAdvancedSetupFlow(t *testing.T) {
 // the sign-in succeeds, and every other static header stays.
 func TestOAuthReplacesStaticAuthorizationHeader(t *testing.T) {
 	s := newOAuthStack(t, nil)
-	testdb.SeedMcpServer(t, s.sqlDB, "legacy", s.mcp.URL)
+	legacyID := s.seedServer("Legacy", s.mcp.URL)
 	headers := map[string]string{"Authorization": "Bearer old-static", "X-Keep": "v1"}
-	if err := sealSecrets(s.ctx, s.vault, "legacy", mcpserver.Secrets{Headers: headers}); err != nil {
+	if err := sealSecrets(s.ctx, s.vault, legacyID, mcpserver.Secrets{Headers: headers}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET header_keys = ? WHERE id = 'legacy'`,
-		mcpserver.HeaderKeys(headers)); err != nil {
+	if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET header_keys = ? WHERE id = ?`,
+		mcpserver.HeaderKeys(headers), legacyID); err != nil {
 		t.Fatal(err)
 	}
 
-	p := s.prepare(serverTarget("legacy"))
+	p := s.prepare(serverTarget(legacyID))
 	s.connect(p)
-	row := s.row("legacy")
+	row := s.row(legacyID)
 	keys, err := mcpserver.DecodeStrings(row.HeaderKeys)
 	if err != nil || row.AuthMode != mcp.AuthModeOAuth || len(keys) != 1 || keys[0] != "X-Keep" {
 		t.Fatalf("row after the sign-in: keys=%v err=%v auth=%q", keys, err, row.AuthMode)
@@ -727,7 +880,7 @@ func TestOAuthReplacesStaticAuthorizationHeader(t *testing.T) {
 	if err != nil || static.Headers["X-Keep"] != "v1" || static.Headers["Authorization"] != "" {
 		t.Fatalf("static headers after the sign-in = %v, %v", static.Headers, err)
 	}
-	if _, err := s.grants.Load(s.ctx, "legacy"); err != nil {
+	if _, err := s.grants.Load(s.ctx, legacyID); err != nil {
 		t.Fatalf("grant err=%v", err)
 	}
 	// The server never saw the old static credential again.
@@ -821,7 +974,7 @@ func TestOAuthRefreshThroughTheLiveConnection(t *testing.T) {
 }
 
 // Deleting a server removes its grant and any sign-in pending for it;
-// a recreated slug cannot inherit either.
+// a re-install of the same name starts from nothing.
 func TestOAuthDeleteRemovesGrantAndPendingAttempts(t *testing.T) {
 	s := newOAuthStack(t, nil)
 	id := s.connect(s.prepare(catalogTarget))
@@ -841,8 +994,12 @@ func TestOAuthDeleteRemovesGrantAndPendingAttempts(t *testing.T) {
 	if _, _, err := s.vault.Get(s.ctx, vault.NameRuntime, mcpauth.GrantEntryName(id)); !errors.Is(err, vault.ErrNotFound) {
 		t.Fatalf("sealed grant survived deletion: %v", err)
 	}
-	// The same name installs fresh: a new generation, nothing inherited.
+	// The same name installs fresh under a new id: a new generation,
+	// nothing inherited.
 	again := s.connect(s.prepare(catalogTarget))
+	if again == id {
+		t.Fatal("a re-install reused the deleted server's id")
+	}
 	fresh, err := s.grants.Load(s.ctx, again)
 	if err != nil || fresh.Generation == "" {
 		t.Fatalf("fresh install err=%v", err)
@@ -854,8 +1011,8 @@ func TestOAuthDeleteRemovesGrantAndPendingAttempts(t *testing.T) {
 // header, never the headers as they were at prepare.
 func TestOAuthReauthorizationKeepsHeadersEditedDuringSignIn(t *testing.T) {
 	s := newOAuthStack(t, nil)
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-	id := s.connect(s.prepare(serverTarget("helper")))
+	helperID := s.seedServer("Helper", s.mcp.URL)
+	id := s.connect(s.prepare(serverTarget(helperID)))
 	pending := s.prepare(serverTarget(id))
 	rec := s.request(http.MethodPatch, "/mcp/servers/"+id, `{"headers":{"X-Edit":"during-sign-in"}}`, s.sessionCookie())
 	if rec.Code != http.StatusOK {
@@ -904,20 +1061,20 @@ func TestOAuthManualCutoverConflictLeavesTheRowAlone(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newOAuthStack(t, nil)
 			plain := mcptest.Start(t, mcptest.WithDelay(300*time.Millisecond))
-			testdb.SeedMcpServer(t, s.sqlDB, "helper", plain.URL)
+			helperID := s.seedServer("Helper", plain.URL)
 			if _, err := s.sqlDB.Exec(
-				`UPDATE mcp_servers SET enabled = ?, auth_mode = 'oauth', oauth_generation = 'gen-1' WHERE id = 'helper'`,
-				tc.enabled); err != nil {
+				`UPDATE mcp_servers SET enabled = ?, auth_mode = 'oauth', oauth_generation = 'gen-1' WHERE id = ?`,
+				tc.enabled, helperID); err != nil {
 				t.Fatal(err)
 			}
 
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() {
-				done <- s.request(http.MethodPatch, "/mcp/servers/helper", tc.patch, s.sessionCookie())
+				done <- s.request(http.MethodPatch, "/mcp/servers/"+helperID, tc.patch, s.sessionCookie())
 			}()
 			time.Sleep(50 * time.Millisecond) // inside the delayed verification
 			if _, err := s.sqlDB.Exec(
-				`UPDATE mcp_servers SET oauth_generation = 'gen-2' WHERE id = 'helper'`); err != nil {
+				`UPDATE mcp_servers SET oauth_generation = 'gen-2' WHERE id = ?`, helperID); err != nil {
 				t.Fatal(err)
 			}
 
@@ -925,7 +1082,7 @@ func TestOAuthManualCutoverConflictLeavesTheRowAlone(t *testing.T) {
 			if rec.Code != http.StatusConflict {
 				t.Fatalf("stale cutover = %d %s, want 409", rec.Code, rec.Body.String())
 			}
-			row := s.row("helper")
+			row := s.row(helperID)
 			if row.AuthMode != mcp.AuthModeOAuth || row.OauthGeneration != "gen-2" || row.Enabled != tc.wantEnabled {
 				t.Fatalf("row after the refused cutover = %+v", row)
 			}
@@ -1171,10 +1328,10 @@ func TestOAuthInsecureOriginAnswersHTTPSRequired(t *testing.T) {
 // addresses, no process-wide origin.
 func TestOAuthPrepareSelectsEachPagesCallback(t *testing.T) {
 	s := newOAuthStack(t, nil, oauthtest.WithoutRegistration(), oauthtest.WithStaticClient("app-1", "s3cr3t"))
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
+	helperID := s.seedServer("Helper", s.mcp.URL)
 	for _, origin := range []string{oauthOrigin, "http://localhost:8080", "http://[::1]:8080"} {
 		host := strings.TrimPrefix(origin, "http://")
-		rec := s.requestHost(http.MethodPost, host, "/mcp/oauth/prepare", origin, serverTarget("helper"), s.sessionCookie())
+		rec := s.requestHost(http.MethodPost, host, "/mcp/oauth/prepare", origin, serverTarget(helperID), s.sessionCookie())
 		if rec.Code != http.StatusOK {
 			t.Fatalf("prepare at %q = %d %s", origin, rec.Code, rec.Body.String())
 		}
@@ -1235,8 +1392,8 @@ func TestOAuthHTTPSOriginSetsASecureCookie(t *testing.T) {
 // another alias cannot retarget the client or activate the attempt.
 func TestOAuthStartBindsThePreparedAddress(t *testing.T) {
 	s := newOAuthStack(t, nil, oauthtest.WithoutRegistration(), oauthtest.WithStaticClient("app-1", "s3cr3t"))
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-	p := s.prepare(serverTarget("helper"))
+	helperID := s.seedServer("Helper", s.mcp.URL)
+	p := s.prepare(serverTarget(helperID))
 	if p.Setup == nil || p.AuthorizeURL != "" {
 		t.Fatalf("preparation = %+v; want advanced setup", p.PrepareOAuthResponse)
 	}
@@ -1358,13 +1515,13 @@ func TestOAuthIgnoresForwardedHeaders(t *testing.T) {
 // (SQLITE_BUSY).
 func TestOAuthConcurrentAttemptsKeepTheirAuthorities(t *testing.T) {
 	s := newOAuthStack(t, nil)
-	testdb.SeedMcpServer(t, s.sqlDB, "helper-a", s.mcp.URL)
-	testdb.SeedMcpServer(t, s.sqlDB, "helper-b", s.mcp.URL)
+	aID := s.seedServer("Helper A", s.mcp.URL)
+	bID := s.seedServer("Helper B", s.mcp.URL)
 	pages := []struct {
 		server, host, origin, callback string
 	}{
-		{"helper-a", oauthHost, oauthOrigin, oauthOrigin + "/api/mcp/oauth/callback"},
-		{"helper-b", "localhost:8080", "http://localhost:8080", "http://localhost:8080/api/mcp/oauth/callback"},
+		{aID, oauthHost, oauthOrigin, oauthOrigin + "/api/mcp/oauth/callback"},
+		{bID, "localhost:8080", "http://localhost:8080", "http://localhost:8080/api/mcp/oauth/callback"},
 	}
 	// Both preparations leave from the same starting gun.
 	opens := make([]*httptest.ResponseRecorder, len(pages))
@@ -1432,36 +1589,147 @@ func TestOAuthCallbackOnASetupAttemptFails(t *testing.T) {
 // with a target_changed outcome; the operator's edit and row survive.
 func TestOAuthCallbackAfterATargetMoveReturnsTargetChanged(t *testing.T) {
 	s := newOAuthStack(t, nil)
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-	p := s.prepare(serverTarget("helper"))
-	if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET url = ? WHERE id = 'helper'`, s.mcp.URL+"/moved"); err != nil {
+	helperID := s.seedServer("Helper", s.mcp.URL)
+	p := s.prepare(serverTarget(helperID))
+	if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET url = ? WHERE id = ?`, s.mcp.URL+"/moved", helperID); err != nil {
 		t.Fatal(err)
 	}
 	loc := s.redirect(s.consented(p, false))
 	if got := loc.Query().Get("oauth_error"); got != mcpauth.ReasonTargetChanged {
 		t.Fatalf("callback after a target move = %q, want %q", got, mcpauth.ReasonTargetChanged)
 	}
-	row := s.row("helper")
+	row := s.row(helperID)
 	if row.AuthMode != mcp.AuthModeManual || row.Url.String != s.mcp.URL+"/moved" {
 		t.Fatalf("row after the refused cutover = %+v", row)
 	}
-	if _, err := s.grants.Load(s.ctx, "helper"); err == nil {
+	if _, err := s.grants.Load(s.ctx, helperID); err == nil {
 		t.Fatal("the refused cutover sealed a grant")
 	}
 }
 
-// A name collision that appears after consent is a conflict at commit:
-// no automatic suffix, no second row.
-func TestOAuthCommitRejectsASlugCollision(t *testing.T) {
+// A prefix collision that appears after consent is a conflict at
+// commit: no automatic suffix, no second row.
+func TestOAuthCommitRejectsAPrefixCollision(t *testing.T) {
 	s := newOAuthStack(t, nil)
 	p := s.prepare(catalogTarget)
-	testdb.SeedMcpServer(t, s.sqlDB, names.Slug(p.Name), s.mcp.URL)
+	testdb.SeedMcpServer(t, s.sqlDB, "Fixture Remote", s.mcp.URL)
 	loc := s.redirect(s.consented(p, false))
 	if got := loc.Query().Get("oauth_error"); got != mcpauth.ReasonConflict {
 		t.Fatalf("collision outcome = %q, want %q", got, mcpauth.ReasonConflict)
 	}
 	if s.serverCount() != 1 {
 		t.Fatalf("servers after the refused install = %d, want the seeded row alone", s.serverCount())
+	}
+}
+
+// A catalog entry's own name is the install name, as given: punctuation
+// and slashes included, with the prefix generated from it.
+func TestOAuthConnectUsesTheCatalogNameAsGiven(t *testing.T) {
+	s := newOAuthStack(t, func(cfg *mcpauth.Config) {
+		cfg.Catalog = titledCatalog{inner: cfg.Catalog, title: "Stripe (EU) / v2"}
+	})
+	p := s.prepare(catalogTarget)
+	row := s.row(s.connect(p))
+	if row.Name != "Stripe (EU) / v2" || row.ToolPrefix != "Stripe_EU_v2" {
+		t.Fatalf("installed row = %q/%q, want the catalog name as given", row.Name, row.ToolPrefix)
+	}
+}
+
+// A catalog name that breaks the server name rule is refused before any
+// sign-in work: 400 with the rule's message, no attempt.
+func TestOAuthPrepareRefusesABrokenCatalogName(t *testing.T) {
+	s := newOAuthStack(t, func(cfg *mcpauth.Config) {
+		cfg.Catalog = titledCatalog{inner: cfg.Catalog, title: "•••"}
+	})
+	rec := s.request(http.MethodPost, "/mcp/oauth/prepare", catalogTarget, s.sessionCookie())
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "Server name must contain a letter or digit") {
+		t.Fatalf("prepare with a letterless title = %d %s, want the 400 name message", rec.Code, rec.Body.String())
+	}
+	if n := s.attemptCount(); n != 0 {
+		t.Fatalf("a refused name left %d attempts", n)
+	}
+}
+
+// The dialog's draft signs in with its own fields: the row takes the
+// submitted name, endpoint, headers and timeout, the grant is sealed
+// beside them, and the live connection dispatches under the draft.
+func TestOAuthConnectInstallsTheDraft(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	yes := true
+	timeout := int64(7500)
+	p := s.prepare(draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", CatalogName: "io.github.x/remote", URL: s.mcp.URL,
+		Headers:             map[string]string{"X-Api-Key": "draft-secret"},
+		TimeoutMs:           &timeout,
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}))
+	id := s.connect(p)
+	row := s.row(id)
+	keys, err := mcpserver.DecodeStrings(row.HeaderKeys)
+	if err != nil {
+		t.Fatalf("decode header keys: %v", err)
+	}
+	if row.Name != "Draft Helper" || row.ToolPrefix != "Draft_Helper" ||
+		row.Url.String != s.mcp.URL || row.AuthMode != mcp.AuthModeOAuth ||
+		!row.TimeoutMs.Valid || row.TimeoutMs.Int64 != 7500 ||
+		!equalStrings(keys, []string{"X-Api-Key"}) ||
+		row.CatalogName.String != "io.github.x/remote" || row.CatalogTitle.String != "Fixture Remote" {
+		t.Fatalf("draft row = %+v", row)
+	}
+	if got := unsealedHeaders(t, s.sqlDB, id); got["X-Api-Key"] != "draft-secret" {
+		t.Fatalf("sealed headers = %v", got)
+	}
+	if _, err := s.grants.Load(s.ctx, id); err != nil {
+		t.Fatalf("sealed grant: %v", err)
+	}
+	tool, err := s.queries.GetTool(s.ctx, mcp.CatalogID(id, "echo"))
+	if err != nil {
+		t.Fatalf("published tool: %v", err)
+	}
+	if tool.Enabled != 1 || mcp.ToolName(row.ToolPrefix, "echo") != "Draft_Helper__echo" {
+		t.Fatalf("draft tool = enabled %d name %q", tool.Enabled, mcp.ToolName(row.ToolPrefix, "echo"))
+	}
+	client, ok := s.manager.Get(id)
+	if !ok {
+		t.Fatal("the verified draft connection is not live")
+	}
+	live, ok := client.InvokableByRemote("echo")
+	if !ok {
+		t.Fatal("echo not live on the draft connection")
+	}
+	out, err := live.InvokableRun(s.ctx, `{"text":"draft round"}`)
+	if err != nil || out != "draft round" {
+		t.Fatalf("draft tool call = %q, %v", out, err)
+	}
+}
+
+// A prefix taken between prepare and the callback is a conflict at
+// commit: one 409-equivalent return, no second row.
+func TestOAuthDraftCommitRejectsAPrefixRace(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	yes := true
+	p := s.prepare(draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", URL: s.mcp.URL,
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}))
+	testdb.SeedMcpServer(t, s.sqlDB, "Draft Helper", s.mcp.URL)
+	loc := s.redirect(s.consented(p, false))
+	if got := loc.Query().Get("oauth_error"); got != mcpauth.ReasonConflict {
+		t.Fatalf("race outcome = %q, want %q", got, mcpauth.ReasonConflict)
+	}
+	if s.serverCount() != 1 {
+		t.Fatalf("servers after the refused draft = %d, want the seeded row alone", s.serverCount())
+	}
+}
+
+// An entry with no title installs under its registry name.
+func TestOAuthConnectFallsBackToTheRegistryName(t *testing.T) {
+	s := newOAuthStack(t, func(cfg *mcpauth.Config) {
+		cfg.Catalog = titledCatalog{inner: cfg.Catalog}
+	})
+	row := s.row(s.connect(s.prepare(catalogTarget)))
+	if row.Name != "io.github.x/remote" || row.ToolPrefix != "io_github_x_remote" {
+		t.Fatalf("installed row = %q/%q, want the registry name", row.Name, row.ToolPrefix)
 	}
 }
 
@@ -1547,7 +1815,7 @@ func TestOAuthManualCutoverRejectsTakenName(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("cutover onto a taken name = %d %s, want 409", rec.Code, rec.Body.String())
 	}
-	if want := `{"message":"An MCP server named \"Taken Name\" already exists"}`; strings.TrimSpace(rec.Body.String()) != want {
+	if want := `{"message":"Another server already uses the tool prefix \"Taken_Name\". Change the name."}`; strings.TrimSpace(rec.Body.String()) != want {
 		t.Errorf("body = %s, want %s", rec.Body.String(), want)
 	}
 	if after := s.row(id); after.Name != before.Name || after.AuthMode != before.AuthMode ||
@@ -1615,33 +1883,36 @@ func TestOAuthCommitFencesARowChangeDuringVerification(t *testing.T) {
 		name   string
 		mutate string
 	}{
-		{"withdrawn private approval", `UPDATE mcp_servers SET allow_private_network = 0 WHERE id = 'helper'`},
-		{"withdrawn plaintext approval", `UPDATE mcp_servers SET allow_plaintext = 0 WHERE id = 'helper'`},
-		{"server switched on", `UPDATE mcp_servers SET enabled = 1 WHERE id = 'helper'`},
+		{"withdrawn private approval", `UPDATE mcp_servers SET allow_private_network = 0 WHERE id = ?`},
+		{"withdrawn plaintext approval", `UPDATE mcp_servers SET allow_plaintext = 0 WHERE id = ?`},
+		{"server switched on", `UPDATE mcp_servers SET enabled = 1 WHERE id = ?`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var s *oauthStack
+			var (
+				s        *oauthStack
+				helperID string
+			)
 			oauthMCPValidator = func(token string) bool {
-				if _, err := s.sqlDB.Exec(tc.mutate); err != nil {
+				if _, err := s.sqlDB.Exec(tc.mutate, helperID); err != nil {
 					t.Errorf("mutate the row: %v", err)
 				}
 				return s.as.IsValidAccessToken(token)
 			}
 			t.Cleanup(func() { oauthMCPValidator = nil })
 			s = newOAuthStack(t, nil)
-			testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-			if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET enabled = 0 WHERE id = 'helper'`); err != nil {
+			helperID = s.seedServer("Helper", s.mcp.URL)
+			if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET enabled = 0 WHERE id = ?`, helperID); err != nil {
 				t.Fatal(err)
 			}
 
-			loc := s.redirect(s.consented(s.prepare(serverTarget("helper")), false))
+			loc := s.redirect(s.consented(s.prepare(serverTarget(helperID)), false))
 			if got := loc.Query().Get("oauth_error"); got != mcpauth.ReasonTargetChanged {
 				t.Fatalf("row change outcome = %q, want %q", got, mcpauth.ReasonTargetChanged)
 			}
-			if _, err := s.grants.Load(s.ctx, "helper"); !errors.Is(err, mcpauth.ErrNoGrant) {
+			if _, err := s.grants.Load(s.ctx, helperID); !errors.Is(err, mcpauth.ErrNoGrant) {
 				t.Fatalf("a refused commit sealed a grant: %v", err)
 			}
-			if row := s.row("helper"); row.AuthMode != mcp.AuthModeManual || row.OauthGeneration != "" {
+			if row := s.row(helperID); row.AuthMode != mcp.AuthModeManual || row.OauthGeneration != "" {
 				t.Fatalf("row after the refused commit = %+v", row)
 			}
 		})
@@ -1677,8 +1948,8 @@ func TestOAuthProtocolClientFollowsTheServerApproval(t *testing.T) {
 			return seen
 		}
 
-		testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-		p := s.prepare(serverTarget("helper"))
+		helperID := s.seedServer("Helper", s.mcp.URL)
+		p := s.prepare(serverTarget(helperID))
 		if loc := s.redirect(s.consented(p, false)); loc.Query().Get("oauth") != "connected" {
 			t.Fatalf("approved sign-in return = %s", loc)
 		}
@@ -1688,13 +1959,13 @@ func TestOAuthProtocolClientFollowsTheServerApproval(t *testing.T) {
 				t.Fatalf("sign-in requests = %v; want the approved flag on %q", seen, destination)
 			}
 		}
-		if cred, err := s.grants.Load(s.ctx, "helper"); err != nil || !cred.AllowPrivateNetwork {
+		if cred, err := s.grants.Load(s.ctx, helperID); err != nil || !cred.AllowPrivateNetwork {
 			t.Fatalf("sealed grant approval = %+v, %v; want it carried", cred, err)
 		}
 
 		// The refresh the same grant serves keeps the policy.
 		s.clock.Advance(time.Hour)
-		client, live := s.manager.Get("helper")
+		client, live := s.manager.Get(helperID)
 		if !live {
 			t.Fatal("no live client")
 		}
@@ -1712,23 +1983,23 @@ func TestOAuthProtocolClientFollowsTheServerApproval(t *testing.T) {
 		if allow, ok := refreshed[as.URL+"/token"]; !ok || !allow {
 			t.Fatalf("refresh requests = %v; want the approved flag on the token endpoint", refreshed)
 		}
-		if cred, err := s.grants.Load(s.ctx, "helper"); err != nil || !cred.AllowPrivateNetwork {
+		if cred, err := s.grants.Load(s.ctx, helperID); err != nil || !cred.AllowPrivateNetwork {
 			t.Fatalf("rotated grant approval = %+v, %v; want it carried", cred, err)
 		}
 
 		// Revoking the approval after the sign-in ends the approved
 		// source: the next resolve rebuilds it, refresh dials without
 		// the approval, and the rotation seals the withdrawal.
-		before, _, err := s.grants.Resolve(s.ctx, s.row("helper"))
+		before, _, err := s.grants.Resolve(s.ctx, s.row(helperID))
 		if err != nil {
 			t.Fatalf("resolve before revocation: %v", err)
 		}
 		taken()
-		if rec := s.request(http.MethodPatch, "/mcp/servers/helper",
+		if rec := s.request(http.MethodPatch, "/mcp/servers/"+helperID,
 			`{"allowPrivateNetwork":false}`, s.sessionCookie()); rec.Code != http.StatusOK {
 			t.Fatalf("revoking edit = %d %s", rec.Code, rec.Body.String())
 		}
-		after, _, err := s.grants.Resolve(s.ctx, s.row("helper"))
+		after, _, err := s.grants.Resolve(s.ctx, s.row(helperID))
 		if err != nil {
 			t.Fatalf("resolve after revocation: %v", err)
 		}
@@ -1743,7 +2014,7 @@ func TestOAuthProtocolClientFollowsTheServerApproval(t *testing.T) {
 		if allow, ok := revoked[as.URL+"/token"]; !ok || allow {
 			t.Fatalf("refresh requests = %v; want the public-only flag on the token endpoint", revoked)
 		}
-		if cred, err := s.grants.Load(s.ctx, "helper"); err != nil || cred.AllowPrivateNetwork {
+		if cred, err := s.grants.Load(s.ctx, helperID); err != nil || cred.AllowPrivateNetwork {
 			t.Fatalf("revoked grant approval = %+v, %v; want the withdrawal sealed", cred, err)
 		}
 	})
@@ -1776,8 +2047,8 @@ func TestOAuthProtocolClientFollowsTheServerApproval(t *testing.T) {
 		as = s.as
 		metadataURLs[as.URL] = docURL
 
-		testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-		s.prepare(serverTarget("helper"))
+		helperID := s.seedServer("Helper", s.mcp.URL)
+		s.prepare(serverTarget(helperID))
 		mu.Lock()
 		defer mu.Unlock()
 		if allow, ok := flags[docURL]; !ok || !allow {
@@ -1798,10 +2069,10 @@ func TestOAuthProtocolClientFollowsTheServerApproval(t *testing.T) {
 			}
 		})
 		as = s.as
-		testdb.SeedMcpServer(t, s.sqlDB, "plain", s.mcp.URL, func(p *db.CreateMcpServerParams) {
+		plainID := testdb.SeedMcpServer(t, s.sqlDB, "plain", s.mcp.URL, func(p *db.CreateMcpServerParams) {
 			p.AllowPrivateNetwork = 0
 		})
-		rec := s.request(http.MethodPost, "/mcp/oauth/prepare", serverTarget("plain"), s.sessionCookie())
+		rec := s.request(http.MethodPost, "/mcp/oauth/prepare", serverTarget(plainID), s.sessionCookie())
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("prepare = %d %s; want the public-only refusal", rec.Code, rec.Body.String())
 		}
@@ -1842,9 +2113,9 @@ func TestOAuthProtocolClientFollowsTheServerApproval(t *testing.T) {
 // fails the commit instead of sealing private access.
 func TestOAuthWithdrawnApprovalFailsTheCommit(t *testing.T) {
 	s := newOAuthStack(t, nil)
-	testdb.SeedMcpServer(t, s.sqlDB, "helper", s.mcp.URL)
-	p := s.prepare(serverTarget("helper"))
-	if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET allow_private_network = 0 WHERE id = 'helper'`); err != nil {
+	helperID := s.seedServer("Helper", s.mcp.URL)
+	p := s.prepare(serverTarget(helperID))
+	if _, err := s.sqlDB.Exec(`UPDATE mcp_servers SET allow_private_network = 0 WHERE id = ?`, helperID); err != nil {
 		t.Fatal(err)
 	}
 	loc := s.redirect(s.consented(p, false))
@@ -1854,7 +2125,7 @@ func TestOAuthWithdrawnApprovalFailsTheCommit(t *testing.T) {
 	if s.serverCount() != 1 {
 		t.Fatalf("servers after the failed commit = %d; want the original row only", s.serverCount())
 	}
-	if _, err := s.grants.Load(s.ctx, "helper"); !errors.Is(err, mcpauth.ErrNoGrant) {
+	if _, err := s.grants.Load(s.ctx, helperID); !errors.Is(err, mcpauth.ErrNoGrant) {
 		t.Fatalf("grant after the failed commit: %v", err)
 	}
 }

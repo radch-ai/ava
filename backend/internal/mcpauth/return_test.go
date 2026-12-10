@@ -9,6 +9,9 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
+// testServerID is an opaque server id: the return helpers never parse it.
+const testServerID = "3f2b9c1e-8a4d-4c7e-9f1a-2b5d8e6c0a3f"
+
 // Only the plugin route families are valid return locations, as
 // relative paths: a failed sign-in sends the browser exactly there.
 func TestValidateReturnTo(t *testing.T) {
@@ -67,7 +70,7 @@ func TestReturnURLs(t *testing.T) {
 		!strings.Contains(named, "oauth_name=Fixture+Remote") {
 		t.Fatalf("named ReturnURL = %q", named)
 	}
-	if got := InstalledURL("helper"); got != "/plugins/installed/mcp/helper?oauth=connected" {
+	if got := InstalledURL(testServerID); got != "/plugins/installed/mcp/"+testServerID+"?oauth=connected" {
 		t.Fatalf("InstalledURL = %q", got)
 	}
 }
@@ -83,7 +86,7 @@ func TestTargetDisplayName(t *testing.T) {
 	if got := untitled.DisplayName(); got != "io.github.x/remote" {
 		t.Fatalf("DisplayName without a title = %q", got)
 	}
-	if got := (Target{Ref: "helper"}).DisplayName(); got != "" {
+	if got := (Target{Ref: testServerID}).DisplayName(); got != "" {
 		t.Fatalf("DisplayName for a server target = %q, want empty", got)
 	}
 }

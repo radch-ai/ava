@@ -73,7 +73,7 @@ const DefaultCallTimeout = 30 * time.Second
 type Options struct {
 	AgentID      string
 	ServerID     string // "" for built-ins
-	CatalogID    string // "{slug}:{remote}" or the built-in id
+	CatalogID    string // "{id}:{remote}" or the built-in id
 	KnownSecrets []string
 	// SecretSets are live value sets (a rotating OAuth grant) the
 	// scrubber follows for the whole life of the wrapped tool.
@@ -100,7 +100,7 @@ type Admitter struct {
 	pending map[int64]pendingOutcome
 	// serverSlots is one weighted semaphore per server id; entries
 	// persist for the process lifetime, bounded by distinct server
-	// slugs (same trade as mcpserver's pubLocks). globalSlot is the
+	// ids (same trade as mcpserver's pubLocks). globalSlot is the
 	// process-wide budget every admitted call holds one unit of.
 	serverSlots map[string]*semaphore.Weighted
 	globalSlot  *semaphore.Weighted
@@ -464,7 +464,7 @@ func (a *Admitter) release(serverID string) {
 
 // serverSlot returns (creating on first use) one server's semaphore.
 // Entries persist for the process lifetime — bounded by distinct server
-// slugs, the same trade as mcpserver's pubLocks.
+// ids, the same trade as mcpserver's pubLocks.
 func (a *Admitter) serverSlot(serverID string) *semaphore.Weighted {
 	a.mu.Lock()
 	defer a.mu.Unlock()

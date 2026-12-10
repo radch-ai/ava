@@ -17,30 +17,31 @@ import (
 
 // byIDStore seeds one server and one stored MCP tool row whose digests
 // differ, so the read must surface both the saved switch and the
-// changed-definition flag.
-func byIDStore(t *testing.T) *db.Queries {
+// changed-definition flag. It returns the server's id.
+func byIDStore(t *testing.T) (*db.Queries, string) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	testdb.SeedMcpServer(t, sqlDB, "srv", "http://127.0.0.1:9/mcp")
+	id := testdb.SeedMcpServer(t, sqlDB, "srv", "http://127.0.0.1:9/mcp")
 	queries := db.New(sqlDB)
+	toolID := id + "__search"
 	if err := queries.UpsertTool(t.Context(), db.UpsertToolParams{
-		ID: "srv__search", Name: "search", Description: "looks things up",
+		ID: toolID, Name: "search", Description: "looks things up",
 	}); err != nil {
 		t.Fatalf("seed tool: %v", err)
 	}
 	if _, err := sqlDB.Exec(
-		`UPDATE tools SET kind = 'mcp', server_id = ?, definition_digest = 'a', reviewed_digest = 'b' WHERE id = 'srv__search'`,
-		sql.NullString{String: "srv", Valid: true}); err != nil {
+		`UPDATE tools SET kind = 'mcp', server_id = ?, definition_digest = 'a', reviewed_digest = 'b' WHERE id = ?`,
+		sql.NullString{String: id, Valid: true}, toolID); err != nil {
 		t.Fatalf("link tool: %v", err)
 	}
-	return queries
+	return queries, id
 }
 
 func TestGetAnswersServerWithPersistedTools(t *testing.T) {
-	queries := byIDStore(t)
+	queries, id := byIDStore(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/mcp/servers/srv", nil)
-	req.SetPathValue("id", "srv")
+	req := httptest.NewRequest(http.MethodGet, "/mcp/servers/"+id, nil)
+	req.SetPathValue("id", id)
 	rec := httptest.NewRecorder()
 	if err := Get(queries)(rec, req); err != nil {
 		t.Fatalf("get: %v", err)
@@ -52,15 +53,15 @@ func TestGetAnswersServerWithPersistedTools(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if out.Server.ID != "srv" || out.Server.Name != "srv" {
+	if out.Server.ID != id || out.Server.Name != "srv" {
 		t.Fatalf("server = %+v", out.Server)
 	}
 	if len(out.Tools) != 1 {
 		t.Fatalf("tools = %d, want 1", len(out.Tools))
 	}
 	tool := out.Tools[0]
-	if tool.ID != "srv__search" || !tool.DefinitionChanged || tool.Kind != "mcp" ||
-		tool.ServerID == nil || *tool.ServerID != "srv" {
+	if tool.ID != id+"__search" || !tool.DefinitionChanged || tool.Kind != "mcp" ||
+		tool.ServerID == nil || *tool.ServerID != id {
 		t.Fatalf("tool = %+v", tool)
 	}
 }

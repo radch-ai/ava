@@ -27,32 +27,21 @@ func TestValidateSchemaDepthBoundary(t *testing.T) {
 	}
 }
 
-// The node bound admits exactly MaxSchemaNodes and rejects one more.
-func TestValidateSchemaNodeBoundary(t *testing.T) {
-	// A flat array is one node per element plus the root and itself.
-	exact := []any{make([]any, MaxSchemaNodes-2)}
-	if err := ValidateSchema(exact); err != nil {
-		t.Fatalf("%d nodes rejected: %v", MaxSchemaNodes, err)
-	}
-	over := []any{make([]any, MaxSchemaNodes-1)}
-	if err := ValidateSchema(over); !errors.Is(err, ErrSchemaTooLarge) {
-		t.Fatalf("%d nodes err = %v, want ErrSchemaTooLarge", MaxSchemaNodes+1, err)
-	}
-}
-
-// The string bound admits exactly 16 KiB and rejects one byte more,
-// for values and for keys.
-func TestValidateSchemaStringBoundary(t *testing.T) {
-	atLimit := strings.Repeat("a", MaxSchemaStringLength)
-	if err := ValidateSchema(map[string]any{"description": atLimit}); err != nil {
-		t.Fatalf("string at limit rejected: %v", err)
-	}
-	overLimit := strings.Repeat("a", MaxSchemaStringLength+1)
-	if err := ValidateSchema(overLimit); !errors.Is(err, ErrStringTooLong) {
-		t.Fatalf("string over limit err = %v, want ErrStringTooLong", err)
-	}
-	if err := ValidateSchema(map[string]any{overLimit: "x"}); !errors.Is(err, ErrStringTooLong) {
-		t.Fatalf("key over limit err = %v, want ErrStringTooLong", err)
+// Size is not a bound: more nodes and longer strings than any former
+// cap pass, for values and for keys alike. Depth is the only limit
+// (TestValidateSchemaDepthBoundary).
+func TestValidateSchemaAdmitsLargeValues(t *testing.T) {
+	// The root, one inner array and 8,191 leaves: 8,193 nodes.
+	wide := []any{make([]any, 8191)}
+	long := strings.Repeat("a", (16<<10)+1)
+	for _, value := range []any{
+		wide,
+		map[string]any{"description": long},
+		map[string]any{long: "x"},
+	} {
+		if err := ValidateSchema(value); err != nil {
+			t.Fatalf("rejected: %v", err)
+		}
 	}
 }
 

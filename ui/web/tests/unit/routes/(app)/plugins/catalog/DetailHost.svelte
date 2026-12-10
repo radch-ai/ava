@@ -8,12 +8,15 @@
 
 	let {
 		connect,
+		signIn = async () => {},
 		data
-	}: CatalogOAuthContext & {
-		data: ComponentProps<typeof CatalogDetailPage>['data']
-	} = $props()
+	}: Partial<CatalogOAuthContext> &
+		Pick<CatalogOAuthContext, 'connect'> & {
+			data: ComponentProps<typeof CatalogDetailPage>['data']
+		} = $props()
 	setContext<CatalogOAuthContext>(CATALOG_OAUTH_KEY, {
-		connect: (target, name, returnTo) => connect(target, name, returnTo)
+		connect: (target, name, returnTo) => connect(target, name, returnTo),
+		signIn: (request, name, returnTo) => signIn(request, name, returnTo)
 	})
 </script>
 

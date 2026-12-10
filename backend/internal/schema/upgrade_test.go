@@ -65,10 +65,10 @@ func seedGuardRows(t *testing.T, db *sql.DB) {
 	}
 	seed := []string{
 		`INSERT INTO mcp_servers
-			(id, name, transport, command, args, env_keys, header_keys,
+			(id, name, tool_prefix, instructions, transport, command, args, env_keys, header_keys,
 			 enabled, catalog_state, auth_mode, oauth_generation)
-		 VALUES ('guard-server', 'Guard Server', 'stdio', 'guard-binary',
-			'["--flag"]', '["GUARD_TOKEN"]', '["X-Guard"]', 0, 'paused',
+		 VALUES ('guard-server', 'Guard Server', 'Guard_Server', 'guard instructions',
+			'stdio', 'guard-binary', '["--flag"]', '["GUARD_TOKEN"]', '["X-Guard"]', 0, 'paused',
 			'oauth', 'guard-generation')`,
 		`INSERT INTO tools
 			(id, name, description, enabled, kind, server_id,
@@ -96,26 +96,28 @@ func assertGuardRows(t *testing.T, db *sql.DB) {
 	t.Helper()
 
 	var (
-		name, transport, command, args, envKeys, headerKeys string
-		authMode, oauthGeneration                           string
-		catalogState                                        string
-		enabled                                             int
+		name, toolPrefix, instructions                string
+		transport, command, args, envKeys, headerKeys string
+		authMode, oauthGeneration                     string
+		catalogState                                  string
+		enabled                                       int
 	)
 	err := db.QueryRow(
-		`SELECT name, transport, command, args, env_keys, header_keys,
+		`SELECT name, tool_prefix, instructions, transport, command, args, env_keys, header_keys,
 		        enabled, catalog_state, auth_mode, oauth_generation
 		   FROM mcp_servers WHERE id = ?`, guardServerID,
-	).Scan(&name, &transport, &command, &args, &envKeys, &headerKeys,
+	).Scan(&name, &toolPrefix, &instructions, &transport, &command, &args, &envKeys, &headerKeys,
 		&enabled, &catalogState, &authMode, &oauthGeneration)
 	if err != nil {
 		t.Fatalf("server row: %v", err)
 	}
-	if name != "Guard Server" || transport != "stdio" || command != "guard-binary" ||
+	if name != "Guard Server" || toolPrefix != "Guard_Server" || instructions != "guard instructions" ||
+		transport != "stdio" || command != "guard-binary" ||
 		args != `["--flag"]` || envKeys != `["GUARD_TOKEN"]` || headerKeys != `["X-Guard"]` ||
 		enabled != 0 || catalogState != "paused" ||
 		authMode != "oauth" || oauthGeneration != "guard-generation" {
-		t.Fatalf("server row changed: name=%q transport=%q command=%q args=%q env=%q headers=%q enabled=%d state=%q auth=%q generation=%q",
-			name, transport, command, args, envKeys, headerKeys, enabled, catalogState,
+		t.Fatalf("server row changed: name=%q prefix=%q instructions=%q transport=%q command=%q args=%q env=%q headers=%q enabled=%d state=%q auth=%q generation=%q",
+			name, toolPrefix, instructions, transport, command, args, envKeys, headerKeys, enabled, catalogState,
 			authMode, oauthGeneration)
 	}
 

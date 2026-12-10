@@ -17,13 +17,16 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/auth"
 	"github.com/radch-ai/ava/backend/internal/api"
+	"github.com/radch-ai/ava/backend/internal/api/catalog"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpauth"
@@ -90,9 +93,43 @@ func (d OAuthDeps) Prepare(w http.ResponseWriter, r *http.Request) error {
 	if err := decodeOAuthBody(w, r, &req); err != nil {
 		return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 	}
-	prep, err := d.Service.Prepare(ctx, sessionID, target, req.CatalogName, req.ServerID, req.ReturnTo)
+	targets := 0
+	if req.CatalogName != "" {
+		targets++
+	}
+	if req.ServerID != "" {
+		targets++
+	}
+	if req.Request != nil {
+		targets++
+	}
+	if targets != 1 {
+		return api.WriteError(w, http.StatusBadRequest,
+			"Provide exactly one of catalogName, serverId or request")
+	}
+	var (
+		prep *mcpauth.Preparation
+		err  error
+	)
+	if req.Request != nil {
+		draft, problem := draftFromRequest(*req.Request)
+		if problem != "" {
+			return api.WriteError(w, http.StatusBadRequest, problem)
+		}
+		prep, err = d.Service.PrepareDraft(ctx, sessionID, target, draft, req.ReturnTo)
+	} else {
+		prep, err = d.Service.Prepare(ctx, sessionID, target, req.CatalogName, req.ServerID, req.ReturnTo)
+	}
 	if err != nil {
-		if req.CatalogName != "" &&
+		if errors.Is(err, mcpauth.ErrDraftCatalog) {
+			if errors.Is(err, catalog.ErrNotExist) {
+				return api.WriteError(w, http.StatusBadRequest,
+					"That plugin is no longer available in the catalog")
+			}
+			return api.WriteError(w, http.StatusBadGateway, "Catalog unavailable")
+		}
+		if (req.CatalogName != "" ||
+			(req.Request != nil && req.Request.CatalogName != "")) &&
 			(errors.Is(err, mcpauth.ErrProvider) || errors.Is(err, mcpauth.ErrNoOAuth)) {
 			return api.WriteError(w, http.StatusBadGateway, catalogProviderMessage)
 		}
@@ -102,15 +139,50 @@ func (d OAuthDeps) Prepare(w http.ResponseWriter, r *http.Request) error {
 	resp := apitypes.PrepareOAuthResponse{
 		AttemptID: prep.AttemptID,
 	}
-	if prep.Target.Kind == mcpauth.TargetCatalog {
-		resp.Name = prep.Target.Name
-	}
 	if prep.NeedsClient {
 		resp.Setup = &apitypes.OAuthClientSetup{CallbackURL: prep.CallbackURL, Issuer: prep.Issuer}
 	} else {
 		resp.AuthorizeURL = prep.AuthorizeURL
 	}
 	return api.WriteJSON(w, http.StatusOK, resp)
+}
+
+// draftFromRequest turns the Add dialog's install body into a sign-in
+// draft: the same validation a create runs, the transport rule, and the
+// Authorization handover — a blank header is dropped so an unchanged
+// prefilled form connects, a filled one is refused because the managed
+// grant owns that header. A non-empty problem is the 400 message.
+func draftFromRequest(req apitypes.CreateMcpServerRequest) (mcpauth.Draft, string) {
+	if problem := timeoutProblem(req.TimeoutMs); problem != "" {
+		return mcpauth.Draft{}, problem
+	}
+	id := uuid.NewString()
+	cfg, problem := createConfig(id, req)
+	if problem != "" {
+		return mcpauth.Draft{}, problem
+	}
+	if cfg.Transport != mcp.TransportHTTP {
+		return mcpauth.Draft{}, "Only HTTP servers support sign-in"
+	}
+	for key, value := range cfg.Headers {
+		if !strings.EqualFold(key, "Authorization") {
+			continue
+		}
+		if strings.TrimSpace(value) == "" {
+			delete(cfg.Headers, key)
+			continue
+		}
+		return mcpauth.Draft{}, "The sign-in manages the Authorization header; remove it from the request."
+	}
+	catalogName := strings.TrimSpace(req.CatalogName)
+	if len(catalogName) > catalog.MaxParamLen {
+		return mcpauth.Draft{}, "Catalog name too long"
+	}
+	return mcpauth.Draft{
+		ID: id, Name: req.Name, CatalogName: catalogName, Endpoint: cfg.URL,
+		Headers: cfg.Headers, TimeoutMs: req.TimeoutMs,
+		AllowPrivateNetwork: cfg.AllowPrivateNetwork, AllowPlaintext: cfg.AllowPlaintext,
+	}, ""
 }
 
 // Start completes an advanced client setup and answers the authorization
@@ -236,12 +308,13 @@ func (d OAuthDeps) Callback(w http.ResponseWriter, r *http.Request) error {
 
 // commitReason maps a completion failure to its return reason.
 func commitReason(err error) string {
+	var conflict *mcpauth.PrefixConflict
 	switch {
 	case errors.Is(err, mcpauth.ErrSessionLost):
 		return mcpauth.ReasonSessionLost
 	case errors.Is(err, mcpauth.ErrAttemptState):
 		return mcpauth.ReasonExpired
-	case errors.Is(err, mcpauth.ErrNameConflict):
+	case errors.As(err, &conflict):
 		return mcpauth.ReasonConflict
 	case errors.Is(err, errOAuthVerify):
 		return mcpauth.ReasonVerifyFailed
@@ -300,12 +373,19 @@ func (d OAuthDeps) complete(ctx context.Context, cb *mcpauth.Callback, cred *mcp
 		// and only the Authorization header yields to the grant.
 		cfg.Headers = withoutAuthorization(base.Headers)
 		enabled = row.Enabled != 0
+	} else {
+		// A draft install verifies — and later seals — the dialog's own
+		// connection fields, exactly as the user left them.
+		cfg.Headers = target.Headers
+		if target.TimeoutMs != nil {
+			cfg.Timeout = msDuration(*target.TimeoutMs)
+		}
 	}
 
 	// Approvals a new install carries are recorded before the privilege
 	// they imply is exercised: verification included. Nothing installs
 	// on a rejection, so authority that never activated is withdrawn.
-	newInstall := target.Kind == mcpauth.TargetCatalog
+	newInstall := target.Kind != mcpauth.TargetServer
 	// A new install's fresh row is manual with no generation; an
 	// installed server is fenced on the auth it was prepared against.
 	expectAuthMode, expectGeneration := mcp.AuthModeManual, ""
@@ -337,6 +417,10 @@ func (d OAuthDeps) complete(ctx context.Context, cb *mcpauth.Callback, cred *mcp
 	}()
 
 	headerKeys := mcpserver.HeaderKeys(cfg.Headers)
+	timeoutMs := sql.NullInt64{}
+	if target.TimeoutMs != nil {
+		timeoutMs = sql.NullInt64{Int64: *target.TimeoutMs, Valid: true}
+	}
 	commit := mcpserver.Commit{
 		Before: func(ctx context.Context, queries *db.Queries) error {
 			if err := d.Service.Fence(ctx, queries, cb); err != nil {
@@ -364,15 +448,17 @@ func (d OAuthDeps) complete(ctx context.Context, cb *mcpauth.Callback, cred *mcp
 			}
 			snap := snapshotFor(target.Detail)
 			if err := queries.CreateMcpServer(ctx, db.CreateMcpServerParams{
-				ID:                   target.Slug,
+				ID:                   cred.ServerID,
 				Name:                 target.Name,
+				ToolPrefix:           target.ToolPrefix,
 				Transport:            mcp.TransportHTTP,
 				Command:              storedCommand(mcp.TransportHTTP, ""),
 				Args:                 mcpserver.EncodeStrings(nil),
 				EnvKeys:              mcpserver.EnvKeys(nil),
 				ProcessAck:           storedAck(mcp.TransportHTTP, "", nil),
 				Url:                  storedURL(mcp.TransportHTTP, target.Endpoint),
-				HeaderKeys:           mcpserver.HeaderKeys(nil),
+				HeaderKeys:           headerKeys,
+				TimeoutMs:            timeoutMs,
 				AllowPrivateNetwork:  boolInt(cfg.AllowPrivateNetwork),
 				AllowPlaintext:       boolInt(cfg.AllowPlaintext),
 				CatalogName:          snap.name,
@@ -384,14 +470,14 @@ func (d OAuthDeps) complete(ctx context.Context, cb *mcpauth.Callback, cred *mcp
 				CatalogWebsiteUrl:    snap.websiteURL,
 				CatalogVersion:       snap.version,
 			}); err != nil {
-				if isServerConflict(err) {
-					return mcpauth.ErrNameConflict
+				if api.IsUniqueConstraint(err) {
+					return &mcpauth.PrefixConflict{Prefix: target.ToolPrefix}
 				}
-				return fmt.Errorf("insert mcp server %q: %w", target.Slug, err)
+				return fmt.Errorf("insert mcp server %q: %w", cred.ServerID, err)
 			}
 			// Creation is an activation, exactly like create: the record
 			// commits with the row.
-			return auditApproval(ctx, queries, target.Slug, "approve", "server_enabled")
+			return auditApproval(ctx, queries, cred.ServerID, "approve", "server_enabled")
 		},
 		Auth: &mcpserver.AuthCutover{
 			Mode:             mcp.AuthModeOAuth,
@@ -415,7 +501,7 @@ func (d OAuthDeps) complete(ctx context.Context, cb *mcpauth.Callback, cred *mcp
 					}
 				}
 				// The static blob always holds the effective set, even
-				// empty: a reused slug never inherits a header.
+				// empty: a reused id never inherits a header.
 				if err := sealSecretsThrough(ctx, d.Vault, queries, cred.ServerID,
 					mcpserver.Secrets{Headers: cfg.Headers, Env: storedEnv}); err != nil {
 					return fmt.Errorf("seal static headers for %q: %w", cred.ServerID, err)
@@ -536,11 +622,13 @@ func oauthFailurePage(w http.ResponseWriter) error {
 // writeOAuthError maps a flow error to its answer; provider and
 // storage detail stays in the log.
 func writeOAuthError(w http.ResponseWriter, err error) error {
+	var invalid *mcpauth.InvalidName
+	var conflict *mcpauth.PrefixConflict
 	switch {
 	case errors.Is(err, mcpauth.ErrReturnTo):
 		return api.WriteError(w, http.StatusBadRequest, "Invalid return location")
 	case errors.Is(err, mcpauth.ErrNoTarget):
-		return api.WriteError(w, http.StatusBadRequest, "Provide exactly one of catalogName or serverId")
+		return api.WriteError(w, http.StatusBadRequest, "Provide exactly one of catalogName, serverId or request")
 	case errors.Is(err, mcpauth.ErrTargetNotFound):
 		return api.WriteError(w, http.StatusNotFound, "That plugin or server was not found")
 	case errors.Is(err, mcpauth.ErrServerTarget):
@@ -548,8 +636,10 @@ func writeOAuthError(w http.ResponseWriter, err error) error {
 	case errors.Is(err, mcpauth.ErrNoEndpoint):
 		return api.WriteError(w, http.StatusBadRequest,
 			"This entry has no HTTP endpoint a sign-in can use; add it manually")
-	case errors.Is(err, mcpauth.ErrNameConflict):
-		return api.WriteError(w, http.StatusConflict, "A server with this name already exists")
+	case errors.As(err, &invalid):
+		return api.WriteError(w, http.StatusBadRequest, invalid.Problem)
+	case errors.As(err, &conflict):
+		return api.WriteError(w, http.StatusConflict, prefixConflictBody(conflict.Prefix))
 	case errors.Is(err, mcpauth.ErrNoOAuth):
 		return api.WriteError(w, http.StatusBadRequest, "This server does not advertise OAuth sign-in")
 	case errors.Is(err, mcpauth.ErrProvider):

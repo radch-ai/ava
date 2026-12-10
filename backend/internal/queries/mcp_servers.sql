@@ -2,16 +2,16 @@
 -- flow through these queries -- the table holds key names only.
 
 -- name: CreateMcpServer :exec
--- id (slug) is stamped by the caller; created_at defaults in the DB.
--- Connection is verified by the API before this runs.
-INSERT INTO mcp_servers (id, name, transport, command, args, env_keys,
+-- id (UUID) and tool_prefix are stamped by the caller; created_at
+-- defaults in the DB. Connection is verified by the API before this runs.
+INSERT INTO mcp_servers (id, name, tool_prefix, transport, command, args, env_keys,
                          inherit_env, process_ack, url, header_keys, timeout_ms,
                          allow_private_network, allow_plaintext,
                          catalog_name, catalog_title, catalog_description,
                          catalog_icon_url, catalog_transports,
                          catalog_repository_url, catalog_website_url,
                          catalog_version)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: ListMcpServers :many
 -- Servers in creation order, diagnostics included so a down server's
@@ -22,12 +22,14 @@ SELECT * FROM mcp_servers ORDER BY created_at, id;
 -- Row for one server; sql.ErrNoRows = unknown id.
 SELECT * FROM mcp_servers WHERE id = ?;
 
--- name: McpServerNameTaken :one
--- The duplicate case ahead of the install's side effects: the insert
--- that owns the rule is the last step, behind the catalog lookup, the
--- approval records and the connection check.
+-- name: McpServerPrefixTaken :one
+-- The conflict check ahead of a handler's side effects: the insert that
+-- owns the rule is the last step, behind the catalog lookup, the
+-- approval records and the connection check -- or a whole OAuth sign-in.
+-- Only the prefix is read: it is a function of the name and folds case,
+-- so a taken name, in any letter case, is a taken prefix.
 SELECT EXISTS (
-    SELECT 1 FROM mcp_servers WHERE id = ? OR name = ?
+    SELECT 1 FROM mcp_servers WHERE tool_prefix = ?
 ) AS taken;
 
 -- name: UpdateMcpServer :exec
@@ -35,7 +37,7 @@ SELECT EXISTS (
 -- by the API before this runs. enabled is deliberately not here --
 -- the kill switch has its own query.
 UPDATE mcp_servers
-SET name = ?, transport = ?, command = ?, args = ?, env_keys = ?,
+SET name = ?, tool_prefix = ?, transport = ?, command = ?, args = ?, env_keys = ?,
     inherit_env = ?, process_ack = ?, url = ?, header_keys = ?, timeout_ms = ?,
     allow_private_network = ?, allow_plaintext = ?,
     -- Catalog provenance passes through untouched; a connection-target
@@ -61,6 +63,11 @@ UPDATE mcp_servers SET catalog_state = ? WHERE id = ?;
 -- name: SetMcpServerDiagnostics :exec
 -- Post-discovery state: last error (NULL = healthy).
 UPDATE mcp_servers SET last_error = ? WHERE id = ?;
+
+-- name: SetMcpServerInstructions :exec
+-- The initialize reply's scrubbed instructions, written inside the
+-- publication transaction; '' when the server publishes none.
+UPDATE mcp_servers SET instructions = ? WHERE id = ?;
 
 -- name: ListMcpServerRefs :many
 -- The Plugins sidebar's lean rows: identity and global switch only.

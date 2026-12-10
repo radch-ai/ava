@@ -23,7 +23,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
-	"github.com/radch-ai/ava/backend/internal/names"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -33,9 +32,10 @@ import (
 // Authorization header under a fresh managed grant (or vice versa).
 var errAuthMoved = errors.New("the credential owner changed during the edit")
 
-// errNameTaken: another server already carries the name this edit asks
-// for — the unique name column's answer to the row write.
-var errNameTaken = errors.New("the server name is taken")
+// errPrefixTaken: another server already carries the tool prefix this
+// edit's name generates — the unique name or tool_prefix column's answer
+// to the row write.
+var errPrefixTaken = errors.New("the tool prefix is taken")
 
 // Update applies one patch. Renames without connection changes skip the
 // re-verify, the vault, and discovery; anything that changes what a dial
@@ -203,8 +203,8 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			req.InheritEnv != nil
 
 		// updateRow persists the whole-config replace through runner —
-		// the request's queries, or a commit transaction's. A taken name
-		// is the unique column's answer, marked so the caller answers the
+		// the request's queries, or a commit transaction's. A taken prefix
+		// is a unique column's answer, marked so the caller answers the
 		// conflict instead of a fault.
 		updateRow := func(runner *db.Queries) error {
 			if !configTouched {
@@ -216,6 +216,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			}
 			err := runner.UpdateMcpServer(r.Context(), db.UpdateMcpServerParams{
 				Name:                 next.name,
+				ToolPrefix:           next.toolPrefix,
 				Transport:            next.transport,
 				Command:              storedCommand(next.transport, next.command),
 				Args:                 mcpserver.EncodeStrings(next.args),
@@ -238,7 +239,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 				ID:                   id,
 			})
 			if api.IsUniqueConstraint(err) {
-				return fmt.Errorf("%w: %w", errNameTaken, err)
+				return fmt.Errorf("%w: %w", errPrefixTaken, err)
 			}
 			return err
 		}
@@ -283,9 +284,8 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			case errors.Is(err, errAuthMoved):
 				_ = api.WriteError(w, http.StatusConflict,
 					"The server's credentials changed while the edit was being verified — try again")
-			case errors.Is(err, errNameTaken):
-				_ = api.WriteError(w, http.StatusConflict,
-					fmt.Sprintf("An MCP server named %q already exists", next.name))
+			case errors.Is(err, errPrefixTaken):
+				_ = api.WriteError(w, http.StatusConflict, prefixConflictBody(next.toolPrefix))
 			default:
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			}
@@ -530,8 +530,8 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 						"The server's credentials changed while the edit was being verified — try again")
 					return errors.Join(err, withdraw())
 				}
-				if errors.Is(err, errNameTaken) {
-					// The cutover's row write met a taken name: nothing
+				if errors.Is(err, errPrefixTaken) {
+					// The cutover's row write met a taken prefix: nothing
 					// published, nothing moved.
 					return errors.Join(writeRowFault(w, err), withdraw())
 				}
@@ -677,6 +677,7 @@ func catalogListing(ctx context.Context, queries *db.Queries, serverID string) (
 // serverPatch is the next row state, shaped for UpdateMcpServer.
 type serverPatch struct {
 	name                string
+	toolPrefix          string
 	transport           string
 	url                 sql.NullString
 	command             string
@@ -701,6 +702,7 @@ func applyPatch(row db.McpServer, req apitypes.UpdateMcpServerRequest) (serverPa
 	}
 	next := serverPatch{
 		name:                row.Name,
+		toolPrefix:          row.ToolPrefix,
 		transport:           row.Transport,
 		url:                 row.Url,
 		command:             row.Command.String,
@@ -712,10 +714,11 @@ func applyPatch(row db.McpServer, req apitypes.UpdateMcpServerRequest) (serverPa
 	}
 
 	if req.Name != nil {
-		if !names.Valid(*req.Name) {
-			return next, "Invalid server name: use letters, digits and single spaces only"
+		name, problem := api.CheckServerName(*req.Name)
+		if problem != "" {
+			return next, problem
 		}
-		next.name = strings.TrimSpace(*req.Name)
+		next.name, next.toolPrefix = name, mcp.ServerPrefix(name)
 	}
 	if req.Transport != nil && *req.Transport != next.transport {
 		next.transport = *req.Transport

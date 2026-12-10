@@ -39,11 +39,14 @@ func newStore(t *testing.T, sqlDB *sql.DB) *vault.Store {
 }
 
 // seedServer inserts one HTTP row pointing at url, approvals included so
-// the loopback fixture is reachable.
+// the loopback fixture is reachable. The id is the fixture's opaque label:
+// this package's layer never parses it, and a fixed one keeps the tests
+// readable (the API mints a UUID).
 func seedServer(t *testing.T, sqlDB *sql.DB, id, url string) db.McpServer {
 	t.Helper()
 	queries := db.New(sqlDB)
 	testdb.SeedMcpServer(t, sqlDB, id, url, func(params *db.CreateMcpServerParams) {
+		params.ID = id
 		params.TimeoutMs = sql.NullInt64{Int64: 5000, Valid: true}
 	})
 	row, err := queries.GetMcpServer(t.Context(), id)
@@ -399,6 +402,45 @@ func TestCollidingCompositeNamesBothPublish(t *testing.T) {
 	}
 }
 
+// A publication stores the initialize reply's instructions beside the
+// generation; a fenced rejection leaves the stored text alone.
+func TestPublishStoresInstructions(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	store := newStore(t, sqlDB)
+	srv := mcptest.Start(t)
+	row := seedServer(t, sqlDB, "helper", srv.URL)
+
+	cfg, err := mcpserver.Config(t.Context(), row, store, nil)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	listed := []mcp.ListedTool{{Remote: "echo", Description: "d", DefinitionJSON: `{}`}}
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "Use me.", false); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	stored, err := queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if stored.Instructions != "Use me." {
+		t.Fatalf("instructions = %q, want the published text", stored.Instructions)
+	}
+
+	stale := cfg
+	stale.URL = "http://127.0.0.1:9/mcp"
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "Replaced.", false); err == nil {
+		t.Fatal("stale generation published")
+	}
+	stored, err = queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatalf("read row after rejection: %v", err)
+	}
+	if stored.Instructions != "Use me." {
+		t.Fatalf("a rejected publish overwrote the instructions: %q", stored.Instructions)
+	}
+}
+
 // The publish fence rejects a generation whose row moved underneath it:
 // a disabled server publishes nothing, a changed destination publishes
 // nothing.
@@ -421,7 +463,7 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "", false); err == nil {
 		t.Fatal("disabled server published a generation")
 	}
 	if _, err := queries.GetTool(t.Context(), "helper:echo"); !errors.Is(err, sql.ErrNoRows) {
@@ -436,13 +478,13 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	// Destination changed mid-flight.
 	stale := cfg
 	stale.URL = "http://127.0.0.1:9/mcp"
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
 		t.Fatal("changed destination published a generation")
 	}
 	// Credential authority changed mid-flight.
 	stale = cfg
 	stale.Headers = map[string]string{"Authorization": "Bearer new"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
 		t.Fatal("changed credential authority published a generation")
 	}
 	// Credential values rotated mid-flight: same key names, new values —
@@ -454,13 +496,13 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	if err := store.Put(t.Context(), vault.NameRuntime, mcpserver.EntryName("helper"), mcpserver.Kind, blob, nil); err != nil {
 		t.Fatalf("seal secrets: %v", err)
 	}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
 		t.Fatal("rotated credential values published a generation")
 	}
 	// The stored values still publish.
 	current := cfg
 	current.Headers = map[string]string{"Authorization": "Bearer old"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, false); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, "", false); err != nil {
 		t.Fatalf("current generation rejected: %v", err)
 	}
 }
@@ -473,6 +515,7 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 	queries := db.New(sqlDB)
 	store := newStore(t, sqlDB)
 	testdb.SeedMcpServer(t, sqlDB, "helper", "", func(params *db.CreateMcpServerParams) {
+		params.ID = "helper"
 		params.Transport = "stdio"
 		params.Command = sql.NullString{String: "/usr/bin/notes-server", Valid: true}
 		params.Args = `["-y"]`
@@ -489,17 +532,17 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 
 	stale := cfg
 	stale.Command = "/usr/bin/other-server"
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
 		t.Fatal("changed command published a generation")
 	}
 	stale = cfg
 	stale.Args = []string{"-x"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
 		t.Fatal("changed args published a generation")
 	}
 	stale = cfg
 	stale.InheritEnv = !stale.InheritEnv
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
 		t.Fatal("changed env inheritance published a generation")
 	}
 	// Sealed env values rotated mid-flight: the fence unseals the
@@ -513,13 +556,13 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 	}
 	stale = cfg
 	stale.Env = map[string]string{"NOTES_TOKEN": "new"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
 		t.Fatal("rotated env values published a generation")
 	}
 	// The stored values still publish.
 	current := cfg
 	current.Env = map[string]string{"NOTES_TOKEN": "old"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, false); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, "", false); err != nil {
 		t.Fatalf("current generation rejected: %v", err)
 	}
 }
@@ -850,7 +893,7 @@ func TestDefinitionDigests(t *testing.T) {
 	publish := func(definitionJSON string) {
 		t.Helper()
 		listed := []mcp.ListedTool{{Remote: "echo", Description: "d", DefinitionJSON: definitionJSON}}
-		if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, true); err != nil {
+		if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "", true); err != nil {
 			t.Fatalf("publish: %v", err)
 		}
 	}
@@ -893,7 +936,9 @@ func TestDefinitionDigests(t *testing.T) {
 func TestConfigRequiresAGrantResolverForOAuthRows(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
-	testdb.SeedMcpServer(t, sqlDB, "helper", "http://127.0.0.1:1/mcp")
+	testdb.SeedMcpServer(t, sqlDB, "helper", "http://127.0.0.1:1/mcp", func(params *db.CreateMcpServerParams) {
+		params.ID = "helper"
+	})
 	if n, err := queries.SetMcpServerAuth(t.Context(), db.SetMcpServerAuthParams{
 		AuthMode: mcp.AuthModeOAuth, OauthGeneration: "gen-1", HeaderKeys: "[]",
 		ID: "helper", ExpectAuthMode: mcp.AuthModeManual,

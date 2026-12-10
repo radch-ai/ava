@@ -588,6 +588,12 @@ func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOu
 		// battery over its seam's scrubber.
 		a.setRunScrubber(resolved.Scrubber, cfg.APIKey)
 	}
+	// The MCP section follows the tools that resolved it. The checker's
+	// handoff already baked the section into the instruction it
+	// measured, so only the fresh path appends it here.
+	if handoff == nil {
+		instruction = appendMcpServers(instruction, resolved.Servers)
+	}
 	var runTools []tool.BaseTool
 	if len(resolved.Impls) > 0 {
 		var err error

@@ -1,6 +1,11 @@
 import { setupServer } from 'msw/node'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { createSeedData } from '#lib/mocks/data'
+import {
+	createSeedData,
+	GITHUB_SERVER_ID,
+	LOCAL_NOTES_SERVER_ID,
+	NOTES_SERVER_ID
+} from '#lib/mocks/data'
 import { createHandlers } from '#lib/mocks/handlers'
 import type { ModelEntry } from '#lib/models'
 
@@ -1051,17 +1056,17 @@ describe('mock API handlers', () => {
 					locallyDisabled: false
 				},
 				{
-					id: 'notes-mcp:search_notes',
+					id: `${NOTES_SERVER_ID}:search_notes`,
 					globalEnabled: false,
 					locallyDisabled: false
 				},
 				{
-					id: 'notes-mcp:fetch_note',
+					id: `${NOTES_SERVER_ID}:fetch_note`,
 					globalEnabled: false,
 					locallyDisabled: false
 				},
 				{
-					id: 'local-notes:echo',
+					id: `${LOCAL_NOTES_SERVER_ID}:echo`,
 					globalEnabled: false,
 					locallyDisabled: false
 				}
@@ -1070,21 +1075,21 @@ describe('mock API handlers', () => {
 			// the global blockers the editor renders.
 			expect(body.servers).toEqual([
 				{
-					serverId: 'notes-mcp',
+					serverId: NOTES_SERVER_ID,
 					name: 'Notes MCP',
 					agentEnabled: false,
 					serverEnabled: true,
 					catalogState: 'active'
 				},
 				{
-					serverId: 'github-mcp',
+					serverId: GITHUB_SERVER_ID,
 					name: 'GitHub',
 					agentEnabled: false,
 					serverEnabled: true,
 					catalogState: 'active'
 				},
 				{
-					serverId: 'local-notes',
+					serverId: LOCAL_NOTES_SERVER_ID,
 					name: 'Local Notes',
 					agentEnabled: false,
 					serverEnabled: true,
@@ -1175,7 +1180,7 @@ describe('mock API handlers', () => {
 					servers: Array<{ serverId: string; agentEnabled: boolean }>
 				}
 			const gate = (enabled: boolean) =>
-				fetch(`${BASE}/agent/research/mcp/notes-mcp`, {
+				fetch(`${BASE}/agent/research/mcp/${NOTES_SERVER_ID}`, {
 					method: 'PATCH',
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ enabled })
@@ -1183,7 +1188,8 @@ describe('mock API handlers', () => {
 
 			const before = await listing()
 			expect(
-				before.servers.find((row) => row.serverId === 'notes-mcp')?.agentEnabled
+				before.servers.find((row) => row.serverId === NOTES_SERVER_ID)
+					?.agentEnabled
 			).toBe(false)
 
 			// The gate opens: no per-tool row is written either way.
@@ -1191,9 +1197,13 @@ describe('mock API handlers', () => {
 			expect(first.status).toBe(200)
 			const after = await listing()
 			expect(
-				after.servers.find((row) => row.serverId === 'notes-mcp')?.agentEnabled
+				after.servers.find((row) => row.serverId === NOTES_SERVER_ID)
+					?.agentEnabled
 			).toBe(true)
-			for (const id of ['notes-mcp:search_notes', 'notes-mcp:fetch_note']) {
+			for (const id of [
+				`${NOTES_SERVER_ID}:search_notes`,
+				`${NOTES_SERVER_ID}:fetch_note`
+			]) {
 				expect(
 					after.tools.find((tool) => tool.id === id)?.locallyDisabled
 				).toBe(false)
@@ -1201,7 +1211,7 @@ describe('mock API handlers', () => {
 
 			// Opt out of one tool, off -> on: the opt-out survives.
 			const optOut = await fetch(
-				`${BASE}/agent/research/tools/notes-mcp:fetch_note`,
+				`${BASE}/agent/research/tools/${NOTES_SERVER_ID}:fetch_note`,
 				{
 					method: 'PATCH',
 					headers: { 'Content-Type': 'application/json' },
@@ -1213,12 +1223,14 @@ describe('mock API handlers', () => {
 			expect((await gate(true)).status).toBe(200)
 			const preserved = await listing()
 			expect(
-				preserved.tools.find((tool) => tool.id === 'notes-mcp:fetch_note')
-					?.locallyDisabled
+				preserved.tools.find(
+					(tool) => tool.id === `${NOTES_SERVER_ID}:fetch_note`
+				)?.locallyDisabled
 			).toBe(true)
 			expect(
-				preserved.tools.find((tool) => tool.id === 'notes-mcp:search_notes')
-					?.locallyDisabled
+				preserved.tools.find(
+					(tool) => tool.id === `${NOTES_SERVER_ID}:search_notes`
+				)?.locallyDisabled
 			).toBe(false)
 		})
 
@@ -1230,11 +1242,14 @@ describe('mock API handlers', () => {
 			})
 			expect(unknown.status).toBe(404)
 
-			const missing = await fetch(`${BASE}/agent/research/mcp/notes-mcp`, {
-				method: 'PATCH',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({})
-			})
+			const missing = await fetch(
+				`${BASE}/agent/research/mcp/${NOTES_SERVER_ID}`,
+				{
+					method: 'PATCH',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({})
+				}
+			)
 			expect(missing.status).toBe(400)
 		})
 	})
@@ -1351,7 +1366,7 @@ describe('mock API MCP policy', () => {
 		const rejected = await fetch(`${BASE}/mcp/servers/${row.id}`, {
 			method: 'PATCH',
 			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ enabled: false, name: 'Bad_Name!' })
+			body: JSON.stringify({ enabled: false, name: '🚀' })
 		})
 		expect(rejected.status).toBe(400)
 
@@ -1363,26 +1378,26 @@ describe('mock API MCP policy', () => {
 		expect(read.server.enabled).toBe(true)
 	})
 
-	it('answers an MCP rename onto a taken name with 409', async () => {
-		const res = await fetch(`${BASE}/mcp/servers/github-mcp`, {
+	it('answers an MCP rename onto a taken prefix with 409', async () => {
+		const res = await fetch(`${BASE}/mcp/servers/${GITHUB_SERVER_ID}`, {
 			method: 'PATCH',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ name: 'notes mcp' })
 		})
 		expect(res.status).toBe(409)
 		expect(((await res.json()) as { message: string }).message).toBe(
-			'An MCP server named "notes mcp" already exists'
+			'Another server already uses the tool prefix "notes_mcp". Change the name.'
 		)
 		const read = (await (
-			await fetch(`${BASE}/mcp/servers/github-mcp`)
+			await fetch(`${BASE}/mcp/servers/${GITHUB_SERVER_ID}`)
 		).json()) as {
 			server: { name: string }
 		}
 		expect(read.server.name).toBe('GitHub')
 	})
 
-	it('answers validation before the name conflict', async () => {
-		const res = await fetch(`${BASE}/mcp/servers/github-mcp`, {
+	it('answers validation before the prefix conflict', async () => {
+		const res = await fetch(`${BASE}/mcp/servers/${GITHUB_SERVER_ID}`, {
 			method: 'PATCH',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ name: 'notes mcp', timeoutMs: 0 })
@@ -1395,12 +1410,12 @@ describe('mock API MCP policy', () => {
 
 	it('reaches a gated agent on a global enable, except where it opted out', async () => {
 		// scribe uses the notes server and explicitly disabled fetch_note.
-		await fetch(`${BASE}/tools/notes-mcp:fetch_note`, {
+		await fetch(`${BASE}/tools/${NOTES_SERVER_ID}:fetch_note`, {
 			method: 'PATCH',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ enabled: true })
 		})
-		await fetch(`${BASE}/tools/notes-mcp:search_notes`, {
+		await fetch(`${BASE}/tools/${NOTES_SERVER_ID}:search_notes`, {
 			method: 'PATCH',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ enabled: true })
@@ -1413,16 +1428,16 @@ describe('mock API MCP policy', () => {
 			}>
 		}
 		expect(
-			body.tools.find((tool) => tool.id === 'notes-mcp:search_notes')
+			body.tools.find((tool) => tool.id === `${NOTES_SERVER_ID}:search_notes`)
 		).toMatchObject({ globalEnabled: true, locallyDisabled: false })
 		expect(
-			body.tools.find((tool) => tool.id === 'notes-mcp:fetch_note')
+			body.tools.find((tool) => tool.id === `${NOTES_SERVER_ID}:fetch_note`)
 		).toMatchObject({ globalEnabled: true, locallyDisabled: true })
 	})
 
 	it('serves the stored definition and nothing else', async () => {
 		const res = await fetch(
-			`${BASE}/mcp/servers/notes-mcp/tools/notes-mcp:search_notes/definition`
+			`${BASE}/mcp/servers/${NOTES_SERVER_ID}/tools/${NOTES_SERVER_ID}:search_notes/definition`
 		)
 		expect(res.status).toBe(200)
 		const body = (await res.json()) as Record<string, unknown>
@@ -1431,14 +1446,14 @@ describe('mock API MCP policy', () => {
 		expect(JSON.parse(String(body.definitionJson)).name).toBe('search_notes')
 
 		const missing = await fetch(
-			`${BASE}/mcp/servers/notes-mcp/tools/duckduckgo_search/definition`
+			`${BASE}/mcp/servers/${NOTES_SERVER_ID}/tools/duckduckgo_search/definition`
 		)
 		expect(missing.status).toBe(404)
 	})
 
 	it("answers the definition's 404s in the backend's order", async () => {
 		const noServer = await fetch(
-			`${BASE}/mcp/servers/ghost/tools/notes-mcp:search_notes/definition`
+			`${BASE}/mcp/servers/ghost/tools/${NOTES_SERVER_ID}:search_notes/definition`
 		)
 		expect(noServer.status).toBe(404)
 		expect(((await noServer.json()) as { message: string }).message).toBe(
@@ -1446,7 +1461,7 @@ describe('mock API MCP policy', () => {
 		)
 
 		const noTool = await fetch(
-			`${BASE}/mcp/servers/notes-mcp/tools/ghost:tool/definition`
+			`${BASE}/mcp/servers/${NOTES_SERVER_ID}/tools/ghost:tool/definition`
 		)
 		expect(noTool.status).toBe(404)
 		expect(((await noTool.json()) as { message: string }).message).toBe(
@@ -1454,11 +1469,11 @@ describe('mock API MCP policy', () => {
 		)
 
 		const wrongOwner = await fetch(
-			`${BASE}/mcp/servers/notes-mcp/tools/duckduckgo_search/definition`
+			`${BASE}/mcp/servers/${NOTES_SERVER_ID}/tools/duckduckgo_search/definition`
 		)
 		expect(wrongOwner.status).toBe(404)
 		expect(((await wrongOwner.json()) as { message: string }).message).toBe(
-			'Tool "duckduckgo_search" not found on server "notes-mcp"'
+			`Tool "duckduckgo_search" not found on server "${NOTES_SERVER_ID}"`
 		)
 	})
 })
@@ -1695,12 +1710,7 @@ describe('mock request validation order', () => {
 		['POST', '/auth/exchange', 401, 'Invalid token'],
 		['POST', '/agent', 400, 'Agent name is required'],
 		['POST', '/agent/ghost/cron-jobs', 404, 'Agent "ghost" not found'],
-		[
-			'POST',
-			'/mcp/servers',
-			400,
-			'Invalid server name: use letters, digits and single spaces only'
-		],
+		['POST', '/mcp/servers', 400, 'Server name is required'],
 		['POST', '/providers', 400, 'Provider name is required'],
 		['POST', '/subagent', 400, 'Subagent name is required'],
 		['PATCH', '/agent/ghost/config', 404, 'Agent "ghost" not found'],
@@ -2017,5 +2027,89 @@ describe('catalog detail and installation snapshot', () => {
 			})
 		})
 		expect(res.status).toBe(400)
+	})
+})
+
+describe('mock OAuth prepare', () => {
+	const prepare = (body: unknown) =>
+		send('POST', '/mcp/oauth/prepare', JSON.stringify(body))
+
+	it('answers no display name for a catalog target', async () => {
+		const res = await prepare({
+			catalogName: 'io.github/github-mcp-server',
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(409)
+		const body = (await res.json()) as { name?: string }
+		expect(body).not.toHaveProperty('name')
+	})
+
+	it('signs a draft in with a blank Authorization line dropped', async () => {
+		const res = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				headers: { Authorization: '' }
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(200)
+		const body = (await res.json()) as { authorizeUrl?: string }
+		expect(body.authorizeUrl).toBeTruthy()
+		expect(body).not.toHaveProperty('name')
+	})
+
+	it('refuses a filled Authorization header', async () => {
+		const res = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				headers: { Authorization: 'Bearer x' }
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { message: string }).message).toContain(
+			'The sign-in manages the Authorization header'
+		)
+	})
+
+	it('refuses a stdio draft', async () => {
+		const res = await prepare({
+			request: {
+				name: 'Draft Helper',
+				transport: 'stdio',
+				command: 'echo',
+				acknowledgeProcessExecution: true
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { message: string }).message).toBe(
+			'Only HTTP servers support sign-in'
+		)
+	})
+
+	it('answers the one conflict body for a taken draft prefix', async () => {
+		const res = await prepare({
+			request: { name: 'GitHub', url: 'https://draft.example/mcp' },
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(409)
+		expect(((await res.json()) as { message: string }).message).toBe(
+			'Another server already uses the tool prefix "GitHub". Change the name.'
+		)
+	})
+
+	it('counts exactly one of the three targets', async () => {
+		const res = await prepare({
+			catalogName: 'io.github/github-mcp-server',
+			request: { name: 'Draft Helper', url: 'https://draft.example/mcp' },
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(400)
+		expect(((await res.json()) as { message: string }).message).toBe(
+			'Provide exactly one of catalogName, serverId or request'
+		)
 	})
 })

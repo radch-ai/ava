@@ -4,6 +4,7 @@
 		type OAuthNotice as OAuthNoticeModel,
 		oauthReturnNotice
 	} from '#lib/services/oauth'
+	import type { CreateMcpServerRequest } from '#lib/types/mcp'
 	import type { OAuthClientSetup } from '#lib/types/oauth'
 	import { page } from '$app/state'
 	import OAuthNotice from '../OAuthNotice.svelte'
@@ -73,7 +74,33 @@
 		})
 	}
 
-	setContext<CatalogOAuthContext>(CATALOG_OAUTH_KEY, { connect })
+	// The Add dialog signs its own draft in: the same flow, with the
+	// dialog owning every outcome — no banner, failures reject.
+	function signIn(
+		request: CreateMcpServerRequest,
+		name: string,
+		returnTo: string
+	): Promise<void> {
+		const startedAt = page.url.href
+		const current = () => page.url.href === startedAt
+		return connectOAuth(
+			{ request },
+			{
+				returnTo,
+				name,
+				onSetup: (next, attemptId) => {
+					if (!current()) return
+					setup = next
+					setupAttempt = attemptId
+					setupName = name
+					setupOpen = true
+				},
+				mayProceed: current
+			}
+		)
+	}
+
+	setContext<CatalogOAuthContext>(CATALOG_OAUTH_KEY, { connect, signIn })
 </script>
 
 {#if notice}

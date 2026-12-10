@@ -99,30 +99,58 @@ function normalizeCronJob(job: CronJob): CronJob {
 }
 
 /**
- * MCP server names: ASCII letters and digits with single spaces — the
- * rule the backend's mcpservers package enforces. MCP servers are the
- * only entity whose id still derives from the name.
+ * MCP server names: the backend's api.CheckServerName — the display-name
+ * rule, then at least one ASCII letter or digit, so the name always
+ * yields a tool prefix.
  */
-function isValidServerName(name: string): boolean {
-	return /^[A-Za-z0-9]+(?: [A-Za-z0-9]+)*$/.test(trimSpace(name))
+function checkServerName(name: string): { name: string; problem: string } {
+	const checked = checkName(name)
+	if (!checked.name) return { name: '', problem: 'Server name is required' }
+	if (checked.problem) return checked
+	if (!/[A-Za-z0-9]/.test(checked.name))
+		return {
+			name: checked.name,
+			problem: 'Server name must contain a letter or digit'
+		}
+	return checked
 }
 
-function serverSlug(name: string): string {
-	return trimSpace(name).toLowerCase().replaceAll(' ', '-')
+/**
+ * The backend's mcp.ServerPrefix: everything outside A-Z a-z 0-9 _ - is
+ * "_", a run of it one "_", the ends lose "_", case is kept, and the
+ * result is cut to 32 characters and trimmed again.
+ */
+function serverPrefix(name: string): string {
+	let out = ''
+	let filler = false
+	for (const ch of name) {
+		if (/[A-Za-z0-9-]/.test(ch)) {
+			out += ch
+			filler = false
+		} else {
+			if (!filler) out += '_'
+			filler = true
+		}
+	}
+	return out
+		.replace(/^_+|_+$/g, '')
+		.slice(0, 32)
+		.replace(/_+$/, '')
 }
 
 /** Display-name cap the backend's api package enforces, in characters. */
 const MAX_DISPLAY_NAME_LENGTH = 100
 
 /**
- * The display-name rule the backend's api package enforces: stored in
- * NFC, at most MAX_DISPLAY_NAME_LENGTH characters, no control or
- * invisible character. Two names may differ only in a way a reader can
- * see — a subagent name is listed to the model on one line and must be
- * copied back exactly.
+ * The display-name rule the backend's api package enforces: trimmed,
+ * stored in NFC, at most MAX_DISPLAY_NAME_LENGTH characters, no control or
+ * invisible character. A blank name comes back empty and without a
+ * problem; the caller names the thing in its own "… name is required".
+ * Two names may differ only in a way a reader can see — a subagent name
+ * is listed to the model on one line and must be copied back exactly.
  */
 function checkName(name: string): { name: string; problem: string } {
-	const normalized = name.normalize('NFC')
+	const normalized = trimSpace(name).normalize('NFC')
 	if ([...normalized].length > MAX_DISPLAY_NAME_LENGTH) {
 		return {
 			name: normalized,
@@ -143,7 +171,7 @@ function checkName(name: string): { name: string; problem: string } {
 const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
 	'io.github/github-mcp-server': {
 		name: 'io.github/github-mcp-server',
-		title: 'GitHub',
+		installName: 'GitHub',
 		transports: ['http', 'stdio'],
 		remote: {
 			url: 'https://api.githubcopilot.com/mcp/',
@@ -152,7 +180,7 @@ const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
 	},
 	'io.microsoft/playwright': {
 		name: 'io.microsoft/playwright',
-		title: 'Playwright',
+		installName: 'Playwright',
 		transports: ['stdio'],
 		stdio: {
 			command: 'npx',
@@ -162,7 +190,7 @@ const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
 	},
 	'io.demo/featured-01': {
 		name: 'io.demo/featured-01',
-		title: 'Featured 1',
+		installName: 'Featured 1',
 		transports: ['http'],
 		remote: {
 			url: 'https://featured.example/mcp',
@@ -171,7 +199,7 @@ const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
 	},
 	'io.demo/featured-02': {
 		name: 'io.demo/featured-02',
-		title: 'Featured 2',
+		installName: 'Featured 2',
 		transports: ['stdio'],
 		stdio: {
 			command: 'npx',
@@ -279,6 +307,18 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		rows.some(
 			(row) =>
 				row.id !== exceptId && foldCase(row.name) === foldCase(trimSpace(name))
+		)
+
+	// The tool_prefix column's UNIQUE COLLATE NOCASE: the prefix is ASCII,
+	// so the case fold is exact.
+	const prefixTaken = (
+		rows: McpServerRow[],
+		prefix: string,
+		exceptId?: string
+	): boolean =>
+		rows.some(
+			(row) =>
+				row.id !== exceptId && foldCase(row.toolPrefix) === foldCase(prefix)
 		)
 
 	// AgentConfigWithIdentity. heartbeat is the saved row or the
@@ -423,9 +463,9 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		catalogState: row.catalogState
 	})
 
-	const discoveredFor = (slug: string): McpDiscoveredTool[] =>
+	const discoveredFor = (id: string): McpDiscoveredTool[] =>
 		store.tools
-			.filter((tool) => tool.serverId === slug)
+			.filter((tool) => tool.serverId === id)
 			.map((tool) => ({
 				id: tool.id,
 				name: tool.name,
@@ -503,14 +543,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 	// A created mock server deterministically reports one echo tool;
 	// a re-verified server re-reports it. Discovery installs it globally
 	// on, like the backend's publisher.
-	const seedServerTools = (slug: string): void => {
+	const seedServerTools = (id: string): void => {
 		store.tools.push({
-			id: `${slug}:echo`,
+			id: `${id}:echo`,
 			name: 'echo',
 			description: 'Echoes its input text.',
 			enabled: true,
 			kind: 'mcp',
-			serverId: slug,
+			serverId: id,
 			definitionJson: JSON.stringify({
 				name: 'echo',
 				description: 'Echoes its input text.',
@@ -524,11 +564,11 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 	}
 
 	// Deleting a server's tools cascades every agent's opt-out.
-	const dropServerTools = (slug: string): void => {
+	const dropServerTools = (id: string): void => {
 		const dropped = store.tools
-			.filter((tool) => tool.serverId === slug)
+			.filter((tool) => tool.serverId === id)
 			.map((tool) => tool.id)
-		store.tools = store.tools.filter((tool) => tool.serverId !== slug)
+		store.tools = store.tools.filter((tool) => tool.serverId !== id)
 		for (const disabled of store.agentDisabledTools.values())
 			for (const id of dropped) disabled.delete(id)
 	}
@@ -537,15 +577,15 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 	// healthy listing is the fixed "echo" set, so reconcile upserts it and
 	// prunes only rows the listing omits — the backend's UpsertMcpTool
 	// ON CONFLICT / DeleteVanishedMcpTools semantics.
-	const reconcileServerTools = (slug: string): void => {
-		const kept = `${slug}:echo`
+	const reconcileServerTools = (id: string): void => {
+		const kept = `${id}:echo`
 		const dropped = store.tools
-			.filter((tool) => tool.serverId === slug && tool.id !== kept)
+			.filter((tool) => tool.serverId === id && tool.id !== kept)
 			.map((tool) => tool.id)
 		store.tools = store.tools.filter((tool) => !dropped.includes(tool.id))
 		for (const disabled of store.agentDisabledTools.values())
 			for (const id of dropped) disabled.delete(id)
-		if (!store.tools.some((tool) => tool.id === kept)) seedServerTools(slug)
+		if (!store.tools.some((tool) => tool.id === kept)) seedServerTools(id)
 	}
 
 	// The catalog row as the wire carries it: the stored definition is
@@ -796,14 +836,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			// every rule runs, and the normalised value is what is stored.
 			let nextName: string | undefined
 			if (typeof name === 'string') {
-				const trimmed = trimSpace(name)
-				if (!trimmed) {
+				const checked = checkName(name)
+				if (!checked.name) {
 					return HttpResponse.json<ErrorResponse>(
 						{ message: 'Agent name is required' },
 						{ status: 400 }
 					)
 				}
-				const checked = checkName(trimmed)
 				if (checked.problem) {
 					return HttpResponse.json<ErrorResponse>(
 						{ message: checked.problem },
@@ -938,14 +977,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				Partial<Pick<AgentIdentity, 'name' | 'icon'>> & AgentConfig
 			>(request)
 			if (body instanceof HttpResponse) return body
-			const name = trimSpace(body.name ?? '')
-			if (!name) {
+			const checked = checkName(body.name ?? '')
+			if (!checked.name) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: 'Agent name is required' },
 					{ status: 400 }
 				)
 			}
-			const checked = checkName(name)
 			if (checked.problem) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: checked.problem },
@@ -1030,14 +1068,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			// every rule runs, and the normalised value is what is stored.
 			let nextName: string | undefined
 			if (typeof body.name === 'string') {
-				const trimmed = trimSpace(body.name)
-				if (!trimmed) {
+				const checked = checkName(body.name)
+				if (!checked.name) {
 					return HttpResponse.json<ErrorResponse>(
 						{ message: 'Subagent name is required' },
 						{ status: 400 }
 					)
 				}
-				const checked = checkName(trimmed)
 				if (checked.problem) {
 					return HttpResponse.json<ErrorResponse>(
 						{ message: checked.problem },
@@ -1188,14 +1225,13 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					Partial<SubagentConfig>
 			>(request)
 			if (body instanceof HttpResponse) return body
-			const name = trimSpace(body.name ?? '')
-			if (!name) {
+			const checked = checkName(body.name ?? '')
+			if (!checked.name) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: 'Subagent name is required' },
 					{ status: 400 }
 				)
 			}
-			const checked = checkName(name)
 			if (checked.problem) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: checked.problem },
@@ -1480,10 +1516,15 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 
 		http.post('*/api/mcp/oauth/prepare', async ({ request }) => {
 			const body = (await request.json()) as PrepareOAuthRequest
-			const targets = (body.catalogName ? 1 : 0) + (body.serverId ? 1 : 0)
+			const targets =
+				(body.catalogName ? 1 : 0) +
+				(body.serverId ? 1 : 0) +
+				(body.request ? 1 : 0)
 			if (targets !== 1) {
 				return HttpResponse.json(
-					{ message: 'Provide exactly one of catalogName or serverId' },
+					{
+						message: 'Provide exactly one of catalogName, serverId or request'
+					},
 					{ status: 400 }
 				)
 			}
@@ -1499,14 +1540,71 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				}
 				return HttpResponse.json<PrepareOAuthResponse>({
 					attemptId: `attempt-${row.id}`,
-					authorizeUrl: 'https://provider.example/authorize?state=mock',
-					name: row.name
+					authorizeUrl: 'https://provider.example/authorize?state=mock'
 				})
 			}
+			// A draft signs the dialog's own fields in: the transport and
+			// Authorization rules first, then the name and prefix checks.
+			const draft = body.request
+			if (draft) {
+				if ((draft.transport ?? 'http') !== 'http') {
+					return HttpResponse.json(
+						{ message: 'Only HTTP servers support sign-in' },
+						{ status: 400 }
+					)
+				}
+				const headers = draft.headers ?? {}
+				const authKey = Object.keys(headers).find(
+					(key) => key.toLowerCase() === 'authorization'
+				)
+				if (authKey && headers[authKey].trim() !== '') {
+					return HttpResponse.json(
+						{
+							message:
+								'The sign-in manages the Authorization header; remove it from the request.'
+						},
+						{ status: 400 }
+					)
+				}
+				const checked = checkServerName(draft.name ?? '')
+				if (checked.problem) {
+					return HttpResponse.json(
+						{ message: checked.problem },
+						{ status: 400 }
+					)
+				}
+				const prefix = serverPrefix(checked.name)
+				if (prefixTaken(store.mcpServers, prefix)) {
+					return HttpResponse.json(
+						{
+							message: `Another server already uses the tool prefix "${prefix}". Change the name.`
+						},
+						{ status: 409 }
+					)
+				}
+				return HttpResponse.json<PrepareOAuthResponse>({
+					attemptId: 'attempt-draft',
+					authorizeUrl: 'https://provider.example/authorize?state=mock'
+				})
+			}
+			const catalogName = body.catalogName ?? ''
+			const installName = CATALOG_INSTALL_TEMPLATES[catalogName]?.installName
+			const checked = checkServerName(installName || catalogName)
+			if (checked.problem) {
+				return HttpResponse.json({ message: checked.problem }, { status: 400 })
+			}
+			const prefix = serverPrefix(checked.name)
+			if (prefixTaken(store.mcpServers, prefix)) {
+				return HttpResponse.json(
+					{
+						message: `Another server already uses the tool prefix "${prefix}". Change the name.`
+					},
+					{ status: 409 }
+				)
+			}
 			return HttpResponse.json<PrepareOAuthResponse>({
-				attemptId: `attempt-${body.catalogName}`,
-				authorizeUrl: 'https://provider.example/authorize?state=mock',
-				name: body.catalogName ?? ''
+				attemptId: `attempt-${catalogName}`,
+				authorizeUrl: 'https://provider.example/authorize?state=mock'
 			})
 		}),
 
@@ -1519,15 +1617,12 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		http.post('*/api/mcp/servers', async ({ request }) => {
 			const body = await readBody<CreateMcpServerRequest>(request)
 			if (body instanceof HttpResponse) return body
-			if (!isValidServerName(body.name ?? '')) {
-				return HttpResponse.json(
-					{
-						message:
-							'Invalid server name: use letters, digits and single spaces only'
-					},
-					{ status: 400 }
-				)
+			const checked = checkServerName(body.name ?? '')
+			if (checked.problem) {
+				return HttpResponse.json({ message: checked.problem }, { status: 400 })
 			}
+			const name = checked.name
+			const prefix = serverPrefix(name)
 			// The backend checks the timeout before the transport's shape;
 			// a null timeoutMs is an absent one, like the backend's pointer.
 			const timeoutMs = body.timeoutMs ?? undefined
@@ -1576,14 +1671,11 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 400 }
 				)
 			}
-			const slug = serverSlug(body.name)
-			const name = trimSpace(body.name ?? '')
-			if (
-				store.mcpServers.some((row) => row.id === slug) ||
-				nameTaken(store.mcpServers, name)
-			) {
+			if (prefixTaken(store.mcpServers, prefix)) {
 				return HttpResponse.json(
-					{ message: `An MCP server named "${name}" already exists` },
+					{
+						message: `Another server already uses the tool prefix "${prefix}". Change the name.`
+					},
 					{ status: 409 }
 				)
 			}
@@ -1603,8 +1695,9 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				}
 			}
 			const row: McpServerRow = {
-				id: slug,
+				id: crypto.randomUUID(),
 				name,
+				toolPrefix: prefix,
 				transport,
 				...(stdio
 					? {
@@ -1624,7 +1717,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				...(catalog ? { catalog } : {})
 			}
 			store.mcpServers.push(row)
-			seedServerTools(slug)
+			seedServerTools(row.id)
 			return listingResponse(row, 201)
 		}),
 
@@ -1639,12 +1732,11 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
-			if (body.name !== undefined && !isValidServerName(body.name)) {
+			const checkedName =
+				body.name !== undefined ? checkServerName(body.name) : null
+			if (checkedName?.problem) {
 				return HttpResponse.json(
-					{
-						message:
-							'Invalid server name: use letters, digits and single spaces only'
-					},
+					{ message: checkedName.problem },
 					{ status: 400 }
 				)
 			}
@@ -1752,14 +1844,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				JSON.stringify(args) !== JSON.stringify(row.args ?? [])
 
 			// The name conflict lands after every validation and just
-			// before the row write, exactly like the backend.
-			if (
-				body.name !== undefined &&
-				nameTaken(store.mcpServers, body.name, id)
-			) {
+			// before the row write, exactly like the backend: the prefix
+			// the edited name generates must be free.
+			const prefix =
+				checkedName !== null ? serverPrefix(checkedName.name) : row.toolPrefix
+			if (checkedName !== null && prefixTaken(store.mcpServers, prefix, id)) {
 				return HttpResponse.json(
 					{
-						message: `An MCP server named "${trimSpace(body.name)}" already exists`
+						message: `Another server already uses the tool prefix "${prefix}". Change the name.`
 					},
 					{ status: 409 }
 				)
@@ -1773,7 +1865,10 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				row.enabled = body.enabled
 				if (!row.enabled) row.lastError = undefined
 			}
-			row.name = body.name !== undefined ? trimSpace(body.name) : row.name
+			if (checkedName !== null) {
+				row.name = checkedName.name
+				row.toolPrefix = prefix
+			}
 			row.transport = transport
 			row.allowPrivateNetwork = allowPrivateNetwork
 			row.allowPlaintext = allowPlaintext

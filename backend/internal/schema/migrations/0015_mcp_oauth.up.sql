@@ -9,7 +9,7 @@
 CREATE TABLE IF NOT EXISTS mcp_oauth_attempts (
     id           TEXT NOT NULL PRIMARY KEY,
     state_digest TEXT NOT NULL UNIQUE,
-    target_kind  TEXT NOT NULL CHECK (target_kind IN ('catalog', 'server')),
+    target_kind  TEXT NOT NULL CHECK (target_kind IN ('catalog', 'server', 'draft')),
     target_ref   TEXT NOT NULL,
     -- Set for target_kind = 'server': the cascade cancels a pending
     -- reauthorization when its server is deleted.
@@ -17,8 +17,8 @@ CREATE TABLE IF NOT EXISTS mcp_oauth_attempts (
     state        TEXT NOT NULL CHECK (state IN ('setup', 'ready', 'claimed')),
     created_at   BIGINT NOT NULL,
     expires_at   BIGINT NOT NULL,
-    -- A server attempt always names its row; a catalog attempt never
-    -- does.
+    -- A server attempt always names its row; a catalog or draft
+    -- attempt never does.
     CHECK ((target_kind = 'server') = (server_id IS NOT NULL))
 );
 

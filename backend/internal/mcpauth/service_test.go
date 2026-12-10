@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/auth"
 	"github.com/radch-ai/ava/backend/internal/db"
@@ -48,16 +50,17 @@ func mustBrowserCallback(origin, host string) CallbackTarget {
 }
 
 // fakeCatalog answers one catalog entry whose install template points
-// at the protected MCP fixture.
-type fakeCatalog struct{ url string }
+// at the protected MCP fixture; title is the entry's display title
+// (empty = the registry name names the install).
+type fakeCatalog struct{ url, title string }
 
 func (f fakeCatalog) Metadata(_ context.Context, name string) (apitypes.CatalogServerDetail, error) {
-	return apitypes.CatalogServerDetail{Name: name, Title: "Fixture Remote"}, nil
+	return apitypes.CatalogServerDetail{Name: name, Title: f.title}, nil
 }
 
 func (f fakeCatalog) Install(_ context.Context, name string) (apitypes.CatalogInstallTemplate, error) {
 	return apitypes.CatalogInstallTemplate{
-		Name: name, Title: "Fixture Remote", Transports: []string{"http"},
+		Name: name, InstallName: f.title, Transports: []string{"http"},
 		Remote: &apitypes.CatalogRemoteInstall{URL: f.url},
 	}, nil
 }
@@ -117,7 +120,7 @@ func newFixture(t *testing.T, asOpts ...oauthtest.Option) *fixture {
 func (f *fixture) service(mutate func(*Config)) *Service {
 	f.t.Helper()
 	cfg := Config{
-		Sessions: f.sessions, Catalog: fakeCatalog{url: f.mcp.URL}, Grants: f.grants,
+		Sessions: f.sessions, Catalog: fakeCatalog{url: f.mcp.URL, title: "Fixture Remote"}, Grants: f.grants,
 		Client:           func(string, bool) (*http.Client, error) { return f.as.Client(), nil },
 		NewInstallPolicy: func(string) (bool, bool) { return true, true },
 		Now:              f.clock.Now,
@@ -140,10 +143,10 @@ func (f *fixture) consent(authorizeURL string) *url.URL {
 }
 
 // seedServer inserts an installed HTTP server pointing at the protected
-// fixture, with the loopback approvals it needs.
-func (f *fixture) seedServer(id string) {
+// fixture, with the loopback approvals it needs, and returns its id.
+func (f *fixture) seedServer(name string) string {
 	f.t.Helper()
-	testdb.SeedMcpServer(f.t, f.sqlDB, id, f.mcp.URL)
+	return testdb.SeedMcpServer(f.t, f.sqlDB, name, f.mcp.URL)
 }
 
 // install commits a credential the way the API layer does: the row's
@@ -172,8 +175,8 @@ func (f *fixture) install(cred *Credential, expectMode, expectGeneration string)
 	}
 }
 
-// blankCatalog is a catalog entry whose display name squashes to
-// nothing: an install target no row could be named after.
+// blankCatalog is a catalog entry whose title has no ASCII letter or
+// digit: a name the server name rule refuses.
 type blankCatalog struct{}
 
 func (blankCatalog) Metadata(context.Context, string) (apitypes.CatalogServerDetail, error) {
@@ -182,18 +185,133 @@ func (blankCatalog) Metadata(context.Context, string) (apitypes.CatalogServerDet
 
 func (blankCatalog) Install(context.Context, string) (apitypes.CatalogInstallTemplate, error) {
 	return apitypes.CatalogInstallTemplate{
-		Title:  "•••",
-		Remote: &apitypes.CatalogRemoteInstall{URL: "https://mcp.example/mcp"},
+		InstallName: "•••",
+		Remote:      &apitypes.CatalogRemoteInstall{URL: "https://mcp.example/mcp"},
 	}, nil
 }
 
-// A catalog entry whose title and name yield no usable server name is
-// refused before an attempt exists, the way manual creation refuses it.
-func TestPrepareRefusesAnUnusableCatalogName(t *testing.T) {
+// A catalog name that breaks the server name rule is refused before any
+// sign-in work, the way manual creation refuses it.
+func TestPrepareRefusesANameThatBreaksTheRule(t *testing.T) {
 	f := newFixture(t)
 	svc := f.service(func(c *Config) { c.Catalog = blankCatalog{} })
-	if _, err := svc.Prepare(f.ctx, f.session, testCallback, "---", "", "/plugins/catalog"); !errors.Is(err, ErrNoEndpoint) {
-		t.Fatalf("Prepare with an unusable name = %v, want ErrNoEndpoint", err)
+	var invalid *InvalidName
+	_, err := svc.Prepare(f.ctx, f.session, testCallback, "---", "", "/plugins/catalog")
+	if !errors.As(err, &invalid) || invalid.Problem != "Server name must contain a letter or digit" {
+		t.Fatalf("Prepare with a letterless title = %v, want InvalidName", err)
+	}
+	if reqs := f.as.Requests(); len(reqs) != 0 {
+		t.Fatalf("a refused name contacted the provider: %+v", reqs)
+	}
+}
+
+// A catalog entry's own name is the install name, as given: punctuation
+// and slashes included.
+func TestPrepareUsesTheCatalogNameAsGiven(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(func(c *Config) {
+		c.Catalog = fakeCatalog{url: f.mcp.URL, title: "Stripe (EU) / v2"}
+	})
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "io.github.x/remote", "", "/plugins/catalog")
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if prep.Target.Name != "Stripe (EU) / v2" || prep.Target.ToolPrefix != "Stripe_EU_v2" {
+		t.Fatalf("target = %+v; want the catalog name as given", prep.Target)
+	}
+}
+
+// An entry with no title installs under its registry name.
+func TestPrepareFallsBackToTheRegistryName(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(func(c *Config) { c.Catalog = fakeCatalog{url: f.mcp.URL} })
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "io.github.x/remote", "", "/plugins/catalog")
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if prep.Target.Name != "io.github.x/remote" || prep.Target.ToolPrefix != "io_github_x_remote" {
+		t.Fatalf("target = %+v; want the registry name", prep.Target)
+	}
+}
+
+// A taken prefix is refused before any sign-in work: no provider
+// registration, no attempt.
+func TestPrepareRefusesATakenPrefix(t *testing.T) {
+	f := newFixture(t)
+	testdb.SeedMcpServer(f.t, f.sqlDB, "Fixture.Remote", f.mcp.URL)
+	svc := f.service(nil)
+	var conflict *PrefixConflict
+	_, err := svc.Prepare(f.ctx, f.session, testCallback, "io.github.x/remote", "", "/plugins/catalog")
+	if !errors.As(err, &conflict) || conflict.Prefix != "Fixture_Remote" {
+		t.Fatalf("prepare beside a taken prefix = %v, want PrefixConflict", err)
+	}
+	if reqs := f.as.Requests(); len(reqs) != 0 {
+		t.Fatalf("a refused prefix contacted the provider: %+v", reqs)
+	}
+}
+
+// A draft is checked like any install: the name rule and the prefix
+// check run before any provider contact.
+func TestPrepareDraftRefusesATakenPrefix(t *testing.T) {
+	f := newFixture(t)
+	testdb.SeedMcpServer(f.t, f.sqlDB, "Fixture.Remote", f.mcp.URL)
+	svc := f.service(nil)
+	var conflict *PrefixConflict
+	_, err := svc.PrepareDraft(f.ctx, f.session, testCallback, Draft{
+		ID: "8c1e4f8e-1f3a-4b3e-9f0e-2b6f4a6d1c11", Name: "Fixture Remote",
+		Endpoint: f.mcp.URL, AllowPrivateNetwork: true, AllowPlaintext: true,
+	}, "/plugins/catalog")
+	if !errors.As(err, &conflict) || conflict.Prefix != "Fixture_Remote" {
+		t.Fatalf("draft beside a taken prefix = %v, want PrefixConflict", err)
+	}
+	if reqs := f.as.Requests(); len(reqs) != 0 {
+		t.Fatalf("a refused draft prefix contacted the provider: %+v", reqs)
+	}
+}
+
+func TestPrepareDraftAppliesTheNameRule(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(nil)
+	var invalid *InvalidName
+	_, err := svc.PrepareDraft(f.ctx, f.session, testCallback, Draft{
+		ID: "8c1e4f8e-1f3a-4b3e-9f0e-2b6f4a6d1c11", Name: "---",
+		Endpoint: f.mcp.URL,
+	}, "/plugins/catalog")
+	if !errors.As(err, &invalid) || invalid.Problem != "Server name must contain a letter or digit" {
+		t.Fatalf("draft with a letterless name = %v, want InvalidName", err)
+	}
+	if reqs := f.as.Requests(); len(reqs) != 0 {
+		t.Fatalf("a refused draft name contacted the provider: %+v", reqs)
+	}
+}
+
+// A draft naming a catalog entry carries that entry's display snapshot
+// into the attempt row, which records the draft kind.
+func TestPrepareDraftResolvesTheCatalogSnapshot(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(func(c *Config) {
+		c.Catalog = fakeCatalog{url: f.mcp.URL, title: "Ctx7"}
+	})
+	prep, err := svc.PrepareDraft(f.ctx, f.session, testCallback, Draft{
+		ID: "8c1e4f8e-1f3a-4b3e-9f0e-2b6f4a6d1c11", Name: "Draft Helper",
+		CatalogName: "io.github.x/context7", Endpoint: f.mcp.URL,
+		AllowPrivateNetwork: true, AllowPlaintext: true,
+	}, "/plugins/catalog")
+	if err != nil {
+		t.Fatalf("prepare draft: %v", err)
+	}
+	if prep.Target.Kind != TargetDraft || prep.Target.Name != "Draft Helper" ||
+		prep.Target.ToolPrefix != "Draft_Helper" ||
+		prep.Target.Detail == nil || prep.Target.Detail.Title != "Ctx7" {
+		t.Fatalf("draft target = %+v", prep.Target)
+	}
+	var kind string
+	if err := f.sqlDB.QueryRow(`SELECT target_kind FROM mcp_oauth_attempts WHERE id = ?`,
+		prep.AttemptID).Scan(&kind); err != nil {
+		t.Fatalf("read attempt: %v", err)
+	}
+	if kind != "draft" {
+		t.Fatalf("attempt kind = %q, want draft", kind)
 	}
 }
 
@@ -237,7 +355,8 @@ func TestCatalogTargetPreparesAndExchanges(t *testing.T) {
 	if prep.NeedsClient || prep.AuthorizeURL == "" || prep.Issuer != f.as.URL {
 		t.Fatalf("preparation = %+v; want an authorization URL for the fixture issuer", prep)
 	}
-	if prep.Target.Slug != "fixture-remote" || prep.Target.Endpoint != f.mcp.URL {
+	if prep.Target.Name != "Fixture Remote" || prep.Target.ToolPrefix != "Fixture_Remote" ||
+		prep.Target.Endpoint != f.mcp.URL {
 		t.Fatalf("target = %+v", prep.Target)
 	}
 	if len(f.as.Clients()) != 1 {
@@ -246,8 +365,8 @@ func TestCatalogTargetPreparesAndExchanges(t *testing.T) {
 	if reg := f.as.Requests()[0]; reg.Path != "/register" || reg.ApplicationType != "native" {
 		t.Fatalf("registration request = %+v; want a native application at /register", reg)
 	}
-	if _, err := f.queries.GetMcpServer(f.ctx, "fixture-remote"); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("prepare installed a server: %v", err)
+	if rows, err := f.queries.ListMcpServers(f.ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("prepare installed %d servers (err %v)", len(rows), err)
 	}
 	row, err := f.queries.GetMcpOAuthAttempt(f.ctx, prep.AttemptID)
 	if err != nil || row.State != AttemptReady {
@@ -298,7 +417,7 @@ func TestCatalogTargetPreparesAndExchanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exchange: %v", err)
 	}
-	if cred.ServerID != "fixture-remote" || cred.Generation == "" || !f.as.IsValidAccessToken(cred.AccessToken) {
+	if _, err := uuid.Parse(cred.ServerID); err != nil || cred.Generation == "" || !f.as.IsValidAccessToken(cred.AccessToken) {
 		t.Fatalf("credential = %+v; want a usable grant for the new server", redacted(cred))
 	}
 	if cred.RefreshToken == "" || cred.TokenEndpoint == "" || cred.Issuer != f.as.URL {
@@ -416,9 +535,9 @@ func TestExchangeRejectsIssuerMismatch(t *testing.T) {
 // attempt becomes ready exactly once, for its own session only.
 func TestServerTargetAdvancedSetup(t *testing.T) {
 	f := newFixture(t, oauthtest.WithoutRegistration(), oauthtest.WithStaticClient("app-1", "s3cr3t"))
-	f.seedServer("helper")
+	id := f.seedServer("helper")
 	svc := f.service(nil)
-	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/installed/mcp/helper")
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/installed/mcp/"+id)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -426,7 +545,7 @@ func TestServerTargetAdvancedSetup(t *testing.T) {
 		t.Fatalf("preparation = %+v; want advanced setup with the exact callback", prep)
 	}
 	row, _ := f.queries.GetMcpOAuthAttempt(f.ctx, prep.AttemptID)
-	if row.State != AttemptSetup || !row.ServerID.Valid || row.ServerID.String != "helper" {
+	if row.State != AttemptSetup || !row.ServerID.Valid || row.ServerID.String != id {
 		t.Fatalf("attempt row = %+v; want setup for the server", row)
 	}
 	if _, err := svc.Start(f.ctx, "another-session", testCallback, prep.AttemptID, "app-1", "s3cr3t"); !errors.Is(err, ErrAttemptNotFound) {
@@ -460,7 +579,7 @@ func TestServerTargetAdvancedSetup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exchange with the supplied client: %v", err)
 	}
-	if cred.ServerID != "helper" || cred.Client.ClientID != "app-1" {
+	if cred.ServerID != id || cred.Client.ClientID != "app-1" {
 		t.Fatalf("credential = %+v; want the supplied client for the server", redacted(cred))
 	}
 }
@@ -538,9 +657,9 @@ func TestAttemptExpiresTenMinutesAfterPreparation(t *testing.T) {
 // while the callback stays the same.
 func TestServerTargetReusesSavedClientForSameBinding(t *testing.T) {
 	f := newFixture(t)
-	f.seedServer("helper")
+	id := f.seedServer("helper")
 	svc := f.service(nil)
-	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/catalog")
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/catalog")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -554,7 +673,7 @@ func TestServerTargetReusesSavedClientForSameBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.install(cred, mcp.AuthModeManual, "")
-	stored, err := f.grants.Load(f.ctx, "helper")
+	stored, err := f.grants.Load(f.ctx, id)
 	if err != nil {
 		t.Fatalf("load the sealed grant: %v", err)
 	}
@@ -562,7 +681,7 @@ func TestServerTargetReusesSavedClientForSameBinding(t *testing.T) {
 		t.Fatalf("sealed binding = %q %q; want the attempt's callback", stored.CallbackURL, stored.ApplicationType)
 	}
 
-	again, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/catalog")
+	again, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/catalog")
 	if err != nil {
 		t.Fatalf("second prepare: %v", err)
 	}
@@ -573,7 +692,7 @@ func TestServerTargetReusesSavedClientForSameBinding(t *testing.T) {
 	// Another address is another registration: the saved client is
 	// bound to its own callback and is never silently reused.
 	other := mustBrowserCallback("http://localhost:8080", "localhost:8080")
-	elsewhere, err := svc.Prepare(f.ctx, f.session, other, "", "helper", "/plugins/catalog")
+	elsewhere, err := svc.Prepare(f.ctx, f.session, other, "", id, "/plugins/catalog")
 	if err != nil {
 		t.Fatalf("prepare at another address: %v", err)
 	}
@@ -590,9 +709,9 @@ func TestServerTargetReusesSavedClientForSameBinding(t *testing.T) {
 // another alias cannot retarget the supplied client.
 func TestServerTargetStartBindsThePreparedAddress(t *testing.T) {
 	f := newFixture(t, oauthtest.WithoutRegistration(), oauthtest.WithStaticClient("app-1", "s3cr3t"))
-	f.seedServer("helper")
+	id := f.seedServer("helper")
 	svc := f.service(nil)
-	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/installed/mcp/helper")
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/installed/mcp/"+id)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -613,9 +732,9 @@ func TestServerTargetStartBindsThePreparedAddress(t *testing.T) {
 // the callback it was entered for; another address asks again.
 func TestServerTargetReusesSuppliedClientForSameBinding(t *testing.T) {
 	f := newFixture(t, oauthtest.WithoutRegistration(), oauthtest.WithStaticClient("app-1", "s3cr3t"))
-	f.seedServer("helper")
+	id := f.seedServer("helper")
 	svc := f.service(nil)
-	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/catalog")
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/catalog")
 	if err != nil || !prep.NeedsClient {
 		t.Fatalf("prepare = %+v, %v; want the advanced dialog", prep, err)
 	}
@@ -634,12 +753,12 @@ func TestServerTargetReusesSuppliedClientForSameBinding(t *testing.T) {
 	}
 	f.install(cred, mcp.AuthModeManual, "")
 
-	again, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/catalog")
+	again, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/catalog")
 	if err != nil || again.NeedsClient || again.CallbackURL != testCallback.CallbackURL() {
 		t.Fatalf("second prepare = %+v, %v; want the supplied client reused", again, err)
 	}
 	other := mustBrowserCallback("http://localhost:8080", "localhost:8080")
-	elsewhere, err := svc.Prepare(f.ctx, f.session, other, "", "helper", "/plugins/catalog")
+	elsewhere, err := svc.Prepare(f.ctx, f.session, other, "", id, "/plugins/catalog")
 	if err != nil {
 		t.Fatalf("prepare at another address: %v", err)
 	}
@@ -724,9 +843,9 @@ func TestConcurrentClaimsHaveOneWinner(t *testing.T) {
 // transactional fence, so it cannot activate credentials.
 func TestSessionFenceStopsActivationAfterTheExchange(t *testing.T) {
 	f := newFixture(t)
-	f.seedServer("helper")
+	id := f.seedServer("helper")
 	svc := f.service(nil)
-	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", "helper", "/plugins/catalog")
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "", id, "/plugins/catalog")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,7 +918,7 @@ func TestPrepareSkipsAnUnreachableAuthorizationServer(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer resource.Close()
-	svc := f.service(func(cfg *Config) { cfg.Catalog = fakeCatalog{url: resource.URL} })
+	svc := f.service(func(cfg *Config) { cfg.Catalog = fakeCatalog{url: resource.URL, title: "Fixture Remote"} })
 	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "io.github.x/remote", "", "/plugins/catalog")
 	if err != nil {
 		t.Fatalf("prepare past a dead first issuer: %v", err)

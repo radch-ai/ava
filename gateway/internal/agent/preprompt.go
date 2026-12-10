@@ -162,6 +162,10 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 			return nil
 		}
 		tools = resolved
+		// The section joins the instruction the projected request
+		// measures and the handoff carries: the run never appends it
+		// again.
+		instruction = appendMcpServers(instruction, resolved.Servers)
 	}
 	handoff := &prePromptHandoff{
 		item:        item,

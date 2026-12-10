@@ -2,9 +2,7 @@ package backend
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
@@ -17,12 +15,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/security"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 )
-
-// MaxAdvertisedToolsetBytes bounds the definitions advertised in one run,
-// across servers and built-ins. Exceeding it fails visibly so the
-// operator can narrow the selection or raise the limit — never by silently
-// hiding tools.
-const MaxAdvertisedToolsetBytes = 128 << 10
 
 // AgentTools answers a lane's per-run tool set: the effective ids —
 // global switches, per-agent opt-outs and MCP gates applied — matched
@@ -38,6 +30,19 @@ type RunTools struct {
 	Impls    []tool.InvokableTool
 	Infos    []*schema.ToolInfo
 	Scrubber *Scrubber
+	Servers  []RunServer
+}
+
+// RunServer is one server contributing tools to the run, in the order
+// its first tool resolved: the row's id, its stored name, the stored
+// tool prefix its advertised names carry, and the instructions it
+// published at discovery. Built-in tools have no server and never enter
+// this list.
+type RunServer struct {
+	ID           string
+	Name         string
+	Prefix       string
+	Instructions string
 }
 
 // Scrubber is the secret scrubber re-exported for the public surface:
@@ -61,15 +66,13 @@ func (s *RunService) AgentTools(ctx context.Context, agentID string) (RunTools, 
 	impls = append(impls, internal)
 	infos = append(infos, readToolOutputInfo)
 
-	sizes := make(map[string]int, len(rows))
-	// The internal definition is advertised beside them: its fixed
-	// cost rides the same budget the catalog rows are measured against.
-	total := len(readToolOutputInfoJSON)
 	// One credential read per server per run: the scrubber's known
 	// values and the call deadline both come from the row.
-	configs := make(map[string]mcp.ServerConfig)
+	metas := make(map[string]serverMeta)
 	forms := make(map[string][]string)
 	sets := make(map[string]*security.SecretSet)
+	serversSeen := make(map[string]bool)
+	var servers []RunServer
 	var values []string
 	var watched []*security.SecretSet
 	for _, row := range rows {
@@ -90,87 +93,77 @@ func (s *RunService) AgentTools(ctx context.Context, agentID string) (RunTools, 
 		}
 		if row.ServerID.Valid && row.ServerID.String != "" {
 			serverID := row.ServerID.String
-			cfg, err := s.serverConfig(ctx, serverID, configs)
+			meta, err := s.serverMeta(ctx, serverID, metas)
 			if err != nil {
 				return RunTools{}, err
 			}
+			// The model-facing name is built per run from the stored
+			// prefix — a rename reaches the next prompt — on a copy, so
+			// the registry's cached metadata keeps its remote identity.
+			_, remote, _ := strings.Cut(row.ID, ":")
+			renamed := *info
+			renamed.Name = mcp.ToolName(meta.prefix, remote)
+			info = &renamed
 			opts.ServerID = serverID
-			opts.Timeout = tooladmission.ResolveTimeout(cfg.Timeout)
+			opts.Timeout = tooladmission.ResolveTimeout(meta.cfg.Timeout)
 			known, seen := forms[serverID]
 			if !seen {
-				known = cfg.KnownSecrets()
+				known = meta.cfg.KnownSecrets()
 				forms[serverID] = known
 				values = append(values, known...)
 			}
 			if _, seen := sets[serverID]; !seen {
-				sets[serverID] = cfg.TokenSecrets
-				watched = append(watched, cfg.TokenSecrets)
+				sets[serverID] = meta.cfg.TokenSecrets
+				watched = append(watched, meta.cfg.TokenSecrets)
 			}
-			opts.SecretSets = []*security.SecretSet{cfg.TokenSecrets}
+			if !serversSeen[serverID] {
+				serversSeen[serverID] = true
+				servers = append(servers, RunServer{
+					ID:           serverID,
+					Name:         meta.name,
+					Prefix:       meta.prefix,
+					Instructions: meta.instructions,
+				})
+			}
+			opts.SecretSets = []*security.SecretSet{meta.cfg.TokenSecrets}
 			opts.KnownSecrets = known
 		}
-		encoded, err := json.Marshal(info)
-		if err != nil {
-			return RunTools{}, fmt.Errorf("encode tool metadata for %q: %w", row.ID, err)
-		}
-		sizes[row.ID] = len(encoded)
-		total += len(encoded)
 		infos = append(infos, info)
 		impls = append(impls, s.admitter.Wrap(impl, info, opts))
-	}
-	if total > MaxAdvertisedToolsetBytes {
-		return RunTools{}, fmt.Errorf("toolset budget exceeded (%d KiB > %d KiB): %s",
-			total>>10, MaxAdvertisedToolsetBytes>>10, largestTools(sizes))
 	}
 	scrubber := security.NewScrubber(values)
 	scrubber.Watch(watched...)
 	internal.scrub = scrubber
-	return RunTools{Impls: impls, Infos: infos, Scrubber: scrubber}, nil
+	return RunTools{Impls: impls, Infos: infos, Scrubber: scrubber, Servers: servers}, nil
 }
 
-// serverConfig resolves (once per run) one server's connection config:
-// endpoint, approvals, credential values and the call deadline. Only
+// serverMeta is one server's per-run connection facts: the config the
+// manager dials, the stored name, the stored tool prefix, and the
+// instructions it published. Only
 // successes are memoized — a resolution failure is re-attempted and
 // surfaced per tool, never replayed from the cache.
-func (s *RunService) serverConfig(ctx context.Context, serverID string, cache map[string]mcp.ServerConfig) (mcp.ServerConfig, error) {
+type serverMeta struct {
+	cfg          mcp.ServerConfig
+	name         string
+	prefix       string
+	instructions string
+}
+
+func (s *RunService) serverMeta(ctx context.Context, serverID string, cache map[string]serverMeta) (serverMeta, error) {
 	if cached, ok := cache[serverID]; ok {
 		return cached, nil
 	}
 	row, err := s.queries.GetMcpServer(ctx, serverID)
 	if err != nil {
-		return mcp.ServerConfig{}, fmt.Errorf("read mcp server %q: %w", serverID, err)
+		return serverMeta{}, fmt.Errorf("read mcp server %q: %w", serverID, err)
 	}
 	cfg, err := mcpserver.Config(ctx, row, s.vaultStore, s.grants)
 	if err != nil {
-		return mcp.ServerConfig{}, fmt.Errorf("resolve mcp server %q: %w", serverID, err)
+		return serverMeta{}, fmt.Errorf("resolve mcp server %q: %w", serverID, err)
 	}
-	cache[serverID] = cfg
-	return cfg, nil
-}
-
-// largestTools names the biggest advertised definitions, so a budget
-// failure points at what to narrow.
-func largestTools(sizes map[string]int) string {
-	type entry struct {
-		id   string
-		size int
-	}
-	entries := make([]entry, 0, len(sizes))
-	for id, size := range sizes {
-		entries = append(entries, entry{id: id, size: size})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].size != entries[j].size {
-			return entries[i].size > entries[j].size
-		}
-		return entries[i].id < entries[j].id
-	})
-	limit := min(3, len(entries))
-	parts := make([]string, 0, limit)
-	for _, e := range entries[:limit] {
-		parts = append(parts, fmt.Sprintf("%s (%d B)", e.id, e.size))
-	}
-	return strings.Join(parts, ", ")
+	meta := serverMeta{cfg: cfg, name: row.Name, prefix: row.ToolPrefix, instructions: row.Instructions}
+	cache[serverID] = meta
+	return meta, nil
 }
 
 // CancelServerTools cancels every in-flight call against one server: the

@@ -48,6 +48,10 @@ type Client struct {
 	// pattern battery from everything model- or log-visible.
 	scrub *security.Scrubber
 
+	// instructions is the initialize reply's instructions text, scrubbed
+	// at capture; "" when the server published none.
+	instructions string
+
 	// cache is the last committed generation's wrapped tools keyed by
 	// remote name — the per-run lookup path, no network.
 	mu    sync.Mutex
@@ -153,16 +157,26 @@ func newClient(ctx context.Context, cfg ServerConfig, tr transport.Interface, pr
 			}
 		}()
 	}
-	if _, err := c.cli.Initialize(initCtx, mcpsdk.InitializeRequest{
+	result, err := c.cli.Initialize(initCtx, mcpsdk.InitializeRequest{
 		Params: mcpsdk.InitializeParams{
 			ProtocolVersion: mcpsdk.LATEST_PROTOCOL_VERSION,
 			ClientInfo:      mcpsdk.Implementation{Name: "ava", Version: "dev"},
 		},
-	}); err != nil {
+	})
+	if err != nil {
 		_ = c.teardown()
 		return nil, c.wrapStartupError("initialize", err)
 	}
+	// The instructions ride the handshake, so they are scrubbed once here
+	// and stored with the listing; a scrubbing miss keeps the text.
+	c.instructions, _ = c.scrub.ScrubString(result.Instructions)
 	return c, nil
+}
+
+// Instructions is the scrubbed initialize reply's instructions — the
+// server's own prompt text, "" when it published none.
+func (c *Client) Instructions() string {
+	return c.instructions
 }
 
 // wrapStartupError scrubs server-controlled startup text with this
@@ -188,13 +202,12 @@ func startupError(scrub *security.Scrubber, stage string, err error) error {
 }
 
 // Catalog bounds: one discovery pass admits at most this many
-// pages, tools and decoded catalog bytes, and one definition this many
-// bytes. Exceeding any of them rejects the generation.
+// pages, tools and decoded catalog bytes. Exceeding any of them
+// rejects the generation.
 const (
-	MaxCatalogPages    = 50
-	MaxCatalogTools    = 1024
-	MaxCatalogBytes    = 2 << 20
-	MaxDefinitionBytes = 64 << 10
+	MaxCatalogPages = 50
+	MaxCatalogTools = 1024
+	MaxCatalogBytes = 2 << 20
 )
 
 // errRepeatedCursor marks a server that hands back the same cursor
@@ -417,11 +430,6 @@ func (c *Client) buildListing(raw []rawTool) ([]ListedTool, error) {
 			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
 				Err: fmt.Errorf("tool %q definition: %w", tool.Name, err)}
 		}
-		if len(definitionJSON) > MaxDefinitionBytes {
-			return nil, &CatalogError{Code: CodeCatalogTooLarge,
-				Err: fmt.Errorf("tool %q definition is %d bytes, over %d",
-					tool.Name, len(definitionJSON), MaxDefinitionBytes)}
-		}
 
 		listed = append(listed, ListedTool{
 			Remote:         tool.Name,
@@ -523,9 +531,7 @@ func (c *Client) stage(ctx context.Context) ([]ListedTool, error) {
 	}
 	wrapped := make(map[string]tool.InvokableTool, len(listed))
 	for _, entry := range listed {
-		// The alias is model-only; the adapter retains the remote name.
-		inner, err := newRemoteTool(c, byName[entry.Remote], entry.Description, entry.input,
-			ModelName(c.id, entry.Remote))
+		inner, err := newRemoteTool(c, byName[entry.Remote], entry.Description, entry.input)
 		if err != nil {
 			return nil, &CatalogError{Code: CodeCatalogInvalidSchema, Err: err}
 		}

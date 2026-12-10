@@ -1,3 +1,4 @@
+import { HTTPError } from 'ky'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
@@ -8,6 +9,8 @@ import type { McpServerWithToolsResponse } from '#lib/types/mcp'
 import PluginsPage from '#routes/plugins/catalog/+page.svelte'
 import { invalidate, snapshot } from '$app/navigation'
 import GridHost from './GridHost.svelte'
+
+const SAVED_SERVER_ID = '972f1d36-c54b-485d-bdf5-26bd29ac43d4'
 
 // The page never hits the network: both service layers are spies.
 vi.mock('#lib/services/mcp', () => ({
@@ -71,7 +74,7 @@ const registryRows: CatalogServer[] = [
 
 const httpTemplate: CatalogInstallTemplate = {
 	name: 'io.demo/alpha',
-	title: 'Alpha',
+	installName: 'Alpha',
 	transports: ['http'],
 	remote: {
 		url: 'https://alpha.example/mcp',
@@ -95,7 +98,7 @@ function mockLastCall(): {
 function mockSaved(): McpServerWithToolsResponse {
 	return {
 		server: {
-			id: 'saved-1',
+			id: SAVED_SERVER_ID,
 			name: 'Alpha',
 			authMode: 'manual',
 			transport: 'http',
@@ -574,6 +577,102 @@ describe('catalog sign-in actions', () => {
 		await expect
 			.element(page.getByRole('button', { name: 'Connect Alpha' }))
 			.toBeEnabled()
+	})
+
+	// A taken prefix is the dialog's: the Add form opens prefilled, with
+	// the conflict as its banner, and submits as a sign-in instead.
+	it('opens the prefilled Add dialog when the prefix is taken', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				}
+			],
+			nextCursor: ''
+		})
+		vi.mocked(getCatalogInstall).mockResolvedValue(httpTemplate)
+		const conflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		conflict.message =
+			'Another server already uses the tool prefix "Alpha". Change the name.'
+		render(GridHost, { connect: vi.fn().mockRejectedValue(conflict) })
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+
+		expect(getCatalogInstall).toHaveBeenCalledExactlyOnceWith('io.demo/alpha')
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.toBeVisible()
+		await expect.element(page.getByLabelText('Name')).toHaveValue('Alpha')
+		await expect
+			.element(
+				page.getByText(
+					'Another server already uses the tool prefix "Alpha". Change the name.'
+				)
+			)
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('button', { name: 'Sign in and connect' }))
+			.toBeVisible()
+	})
+
+	it('reports a failed template lookup from a conflicted Connect above the grid', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				}
+			],
+			nextCursor: ''
+		})
+		vi.mocked(getCatalogInstall).mockRejectedValue(new Error('registry down'))
+		const conflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		render(GridHost, { connect: vi.fn().mockRejectedValue(conflict) })
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+
+		await expect
+			.element(page.getByRole('alert'))
+			.toHaveTextContent('registry down')
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.not.toBeInTheDocument()
+	})
+
+	it('leaves a non-conflict failure to the banner', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				}
+			],
+			nextCursor: ''
+		})
+		vi.mocked(getCatalogInstall).mockClear()
+		render(GridHost, { connect: vi.fn().mockRejectedValue(new Error('boom')) })
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+
+		await vi.waitFor(() => expect(getCatalogInstall).not.toHaveBeenCalled())
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.not.toBeInTheDocument()
 	})
 
 	it('starts the shared flow with the entry and the catalog return path', async () => {

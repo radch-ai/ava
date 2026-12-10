@@ -81,6 +81,8 @@ type config struct {
 	blockEcho bool
 	// oauth guards the endpoint behind Bearer authorization.
 	oauth *oauthFixture
+	// instructions is the initialize reply's instructions text.
+	instructions string
 }
 
 // oauthFixture is the WithOAuth configuration: which authorization
@@ -110,7 +112,7 @@ func WithPageSize(n int) Option {
 }
 
 // WithSchemaDepth registers a "deep" tool whose input schema nests that
-// many arrays, for the schema-complexity bounds.
+// many arrays, for the schema-depth bound.
 func WithSchemaDepth(depth int) Option {
 	return func(c *config) { c.schemaDepth = depth }
 }
@@ -130,6 +132,12 @@ func WithDelay(d time.Duration) Option {
 // for name-contract and collision cases.
 func WithToolNames(names ...string) Option {
 	return func(c *config) { c.toolNames = append(c.toolNames, names...) }
+}
+
+// WithInstructions publishes instructions on the initialize reply — the
+// server's own prompt text, which ava captures, scrubs and stores.
+func WithInstructions(text string) Option {
+	return func(c *config) { c.instructions = text }
 }
 
 // WithListError answers every tools/list request with an HTTP-200
@@ -158,7 +166,7 @@ func WithEchoSchema(schema string) Option {
 }
 
 // WithDescribedTools registers count tools whose descriptions are each
-// size bytes — the advertised-definition budget case.
+// size bytes — a turn whose advertised definitions exceed 128 KiB.
 func WithDescribedTools(count, size int) Option {
 	return func(c *config) { c.described = [2]int{count, size} }
 }
@@ -229,11 +237,14 @@ func Start(tb testing.TB, opts ...Option) *Server {
 		opt(&cfg)
 	}
 	server := &Server{config: cfg, gate: make(chan struct{})}
-	mcpServer := mcpserver.NewMCPServer("ava-test-helper", "1.0.0")
+	serverOpts := make([]mcpserver.ServerOption, 0, 2)
 	if cfg.pageSize > 0 {
-		mcpServer = mcpserver.NewMCPServer("ava-test-helper", "1.0.0",
-			mcpserver.WithPaginationLimit(cfg.pageSize))
+		serverOpts = append(serverOpts, mcpserver.WithPaginationLimit(cfg.pageSize))
 	}
+	if cfg.instructions != "" {
+		serverOpts = append(serverOpts, mcpserver.WithInstructions(cfg.instructions))
+	}
+	mcpServer := mcpserver.NewMCPServer("ava-test-helper", "1.0.0", serverOpts...)
 	server.mcp = mcpServer
 	registerTools(mcpServer, server)
 	handler := mcpserver.NewStreamableHTTPServer(mcpServer)

@@ -5,12 +5,17 @@ package apitypes
 // carries an access or refresh token.
 
 // PrepareOAuthRequest is POST /api/mcp/oauth/prepare's body: exactly
-// one target — a catalog entry to install, or an installed server to
-// sign in again — and the same-origin plugin page a failure returns to.
+// one target — a catalog entry to install, an installed server to sign
+// in again, or a draft the Add dialog built — and the same-origin
+// plugin page a failure returns to.
 type PrepareOAuthRequest struct {
 	CatalogName string `json:"catalogName,omitempty"`
 	ServerID    string `json:"serverId,omitempty"`
-	ReturnTo    string `json:"returnTo"`
+	// Request is a draft install: the dialog's own name, endpoint,
+	// headers, timeout and approvals, signed in before anything is
+	// stored.
+	Request  *CreateMcpServerRequest `json:"request,omitempty"`
+	ReturnTo string                  `json:"returnTo"`
 }
 
 // OAuthClientSetup is the advanced setup a provider without automatic
@@ -23,7 +28,7 @@ type OAuthClientSetup struct {
 
 // PrepareOAuthResponse is prepare's answer: an opaque attempt id and
 // either the authorization URL to send the browser to, or the client
-// setup start still needs. Name is the display name a new install takes.
+// setup start still needs.
 type PrepareOAuthResponse struct {
 	AttemptID string `json:"attemptId"`
 	// AuthorizeURL is set when the flow can redirect now.
@@ -31,8 +36,6 @@ type PrepareOAuthResponse struct {
 	// Setup is set when client credentials must be supplied through
 	// start first.
 	Setup *OAuthClientSetup `json:"setup,omitempty"`
-	// Name is present for a catalog target.
-	Name string `json:"name,omitempty"`
 }
 
 // StartOAuthRequest is POST /api/mcp/oauth/attempts/{id}/start's body.

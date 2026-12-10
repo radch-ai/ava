@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/google/uuid"
 
@@ -28,11 +27,10 @@ func CreateAgent(sqlDB *sql.DB, queries *db.Queries) api.Handler {
 			return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 		}
 
-		name := strings.TrimSpace(req.Name)
+		name, problem := api.CheckName(req.Name)
 		if name == "" {
 			return api.WriteError(w, http.StatusBadRequest, "Agent name is required")
 		}
-		name, problem := api.CheckName(name)
 		if problem != "" {
 			return api.WriteError(w, http.StatusBadRequest, problem)
 		}

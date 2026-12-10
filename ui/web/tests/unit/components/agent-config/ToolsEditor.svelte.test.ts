@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
 import ToolsEditor from '#components/agent-config/ToolsEditor.svelte'
+import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import {
 	getAgentTools,
 	toggleAgentMcp,
@@ -48,7 +49,7 @@ function renderEditor(
 }
 
 const notesServer: AgentMcpPreference = {
-	serverId: 'notes-mcp',
+	serverId: NOTES_SERVER_ID,
 	name: 'Notes MCP',
 	agentEnabled: false,
 	serverEnabled: true,
@@ -56,13 +57,13 @@ const notesServer: AgentMcpPreference = {
 }
 
 const notesTool: AgentTool = {
-	id: 'notes-mcp:search',
+	id: `${NOTES_SERVER_ID}:search`,
 	name: 'search',
 	description: 'Searches the notes server.',
 	globalEnabled: true,
 	locallyDisabled: false,
 	kind: 'mcp',
-	serverId: 'notes-mcp'
+	serverId: NOTES_SERVER_ID
 }
 
 describe('ToolsEditor', () => {
@@ -249,7 +250,7 @@ describe('ToolsEditor', () => {
 			.click()
 
 		await vi.waitFor(() => {
-			expect(toggleAgentMcp).toHaveBeenCalledWith('research', 'notes-mcp', {
+			expect(toggleAgentMcp).toHaveBeenCalledWith('research', NOTES_SERVER_ID, {
 				enabled: true
 			})
 		})
@@ -329,7 +330,7 @@ describe('ToolsEditor global blockers', () => {
 		await expect.element(link).toBeVisible()
 		await expect
 			.element(link)
-			.toHaveAttribute('href', '/plugins/installed/mcp/notes-mcp')
+			.toHaveAttribute('href', `/plugins/installed/mcp/${NOTES_SERVER_ID}`)
 	})
 
 	it('labels a paused catalog as unavailable globally', async () => {
@@ -392,7 +393,7 @@ describe('ToolsEditor listing-derived server facts', () => {
 		await expect.element(helper).toBeVisible()
 		await expect
 			.element(helper)
-			.toHaveAttribute('href', '/plugins/installed/mcp/notes-mcp')
+			.toHaveAttribute('href', `/plugins/installed/mcp/${NOTES_SERVER_ID}`)
 		await expect
 			.element(page.getByText('Disabled globally', { exact: true }))
 			.toBeVisible()

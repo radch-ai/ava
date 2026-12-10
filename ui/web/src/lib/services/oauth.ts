@@ -81,7 +81,7 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
 	exchange_failed: 'The sign-in could not be completed with the provider.',
 	verify_failed:
 		'The MCP connection could not be verified with the new sign-in.',
-	conflict: 'A server with this name already exists.',
+	conflict: 'Another server already uses this tool prefix. Change the name.',
 	target_changed: 'The server changed before sign-in completed. Try again.',
 	failed: 'Sign-in failed.'
 }

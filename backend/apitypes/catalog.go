@@ -38,11 +38,14 @@ type CatalogServerDetail struct {
 // list what the registry expects the user to supply locally; values
 // are never published.
 type CatalogInstallTemplate struct {
-	Name       string                `json:"name"`
-	Title      string                `json:"title,omitempty"`
-	Transports []string              `json:"transports"`
-	Remote     *CatalogRemoteInstall `json:"remote,omitempty"`
-	Stdio      *CatalogStdioInstall  `json:"stdio,omitempty"`
+	Name string `json:"name"`
+	// InstallName is the display name an install starts from: the
+	// entry's title when it published one, else the registry name. The
+	// Add dialog prefills it; the user may edit it.
+	InstallName string                `json:"installName,omitempty"`
+	Transports  []string              `json:"transports"`
+	Remote      *CatalogRemoteInstall `json:"remote,omitempty"`
+	Stdio       *CatalogStdioInstall  `json:"stdio,omitempty"`
 }
 
 type CatalogRemoteInstall struct {

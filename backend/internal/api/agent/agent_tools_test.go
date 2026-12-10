@@ -77,7 +77,9 @@ func TestGetAgentToolsListsAllServers(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := seedAgentAndBuiltins(t, sqlDB)
 	for _, id := range []string{"gated", "ungated"} {
-		testdb.SeedMcpServer(t, sqlDB, id, "https://"+id+".example/mcp")
+		testdb.SeedMcpServer(t, sqlDB, id, "https://"+id+".example/mcp", func(p *db.CreateMcpServerParams) {
+			p.ID = id
+		})
 	}
 	if _, err := queries.SetAgentMcpEnabled(t.Context(), db.SetAgentMcpEnabledParams{
 		AgentID: "research", ServerID: "gated", Enabled: 1,
@@ -282,7 +284,9 @@ func TestGlobalEnableReachesGatedAgentWithoutWrites(t *testing.T) {
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "other", Name: "Other", Icon: "globe",
 	})
-	testdb.SeedMcpServer(t, sqlDB, "gh", "https://example.test/mcp")
+	testdb.SeedMcpServer(t, sqlDB, "gh", "https://example.test/mcp", func(p *db.CreateMcpServerParams) {
+		p.ID = "gh"
+	})
 	if _, err := sqlDB.Exec(
 		`INSERT INTO tools (id, name, description, enabled, kind, server_id, definition_json) VALUES ('gh:search', 'search', 'search', 0, 'mcp', 'gh', '{}')`); err != nil {
 		t.Fatalf("seed tool: %v", err)

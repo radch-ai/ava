@@ -35,11 +35,6 @@ var readToolOutputInfo = &schema.ToolInfo{
 	}),
 }
 
-// readToolOutputInfoJSON is the internal definition's encoded size,
-// counted into the advertised budget like any catalog tool's. A static
-// struct with marshable fields cannot fail to encode.
-var readToolOutputInfoJSON, _ = json.Marshal(readToolOutputInfo)
-
 // readToolOutputTool restores one elided tool result by reference,
 // scoped to one agent. The scrubber is the assembling run's: the
 // restored observable copy is redacted with the run's current known
