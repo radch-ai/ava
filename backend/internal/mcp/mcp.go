@@ -132,8 +132,7 @@ func ModelName(slug, remote string) string {
 	const suffixLen = 1 + 32 // separator plus a 128-bit hexadecimal digest
 	for i := 0; i < len(remote) && n < len(name)-suffixLen; i++ {
 		ch := remote[i]
-		if !(ch == '_' || ch == '-' ||
-			(ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+		if !isModelNameByte(ch) {
 			ch = '_'
 		}
 		name[n] = ch
@@ -142,6 +141,13 @@ func ModelName(slug, remote string) string {
 	name[n] = '_'
 	hex.Encode(name[n+1:n+suffixLen], sum[:16])
 	return string(name[:n+suffixLen])
+}
+
+// isModelNameByte reports whether b reaches the model-facing alias as
+// is; every other byte becomes '_'.
+func isModelNameByte(b byte) bool {
+	return b == '_' || b == '-' ||
+		(b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func (c ServerConfig) timeout() time.Duration {

@@ -339,11 +339,13 @@ func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 		return false
 	}, 5*time.Second, 20*time.Millisecond)
 
-	// The next model request ran in the successor: its answer row and
-	// the retained rows project as the successor's context.
+	// The next model request ran in the successor: its summary and
+	// answer rows lead the successor's context; the queued prompt's
+	// row follows once its own turn starts.
 	rows := compactRows(t, sqlDB, "agent-mlrotate", successor)
 	require.GreaterOrEqual(t, len(rows), 3)
 	require.Equal(t, [2]string{"user", "mid summary"}, rows[0])
+	require.Equal(t, [2]string{"assistant", "the answer"}, rows[1])
 }
 
 // 4. Usage absent: the estimator over the last request and response
@@ -1277,8 +1279,8 @@ func TestMidLoopSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 		ResolveModel:   svc.ResolveModel,
 		ActiveThreadID: svc.ActiveThreadID,
 		GetAgentThread: svc.GetAgentThread,
-		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
-			tools, err := fixedTools(echo)(ctx, agentID)
+		Tools: func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error) {
+			tools, err := fixedTools(echo)(ctx, agentID, trigger, memoryEnabled)
 			if err != nil {
 				return backend.RunTools{}, err
 			}

@@ -205,7 +205,7 @@ func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testin
 	if code != http.StatusOK {
 		t.Fatalf("approve gate = %d: %s", code, body)
 	}
-	resolved, err := runs.AgentTools(t.Context(), createdAgent.ID)
+	resolved, err := runs.AgentTools(t.Context(), createdAgent.ID, "user", false)
 	if err != nil {
 		t.Fatalf("resolve fixture tools: %v", err)
 	}

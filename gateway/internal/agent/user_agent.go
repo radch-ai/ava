@@ -35,6 +35,18 @@ const (
 // no adapter.
 type ModelResolver = func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error)
 
+// MemorySeam is the conversation-memory surface the gateway consumes.
+// An unbound seam means memory is off: every call site is skipped.
+type MemorySeam interface {
+	// MemoryStatus reports whether memory is enabled and whether a live
+	// client can be built right now. Off disables both; a saved Local
+	// mode with a stopped runtime is enabled but not ready.
+	MemoryStatus(ctx context.Context) (enabled, ready bool)
+	LatestPendingMemoryQueuedAt(ctx context.Context, agentID string) (time.Time, error)
+	RecallForTurn(ctx context.Context, agentID, prompt string, recent []apitypes.MemoryTurn) (apitypes.MemoryBlock, error)
+	EnqueueRetention(ctx context.Context, agentID, trigger, itemID string) error
+}
+
 // LifecycleJournal is the durable half of a run: item bookkeeping, the
 // conversation rows each transition commits, and the ordered event feed
 // every subscriber receives. *backend.RunService satisfies it, so the
@@ -105,9 +117,12 @@ type AgentThreadSource = func(ctx context.Context, agentID, threadID string) (ba
 
 // AgentToolsFunc fetches an agent's effective tools for a run —
 // permissions applied, metadata and the run's scrubber resolved in the
-// same pass, ready for the capture wrapper. An alias of backend
-// RunService.AgentTools, so the bound method value needs no adapter.
-type AgentToolsFunc = func(ctx context.Context, agentID string) (backend.RunTools, error)
+// same pass, ready for the capture wrapper. trigger is the trusted
+// invocation origin and memoryEnabled the lane's one assembly-time
+// memory decision; the tool set never refreshes mid-run. An alias of
+// backend RunService.AgentTools, so the bound method value needs no
+// adapter.
+type AgentToolsFunc = func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error)
 
 // runOutcome classifies a settled run for the queue: only
 // outcomeMessageFailed pauses automatic dispatch.
@@ -147,7 +162,9 @@ type UserAgentOptions struct {
 	// GetAgentThread reads one thread as the run's model input;
 	// bound by the gateway at boot.
 	GetAgentThread AgentThreadSource
-	Logger         zerolog.Logger
+	// Memory is the conversation-memory seam; nil means off.
+	Memory MemorySeam
+	Logger zerolog.Logger
 }
 
 // UserAgent is one agent's disposable runtime worker: it executes
@@ -189,6 +206,8 @@ type UserAgent struct {
 	activeThreadID ActiveThreadIDSource
 	getAgentThread AgentThreadSource
 	journal        LifecycleJournal
+	// memory is the conversation-memory seam; nil means off.
+	memory MemorySeam
 	// runScrub is the live run's resolved scrubber (the agent's
 	// servers' known values plus the pattern battery); nil outside a
 	// run keeps the pattern battery alone. Guarded by mu.
@@ -212,6 +231,7 @@ func newUserAgent(opts UserAgentOptions) *UserAgent {
 		activeThreadID: opts.ActiveThreadID,
 		getAgentThread: opts.GetAgentThread,
 		journal:        opts.Journal,
+		memory:         opts.Memory,
 		onExit:         opts.OnExit,
 	}
 
@@ -505,6 +525,16 @@ func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOu
 	if err := checkThreadProtocol(thread.ProviderProtocol, cfg); err != nil {
 		return a.preStartFailure(emitCtx, claim, msgID, "thread protocol", err)
 	}
+	// One assembly decision drives both memory surfaces: the recall
+	// stage runs only while ready, and the memory tools are advertised
+	// while enabled. A pre-prompt handoff already made that decision;
+	// the no-handoff path performs the one lookup here.
+	var memoryEnabled, memoryReady bool
+	if handoff != nil {
+		memoryEnabled, memoryReady = handoff.memoryEnabled, handoff.memoryReady
+	} else if a.memory != nil {
+		memoryEnabled, memoryReady = a.memory.MemoryStatus(claim.ctx)
+	}
 	// The replay view, computed once: a call left without a result
 	// stays with Ava's record after it, so the mid-loop cut and the
 	// request agree on one view.
@@ -524,6 +554,12 @@ func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOu
 		a.failRun(emitCtx, msgID, "persist item start: "+err.Error(), "")
 		return outcomeMessageFailed
 	}
+	// The one automatic recall for this Eino run: after any pre-prompt
+	// maintenance shaped the history and the prompt's start is durable,
+	// before model assembly. The block stays local to the run; the
+	// projector attaches it to outgoing requests. The pre-prompt records
+	// are the same on both paths and exclude the prompt itself.
+	memoryBlock := a.recallStage(claim.ctx, memoryReady, claim.item.content, thread.Messages)
 	// The model's input is the pre-prompt history — a call left without
 	// a result carried with Ava's record, never invented as an outcome,
 	// never rerun — plus the incoming prompt exactly once: its row
@@ -577,7 +613,7 @@ func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOu
 		// battery over its seam's scrubber.
 		a.setRunScrubber(resolved.Scrubber, cfg.APIKey)
 	} else if a.tools != nil {
-		fetched, err := a.tools(claim.ctx, a.state.agentID)
+		fetched, err := a.tools(claim.ctx, a.state.agentID, triggerUser, memoryEnabled)
 		if err != nil {
 			return a.setupFailure(emitCtx, claim, msgID, "resolve tools", err)
 		}
@@ -611,6 +647,14 @@ func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOu
 		olderPrefixCount:   len(replayed),
 	}
 	handlers := []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]{rec, mlc}
+	// The projector rides last: the compaction checkpoint sees the
+	// unwrapped state, and only the outgoing request carries the block.
+	handlers = append(handlers, &memoryProjector{
+		block:       memoryBlock,
+		cfg:         cfg,
+		instruction: instruction,
+		toolInfos:   resolved.Infos,
+	})
 	einoAgent, err := buildEinoAgent(claim.ctx, a.state.agentID, instruction, bridge, runTools, handlers)
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build agent", err)
@@ -829,6 +873,17 @@ func (a *UserAgent) settleRun(emitCtx context.Context, msgID string, draft backe
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded
+	}
+	// Learning starts only after the durable commit: a failed or stopped
+	// run never reaches this point, so nothing is retained for it. A
+	// failed enqueue is logged and never surfaces — the reply already
+	// stands, and the queue is the only thing lost.
+	if a.memory != nil {
+		if err := a.memory.EnqueueRetention(context.WithoutCancel(emitCtx),
+			a.state.agentID, triggerUser, msgID); err != nil {
+			a.logger.Warn().Str("error", a.scrubCopy(err.Error())).
+				Str("agent_id", a.state.agentID).Msg("memory retention enqueue failed")
+		}
 	}
 	a.clearRunPrefix()
 	return outcomeSucceeded

@@ -29,6 +29,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcpauth"
 	mcpserver "github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/memories"
 	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
@@ -164,6 +165,8 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 			}, nil
 		})
 	runs.memory = memMgr
+	runs.memSvc = memories.NewService(sqlDB, memMgr.Connection, logger)
+	runs.memDeliver = memories.NewDeliverer(sqlDB, memMgr.Connection, logger)
 	if err := runs.recoverUnfinished(context.Background()); err != nil {
 		return nil, nil, nil, err
 	}

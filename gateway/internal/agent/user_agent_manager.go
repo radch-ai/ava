@@ -43,6 +43,8 @@ type UserAgentManagerOptions struct {
 	// by the gateway at boot. Required: an unbound source fails each
 	// run at message level.
 	GetAgentThread AgentThreadSource
+	// Memory is the conversation-memory seam; nil means off.
+	Memory MemorySeam
 }
 
 // UserAgentManager manages per-agent queue states with thread-safe
@@ -59,6 +61,7 @@ type UserAgentManager struct {
 	activeThreadID ActiveThreadIDSource
 	getAgentThread AgentThreadSource
 	journal        LifecycleJournal
+	memory         MemorySeam
 
 	// runs counts claimed runs across every lane; Drain waits on it.
 	runs sync.WaitGroup
@@ -80,6 +83,7 @@ func NewUserAgentManager(logger zerolog.Logger, opts *UserAgentManagerOptions) *
 		m.activeThreadID = opts.ActiveThreadID
 		m.getAgentThread = opts.GetAgentThread
 		m.journal = opts.Journal
+		m.memory = opts.Memory
 	}
 	m.rootCtx, m.rootCancel = context.WithCancel(context.Background())
 	return m
@@ -129,6 +133,7 @@ func (m *UserAgentManager) newWorker(s *agentState) *UserAgent {
 		ActiveThreadID: m.activeThreadID,
 		GetAgentThread: m.getAgentThread,
 		Journal:        m.journal,
+		Memory:         m.memory,
 		Logger:         m.logger,
 		OnExit:         func(w *UserAgent) { m.workerExited(s, w) },
 	})

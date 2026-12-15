@@ -481,3 +481,151 @@ func TestApplyUpdateEarlyRecordFailureLeavesNoBackup(t *testing.T) {
 		t.Error("previous runtime was not running after the early failure")
 	}
 }
+
+// seedStateTree writes the two-marker database tree whose partial copy
+// (a.txt only) must never replace it.
+func seedStateTree(t *testing.T, m *Manager) {
+	t.Helper()
+	if err := os.MkdirAll(m.pg0Home(), 0o700); err != nil {
+		t.Fatalf("seed pg0: %v", err)
+	}
+	for name, body := range map[string]string{"a.txt": "old", "b.txt": "second"} {
+		if err := os.WriteFile(filepath.Join(m.pg0Home(), name), []byte(body), 0o600); err != nil {
+			t.Fatalf("seed pg0/%s: %v", name, err)
+		}
+	}
+}
+
+func assertStateTree(t *testing.T, m *Manager) {
+	t.Helper()
+	for name, want := range map[string]string{"a.txt": "old", "b.txt": "second"} {
+		got, err := os.ReadFile(filepath.Join(m.pg0Home(), name))
+		if err != nil || string(got) != want {
+			t.Errorf("pg0/%s = %q err=%v, want %q", name, got, err, want)
+		}
+	}
+}
+
+// interruptedCopy copies one of the two state files and then fails: a
+// copy that stops midway, leaving real debris on disk.
+func interruptedCopy(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Join(src, "a.txt"))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dst, "a.txt"), data, 0o600); err != nil {
+		return err
+	}
+	return errors.New("injected copy failure")
+}
+
+// A copy that fails midway claims nothing: no record, no debris, the
+// previous runtime back — and the next attempt goes through.
+func TestApplyUpdateInterruptedSnapshotLeavesNoRecoveryClaim(t *testing.T) {
+	m, _ := newTestManager(t, t.TempDir())
+	root := t.TempDir()
+	writeOwnedHelperRuntime(t, m, root, "1.2.3")
+	saveRow(t, m, apitypes.MemoryModeLocal, root)
+	seedToolchain(t, root)
+	fakeInstallRun(t, m, true)
+	seedStateTree(t, m)
+	m.snapshotState = interruptedCopy
+
+	out, err := m.ApplyUpdate(context.Background())
+	if err != nil {
+		t.Fatalf("apply update: %v", err)
+	}
+	if out.Result.OK || !strings.Contains(out.Result.Message, "could not preserve local state") {
+		t.Fatalf("response = %+v, want the state-preservation refusal", out.Result)
+	}
+	if out.Version != "1.2.3" {
+		t.Errorf("reported version = %q, want the previous 1.2.3", out.Version)
+	}
+	if _, exists := readPending(t, m.stateDirPath()); exists {
+		t.Error("interrupted copy left a recovery record")
+	}
+	if _, err := os.Stat(m.pg0BackupDir()); !os.IsNotExist(err) {
+		t.Errorf("partial copy survived (err=%v)", err)
+	}
+	assertStateTree(t, m)
+	got, err := m.readReceipt(root)
+	if err != nil || got == nil || got.Version != "1.2.3" {
+		t.Fatalf("receipt = %+v err=%v, want 1.2.3", got, err)
+	}
+	m.mu.Lock()
+	running := m.proc != nil && m.proc.alive()
+	m.mu.Unlock()
+	if !running {
+		t.Error("previous runtime was not restored")
+	}
+
+	m.snapshotState = snapshotDir
+	out, err = m.ApplyUpdate(context.Background())
+	m.Close(context.Background())
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !out.Result.OK || out.Version != "1.3.0" {
+		t.Fatalf("retry result = %+v, want success at 1.3.0", out.Result)
+	}
+	assertBackupAbsent(t, m)
+	assertStateTree(t, m)
+	if _, exists := readPending(t, m.stateDirPath()); exists {
+		t.Error("completed retry left a recovery record")
+	}
+}
+
+// The process dies inside the copy: the partial copy stays on disk and
+// nothing after it runs. A restart must claim nothing, and the next
+// update must replace the debris instead of restoring from it — a
+// restore would drop b.txt.
+func TestInterruptedSnapshotIsNeverUsedAsRecovery(t *testing.T) {
+	dataDir := t.TempDir()
+	root := t.TempDir()
+	m, _ := newTestManager(t, dataDir)
+	writeOwnedHelperRuntime(t, m, root, "1.2.3")
+	saveRow(t, m, apitypes.MemoryModeLocal, root)
+	seedToolchain(t, root)
+	seedStateTree(t, m)
+
+	// ApplyUpdate's error branch deletes the partial copy, which a
+	// crashed process never reaches; running the copy step alone leaves
+	// the crash state.
+	m.snapshotState = interruptedCopy
+	if err := m.snapshotState(m.pg0Home(), m.pg0BackupDir()); err == nil {
+		t.Fatal("fault-injected copy reported success")
+	}
+	m.Close(context.Background())
+
+	m2, _ := newTestManager(t, dataDir)
+	saveRow(t, m2, apitypes.MemoryModeLocal, root)
+	fakeInstallRun(t, m2, true)
+	if err := m2.reconcilePendingUpdate(context.Background()); err != nil {
+		t.Fatalf("reconcile after an interrupted copy: %v", err)
+	}
+	if _, exists := readPending(t, m2.stateDirPath()); exists {
+		t.Error("reconcile created a recovery record for an interrupted copy")
+	}
+	assertStateTree(t, m2)
+	got, err := m2.readReceipt(root)
+	if err != nil || got == nil || got.Version != "1.2.3" {
+		t.Fatalf("receipt = %+v err=%v, want 1.2.3", got, err)
+	}
+
+	out, err := m2.ApplyUpdate(context.Background())
+	m2.Close(context.Background())
+	if err != nil {
+		t.Fatalf("apply update after an interrupted copy: %v", err)
+	}
+	if !out.Result.OK || out.Version != "1.3.0" {
+		t.Fatalf("result = %+v, want a completed update", out.Result)
+	}
+	assertStateTree(t, m2)
+	assertBackupAbsent(t, m2)
+	if _, exists := readPending(t, m2.stateDirPath()); exists {
+		t.Error("completed update left a recovery record")
+	}
+}

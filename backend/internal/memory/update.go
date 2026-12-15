@@ -148,7 +148,7 @@ func (m *Manager) ApplyUpdate(ctx context.Context) (apitypes.MemoryUpdateRespons
 		}, nil
 	}
 	backup := m.pg0BackupDir()
-	if err := snapshotDir(m.pg0Home(), backup); err != nil {
+	if err := m.snapshotState(m.pg0Home(), backup); err != nil {
 		// Nothing has been mutated yet: a partial copy is debris.
 		_ = os.RemoveAll(backup)
 		m.restoreSaved(ctx, st)

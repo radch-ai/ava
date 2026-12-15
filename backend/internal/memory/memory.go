@@ -79,6 +79,9 @@ type Manager struct {
 	// writePending publishes the pending-update record. Tests inject
 	// failures to exercise interrupted transitions.
 	writePending func(pendingUpdateRecord) error
+	// snapshotState copies the pre-update database state. Tests inject
+	// failures to exercise an interrupted copy.
+	snapshotState func(src, dst string) error
 
 	mu       sync.Mutex
 	proc     *localProcess
@@ -112,6 +115,7 @@ func New(sqlDB *sql.DB, q *db.Queries, vaultStore *vault.Store, dataDir string,
 		operationBudget: OperationBudget,
 	}
 	m.writePending = m.writePendingUpdate
+	m.snapshotState = snapshotDir
 	return m
 }
 
@@ -134,14 +138,79 @@ func (m *Manager) DefaultRuntimePath() string {
 	return defaultRuntimePath(m.dataDir)
 }
 
+// ErrRuntimeUnavailable reports a saved local mode whose owned runtime
+// is not running: the mode still wants memory, but no live destination
+// exists until the process starts. It is not Off.
+var ErrRuntimeUnavailable = errors.New("local memory runtime is not running")
+
+// Connection returns the destination the conversation-memory client
+// talks to for the selected mode: the mode itself, plus the local
+// runtime's URL and tenant token, or the external base URL and vaulted
+// API key (empty when the server needs none). It reads only — no
+// probe, no start, no fallback between modes — and a stopped local
+// runtime is unavailable, not redirected.
+func (m *Manager) Connection(ctx context.Context) (baseURL, apiKey string, mode apitypes.MemoryMode, err error) {
+	// The configuration row and its credential are one snapshot: a
+	// settings write commits both together, so reading them separately
+	// could pair the old endpoint with the newly stored key.
+	tx, err := m.sqlDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", "", "", fmt.Errorf("begin memory configuration read: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	qtx := m.q.WithTx(tx)
+	st, err := m.loadThrough(ctx, qtx)
+	if err != nil {
+		return "", "", "", err
+	}
+	switch st.mode {
+	case apitypes.MemoryModeOff:
+		return "", "", st.mode, nil
+	case apitypes.MemoryModeLocal:
+		// A Settings transition or the boot start owns the manager for
+		// its whole body (up to the operation budget). The turn path
+		// must not wait for it: report the runtime unavailable and let
+		// chat continue without memory.
+		if !m.mu.TryLock() {
+			return "", "", st.mode, ErrRuntimeUnavailable
+		}
+		p := m.proc
+		alive := p != nil && p.alive()
+		if alive {
+			baseURL, apiKey = p.baseURL, p.token
+		}
+		m.mu.Unlock()
+		if !alive {
+			return "", "", st.mode, ErrRuntimeUnavailable
+		}
+		return baseURL, apiKey, st.mode, nil
+	case apitypes.MemoryModeExternal:
+		key, err := m.effectiveKeyThrough(ctx, qtx, st, "", st.baseURL)
+		if err != nil {
+			return "", "", st.mode, err
+		}
+		return st.baseURL, key, st.mode, nil
+	}
+	return "", "", st.mode, fmt.Errorf("unsupported memory mode %q", clip(string(st.mode), 64))
+}
+
 // Snapshot returns the saved configuration and the default runtime
 // path. It never probes, installs, or starts.
 func (m *Manager) Snapshot(ctx context.Context) (apitypes.GetMemoryResponse, error) {
-	st, err := m.load(ctx)
+	// The configuration row and its key state are one snapshot: a save
+	// commits both together, so reading them separately could pair a
+	// mode with the key state of the one just left.
+	tx, err := m.sqlDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return apitypes.GetMemoryResponse{}, fmt.Errorf("begin memory configuration read: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	qtx := m.q.WithTx(tx)
+	st, err := m.loadThrough(ctx, qtx)
 	if err != nil {
 		return apitypes.GetMemoryResponse{}, err
 	}
-	keySet, err := m.vault.Has(ctx, vault.NameRuntime, APIKeyEntry)
+	keySet, err := m.vault.HasThrough(ctx, qtx, vault.NameRuntime, APIKeyEntry)
 	if err != nil {
 		return apitypes.GetMemoryResponse{}, fmt.Errorf("read memory API key state: %w", err)
 	}
@@ -228,9 +297,12 @@ func (m *Manager) Test(ctx context.Context, req apitypes.PutMemoryRequest) apity
 }
 
 // Save persists a draft. Enabled modes are connection-tested again
-// here — an earlier successful Test never bypasses the check. Off
-// writes only the mode: the other mode's dormant settings and the
-// stored credential survive.
+// here — an earlier successful Test never bypasses the check. Each
+// branch writes the new mode's setup from zero: a successful save
+// replaces the setup of the mode it is leaving, and an endpoint switch
+// drops the obsolete credential with it. A failed save leaves the
+// previous setup intact. Installed runtime files, Hindsight data, chat,
+// and queued work are never touched.
 func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apitypes.GetMemoryResponse, error) {
 	// The budget covers the serialization wait too: a queued request
 	// must not get a fresh allowance once it acquires the lock.
@@ -259,9 +331,9 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 
 	switch draft.mode {
 	case apitypes.MemoryModeOff:
-		off := saved
-		off.mode = apitypes.MemoryModeOff
-		if err := m.persist(ctx, off, "", false); err != nil {
+		// Off keeps no connection setup: the leaving mode's URL,
+		// credential, and runtime settings all go with it.
+		if err := m.persist(ctx, state{mode: apitypes.MemoryModeOff}, keyClear, ""); err != nil {
 			return apitypes.GetMemoryResponse{}, err
 		}
 		m.stopLocked(context.Background())
@@ -276,10 +348,17 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 			}
 			return apitypes.GetMemoryResponse{}, userFacing(err)
 		}
-		next := saved
-		next.mode = apitypes.MemoryModeExternal
-		next.baseURL = draft.baseURL
-		if err := m.persist(ctx, next, req.APIKey, req.APIKey != ""); err != nil {
+		next := state{mode: apitypes.MemoryModeExternal, baseURL: draft.baseURL}
+		op := keyClear
+		switch {
+		case req.APIKey != "":
+			op = keySet
+		case saved.mode == apitypes.MemoryModeExternal && sameServer(saved.baseURL, draft.baseURL):
+			// Same endpoint, omitted key: the stored credential still
+			// belongs to this setup.
+			op = keyKeep
+		}
+		if err := m.persist(ctx, next, op, req.APIKey); err != nil {
 			return apitypes.GetMemoryResponse{}, err
 		}
 		m.stopLocked(context.Background())
@@ -303,12 +382,13 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 			}
 			return apitypes.GetMemoryResponse{}, userFacing(err)
 		}
-		next := saved
-		next.mode = apitypes.MemoryModeLocal
-		next.runtimePath = draft.runtimePath
-		next.installIfMissing = draft.installIfMissing
-		next.model = draft.model
-		if err := m.persist(ctx, next, "", false); err != nil {
+		next := state{
+			mode:             apitypes.MemoryModeLocal,
+			runtimePath:      draft.runtimePath,
+			installIfMissing: draft.installIfMissing,
+			model:            draft.model,
+		}
+		if err := m.persist(ctx, next, keyClear, ""); err != nil {
 			m.stopLocked(context.Background())
 			m.restoreSaved(ctx, saved)
 			return apitypes.GetMemoryResponse{}, err
@@ -428,7 +508,14 @@ func (m *Manager) lockWithin(ctx context.Context) bool {
 }
 
 func (m *Manager) load(ctx context.Context) (state, error) {
-	row, err := m.q.GetMemoryConfig(ctx)
+	return m.loadThrough(ctx, m.q)
+}
+
+// loadThrough reads the saved configuration through the caller's
+// queries — an open transaction when the row and its credential must
+// come from one snapshot.
+func (m *Manager) loadThrough(ctx context.Context, q *db.Queries) (state, error) {
+	row, err := q.GetMemoryConfig(ctx)
 	if err != nil {
 		return state{}, fmt.Errorf("read memory configuration: %w", err)
 	}
@@ -526,29 +613,44 @@ func sameServer(a, b string) bool {
 
 // effectiveKey is the key a draft probes with: the write-only request
 // value when supplied, otherwise the stored one — but only for the
-// server it was saved for. A stored credential must not travel to a
-// base URL the request has just introduced.
+// same External server it was saved for. A new endpoint gets only the
+// key supplied with this request, or none.
 func (m *Manager) effectiveKey(ctx context.Context, saved state, supplied, baseURL string) (string, error) {
+	return m.effectiveKeyThrough(ctx, m.q, saved, supplied, baseURL)
+}
+
+// effectiveKeyThrough is effectiveKey through the caller's queries.
+func (m *Manager) effectiveKeyThrough(ctx context.Context, q *db.Queries, saved state, supplied, baseURL string) (string, error) {
 	if supplied != "" {
 		return supplied, nil
 	}
-	plaintext, _, err := m.vault.Get(ctx, vault.NameRuntime, APIKeyEntry)
+	plaintext, _, err := m.vault.GetThrough(ctx, q, vault.NameRuntime, APIKeyEntry)
 	if errors.Is(err, vault.ErrNotFound) {
 		return "", nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("read memory API key: %w", err)
 	}
-	if !sameServer(saved.baseURL, baseURL) {
-		return "", StateError(fmt.Sprintf("the stored API key belongs to a different server — enter the API key for %s", baseURL))
+	if saved.mode != apitypes.MemoryModeExternal || !sameServer(saved.baseURL, baseURL) {
+		return "", nil
 	}
 	return string(plaintext), nil
 }
 
-// persist writes the settings row and, when supplied, a new sealed key
-// in one transaction. The key is sealed before the transaction opens,
-// so a sealing failure changes nothing.
-func (m *Manager) persist(ctx context.Context, st state, newKey string, replaceKey bool) error {
+// keyUpdate is the vault operation a settings write carries, so the
+// configuration row and its credential commit together.
+type keyUpdate int
+
+const (
+	keyKeep  keyUpdate = iota // same External endpoint: keep the stored key
+	keySet                    // a supplied key replaces the stored one
+	keyClear                  // the leaving setup's key goes with it
+)
+
+// persist writes the settings row and applies the key operation in one
+// transaction. A key is sealed before any write, so a sealing failure
+// changes nothing.
+func (m *Manager) persist(ctx context.Context, st state, keyOp keyUpdate, newKey string) error {
 	tx, err := m.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin memory configuration write: %w", err)
@@ -556,9 +658,15 @@ func (m *Manager) persist(ctx context.Context, st state, newKey string, replaceK
 	defer func() { _ = tx.Rollback() }()
 
 	qtx := m.q.WithTx(tx)
-	if replaceKey {
+	switch keyOp {
+	case keySet:
 		if err := m.vault.PutThrough(ctx, qtx, vault.NameRuntime, APIKeyEntry, apiKeyKind, []byte(newKey), nil); err != nil {
 			return fmt.Errorf("store memory API key: %w", err)
+		}
+	case keyClear:
+		if err := m.vault.DeleteThrough(ctx, qtx, vault.NameRuntime, APIKeyEntry); err != nil &&
+			!errors.Is(err, vault.ErrNotFound) {
+			return fmt.Errorf("delete memory API key: %w", err)
 		}
 	}
 	model, provider := modelColumns(st.model)

@@ -69,6 +69,9 @@ type Config struct {
 	// Required: the working context is the committed user row, so an
 	// unbound source fails the run.
 	GetAgentThread agent.AgentThreadSource
+	// Memory is the conversation-memory seam — bound to RunService by
+	// the binary at boot. Zero means memory is off.
+	Memory agent.MemorySeam
 }
 
 // New builds the gateway. The gateway is a single WebSocket endpoint:
@@ -101,6 +104,7 @@ func managerOptions(cfg *Config) *agent.UserAgentManagerOptions {
 		Tools:          cfg.Tools,
 		ActiveThreadID: cfg.ActiveThreadID,
 		GetAgentThread: cfg.GetAgentThread,
+		Memory:         cfg.Memory,
 	}
 }
 

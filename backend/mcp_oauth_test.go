@@ -98,7 +98,7 @@ func sealOAuthGrant(t *testing.T, sqlDB *sql.DB, as *oauthtest.Server, resource 
 // echo tool, returning its output.
 func runHelperEcho(t *testing.T, svc *backend.RunService, agentID string) (string, *backend.Scrubber) {
 	t.Helper()
-	resolved, err := svc.AgentTools(context.Background(), agentID)
+	resolved, err := svc.AgentTools(context.Background(), agentID, "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestMcpOAuthGrantServesAgentToolsAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc = bootBackend(t, sqlDB)
-	resolved, err := svc.AgentTools(ctx, "research")
+	resolved, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatal(err)
 	}

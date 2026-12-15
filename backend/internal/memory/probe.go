@@ -45,17 +45,25 @@ var probeHTTPClient = &http.Client{
 	},
 }
 
-// probeHindsight authenticates, reads the API version, and exercises a
-// protected non-mutating call. Public /health alone proves neither
-// credentials nor database readiness.
-func probeHindsight(ctx context.Context, baseURL, apiKey string) (string, error) {
+// NewHindsightClient builds an SDK client bound to baseURL with the
+// saved key. Every conversation-memory call shares the probe's bounded
+// HTTP client and its cross-origin redirect guard, so credentials
+// behave the same on every path.
+func NewHindsightClient(baseURL, apiKey string) *hindsight.APIClient {
 	cfg := hindsight.NewConfiguration()
 	cfg.Servers = hindsight.ServerConfigurations{{URL: baseURL}}
 	cfg.HTTPClient = probeHTTPClient
 	if apiKey != "" {
 		cfg.AddDefaultHeader("Authorization", "Bearer "+apiKey)
 	}
-	client := hindsight.NewAPIClient(cfg)
+	return hindsight.NewAPIClient(cfg)
+}
+
+// probeHindsight authenticates, reads the API version, and exercises a
+// protected non-mutating call. Public /health alone proves neither
+// credentials nor database readiness.
+func probeHindsight(ctx context.Context, baseURL, apiKey string) (string, error) {
+	client := NewHindsightClient(baseURL, apiKey)
 
 	version, _, err := client.MonitoringAPI.GetVersion(ctx).Execute()
 	if err != nil {

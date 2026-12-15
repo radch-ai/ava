@@ -20,6 +20,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/utils"
 )
 
 const (
@@ -49,6 +50,10 @@ type prePromptHandoff struct {
 	cfg         backend.ResolvedModel
 	instruction string
 	tools       backend.RunTools
+	// memoryEnabled and memoryReady are the checker's one memory
+	// decision; the run uses both for recall and tool registration.
+	memoryEnabled bool
+	memoryReady   bool
 }
 
 // matches reports whether the checker measured the item the claim
@@ -69,10 +74,10 @@ func (h *prePromptHandoff) matches(claim *runClaim) bool {
 // project as ~50-byte placeholders and weigh accordingly.
 func prePromptTokens(instruction string, infos []*schema.ToolInfo,
 	msgs []*schema.AgenticMessage, prompt string) (whole, toolMass int) {
-	whole = estimateTokens(instruction)
+	whole = utils.EstimateTokens(instruction)
 	for _, info := range infos {
 		raw, _ := json.Marshal(info)
-		whole += estimateTokens(string(raw))
+		whole += utils.EstimateTokens(string(raw))
 	}
 	for _, m := range msgs {
 		if m == nil {
@@ -82,14 +87,14 @@ func prePromptTokens(instruction string, infos []*schema.ToolInfo,
 		if results := functionToolResults(m); len(results) > 0 {
 			for _, r := range results {
 				outcome := r.Name + toolResultText(r)
-				toolMass += estimateTokens(outcome)
-				whole += estimateTokens(outcome) + perMessageOverheadTokens
+				toolMass += utils.EstimateTokens(outcome)
+				whole += utils.EstimateTokens(outcome) + perMessageOverheadTokens
 			}
 			continue
 		}
-		whole += estimateTokens(text) + perMessageOverheadTokens
+		whole += utils.EstimateTokens(text) + perMessageOverheadTokens
 	}
-	whole += estimateTokens(prompt)
+	whole += utils.EstimateTokens(prompt)
 	return whole, toolMass
 }
 
@@ -153,9 +158,16 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 			instruction = BuildSystemPrompt(cfg2)
 		}
 	}
+	// The checker's one memory decision rides the handoff: the run
+	// uses it for both recall and tool registration, so a mode change
+	// during a long pre-prompt compaction cannot split the two.
+	memoryEnabled, memoryReady := false, false
+	if a.memory != nil {
+		memoryEnabled, memoryReady = a.memory.MemoryStatus(ctx)
+	}
 	var tools backend.RunTools
 	if a.tools != nil {
-		resolved, err := a.tools(ctx, a.state.agentID)
+		resolved, err := a.tools(ctx, a.state.agentID, triggerUser, memoryEnabled)
 		if err != nil {
 			a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
 				Msg("pre-prompt check: resolve tools; prompt runs unchecked")
@@ -164,11 +176,13 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 		tools = resolved
 	}
 	handoff := &prePromptHandoff{
-		item:        item,
-		thread:      thread,
-		cfg:         cfg,
-		instruction: instruction,
-		tools:       tools,
+		item:          item,
+		thread:        thread,
+		cfg:           cfg,
+		instruction:   instruction,
+		tools:         tools,
+		memoryEnabled: memoryEnabled,
+		memoryReady:   memoryReady,
 	}
 	window := cfg.ContextWindowTokens
 	if window <= 0 {

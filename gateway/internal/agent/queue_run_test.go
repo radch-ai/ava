@@ -132,7 +132,7 @@ func TestSendNowRepeatLeavesCheckerRunning(t *testing.T) {
 	defer unpark()
 	var calls atomic.Int32
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
+		Tools: func(ctx context.Context, _, _ string, _ bool) (backend.RunTools, error) {
 			if calls.Add(1) == 2 {
 				close(entered)
 				select {

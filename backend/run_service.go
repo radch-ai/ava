@@ -8,6 +8,7 @@ import (
 
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/memories"
 	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
@@ -38,6 +39,10 @@ type RunService struct {
 	// memory owns the plugin's saved configuration and any local
 	// Hindsight child this process started.
 	memory *mem.Manager
+	// memSvc is the scoped conversation-memory surface; memDeliver owns
+	// the durable delivery queue and its one background loop.
+	memSvc     *memories.Service
+	memDeliver *memories.Deliverer
 
 	// Journal writer state — see item_journal.go. The mutex serializes
 	// message batches, item transitions, thread switches, and retention,

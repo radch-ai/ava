@@ -395,7 +395,7 @@ func TestSendNowRebindAbortsStaleChecker(t *testing.T) {
 	release := make(chan struct{})
 	var calls atomic.Int32
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
+		Tools: func(ctx context.Context, _, _ string, _ bool) (backend.RunTools, error) {
 			// The first call is the failing item's own checker (its run
 			// reuses that resolution); the second is the queued item's
 			// checker, which parks until the send-now rebind cancels it.
@@ -545,7 +545,7 @@ func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 	b := newStackBackend(t)
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			// Zero tools, but the scrubber is resolved: the seam
 			// owns scrub policy for this run.
 			return backend.RunTools{Scrubber: new(backend.Scrubber)}, nil

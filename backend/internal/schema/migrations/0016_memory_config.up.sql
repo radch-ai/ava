@@ -1,9 +1,11 @@
 -- Memory plugin configuration. One row: id is pinned to 1, so the
 -- primary key is also the singleton rule. Off is the seeded default.
 --
--- Only the active mode's fields are written on save; the other mode's
--- fields persist so switching back does not lose them. The external
--- API key never lives here — it is sealed in the runtime vault.
+-- A successful save writes only the selected mode's fields: the setup
+-- of the mode being left — and of an abandoned endpoint — is cleared,
+-- so the next connection lookup never reads an obsolete destination.
+-- The external API key never lives here; it is sealed in the runtime
+-- vault.
 --
 -- The model pair follows the heartbeat convention (model id + owning
 -- provider row): a deleted provider clears provider_id, and a row with

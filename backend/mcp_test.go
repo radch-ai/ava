@@ -88,7 +88,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("approve mcp gate: %v", err)
 	}
-	gated, err := svc.AgentTools(ctx, "research")
+	gated, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools before global enable: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 			t.Fatalf("enable %q globally: %v", remote, err)
 		}
 	}
-	resolved, err := svc.AgentTools(ctx, "research")
+	resolved, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
