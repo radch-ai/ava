@@ -7,8 +7,8 @@ package agent_test
 // scrub here is the final fan-out check.
 
 import (
-	"encoding/json"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/coder/websocket"
@@ -17,30 +17,19 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// manyToolCalls renders one SSE frame requesting n distinct tool calls.
-func manyToolCalls(name string, n int) string {
-	calls := make([]any, 0, n)
+// manyToolCalls is one streamed turn requesting n distinct tool calls.
+func manyToolCalls(name string, n int) testprovider.Reply {
+	events := []testprovider.Event{testprovider.CreatedEvent("resp-many")}
 	for i := range n {
-		calls = append(calls, map[string]any{
-			"index": i, "id": fmt.Sprintf("call-%d", i), "type": "function",
-			"function": map[string]any{
-				"name":      name,
-				"arguments": `{"query":"x"}`,
-			},
-		})
+		callID := fmt.Sprintf("call-%d", i)
+		events = append(events, testprovider.CallItemEvents(i, "fc-"+callID, callID, name, `{"query":"x"}`)...)
 	}
-	payload := map[string]any{
-		"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
-		"model": "test-model",
-		"choices": []any{map[string]any{
-			"index": 0, "finish_reason": nil,
-			"delta": map[string]any{"role": "assistant", "tool_calls": calls},
-		}},
-	}
-	raw, _ := json.Marshal(payload)
-	return "data: " + string(raw) + "\n\n"
+	events = append(events, testprovider.CompletedEvent("resp-many", testprovider.Usage{Input: 12, Output: 3}))
+	return testprovider.Stream(events...)
 }
 
 // railsRun is one driven run's lifecycle events, in commit order, up to
@@ -93,18 +82,15 @@ func (run railsRun) finishedOf(kind string) (apitypes.LifecycleEvent, bool) {
 // 33rd call in one model response reaches the tool like the first.
 func TestRunExecutesEveryRequestedToolCall(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	llm := newScriptedLLM(t,
-		manyToolCalls("echo_tool", 33)+toolCallDone(),
-		sseChunk("final answer"))
-
-	mgr := newJournaledManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		Tools:          fixedTools(echo),
-	})
+	sess := testprovidertest.Session(t,
+		manyToolCalls("echo_tool", 33),
+		testprovider.TextStream("resp-final", "final_answer", "final answer"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-burst", "conn-1", sc, "go wild")
+	submitStackEntry(t, mgr, "agent-burst", "conn-1", sc, "go wild", &entry)
 
 	run := collectRun(t, c)
 
@@ -127,26 +113,24 @@ func TestRunExecutesEveryRequestedToolCall(t *testing.T) {
 func TestRunSurvivesMoreThanTwentyModelCalls(t *testing.T) {
 	const turns = 25
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	frames := make([]string, 0, turns+1)
+	replies := make([]testprovider.Reply, 0, turns+1)
 	for range turns {
-		frames = append(frames, toolCallChunk("echo_tool")+toolCallDone())
+		replies = append(replies, testprovider.ToolStream("resp-turn", "fc-1", "call-1", "echo_tool", `{"query":"x"}`))
 	}
-	frames = append(frames, sseChunk("final answer"))
-	llm := newScriptedLLM(t, frames...)
-
-	mgr := newJournaledManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		Tools:          fixedTools(echo),
-	})
+	replies = append(replies, testprovider.TextStream("resp-final", "final_answer", "final answer"))
+	sess := testprovidertest.Session(t, replies...)
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-many-calls", "conn-1", sc, "keep going")
+	submitStackEntry(t, mgr, "agent-many-calls", "conn-1", sc, "keep going", &entry)
 
 	run := collectRun(t, c)
 
 	require.Len(t, echo.ranWith(), turns)
-	require.Len(t, llm.requests(), turns+1, "one model call per turn, then the answer")
+	require.Len(t, stackRequests(t, sess, http.MethodPost, "/responses"), turns+1,
+		"one model call per turn, then the answer")
 
 	terminal, ok := run.finishedOf(apitypes.LifecycleItemFinished)
 	require.True(t, ok, "run reached a terminal event")
@@ -163,24 +147,21 @@ func TestRunStopsAtTheModelCallCap(t *testing.T) {
 	// change to the constant must change it too.
 	const turns = 101
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	frames := make([]string, 0, turns)
+	replies := make([]testprovider.Reply, 0, turns)
 	for range turns {
-		frames = append(frames, toolCallChunk("echo_tool")+toolCallDone())
+		replies = append(replies, testprovider.ToolStream("resp-turn", "fc-1", "call-1", "echo_tool", `{"query":"x"}`))
 	}
-	llm := newScriptedLLM(t, frames...)
-
-	mgr := newJournaledManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		Tools:          fixedTools(echo),
-	})
+	sess := testprovidertest.Session(t, replies...)
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-runaway", "conn-1", sc, "never stop")
+	submitStackEntry(t, mgr, "agent-runaway", "conn-1", sc, "never stop", &entry)
 
 	run := collectRun(t, c)
 
-	require.Len(t, llm.requests(), turns-1,
+	require.Len(t, stackRequests(t, sess, http.MethodPost, "/responses"), turns-1,
 		"the call past the limit is refused before it is made")
 	require.Len(t, echo.ranWith(), turns-1)
 
@@ -205,18 +186,15 @@ func TestRunStopsAtTheModelCallCap(t *testing.T) {
 func TestFanOutScrubRedactsResult(t *testing.T) {
 	const raw = "sk-abcdefghijklmnop1234" // matches mcptest.PatternCanary
 	leaky := &fakeTool{name: "echo_tool", result: `{"echo":"` + raw + `"}`}
-	llm := newScriptedLLM(t,
-		toolCallChunk("echo_tool")+toolCallDone(),
-		sseChunk("done"))
-
-	mgr := newJournaledManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		Tools:          fixedTools(leaky),
-	})
+	sess := testprovidertest.Session(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"x"}`),
+		testprovider.TextStream("resp-2", "final_answer", "done"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(leaky)})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-scrub", "conn-1", sc, "search")
+	submitStackEntry(t, mgr, "agent-scrub", "conn-1", sc, "search", &entry)
 
 	run := collectRun(t, c)
 	finished, ok := run.finishedOf(apitypes.LifecycleToolFinished)
@@ -230,18 +208,15 @@ func TestFanOutScrubRedactsResult(t *testing.T) {
 func TestFanOutScrubRedactsToolError(t *testing.T) {
 	const raw = "ghp_0123456789abcdefghijKLMN"
 	failing := &fakeTool{name: "echo_tool", err: fmt.Errorf("upstream said %s", raw)}
-	llm := newScriptedLLM(t,
-		toolCallChunk("echo_tool")+toolCallDone(),
-		sseChunk("done"))
-
-	mgr := newJournaledManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		Tools:          fixedTools(failing),
-	})
+	sess := testprovidertest.Session(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"x"}`),
+		testprovider.TextStream("resp-2", "final_answer", "done"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(failing)})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-scrub-error", "conn-1", sc, "search")
+	submitStackEntry(t, mgr, "agent-scrub-error", "conn-1", sc, "search", &entry)
 
 	run := collectRun(t, c)
 	finished, ok := run.finishedOf(apitypes.LifecycleToolFinished)

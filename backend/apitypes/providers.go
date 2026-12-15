@@ -1,5 +1,15 @@
 package apitypes
 
+// ProviderProtocol is the wire protocol a provider speaks. It is
+// stored on the row and selects both the SDK listing probe and the
+// native Eino bridge a model call builds.
+type ProviderProtocol string
+
+const (
+	ProviderProtocolOpenAI    ProviderProtocol = "openai"
+	ProviderProtocolAnthropic ProviderProtocol = "anthropic"
+)
+
 // Provider is one catalog connection: display name, base URL and
 // whether a key is set. The key itself is write-only - it never
 // appears in a response. ids are server-generated uuids, opaque and
@@ -7,11 +17,12 @@ package apitypes
 // custom entries - each carries an optional context window, the
 // capacity budget compaction measures against.
 type Provider struct {
-	ID      string          `json:"id"`
-	Name    string          `json:"name"`
-	BaseURL string          `json:"baseUrl"`
-	HasKey  bool            `json:"hasKey"`
-	Models  []ProviderModel `json:"models"`
+	ID       string           `json:"id"`
+	Name     string           `json:"name"`
+	BaseURL  string           `json:"baseUrl"`
+	Protocol ProviderProtocol `json:"protocol"`
+	HasKey   bool             `json:"hasKey"`
+	Models   []ProviderModel  `json:"models"`
 }
 
 // ProviderModel is one custom model declared on a provider row: the
@@ -78,17 +89,19 @@ type DeleteProviderResponse struct {
 // CreateProviderRequest is POST /api/providers' body. The key is
 // optional - a provider can exist keyless until the user pastes one.
 type CreateProviderRequest struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"baseUrl"`
-	APIKey  string `json:"apiKey"`
+	Name     string `json:"name"`
+	BaseURL  string `json:"baseUrl"`
+	Protocol string `json:"protocol"`
+	APIKey   string `json:"apiKey"`
 }
 
 // UpdateProviderRequest is PATCH /api/providers/{id}'s body: absent
 // fields are no-ops (a withheld apiKey keeps the stored key); models
 // replaces wholesale.
 type UpdateProviderRequest struct {
-	Name    *string          `json:"name"`
-	BaseURL *string          `json:"baseUrl"`
-	APIKey  *string          `json:"apiKey"`
-	Models  *[]ProviderModel `json:"models"`
+	Name     *string          `json:"name"`
+	BaseURL  *string          `json:"baseUrl"`
+	Protocol *string          `json:"protocol"`
+	APIKey   *string          `json:"apiKey"`
+	Models   *[]ProviderModel `json:"models"`
 }

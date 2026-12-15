@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
+
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
@@ -52,11 +54,11 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 		if _, err := runs.AcceptItem(ctx, agent, id, "prompt", "prompt", nil); err != nil {
 			t.Fatalf("accept %s: %v", id, err)
 		}
-		if _, _, err := runs.StartItem(ctx, agent, id); err != nil {
+		if _, _, err := runs.StartItem(ctx, agent, id, nil); err != nil {
 			t.Fatalf("start %s: %v", id, err)
 		}
 		if _, err := runs.FinishItem(ctx, agent, id, apitypes.ItemCompleted, "",
-			[]ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "answer", RunID: id}}); err != nil {
+			[]ThreadMessageDraft{{RunID: id, Message: avaTextMessage("answer")}}); err != nil {
 			t.Fatalf("finish %s: %v", id, err)
 		}
 	}
@@ -233,11 +235,11 @@ func TestReplayFailsOnUnboundedPage(t *testing.T) {
 	}
 }
 
-func countThreadRows(t *testing.T, sqlDB *sql.DB, content string) int {
+func countThreadRows(t *testing.T, sqlDB *sql.DB, text string) int {
 	t.Helper()
 	var n int
 	if err := sqlDB.QueryRow(
-		`SELECT COUNT(*) FROM thread_messages WHERE content = ?`, content).Scan(&n); err != nil {
+		`SELECT COUNT(*) FROM thread_messages WHERE payload LIKE '%' || ? || '%'`, text).Scan(&n); err != nil {
 		t.Fatalf("count rows: %v", err)
 	}
 	return n
@@ -252,4 +254,13 @@ func countJournalKind(t *testing.T, sqlDB *sql.DB, agentID, kind, itemID string)
 		t.Fatalf("count events: %v", err)
 	}
 	return n
+}
+
+// avaTextMessage builds the assistant text message Ava writes itself —
+// the journal test fixtures' one row shape.
+func avaTextMessage(text string) *schema.AgenticMessage {
+	return &schema.AgenticMessage{
+		Role:          schema.AgenticRoleTypeAssistant,
+		ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.AssistantGenText{Text: text})},
+	}
 }

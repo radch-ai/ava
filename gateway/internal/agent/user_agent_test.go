@@ -18,6 +18,7 @@ func TestUserAgent_SubmitAdmitsAndRunsWorker(t *testing.T) {
 	mgr := newJournaledManager(t,
 		&agent.UserAgentManagerOptions{
 			GetAgentThread: emptyThread,
+			ActiveThreadID: fixedThreadID,
 			ResolveModel: func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 				return backend.ResolvedModel{}, errors.New("no model in start test")
 			},
@@ -35,6 +36,7 @@ func TestUserAgent_ConcurrentSubmit(t *testing.T) {
 	mgr := newJournaledManager(t,
 		&agent.UserAgentManagerOptions{
 			GetAgentThread: emptyThread,
+			ActiveThreadID: fixedThreadID,
 			ResolveModel: func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 				return backend.ResolvedModel{}, errors.New("no model in concurrent test")
 			},

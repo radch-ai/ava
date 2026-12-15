@@ -4,34 +4,12 @@ import (
 	"context"
 	"errors"
 
-	openaicmp "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
-
-	"github.com/radch-ai/ava/backend"
 )
-
-// createChatModel connects an OpenAI-compatible chat model to the
-// endpoint a run was resolved to.
-func createChatModel(ctx context.Context, cfg backend.ResolvedModel) (model.ToolCallingChatModel, error) {
-	if cfg.BaseURL == "" {
-		return nil, errors.New("base URL cannot be empty")
-	}
-	if cfg.APIKey == "" {
-		return nil, errors.New("API key cannot be empty")
-	}
-	if cfg.Model == "" {
-		return nil, errors.New("model cannot be empty")
-	}
-	return openaicmp.NewChatModel(ctx, &openaicmp.ChatModelConfig{
-		BaseURL: cfg.BaseURL,
-		APIKey:  cfg.APIKey,
-		Model:   cfg.Model,
-	})
-}
 
 // maxTurnsPerRun bounds one run's model calls. Eino's default is 20
 // and it has no unlimited setting (zero falls back to 20), so the bound is
@@ -39,27 +17,27 @@ func createChatModel(ctx context.Context, cfg backend.ResolvedModel) (model.Tool
 // useful work.
 const maxTurnsPerRun = 100
 
-// buildEinoAgent wraps a chat model in the agent runtime. The
-// instruction carries the agent's persona as the system prompt; an
+// buildEinoAgent wraps the provider bridge in the typed agent runtime.
+// The instruction carries the agent's persona as the system prompt; an
 // empty one runs the submitted content alone. Non-empty tools arm
 // the ReAct loop; an empty list rides the plain answer path. Handlers
 // ride the native model/tool lifecycle — the run recorder's
 // assistant-group capture runs before tool dispatch.
-func buildEinoAgent(ctx context.Context, agentID, instruction string, chatModel model.ToolCallingChatModel, tools []tool.BaseTool, handlers []adk.TypedChatModelAgentMiddleware[*schema.Message]) (*adk.ChatModelAgent, error) {
+func buildEinoAgent(ctx context.Context, agentID, instruction string, bridge model.BaseModel[*schema.AgenticMessage], tools []tool.BaseTool, handlers []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]) (*adk.TypedChatModelAgent[*schema.AgenticMessage], error) {
 	if agentID == "" {
 		return nil, errors.New("agentID cannot be empty")
 	}
-	if chatModel == nil {
-		return nil, errors.New("chatModel cannot be nil")
+	if bridge == nil {
+		return nil, errors.New("model bridge cannot be nil")
 	}
 	if tools == nil {
 		tools = []tool.BaseTool{}
 	}
-	return adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+	return adk.NewTypedChatModelAgent(ctx, &adk.TypedChatModelAgentConfig[*schema.AgenticMessage]{
 		Name:          agentID,
 		Instruction:   instruction,
 		MaxIterations: maxTurnsPerRun,
-		Model:         chatModel,
+		Model:         bridge,
 		Handlers:      handlers,
 		ToolsConfig: adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
@@ -70,12 +48,13 @@ func buildEinoAgent(ctx context.Context, agentID, instruction string, chatModel 
 }
 
 // buildEinoRunner creates a run's runner with streaming on: the
-// answer arrives as a message stream the lane relays chunk by chunk.
-func buildEinoRunner(ctx context.Context, agent *adk.ChatModelAgent) (*adk.Runner, error) {
+// answer arrives as an agentic message stream the lane relays chunk by
+// chunk.
+func buildEinoRunner(ctx context.Context, agent *adk.TypedChatModelAgent[*schema.AgenticMessage]) (*adk.TypedRunner[*schema.AgenticMessage], error) {
 	if agent == nil {
 		return nil, errors.New("agent cannot be nil")
 	}
-	return adk.NewRunner(ctx, adk.RunnerConfig{
+	return adk.NewTypedRunner(adk.TypedRunnerConfig[*schema.AgenticMessage]{
 		Agent:           agent,
 		EnableStreaming: true,
 	}), nil

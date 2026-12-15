@@ -1,11 +1,13 @@
 package agent_test
 
-// Run pins: a submitted prompt drives one run end to end —
+// Run pins: a submitted prompt drives one run end to end — register,
 // resolve, query, answer broadcast — and failures surface as error
 // events without killing the worker. A message-level failure pauses
-// the queue; an explicit selection resumes it. Tests use a fake
-// resolver and an OpenAI-compatible test server; no real provider
-// is touched.
+// the queue; an explicit selection resumes it. Tests run the provider
+// stack: the fixture session registers through the real API and runs
+// resolve through the real backend — only the remote provider is the
+// in-process mock. Resolver-failure sites keep their seam stubs,
+// each with its reason in a comment.
 
 import (
 	"context"
@@ -27,13 +29,9 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
-
-// fakeOpenAI streams one assembled reply as a single-delta SSE turn.
-func fakeOpenAI(t *testing.T, reply string) *httptest.Server {
-	t.Helper()
-	return sseOpenAI(t, reply)
-}
 
 // settledRun is a completed run's committed outcome in the shape these
 // tests assert on: the item id and its terminal answer text.
@@ -169,6 +167,19 @@ func submit(t *testing.T, mgr *agent.UserAgentManager, agentID, connID string, c
 	return id
 }
 
+// waitForStackPosts blocks until the session has served n model calls — the
+// listing probe a registration causes never counts.
+func waitForStackPosts(t *testing.T, sess *testprovidertest.Provider, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for sess.ModelCallCount() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("the model served %d generation requests, want %d", sess.ModelCallCount(), n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // wsPair dials a mock server and returns the client and server ends
 // of one connection — the shape the gateway hands to lanes.
 func wsPair(t *testing.T) (client, server *websocket.Conn) {
@@ -198,10 +209,11 @@ func wsPair(t *testing.T) (client, server *websocket.Conn) {
 	return client, server
 }
 
-// readEvent reads one server-to-client event from the connection.
+// readEvent reads one server-to-client event from the connection. The
+// deadline is generous enough for race-instrumented calls.
 func readEvent(t *testing.T, c *websocket.Conn) wstypes.Event {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var ev wstypes.Event
 	require.NoError(t, wsjson.Read(ctx, c, &ev))
@@ -218,50 +230,15 @@ func eventPayload[T any](t *testing.T, ev wstypes.Event) T {
 	return p
 }
 
-func fixedResolver(url string) func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-	return func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		return backend.ResolvedModel{BaseURL: url, APIKey: "sk-test", Model: "test-model"}, nil
-	}
-}
-
-// sseChunk renders one chat.completion.chunk SSE frame.
-func sseChunk(delta string) string {
-	payload := map[string]any{
-		"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
-		"model": "test-model",
-		"choices": []any{map[string]any{
-			"index": 0, "finish_reason": nil,
-			"delta": map[string]any{"role": "assistant", "content": delta},
-		}},
-	}
-	raw, _ := json.Marshal(payload)
-	return "data: " + string(raw) + "\n\n"
-}
-
-// sseOpenAI streams the given deltas as SSE chunks, then [DONE].
-func sseOpenAI(t *testing.T, deltas ...string) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		for _, d := range deltas {
-			_, _ = w.Write([]byte(sseChunk(d)))
-			flusher.Flush()
-		}
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-}
-
 func TestRunStreamsChunks(t *testing.T) {
-	llm := sseOpenAI(t, "hello ", "streamed ", "world")
-	defer llm.Close()
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hello ", "streamed ", "world"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-stream", "conn-1", sc, "hi")
+	itemID := submitStackEntry(t, mgr, "agent-stream", "conn-1", sc, "hi", &entry)
 
 	var deltas strings.Builder
 	sawFinal := false
@@ -294,15 +271,14 @@ func TestRunStreamsChunks(t *testing.T) {
 }
 
 func TestRunBroadcastsAnswer(t *testing.T) {
-	llm := fakeOpenAI(t, "hello from the model")
-	defer llm.Close()
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hello from the model"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-run", "conn-1", sc, "hi")
+	itemID := submitStackEntry(t, mgr, "agent-run", "conn-1", sc, "hi", &entry)
 
 	ev, p := readUntilMessage(t, c)
 	require.Equal(t, "agent-run", ev.AgentID)
@@ -312,30 +288,38 @@ func TestRunBroadcastsAnswer(t *testing.T) {
 }
 
 func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
-	llm := fakeOpenAI(t, "recovered")
-	defer llm.Close()
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "recovered"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	var resolveCalls atomic.Int32
-	// Every resolver call reports the selection it ran on: the routing
-	// choice is not projected on the wire, so the rebind is proven where
-	// it takes effect. The first two calls fail — the pre-prompt
-	// checker's measurement first, then the run's own resolve — so
-	// the failure the pause gate records is the run's, not the
-	// checker's degraded one.
+	// The failures ride a wrapper over the real resolver: the scenario
+	// injects resolver-side failures to arm the pause gate, and every
+	// later resolution runs the registered provider. Each call reports
+	// the selection it ran on: the routing choice is not projected on
+	// the wire, so the rebind is proven where it takes effect. The
+	// first two calls fail — the pre-prompt checker's measurement
+	// first, then the run's own resolve — so the failure the pause gate
+	// records is the run's, not the checker's degraded one.
 	resolved := make(chan string, 8)
-	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
+	// Both submissions must be admitted before the first resolution
+	// fails, or the gated item could land after the pause armed (and a
+	// missing gate would be a test artifact, not the behavior).
+	admitted := make(chan struct{})
+	resolver := func(ctx context.Context, sel *apitypes.ModelEntry) (backend.ResolvedModel, error) {
+		<-admitted
 		selection := ""
-		if entry != nil {
-			selection = entry.ID
+		if sel != nil {
+			selection = sel.ID
 		}
 		resolved <- selection
 		if resolveCalls.Add(1) <= 2 {
 			return backend.ResolvedModel{}, errors.New("read default model: no rows")
 		}
-		return backend.ResolvedModel{BaseURL: llm.URL, APIKey: "sk-test", Model: "test-model"}, nil
+		return b.runs.ResolveModel(ctx, sel)
 	}
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: resolver})
+	mgr := stackLaneManager(t, b, resolver)
+	sqlDB := b.sqlDB
 
 	c, sc := wsPair(t)
 
@@ -343,19 +327,19 @@ func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 	// it, so the resolver failure arms the pause with work to gate.
 	item1 := submit(t, mgr, "agent-rerr", "conn-1", sc, "hi")
 	item2 := submit(t, mgr, "agent-rerr", "conn-1", sc, "again")
+	close(admitted)
 
-	// The failure is durable: it settles the item as failed with the
-	// cause as its error row.
-	terminal := readTerminal(t, c, item1)
-	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
-	require.Len(t, terminal.Rows, 1)
-	require.Contains(t, terminal.Rows[0].Content, "no rows")
+	// The failure is transient: the item never started, so no row can
+	// carry the cause — the error frame is the report and the pause
+	// gate holds the queued work behind it.
+	failure := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
+	require.Equal(t, item1, failure.RunID)
+	require.Contains(t, failure.Message, "no rows")
 
 	// The message-level failure paused the queue with item2 gated;
 	// the silence is probed on a disposable conn, because a timed-out
 	// read closes a coder/websocket connection.
-	snapshot := readQueueState(t, c)
-	require.True(t, snapshot.Paused)
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool { return p.Paused })
 	require.Len(t, snapshot.Items, 1)
 	require.Equal(t, item2, snapshot.Items[0].ID)
 	_, probe := wsPair(t)
@@ -374,8 +358,7 @@ func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 	// recovery rebind: item2 was captured on default routing like the
 	// failed run, so the caller's current selection replaces it
 	// before the claim.
-	_, err := mgr.SendNow("agent-rerr", item2,
-		&apitypes.ModelEntry{ID: "recovered", ProviderID: "prov"})
+	_, err := mgr.SendNow("agent-rerr", item2, &entry)
 	require.NoError(t, err)
 	snapshot = readQueueState(t, c)
 	require.NotNil(t, snapshot.Next)
@@ -384,46 +367,100 @@ func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 	require.Equal(t, "recovered", p2.Content)
 	require.Equal(t, "", <-resolved, "the checker measured the first item on default routing")
 	require.Equal(t, "", <-resolved, "the failed run ran on default routing")
-	require.Equal(t, "recovered", <-resolved, "the paused rebind replaced the gated item's selection")
+	require.Equal(t, entry.ID, <-resolved, "the paused rebind replaced the gated item's selection")
+
+	// The failed item left nothing: its failure preceded the durable
+	// start, so the thread holds only the recovered run's rows.
+	rows := storedRows(t, sqlDB, "agent-rerr")
+	require.Len(t, rows, 2, describe(rows))
+	for _, row := range rows {
+		require.Equal(t, item2, row.RunID, "no row may name the failed item: "+describe(rows))
+	}
 }
 
-func TestRunInterruptCancelsQuery(t *testing.T) {
-	var hits atomic.Int32
-	arrived := make(chan struct{}, 1)
-	release := make(chan struct{})
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if hits.Add(1) == 1 {
-			arrived <- struct{}{}
-			// Hold the first query open. The abandoned request may
-			// never see its context done, so the test releases it
-			// itself.
-			select {
-			case <-r.Context().Done():
-			case <-release:
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("after interrupt")))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	defer llm.Close()
-	defer close(release) // LIFO: runs before llm.Close()
+// A send-now rebind while the pre-prompt checker is running aborts the
+// stale measurement: the claimed run resolves the rebound selection, and
+// the model the checker measured is never called.
+func TestSendNowRebindAbortsStaleChecker(t *testing.T) {
+	oldSess := testprovidertest.Session(t,
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""))
+	newSess := testprovidertest.Session(t, testprovider.TextStream("resp-2", "final_answer", "rebound"))
+	b := newStackBackend(t)
+	oldEntry := registerProvider(t, b, oldSess, apitypes.ProviderProtocolOpenAI, "sk-old")
+	newEntry := registerProvider(t, b, newSess, apitypes.ProviderProtocolOpenAI, "sk-new")
 
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
+			// The first call is the failing item's own checker (its run
+			// reuses that resolution); the second is the queued item's
+			// checker, which parks until the send-now rebind cancels it.
+			if calls.Add(1) == 2 {
+				close(entered)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			if ctx.Err() != nil {
+				return backend.RunTools{}, ctx.Err()
+			}
+			return backend.RunTools{}, nil
+		},
+	})
+	defer close(release)
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-int", "conn-1", sc, "hi")
+	// The first item fails on the old selection after it started,
+	// arming the pause gate with the second item waiting behind it —
+	// both captured on the same selection.
+	failed := submitStackEntry(t, mgr, "agent-rebindq", "conn-1", sc, "fail first", &oldEntry)
+	queued := submitStackEntry(t, mgr, "agent-rebindq", "conn-1", sc, "behind", &oldEntry)
+	terminal := readTerminal(t, c, failed)
+	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
 
+	// Send immediately reserves the gated item on the old selection;
+	// its checker starts and parks inside the tools fetch.
+	_, err := mgr.SendNow("agent-rebindq", queued, &oldEntry)
+	require.NoError(t, err)
 	select {
-	case <-arrived:
+	case <-entered:
 	case <-time.After(5 * time.Second):
-		t.Fatal("first query never reached the model")
+		t.Fatalf("the pre-prompt checker never reached the parked fetch (tools calls: %d)", calls.Load())
 	}
+
+	// The rebind lands while the checker still measures: the checker is
+	// aborted and the claim runs the new selection.
+	_, err = mgr.SendNow("agent-rebindq", queued, &newEntry)
+	require.NoError(t, err)
+	_, p := readUntilMessage(t, c)
+	require.Equal(t, "rebound", p.Content)
+
+	require.Len(t, stackRequests(t, newSess, http.MethodPost, "/responses"), 1,
+		"the rebound selection must answer the run")
+	require.Len(t, stackRequests(t, oldSess, http.MethodPost, "/responses"), 3,
+		"the stale selection's only calls are the first item's failed run and its SDK retries")
+	require.Equal(t, "completed", itemStates(t, b.sqlDB, "agent-rebindq")[queued])
+}
+
+func TestRunInterruptCancelsQuery(t *testing.T) {
+	sess := testprovidertest.Session(t,
+		testprovider.Gate("first"), // hold the first query open
+		testprovider.TextStream("resp-2", "final_answer", "after interrupt"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
+
+	c, sc := wsPair(t)
+
+	submitStackEntry(t, mgr, "agent-int", "conn-1", sc, "hi", &entry)
+
+	waitForStackPosts(t, sess, 1)
 
 	mgr.Interrupt("agent-int")
 
@@ -447,7 +484,7 @@ func TestRunInterruptCancelsQuery(t *testing.T) {
 
 	// ...and, a stop not being a failure, the queue is free to run
 	// the next item.
-	submit(t, mgr, "agent-int", "conn-1", sc, "again")
+	submitStackEntry(t, mgr, "agent-int", "conn-1", sc, "again", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "after interrupt", p.Content)
 }
@@ -457,40 +494,21 @@ func TestRunInterruptCancelsQuery(t *testing.T) {
 // static marker, while the live chunk stream stays the model's text.
 func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
-	flushes := atomic.Int32{}
-	arrived := make(chan struct{}, 1)
-	release := make(chan struct{})
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("the key is " + secret)))
-		flusher.Flush()
-		if flushes.Add(1) > 1 {
-			// Second run: hold the stream open so the interrupt
-			// lands mid-answer with a partial on record.
-			arrived <- struct{}{}
-			<-release
-			return
-		}
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	defer llm.Close()
-	defer close(release) // LIFO: runs before llm.Close()
-
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	sess := testprovidertest.Session(t,
+		testprovider.TextStream("resp-1", "final_answer", "the key is "+secret),
+		heldText("second", "the key is "+secret))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-scrub", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-scrub", "conn-1", sc, "hi", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "the key is [REDACTED:api_key]", p.Content, "the terminal frame rides the scrubbed durable copy")
 
-	submit(t, mgr, "agent-scrub", "conn-1", sc, "again")
-	select {
-	case <-arrived:
-	case <-time.After(5 * time.Second):
-		t.Fatal("second query never reached the model")
-	}
+	submitStackEntry(t, mgr, "agent-scrub", "conn-1", sc, "again", &entry)
+	waitForStackPosts(t, sess, 2)
+
 	// The chunk on the wire proves the answer already holds text, so
 	// the stop lands mid-answer instead of racing an empty partial.
 	for chunked := false; !chunked; {
@@ -507,7 +525,7 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 	require.NotContains(t, stopped.Content, secret, "the broadcast partial leaked the secret")
 	require.Contains(t, stopped.Content, "[REDACTED:api_key]", "the stopped run's partial")
 
-	rows := storedRows(t, sqlDB, "agent-scrub")
+	rows := storedRows(t, b.sqlDB, "agent-scrub")
 	for _, row := range rows {
 		if row.Role != apitypes.ThreadRoleAssistant {
 			continue
@@ -523,10 +541,10 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 // run instead of the nil fallback's pattern battery.
 func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
-	llm := newScriptedLLM(t, sseChunk("the key is "+secret))
-	mgr, _ := journaledLane(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   fixedResolver(llm.URL),
-		GetAgentThread: emptyThread,
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "the key is "+secret))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		Tools: func(context.Context, string) (backend.RunTools, error) {
 			// Zero tools, but the scrubber is resolved: the seam
 			// owns scrub policy for this run.
@@ -535,48 +553,47 @@ func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 	})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-scrub-seam", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-scrub-seam", "conn-1", sc, "hi", &entry)
+
 	_, p := readUntilMessage(t, c)
 	require.Contains(t, p.Content, secret,
 		"the resolved scrubber owns the durable copy; the pattern battery must not re-apply")
 }
 
 // A prompt run never consumed a context window: a resolution that
-// answers zero — nothing declared, discovered, or cataloged — must not
-// fail the run. Only window-aware paths (the compact lane) name the
-// failure.
+// answers zero — nothing declared, cataloged, or listed, and a listing
+// that states no window — must not fail the run. Only window-aware
+// paths (the compact lane) name the failure.
 func TestPromptRunWorksOnUnresolvedWindow(t *testing.T) {
-	llm := newScriptedLLM(t, sseChunk("still answering"))
-	mgr, _ := journaledLane(t, &agent.UserAgentManagerOptions{
-		ResolveModel: func(_ context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-			model := "test-model"
-			if entry != nil {
-				model = entry.ID
-			}
-			return backend.ResolvedModel{
-				ProviderID: "prov-1", BaseURL: llm.URL, APIKey: "sk-test",
-				Model: model, ContextWindowTokens: 0,
-			}, nil
-		},
-		GetAgentThread: emptyThread,
+	// The session's listing names the model without any capacity, so
+	// every resolution tier comes up empty and the window stays zero.
+	sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
+		Models:  []testprovider.ModelSpec{{ID: "test-model"}},
+		Replies: []testprovider.Reply{testprovider.TextStream("resp", "final_answer", "still answering")},
 	})
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-zerowin", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-zerowin", "conn-1", sc, "hi", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Contains(t, p.Content, "still answering",
 		"a zero-window resolution must not fail a prompt run")
 }
 
-// A canceled run settles as a stop even when the failing seam
-// returned its own error: classification goes by the run's context,
-// which has exactly one cancel source.
+// A stop during the pre-start resolve is the quiet stop: nothing was
+// persisted, so nothing settles, nothing pauses, and the item stays
+// accepted for restart recovery — the classification still goes by the
+// run's context, which has exactly one cancel source.
 func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	defer close(release)
 	var calls atomic.Int32
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
+		// Resolver-failure stub, kept off the stack: the scenario parks
+		// the run's own resolve to stop it mid-resolve.
 		// The checker resolves first and must degrade quickly; the
 		// parked call below is the run's own — the stop-during-
 		// resolve scenario under test.
@@ -596,7 +613,7 @@ func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 	}
 
 	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: resolver})
+		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ActiveThreadID: fixedThreadID, ResolveModel: resolver})
 
 	c, sc := wsPair(t)
 
@@ -615,16 +632,7 @@ func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 		ev := readEvent(t, c)
 		switch ev.Type {
 		case wstypes.EventTypeQueueState, wstypes.EventTypeQueueResult,
-			wstypes.EventTypeMessageChunk:
-		case wstypes.EventTypeLifecycle:
-			for _, lifecycle := range lifecycleBatch(t, ev) {
-				if lifecycle.Kind != apitypes.LifecycleItemFinished {
-					continue
-				}
-				require.Equal(t, apitypes.ItemStopped, lifecycle.Outcome,
-					"a stopped run must not settle a message")
-				require.Empty(t, lifecycle.Rows, "a quiet stop commits no rows")
-			}
+			wstypes.EventTypeMessageChunk, wstypes.EventTypeLifecycle:
 		case wstypes.EventTypeLaneStatus:
 			if !eventPayload[wstypes.LaneStatus](t, ev).Working {
 				idle = true
@@ -636,25 +644,27 @@ func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 		}
 	}
 
-	// Only the user row persisted — no error row, no assistant row.
-	rows := storedRows(t, sqlDB, "agent-cancel-stop")
-	require.Len(t, rows, 1, describe(rows))
-	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
-	require.Equal(t, "hi", rows[0].Content)
+	// Nothing was persisted: the stop preceded the durable start, so
+	// no row exists and the item stays accepted for recovery.
+	require.Empty(t, storedRows(t, sqlDB, "agent-cancel-stop"), "the stopped run committed nothing")
+	stoppedID := itemStates(t, sqlDB, "agent-cancel-stop")
+	require.Len(t, stoppedID, 1)
+	for id, state := range stoppedID {
+		require.Equal(t, "accepted", state, "item %s never settled", id)
+	}
 }
 
 // A fast stream coalesces: the answer costs fewer frames than it has
 // chunks, and content and order are unchanged.
 func TestStreamCoalescesFastChunks(t *testing.T) {
-	llm := sseOpenAI(t, "a", "b", "c", "d", "e")
-	defer llm.Close()
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "a", "b", "c", "d", "e"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-coalesce", "conn-1", sc, "hi")
+	itemID := submitStackEntry(t, mgr, "agent-coalesce", "conn-1", sc, "hi", &entry)
 
 	chunks := 0
 	var deltas strings.Builder
@@ -687,34 +697,14 @@ func TestStreamCoalescesFastChunks(t *testing.T) {
 }
 
 func TestInterruptMidStreamSettlesPartial(t *testing.T) {
-	flushed := make(chan struct{})
-	release := make(chan struct{})
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("partial ")))
-		flusher.Flush()
-		_, _ = w.Write([]byte(sseChunk("answer")))
-		flusher.Flush()
-		close(flushed)
-		// Hold the stream open: the user stops mid-answer.
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-	}))
-	defer llm.Close()
-	defer close(release)
-
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-		})
+	sess := testprovidertest.Session(t, heldText("mid", "partial ", "answer"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-stop", "conn-1", sc, "hi")
+	itemID := submitStackEntry(t, mgr, "agent-stop", "conn-1", sc, "hi", &entry)
 
 	// Wait until the streamed partial reached this client — a stop
 	// only preserves what the user has actually seen. Durable facts
@@ -766,7 +756,7 @@ func TestInterruptMidStreamSettlesPartial(t *testing.T) {
 		}
 	}
 
-	rows := storedRows(t, sqlDB, "agent-stop")
+	rows := storedRows(t, b.sqlDB, "agent-stop")
 	require.Len(t, rows, 2, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role)
@@ -777,36 +767,20 @@ func TestInterruptMidStreamSettlesPartial(t *testing.T) {
 // A stop before any output is a quiet stop: no error, no assistant
 // row — the user message stands alone until the next prompt.
 func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
-	arrived := make(chan struct{})
-	release := make(chan struct{})
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(arrived)
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	}))
-	defer llm.Close()
-	defer close(release)
-
-	target := llm.URL
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel: func(_ context.Context, _ *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-				return backend.ResolvedModel{BaseURL: target, APIKey: "sk-test", Model: "test-model"}, nil
-			},
-		})
+	// Two registered providers: the held first query, then the quick
+	// one the recovery prompt selects.
+	held := testprovidertest.Session(t, testprovider.Gate("held"))
+	fast := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "quick reply"))
+	b := newStackBackend(t)
+	heldEntry := registerProvider(t, b, held, apitypes.ProviderProtocolOpenAI, "sk-test")
+	fastEntry := registerProvider(t, b, fast, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-stop2", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-stop2", "conn-1", sc, "hi", &heldEntry)
 
-	select {
-	case <-arrived:
-	case <-time.After(5 * time.Second):
-		t.Fatal("query never reached the model")
-	}
+	waitForStackPosts(t, held, 1)
 
 	mgr.Interrupt("agent-stop2")
 
@@ -829,33 +803,26 @@ func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
 	}
 
 	// The user row stands alone — no assistant draft, no error row.
-	rows := storedRows(t, sqlDB, "agent-stop2")
+	rows := storedRows(t, b.sqlDB, "agent-stop2")
 	require.Len(t, rows, 1, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 
 	// The lane keeps serving: the next prompt runs and settles.
-	fast := fakeOpenAI(t, "quick reply")
-	defer fast.Close()
-	target = fast.URL
 	c2, sc2 := wsPair(t)
-	submit(t, mgr, "agent-stop2", "conn-2", sc2, "again")
+	submitStackEntry(t, mgr, "agent-stop2", "conn-2", sc2, "again", &fastEntry)
 	_, p := readUntilMessage(t, c2)
 	require.Equal(t, "quick reply", p.Content)
 }
 
 func TestRunSurvivesSubmittingConnectionLoss(t *testing.T) {
-	llm := fakeOpenAI(t, "survivor")
-	defer llm.Close()
-
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "survivor"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-outlive", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-outlive", "conn-1", sc, "hi", &entry)
 
 	// The submitting connection dies mid-run: the worker owns the
 	// run's lifetime, not the connection that submitted it.
@@ -863,7 +830,7 @@ func TestRunSurvivesSubmittingConnectionLoss(t *testing.T) {
 	closeConn(c)
 
 	require.Eventually(t, func() bool {
-		rows := storedRows(t, sqlDB, "agent-outlive")
+		rows := storedRows(t, b.sqlDB, "agent-outlive")
 		return len(rows) == 2 && rows[1].Content == "survivor"
 	}, 5*time.Second, 10*time.Millisecond, "the run must settle despite the submitter's loss")
 
@@ -922,7 +889,7 @@ type failingStart struct {
 	err error
 }
 
-func (f *failingStart) StartItem(ctx context.Context, agentID, itemID string) (*backend.ItemStart, *backend.JournalBatch, error) {
+func (f *failingStart) StartItem(_ context.Context, _, _ string, _ *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
 	return nil, nil, f.err
 }
 
@@ -930,19 +897,15 @@ func (f *failingStart) StartItem(ctx context.Context, agentID, itemID string) (*
 var errJournalWrite = errors.New("journal write unavailable")
 
 func TestQueuedPromptsRunOnePerRun(t *testing.T) {
-	llm := fakeOpenAI(t, "same reply")
-	defer llm.Close()
-
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "same reply"), testprovider.TextStream("resp-2", "final_answer", "same reply"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	first := submit(t, mgr, "agent-persist", "conn-1", sc, "hello")
-	second := submit(t, mgr, "agent-persist", "conn-1", sc, "again")
+	first := submitStackEntry(t, mgr, "agent-persist", "conn-1", sc, "hello", &entry)
+	second := submitStackEntry(t, mgr, "agent-persist", "conn-1", sc, "again", &entry)
 
 	// Two prompts, two runs: each is one model call with exactly
 	// its own text — never a joined batch. Each prompt's user row
@@ -959,7 +922,7 @@ func TestQueuedPromptsRunOnePerRun(t *testing.T) {
 	_, p = readUntilMessage(t, c)
 	require.Equal(t, second, p.ID)
 
-	rows := storedRows(t, sqlDB, "agent-persist")
+	rows := storedRows(t, b.sqlDB, "agent-persist")
 	require.Len(t, rows, 4, "user+assistant rows per run, one run per item: "+describe(rows))
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, "hello", rows[0].Content)
@@ -976,14 +939,15 @@ func TestQueuedPromptsRunOnePerRun(t *testing.T) {
 }
 
 func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
-	llm := fakeOpenAI(t, "ordered")
-	defer llm.Close()
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "ordered"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	// Park the answer row's journal write: the terminal event and the
 	// row are one transaction, so while the write is parked neither
-	// can exist.
-	sqlDB, runs := journalFor(t)
-	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	// can exist. The parked hook wraps the stack's own journal; every
+	// other seam stays the real backend's.
+	journal := &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}
 	parked := &parkedFinish{
 		LifecycleJournal: journal,
 		blocked:          make(chan struct{}),
@@ -992,13 +956,14 @@ func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
 	defer parked.unblock() // a write parked past the body drains at teardown
 	mgr := hookedManager(t,
 		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
+			GetAgentThread: b.runs.GetAgentThread,
+			ActiveThreadID: b.runs.ActiveThreadID,
+			ResolveModel:   b.runs.ResolveModel,
 		}, &journalHook{LifecycleJournal: parked})
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-order", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-order", "conn-1", sc, "hi", &entry)
 
 	select {
 	case <-parked.blocked:
@@ -1036,22 +1001,23 @@ func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
 	parked.unblock()
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "ordered", p.Content)
-	rows := storedRows(t, sqlDB, "agent-order")
+	rows := storedRows(t, b.sqlDB, "agent-order")
 	require.Len(t, rows, 2, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role)
 	require.Equal(t, "ordered", rows[1].Content)
 }
 
-func TestRunErrorPersistsUserThenErrorRow(t *testing.T) {
-	llm := fakeOpenAI(t, "never reached")
-	defer llm.Close()
-
+func TestRunResolveErrorSettlesItemBeforeStart(t *testing.T) {
+	// Resolver-failure stub, kept off the stack: the scenario injects a
+	// resolver-side failure, which the real resolver cannot produce
+	// on demand.
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		return backend.ResolvedModel{}, errors.New("read provider p-1: no rows")
 	}
 	mgr, sqlDB := journaledLane(t,
 		&agent.UserAgentManagerOptions{
 			GetAgentThread: emptyThread,
+			ActiveThreadID: fixedThreadID,
 			ResolveModel:   resolver,
 		})
 
@@ -1059,32 +1025,32 @@ func TestRunErrorPersistsUserThenErrorRow(t *testing.T) {
 
 	itemID := submit(t, mgr, "agent-errrow", "conn-1", sc, "hello")
 
-	terminal := readTerminal(t, c, itemID)
-	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
-	require.Len(t, terminal.Rows, 1)
+	// The resolve failure precedes the durable start: no thread row can
+	// carry it, so the transient error frame is the report — and the
+	// item settles failed rather than staying accepted for a restart
+	// to resurrect.
+	failure := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
+	require.Equal(t, itemID, failure.RunID)
+	require.Equal(t, "read provider p-1: no rows", failure.Message)
 
-	// The failure lands as an error row after the user row, and the
-	// terminal event carries that row — live and reloaded state
-	// converge on it.
-	rows := storedRows(t, sqlDB, "agent-errrow")
-	require.Len(t, rows, 2, describe(rows))
-	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
-	require.Equal(t, "hello", rows[0].Content)
-	require.Equal(t, apitypes.ThreadRoleError, rows[1].Role)
-	require.Equal(t, itemID, rows[1].RunID, "the error row names its run like every other row")
-	require.Equal(t, "read provider p-1: no rows", rows[1].Content)
-	require.NotEmpty(t, terminal.Rows[0].ID)
-	require.Equal(t, terminal.Rows[0].ID, rows[1].ID, "the terminal event names the stored error row")
+	// Nothing was written to the thread; the item is terminal.
+	require.Empty(t, storedRows(t, sqlDB, "agent-errrow"), "a pre-start failure must write no row")
+	require.Equal(t, "failed", itemStates(t, sqlDB, "agent-errrow")[itemID])
 }
 
 func TestRunErrorPersistsBeforeEvent(t *testing.T) {
-	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		return backend.ResolvedModel{}, errors.New("read provider p-1: no rows")
-	}
-	// Park the failed outcome's journal write — the error row and its
-	// terminal event are one transaction.
-	sqlDB, runs := journalFor(t)
-	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	// A model that answers 500 fails the run after its item started:
+	// the error row and the failed outcome are one transaction, so
+	// neither exists while the write is parked and the terminal event
+	// never outruns it.
+	sess := testprovidertest.Session(t,
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+
+	journal := &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}
 	parked := &parkedFinish{
 		LifecycleJournal: journal,
 		blocked:          make(chan struct{}),
@@ -1093,24 +1059,25 @@ func TestRunErrorPersistsBeforeEvent(t *testing.T) {
 	defer parked.unblock()
 	mgr := hookedManager(t,
 		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   resolver,
+			ResolveModel:   b.runs.ResolveModel,
+			GetAgentThread: b.runs.GetAgentThread,
+			ActiveThreadID: b.runs.ActiveThreadID,
 		}, &journalHook{LifecycleJournal: parked})
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-errorder", "conn-1", sc, "hello")
+	itemID := submitStackEntry(t, mgr, "agent-errorder", "conn-1", sc, "hello", &entry)
 
 	select {
 	case <-parked.blocked:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the failed outcome never reached the journal")
 	}
-	// While the outcome write is parked, the failure must not be on
-	// the wire — a client acting on the event would miss the row. The
-	// probe is a disposable subscribed connection: a timed-out read
-	// closes a coder/websocket conn, and the submitting conn still
-	// has to deliver the settlement.
+	// While the settlement write is parked, the failure must not be on
+	// the wire — a client acting on the frame would outrun the write
+	// the lane still owes. The probe is a disposable subscribed
+	// connection: a timed-out read closes a coder/websocket conn, and
+	// the submitting conn still has to deliver the settlement.
 	_, probe := wsPair(t)
 	subscribe(mgr, "agent-errorder", "conn-2", probe)
 	deadline := time.Now().Add(150 * time.Millisecond)
@@ -1133,94 +1100,104 @@ func TestRunErrorPersistsBeforeEvent(t *testing.T) {
 	parked.unblock()
 	terminal := readTerminal(t, c, itemID)
 	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
-	rows := storedRows(t, sqlDB, "agent-errorder")
+
+	rows := storedRows(t, b.sqlDB, "agent-errorder")
 	require.Len(t, rows, 2, describe(rows))
+	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, apitypes.ThreadRoleError, rows[1].Role)
-	require.Equal(t, terminal.Rows[0].ID, rows[1].ID, "the terminal event names the stored error row")
+	require.Equal(t, itemID, rows[1].RunID, "the error row names its run like every other row")
+	require.NotEmpty(t, rows[1].Content)
+	require.Equal(t, "failed", itemStates(t, b.sqlDB, "agent-errorder")[itemID])
 }
 
 func TestRunErrorSinkFailureStaysTransient(t *testing.T) {
-	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		return backend.ResolvedModel{}, errors.New("read provider p-1: no rows")
-	}
-	// The outcome write fails like a sick database: nothing durable
-	// can settle the item, so the failure must stay transient.
-	sqlDB, runs := journalFor(t)
-	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
-	hook := &journalHook{LifecycleJournal: journal}
+	// The started run's outcome write fails like a sick database:
+	// nothing durable can settle the item, so the failure must stay
+	// transient — the user row stands and the item waits for recovery.
+	sess := testprovidertest.Session(t,
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+
+	hook := &journalHook{LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}}
 	hook.finishItem = func(ctx context.Context, agentID, itemID, outcome, reason string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 		return nil, errJournalWrite
 	}
 	mgr := hookedManager(t,
 		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   resolver,
+			ResolveModel:   b.runs.ResolveModel,
+			GetAgentThread: b.runs.GetAgentThread,
+			ActiveThreadID: b.runs.ActiveThreadID,
 		}, hook)
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-errsink", "conn-1", sc, "hello")
+	itemID := submitStackEntry(t, mgr, "agent-errsink", "conn-1", sc, "hello", &entry)
 
-	// The durable user row landed; the outcome's failed write leaves
-	// the failure transient: the event keeps the original cause.
+	// The outcome's failed write leaves the failure transient: the event
+	// keeps the original cause, not a generic placeholder.
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
-	require.Equal(t, "read provider p-1: no rows", p.Message)
+	require.Contains(t, p.Message, "500", "the transient event must keep the provider's failure cause")
 	require.Equal(t, itemID, p.RunID)
 
-	// Nothing durable claims the failure: the user row stands alone
-	// and the item stays unresolved for recovery to settle.
-	rows := storedRows(t, sqlDB, "agent-errsink")
+	// The start's user row stands; nothing claims the failure, so the
+	// item stays started for recovery to settle.
+	rows := storedRows(t, b.sqlDB, "agent-errsink")
 	require.Len(t, rows, 1, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
-	require.Equal(t, "started", itemStates(t, sqlDB, "agent-errsink")[itemID])
+	require.Equal(t, "started", itemStates(t, b.sqlDB, "agent-errsink")[itemID])
 }
 
 func TestRunStreamErrorPersistsErrorRow(t *testing.T) {
 	// A model that answers 500 fails the query itself — a later
 	// failure exit than the resolver.
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer llm.Close()
-
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-		})
+	sess := testprovidertest.Session(t,
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""),
+		testprovider.JSONReply(http.StatusInternalServerError, ""))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-errstream", "conn-1", sc, "hello")
+	itemID := submitStackEntry(t, mgr, "agent-errstream", "conn-1", sc, "hello", &entry)
 
 	terminal := readTerminal(t, c, itemID)
 	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
-	rows := storedRows(t, sqlDB, "agent-errstream")
+	rows := storedRows(t, b.sqlDB, "agent-errstream")
 	require.Len(t, rows, 2, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleError, rows[1].Role)
+	require.Equal(t, itemID, rows[1].RunID, "the error row names its run like every other row")
 	require.Equal(t, terminal.Rows[0].Content, rows[1].Content)
 	require.Equal(t, terminal.Rows[0].ID, rows[1].ID, "the terminal event names the stored error row")
 	require.NotEmpty(t, rows[1].Content)
 }
 
 func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
-	llm := newScriptedLLM(t, sseChunk("never reached"))
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	// The user-row write fails like a sick database: a prompt that
-	// cannot become durable never reaches the model.
-	sqlDB, runs := journalFor(t)
-	journal := &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
+	// cannot become durable never reaches the model. The failing hook
+	// wraps the stack's own journal; every other seam stays the real
+	// backend's.
+	journal := &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}
 	mgr := hookedManager(t,
 		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
+			GetAgentThread: b.runs.GetAgentThread,
+			ActiveThreadID: b.runs.ActiveThreadID,
+			ResolveModel:   b.runs.ResolveModel,
 		}, &journalHook{LifecycleJournal: &failingStart{
 			LifecycleJournal: journal, err: errJournalWrite,
 		}})
 
 	c, sc := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-sinkfail", "conn-1", sc, "hi")
+	itemID := submitStackEntry(t, mgr, "agent-sinkfail", "conn-1", sc, "hi", &entry)
 
 	// The run fails at message level naming the write — transiently:
 	// the item never started, so no durable outcome exists to carry
@@ -1228,11 +1205,36 @@ func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
 	require.Contains(t, p.Message, "persist item start")
 	require.Contains(t, p.Message, errJournalWrite.Error())
-	require.Empty(t, llm.requests(), "the model must not be called")
+	require.Empty(t, stackRequests(t, sess, http.MethodPost, "/responses"), "the model must not be called")
 
 	// Nothing durable: the user row rolled back with the failed start.
-	rows := storedRows(t, sqlDB, "agent-sinkfail")
+	rows := storedRows(t, b.sqlDB, "agent-sinkfail")
 	require.Empty(t, rows, describe(rows))
-	require.Equal(t, "accepted", itemStates(t, sqlDB, "agent-sinkfail")[itemID],
+	require.Equal(t, "accepted", itemStates(t, b.sqlDB, "agent-sinkfail")[itemID],
 		"the never-started item stays accepted for restart recovery")
+}
+
+// A provider credential the pattern battery cannot recognize is still a
+// known value for the run: an endpoint that echoes it in an error body
+// never gets it into a stored or streamed failure.
+func TestProviderKeyEchoScrubsFromRunError(t *testing.T) {
+	const key = "tenant-custom-key-7f2c9"
+	body := `{"error":{"message":"credentials ` + key + ` rejected"}}`
+	sess := testprovidertest.Session(t,
+		testprovider.JSONReply(http.StatusInternalServerError, body),
+		testprovider.JSONReply(http.StatusInternalServerError, body),
+		testprovider.JSONReply(http.StatusInternalServerError, body))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, key)
+	mgr := stackManager(t, b, nil)
+
+	c, sc := wsPair(t)
+	submitStackEntry(t, mgr, "agent-keyecho", "conn-1", sc, "hi", &entry)
+
+	failure := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
+	require.Contains(t, failure.Message, "rejected", "the endpoint's body must reach the failure")
+	require.NotContains(t, failure.Message, key, "the run's credential must be redacted")
+	for _, row := range storedRows(t, b.sqlDB, "agent-keyecho") {
+		require.NotContains(t, row.Payload, key, "no stored row may carry the credential: "+row.Payload)
+	}
 }

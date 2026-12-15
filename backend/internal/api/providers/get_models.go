@@ -30,8 +30,13 @@ func GetModels(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 				return err
 			}
-			models := systemModels(r.Context(), row.BaseUrl,
-				providerKey(r.Context(), vaultStore, row.ID))
+			key, err := providerKey(r.Context(), vaultStore, row.ID)
+			if err != nil {
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+				return err
+			}
+			models := systemModels(r.Context(), row.BaseUrl, key,
+				apitypes.ProviderProtocol(row.Protocol))
 			entries := mergeEntries(row.ID, custom, systemModelIDs(models))
 			if len(entries) == 0 {
 				continue

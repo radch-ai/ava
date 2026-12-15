@@ -8,7 +8,8 @@ package agent
 import (
 	"github.com/coder/websocket"
 
-	"github.com/radch-ai/ava/backend"
+	"github.com/cloudwego/eino/schema"
+
 	"github.com/radch-ai/ava/gateway/wstypes"
 )
 
@@ -60,8 +61,8 @@ func Subscribe(m *UserAgentManager, agentID, connID string, conn *websocket.Conn
 
 // ReduceForSummary exposes the summarization reduction so the
 // agent_test suite can pin its projection rules as a plain unit.
-func ReduceForSummary(records []backend.AgentThreadMessage) []backend.AgentThreadMessage {
-	return reduceForSummary(records)
+func ReduceForSummary(msgs []*schema.AgenticMessage) []*schema.AgenticMessage {
+	return reduceForSummary(msgs)
 }
 
 // OmittedToolNote exposes the neutral omission marker for the same

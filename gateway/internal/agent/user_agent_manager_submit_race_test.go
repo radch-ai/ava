@@ -8,9 +8,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,22 +23,50 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/sqlstore"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
+// raceMasterKey seals the race test's vault entries.
+var raceMasterKey = []byte("race-master-key-0123456789abcdef")
+
+// registerRaceProvider adds the fixture through the real provider API
+// and returns the selection a prompt submits.
+func registerRaceProvider(t *testing.T, api http.Handler, baseURL string) apitypes.ModelEntry {
+	t.Helper()
+	body, err := json.Marshal(apitypes.CreateProviderRequest{
+		Name: "race-fixture", BaseURL: baseURL,
+		Protocol: string(apitypes.ProviderProtocolOpenAI), APIKey: "sk-test",
+	})
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/providers", strings.NewReader(string(body))))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var created apitypes.CreateProviderResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	return apitypes.ModelEntry{ProviderID: created.ID, ID: "test-model"}
+}
+
 func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
-	// One plain SSE answer per request: every run settles, so the
-	// only way a prompt goes missing is a stranded admission.
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte("data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"m\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n"))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	defer llm.Close()
-	resolver := func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		return backend.ResolvedModel{BaseURL: llm.URL, APIKey: "sk-test", Model: "test-model"}, nil
+	// One plain answer per request: every run settles, so the only way
+	// a prompt goes missing is a stranded admission.
+	replies := make([]testprovider.Reply, 64)
+	for i := range replies {
+		replies[i] = testprovider.TextStream("resp-"+strconv.Itoa(i), "final_answer", "ok")
 	}
+	session := testprovidertest.Session(t, replies...)
+
+	// The model path is the production one: the fixture registers
+	// through the same API the UI calls, and resolution runs the real
+	// backend's resolver.
+	sqlDB, err := sqlstore.OpenSQLite(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	api, _, runs, err := backend.New(sqlDB, zerolog.Nop(), raceMasterKey,
+		backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	require.NoError(t, err)
+	entry := registerRaceProvider(t, api, session.URL())
 
 	journal := newFakeJournal()
 
@@ -45,13 +76,15 @@ func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
 	// Constructed directly (whitebox): this package-internal test drives
 	// m.state and the worker loop the suite builders cannot reach.
 	m := NewUserAgentManager(zerolog.Nop(), &UserAgentManagerOptions{
-		ResolveModel: resolver,
+		ResolveModel: runs.ResolveModel,
 		Journal:      journal,
-		GetAgentThread: func(context.Context, string) ([]backend.AgentThreadMessage, error) {
-			return nil, nil
+		// The thread seams are stubs: this test pins the admission
+		// race, not the history the model replays.
+		ActiveThreadID: func(context.Context, string) (string, error) { return "thread-stub", nil },
+		GetAgentThread: func(context.Context, string, string) (backend.AgentThread, error) {
+			return backend.AgentThread{}, nil
 		},
 	})
-
 	s := m.state("agent-race")
 	s.workerMu.Lock()
 	s.worker = m.newWorker(s)
@@ -64,7 +97,7 @@ func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := m.Submit("agent-race", fmt.Sprintf("hi-%d", i), nil, "")
+			_, err := m.Submit("agent-race", fmt.Sprintf("hi-%d", i), &entry, "")
 			accepted[i] = err == nil
 		}()
 	}

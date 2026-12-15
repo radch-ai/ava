@@ -19,7 +19,7 @@ import (
 // Absent fields are no-ops; a withheld apiKey keeps the stored key.
 func TestUpdateProviderPatchKeepsAbsentFields(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := noAuthURL(t)
+	url := keylessOpenAI(t).URL()
 	created := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Mistral","baseUrl":"`+url+`"}`)
 	id := createdID(t, created)
@@ -27,9 +27,78 @@ func TestUpdateProviderPatchKeepsAbsentFields(t *testing.T) {
 	if patch.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", patch.Code)
 	}
-	want := `{"id":"` + id + `","name":"Mistral Pro","baseUrl":"` + url + `","hasKey":false,"models":[]}`
+	want := `{"id":"` + id + `","name":"Mistral Pro","baseUrl":"` + url + `","protocol":"openai","hasKey":false,"models":[]}`
 	if got := body(patch); got != want {
 		t.Errorf("body = %s, want %s", got, want)
+	}
+}
+
+// A protocol patch is validated and saved; an absent field keeps the
+// stored protocol.
+func TestUpdateProviderProtocol(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	url := anthropicFixture(t, "").URL()
+	created := do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Claude","baseUrl":"`+url+`","protocol":"anthropic"}`)
+	id := createdID(t, created)
+
+	patch := do(t, sqlDB, http.MethodPatch, "/providers/"+id, `{"name":"Claude 2"}`)
+	if patch.Code != http.StatusOK {
+		t.Fatalf("rename status = %d, want 200", patch.Code)
+	}
+	if want := `"protocol":"anthropic"`; !containsStr(body(patch), want) {
+		t.Errorf("rename body = %s, want it to keep %s", body(patch), want)
+	}
+
+	// A protocol switch re-probes, and one fixture session speaks one
+	// protocol: the patch moves the base URL to the OpenAI session too.
+	openaiURL := keylessOpenAI(t).URL()
+	patch = do(t, sqlDB, http.MethodPatch, "/providers/"+id,
+		`{"protocol":"openai","baseUrl":"`+openaiURL+`"}`)
+	if patch.Code != http.StatusOK {
+		t.Fatalf("protocol patch status = %d, want 200", patch.Code)
+	}
+	if want := `"protocol":"openai"`; !containsStr(body(patch), want) {
+		t.Errorf("protocol body = %s, want %s", body(patch), want)
+	}
+	var protocol string
+	if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
+		t.Fatalf("read protocol: %v", err)
+	}
+	if protocol != "openai" {
+		t.Errorf("stored protocol = %q, want openai", protocol)
+	}
+
+	// An explicit empty protocol is not "absent": it must not fall
+	// through the create default and rewrite the row.
+	for _, raw := range []string{`""`, `"   "`} {
+		patch = do(t, sqlDB, http.MethodPatch, "/providers/"+id, `{"protocol":`+raw+`}`)
+		if patch.Code != http.StatusBadRequest {
+			t.Fatalf("empty protocol %s status = %d, want 400", raw, patch.Code)
+		}
+		if got, want := body(patch), `{"message":"protocol must be openai or anthropic"}`; got != want {
+			t.Errorf("empty protocol body = %s, want %s", got, want)
+		}
+		if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
+			t.Fatalf("read protocol: %v", err)
+		}
+		if protocol != "openai" {
+			t.Errorf("stored protocol after empty patch = %q, want openai (unchanged)", protocol)
+		}
+	}
+
+	patch = do(t, sqlDB, http.MethodPatch, "/providers/"+id, `{"protocol":"bogus"}`)
+	if patch.Code != http.StatusBadRequest {
+		t.Fatalf("bogus status = %d, want 400", patch.Code)
+	}
+	if got, want := body(patch), `{"message":"protocol must be openai or anthropic"}`; got != want {
+		t.Errorf("bogus body = %s, want %s", got, want)
+	}
+	if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
+		t.Fatalf("read protocol: %v", err)
+	}
+	if protocol != "openai" {
+		t.Errorf("stored protocol after rejection = %q, want openai (nothing saved)", protocol)
 	}
 }
 
@@ -37,7 +106,7 @@ func TestUpdateProviderPatchKeepsAbsentFields(t *testing.T) {
 // clears the custom models.
 func TestUpdateProviderModelsReplace(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := noAuthURL(t)
+	url := keylessOpenAI(t).URL()
 	created := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Fake","baseUrl":"`+url+`"}`)
 	id := createdID(t, created)
@@ -47,7 +116,7 @@ func TestUpdateProviderModelsReplace(t *testing.T) {
 	if patch.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", patch.Code)
 	}
-	want := `{"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","hasKey":false,"models":[{"id":"f/m1"},{"id":"f/m2"}]}`
+	want := `{"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","protocol":"openai","hasKey":false,"models":[{"id":"f/m1"},{"id":"f/m2"}]}`
 	if got := body(patch); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -72,7 +141,7 @@ func TestUpdateProviderModelsReplace(t *testing.T) {
 // and the GET catalog carries the values back.
 func TestUpdateProviderModelWindowsReplace(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := noAuthURL(t)
+	url := keylessOpenAI(t).URL()
 	created := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Fake","baseUrl":"`+url+`"}`)
 	id := createdID(t, created)
@@ -111,7 +180,7 @@ func TestUpdateProviderModelWindowsReplace(t *testing.T) {
 func TestUpdateProviderModelEntriesValidation(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Fake","baseUrl":"`+noAuthURL(t)+`"}`)
+		`{"name":"Fake","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
 	id := createdID(t, created)
 
 	cases := []struct {
@@ -171,7 +240,7 @@ func TestUpdateProviderModelEntriesValidation(t *testing.T) {
 // nothing (the write is one atomic statement).
 func TestUpdateProviderModelOwnedByAnother(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := noAuthURL(t)
+	url := keylessOpenAI(t).URL()
 	first := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"One","baseUrl":"`+url+`"}`)
 	id1 := createdID(t, first)
@@ -203,7 +272,7 @@ func TestUpdateProviderModelOwnedByAnother(t *testing.T) {
 // first: a rejected or detached key changes nothing, a good one
 // saves.
 func TestUpdateProviderProbe(t *testing.T) {
-	url := fakeProvider(t).URL
+	url := keyedOpenAI(t).URL()
 
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
@@ -220,7 +289,7 @@ func TestUpdateProviderProbe(t *testing.T) {
 	}
 	// Nothing saved: the stored key survives.
 	rec = do(t, sqlDB, http.MethodGet, "/providers", "")
-	if want := `"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","hasKey":true`; !containsStr(body(rec), want) {
+	if want := `"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","protocol":"openai","hasKey":true`; !containsStr(body(rec), want) {
 		t.Errorf("rejected key was saved: %s", body(rec))
 	}
 
@@ -244,41 +313,12 @@ func TestUpdateProviderProbe(t *testing.T) {
 	}
 }
 
-// Repointing a provider to a different endpoint discards the departed
-// endpoint's learned limits — the overflow errors that stated them no
-// longer speak for the row. A patch that keeps the endpoint keeps them.
-func TestUpdateProviderRepointClearsDiscoveredWindows(t *testing.T) {
-	sqlDB := testdb.Open(t, true)
-	if _, err := sqlDB.Exec(
-		`INSERT INTO providers (id, name, base_url, discovered_context_windows)
-		 VALUES ('mv-1', 'Moved', ?, '{"cap-a":128000,"cap-b":8192}')`, noAuthURL(t)); err != nil {
-		t.Fatalf("seed provider: %v", err)
-	}
-
-	// A patch that does not move the endpoint keeps the learned limits.
-	rec := do(t, sqlDB, http.MethodPatch, "/providers/mv-1", `{"name":"Moved 2"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("rename status = %d, want 200", rec.Code)
-	}
-	if got, want := storedWindows(t, sqlDB, "mv-1"), `{"cap-a":128000,"cap-b":8192}`; got != want {
-		t.Fatalf("windows after rename = %s, want %s", got, want)
-	}
-
-	rec = do(t, sqlDB, http.MethodPatch, "/providers/mv-1", `{"baseUrl":"`+noAuthURL(t)+`"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("repoint status = %d, want 200", rec.Code)
-	}
-	if got, want := storedWindows(t, sqlDB, "mv-1"), `{}`; got != want {
-		t.Fatalf("windows after repoint = %s, want %s — departed limits must not survive the move", got, want)
-	}
-}
-
 // A create body is size-capped like a patch: a fast oversized upload
 // fails the decode instead of costing memory.
 func TestCreateProviderRejectsOversizedBody(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Big","baseUrl":"`+noAuthURL(t)+`","apiKey":"`+strings.Repeat("a", 2<<20)+`"}`)
+		`{"name":"Big","baseUrl":"`+keylessOpenAI(t).URL()+`","apiKey":"`+strings.Repeat("a", 2<<20)+`"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("oversized create status = %d, want 400", rec.Code)
 	}
@@ -289,7 +329,7 @@ func TestCreateProviderRejectsOversizedBody(t *testing.T) {
 func TestUpdateProviderClearKey(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Local","baseUrl":"`+noAuthURL(t)+`","apiKey":"k-1"}`)
+		`{"name":"Local","baseUrl":"`+keylessOpenAI(t).URL()+`","apiKey":"k-1"}`)
 	id := createdID(t, created)
 
 	rec := do(t, sqlDB, http.MethodPatch, "/providers/"+id, `{"apiKey":""}`)
@@ -311,7 +351,7 @@ func TestUpdateProviderClearKey(t *testing.T) {
 // A baseUrl patch re-probes with the stored key: moving to a dead
 // URL changes nothing.
 func TestUpdateProviderBaseUrlReprobes(t *testing.T) {
-	url := fakeProvider(t).URL
+	url := keyedOpenAI(t).URL()
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Fake","baseUrl":"`+url+`","apiKey":"k-1"}`)
@@ -361,4 +401,63 @@ func containsStr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// A protocol change re-probes the effective route: an OpenAI-only
+// endpoint rejects the Anthropic listing, and the patch changes
+// nothing.
+func TestUpdateProviderProtocolReprobes(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	url := keylessOpenAI(t).URL()
+	created := do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Dual","baseUrl":"`+url+`"}`)
+	id := createdID(t, created)
+
+	rec := do(t, sqlDB, http.MethodPatch, "/providers/"+id, `{"protocol":"anthropic"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body %s)", rec.Code, body(rec))
+	}
+	var protocol string
+	if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
+		t.Fatalf("read protocol: %v", err)
+	}
+	if protocol != "openai" {
+		t.Errorf("stored protocol = %q, want openai (rejected patch changed nothing)", protocol)
+	}
+}
+
+// The row and its key follow one transaction: a failed key write leaves
+// the previous name, connection, and credential untouched.
+func TestUpdateProviderKeyWriteFailureLeavesRowUnchanged(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	base := keylessOpenAI(t).URL()
+	created := do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Fake","baseUrl":"`+base+`","apiKey":"old-key"}`)
+	id := createdID(t, created)
+	var oldEnvelope string
+	if err := sqlDB.QueryRow(
+		`SELECT envelope FROM vault_entries WHERE name = ?`, ProviderEntryName(id)).Scan(&oldEnvelope); err != nil {
+		t.Fatalf("read old envelope: %v", err)
+	}
+	if _, err := sqlDB.Exec(
+		`CREATE TRIGGER fail_vault_update BEFORE UPDATE ON vault_entries
+		 BEGIN SELECT RAISE(ABORT, 'vault write failed'); END;`); err != nil {
+		t.Fatalf("install trigger: %v", err)
+	}
+	rec := do(t, sqlDB, http.MethodPatch, "/providers/"+id,
+		`{"name":"Renamed","apiKey":"new-key"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("update with a failing key write = %d, want 500 (body %s)", rec.Code, body(rec))
+	}
+	var name, gotBase, envelope string
+	if err := sqlDB.QueryRow(
+		`SELECT p.name, p.base_url, v.envelope FROM providers p
+		 JOIN vault_entries v ON v.name = ?
+		 WHERE p.id = ?`, ProviderEntryName(id), id).Scan(&name, &gotBase, &envelope); err != nil {
+		t.Fatalf("read provider: %v", err)
+	}
+	if name != "Fake" || gotBase != base || envelope != oldEnvelope {
+		t.Fatalf("after a failed key write name=%q base=%q envelopeChanged=%v, want the old row",
+			name, gotBase, envelope != oldEnvelope)
+	}
 }

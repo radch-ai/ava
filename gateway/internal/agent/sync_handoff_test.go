@@ -9,8 +9,7 @@ package agent_test
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,8 +18,12 @@ import (
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // readSyncReady performs one synchronization hand-off at the agent's
@@ -46,15 +49,20 @@ func readSyncReady(t *testing.T, mgr *agent.UserAgentManager, agentID, connID st
 }
 
 func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
-	url, release := gatedStream(t)
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: fixedResolver(url)})
+	stream := testprovider.MessageItemEvents(0, "msg_1", "final_answer", "par ", "tial")
+	stream[3].Hold = "mid" // the second delta waits: the prefix ends at "par "
+	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, stream...)
+	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
+	sess := testprovidertest.Session(t, testprovider.Stream(events...))
+	llm := stackSessionMock(t, sess)
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c1, sc1 := wsPair(t)
 	c2, sc2 := wsPair(t)
 
-	itemID := submit(t, mgr, "agent-join", "conn-1", sc1, "hi")
+	itemID := submitStackEntry(t, mgr, "agent-join", "conn-1", sc1, "hi", &entry)
 
 	// conn-1 confirms the first chunk is on the wire; the prefix is now
 	// replayable.
@@ -69,7 +77,7 @@ func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
 	require.EqualValues(t, 1, firstSeq, "the stream's first chunk is sequence 1")
 
 	ready := readSyncReady(t, mgr, "agent-join", "conn-2", sc2, c2)
-	close(release)
+	llm.OpenGate("mid")
 
 	// The ready frame carries the running item, its current text, and the
 	// sequence that text ends at.
@@ -101,8 +109,8 @@ func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
 // A hand-off for a position the head already passed must say so, so the
 // caller closes the connection instead of claiming readiness.
 func TestHandOffRefusesStalePosition(t *testing.T) {
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: fixedResolver("http://unused")})
+	b := newStackBackend(t)
+	mgr := stackManager(t, b, nil)
 	_, sc := wsPair(t)
 	// An admission advances the committed head.
 	_, err := mgr.Submit("agent-stale", "hello", nil, "")
@@ -127,8 +135,8 @@ func TestHandOffRefusesStalePosition(t *testing.T) {
 // Handing off to an agent with no worker and no work still subscribes: the
 // queue outlives the worker.
 func TestHandOffWithoutWorkerSubscribes(t *testing.T) {
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: fixedResolver("http://unused")})
+	b := newStackBackend(t)
+	mgr := stackManager(t, b, nil)
 	c, sc := wsPair(t)
 	ready := readSyncReady(t, mgr, "agent-nolane", "conn-1", sc, c)
 
@@ -145,33 +153,36 @@ func TestHandOffWithoutWorkerSubscribes(t *testing.T) {
 // connection continues — no gap (a chunk lost between cut and
 // registration), no duplicate, no close.
 func TestHandOffChunkContiguity(t *testing.T) {
-	stop := make(chan struct{})
-	var chunks atomic.Int64
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		ticker := time.NewTicker(5 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				_, _ = w.Write([]byte("data: [DONE]\n\n"))
-				flusher.Flush()
-				return
-			case <-ticker.C:
-				_, _ = w.Write([]byte(sseChunk("x")))
-				flusher.Flush()
-				chunks.Add(1)
-			}
-		}
-	}))
-	t.Cleanup(llm.Close)
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	const contiguityChunks = 400
+	deltas := make([]string, contiguityChunks)
+	for i := range deltas {
+		deltas[i] = "x"
+	}
+	stream := testprovider.MessageItemEvents(0, "msg_1", "final_answer", deltas...)
+	for i := range contiguityChunks {
+		stream[2+i].Hold = "chunk-" + strconv.Itoa(i)
+	}
+	stream[2+contiguityChunks].Hold = "end" // the answer closes only after the joins
+	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, stream...)
+	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
+	sess := testprovidertest.Session(t, testprovider.Stream(events...))
+	llm := stackSessionMock(t, sess)
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c1, sc1 := wsPair(t)
-	submit(t, mgr, "agent-join", "conn-1", sc1, "hi")
+	submitStackEntry(t, mgr, "agent-join", "conn-1", sc1, "hi", &entry)
+	next := 0
+	openChunks := func(n int) {
+		for range n {
+			if next < contiguityChunks {
+				llm.OpenGate("chunk-" + strconv.Itoa(next))
+				next++
+			}
+		}
+	}
+	openChunks(1)
 	for {
 		if ev := readEvent(t, c1); ev.Type == wstypes.EventTypeMessageChunk {
 			break // the stream is live and flushing
@@ -187,6 +198,7 @@ func TestHandOffChunkContiguity(t *testing.T) {
 			fmt.Sprintf("join-%d", i), sc2, head)
 		require.NoError(t, err)
 		require.True(t, registered)
+		openChunks(1) // supply the chunk the joiner must see next
 		var prefix *wstypes.RunPrefix
 		for prefix == nil {
 			ev := readEvent(t, c2)
@@ -197,27 +209,88 @@ func TestHandOffChunkContiguity(t *testing.T) {
 		}
 		require.NotNil(t, prefix, "join %d: mid-run hand-off must carry a prefix", i)
 		// The first chunk after ready must continue the prefix exactly.
-		last := prefix.LastSeq
-		for range 3 {
-			var chunk wstypes.MessageChunkEvent
-			for {
-				ev := readEvent(t, c2)
-				if ev.Type != wstypes.EventTypeMessageChunk {
-					continue
-				}
-				chunk = eventPayload[wstypes.MessageChunkEvent](t, ev)
-				break
+		var chunk wstypes.MessageChunkEvent
+		for {
+			ev := readEvent(t, c2)
+			if ev.Type != wstypes.EventTypeMessageChunk {
+				continue
 			}
-			require.Equal(t, last+1, chunk.Seq,
-				"join %d: chunk after prefix last_seq %d must be contiguous", i, last)
-			last = chunk.Seq
+			chunk = eventPayload[wstypes.MessageChunkEvent](t, ev)
+			break
 		}
+		require.Equal(t, prefix.LastSeq+1, chunk.Seq,
+			"join %d: chunk after prefix last_seq %d must be contiguous", i, prefix.LastSeq)
 		// The pair's cleanup closes the client end; further writes to
 		// the registered server end fail silently, as production does.
 		require.NoError(t, c2.Close(websocket.StatusNormalClosure, "done"))
 	}
 
-	close(stop)
+	openChunks(contiguityChunks)
+	llm.OpenGate("end")
 	_, msg := readUntilMessage(t, c1)
-	require.Equal(t, strings.Repeat("x", int(chunks.Load())), msg.Content)
+	require.Equal(t, strings.Repeat("x", contiguityChunks), msg.Content)
+}
+
+// A send-now that interrupts a run during its pre-start thread load
+// settles it as a quiet stop with no row written; the worker moves on to
+// the next item's pre-prompt check. A device that synchronizes in that
+// window must not be handed a prefix naming the stopped item.
+func TestHandOffAfterPreStartStopCarriesNoPrefix(t *testing.T) {
+	llm := newContextMock(t,
+		testprovider.TextStream("resp-1", "final_answer", "never reached"),
+		testprovider.TextStream("resp-2", "final_answer", "second"))
+	b := contextStack(t, "agent-prestop")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+
+	started := make(chan struct{})
+	entered2 := make(chan struct{})
+	release := make(chan struct{})
+	var loads atomic.Int32
+	replay := func(ctx context.Context, _ string, _ string) (backend.AgentThread, error) {
+		switch loads.Add(1) {
+		case 1:
+			close(started)
+		case 2:
+			close(entered2)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			return backend.AgentThread{}, ctx.Err()
+		}
+		return backend.AgentThread{}, nil
+	}
+	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+		ResolveModel:   failFirstStackResolver(b.runs),
+		ActiveThreadID: b.runs.ActiveThreadID,
+		GetAgentThread: replay,
+	}, &journalHook{LifecycleJournal: b.runs})
+	defer close(release)
+
+	c, sc := wsPair(t)
+	_ = c
+	submitStackEntry(t, mgr, "agent-prestop", "conn-1", sc, "hi", &entry)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the run never reached the parked thread load (loads: %d)", loads.Load())
+	}
+	second := submitStackEntry(t, mgr, "agent-prestop", "conn-1", sc, "second", &entry)
+
+	// Send-now interrupts the first run while it is still loading its
+	// thread, before its durable start.
+	_, err := mgr.SendNow("agent-prestop", second, &entry)
+	require.NoError(t, err)
+	select {
+	case <-entered2:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the next item's pre-prompt check never ran (loads: %d, states: %v)",
+			loads.Load(), itemStates(t, b.sqlDB, "agent-prestop"))
+	}
+
+	c2, sc2 := wsPair(t)
+	ready := readSyncReady(t, mgr, "agent-prestop", "conn-2", sc2, c2)
+	require.Nil(t, ready.Prefix, "a stopped pre-start run must not leave a prefix")
 }

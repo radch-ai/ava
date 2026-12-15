@@ -7,9 +7,10 @@ package backend_test
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/cloudwego/eino/schema"
 
 	"github.com/rs/zerolog"
 
@@ -20,8 +21,8 @@ import (
 )
 
 // callDecl is the declaration shorthand the fixtures below use.
-func callDecl(id, name string) backend.AgentThreadCall {
-	return backend.AgentThreadCall{ID: id, Name: name, Arguments: `{}`}
+func callDecl(id, name string) callSpec {
+	return callSpec{ID: id, Name: name, Args: `{}`}
 }
 
 // runShake admits and starts one shake item, then runs it: the real
@@ -32,7 +33,7 @@ func runShake(t *testing.T, runs *backend.RunService, agentID, itemID string) in
 	if _, err := runs.AcceptItem(ctx, agentID, itemID, "", "shake", nil); err != nil {
 		t.Fatalf("accept shake: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agentID, itemID); err != nil {
+	if _, _, err := runs.StartItem(ctx, agentID, itemID, nil); err != nil {
 		t.Fatalf("start shake: %v", err)
 	}
 	res, _, err := runs.ShakeThreadContext(ctx, agentID, itemID)
@@ -40,12 +41,6 @@ func runShake(t *testing.T, runs *backend.RunService, agentID, itemID string) in
 		t.Fatalf("shake: %v", err)
 	}
 	return res
-}
-
-// wantReference is the placeholder literal the projection emits — pinned
-// here so a wording change is a visible test failure.
-func wantReference(rowID string, size int) string {
-	return fmt.Sprintf("[elided tool output: %d bytes. Restore it with the read_tool_output tool: {\"reference\":%q}]", size, rowID)
 }
 
 // rowElided reads one row's flag.
@@ -60,16 +55,10 @@ func rowElided(t *testing.T, sqlDB *sql.DB, agentID, rowID string) int {
 	return elided
 }
 
-// toolMessage finds the projected outcome for one call id.
-func toolMessage(t *testing.T, msgs []backend.AgentThreadMessage, callID string) backend.AgentThreadMessage {
+// outcomeText finds the projected outcome text for one call id.
+func outcomeText(t *testing.T, msgs []*schema.AgenticMessage, callID string) string {
 	t.Helper()
-	for _, m := range msgs {
-		if m.Role == apitypes.ThreadRoleTool && m.ToolCallID == callID {
-			return m
-		}
-	}
-	t.Fatalf("no projected tool message for call %q", callID)
-	return backend.AgentThreadMessage{}
+	return resultText(toolOutcome(t, msgs, callID))
 }
 
 // The selection rule, one thread: old large results elide (an error
@@ -121,25 +110,22 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 
 	// The projection now emits placeholders for the elided rows and the
 	// untouched payloads for the rest.
-	msgs, err := runs.GetAgentThread(ctx, agent)
+	thread, err := runs.GetAgentThread(ctx, agent, activeThreadOf(t, sqlDB, agent))
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
-	elided := toolMessage(t, msgs, "c1")
-	if !elided.Elided {
-		t.Error("c1 outcome not marked elided")
+	msgs := thread.Messages
+	if got := outcomeText(t, msgs, "c1"); got != wantReference("research-row-2", len(big)) {
+		t.Errorf("c1 content = %q, want the elided placeholder", got)
 	}
-	if want := wantReference("research-row-2", len(big)); elided.Content != want {
-		t.Errorf("c1 content = %q, want %q", elided.Content, want)
+	if got := outcomeText(t, msgs, "c2"); got != small {
+		t.Errorf("c2 outcome = %q, want the untouched small result", got)
 	}
-	if got := toolMessage(t, msgs, "c2"); got.Elided || got.Content != small {
-		t.Errorf("c2 outcome = %+v, want the untouched small result", got)
+	if got := outcomeText(t, msgs, "c3"); got != wantReference("research-row-8", len(errText)) {
+		t.Errorf("c3 outcome = %q, want the elided error placeholder", got)
 	}
-	if got := toolMessage(t, msgs, "c3"); !got.Elided || got.Content != wantReference("research-row-8", len(errText)) {
-		t.Errorf("c3 outcome = %+v, want the elided error placeholder", got)
-	}
-	if got := toolMessage(t, msgs, "c4"); got.Elided || got.Content != big {
-		t.Errorf("c4 outcome changed, want the protected tail untouched")
+	if got := outcomeText(t, msgs, "c4"); got != big {
+		t.Errorf("c4 outcome = %q, want the protected tail untouched", got)
 	}
 
 	// The stored originals are intact: elision is a projection fact.
@@ -259,7 +245,7 @@ func TestShakeCommitsOneTerminalEvent(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "shake-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "shake-1", nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	before := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages`)
@@ -296,7 +282,7 @@ func TestShakeRejectsWrongItem(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "p1", "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept prompt: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "p1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "p1", nil); err != nil {
 		t.Fatalf("start prompt: %v", err)
 	}
 	if _, _, err := runs.ShakeThreadContext(ctx, agent, "p1"); err == nil ||
@@ -341,16 +327,14 @@ func TestShakeElisionSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen backend: %v", err)
 	}
-	msgs, err := cold.GetAgentThread(context.Background(), "research")
+	thread, err := cold.GetAgentThread(context.Background(), "research", activeThreadOf(t, sqlDB, "research"))
 	if err != nil {
 		t.Fatalf("cold GetAgentThread: %v", err)
 	}
-	got := toolMessage(t, msgs, "c1")
-	if !got.Elided {
-		t.Error("cold projection lost the elided flag")
-	}
-	if want := wantReference("research-row-2", len(big)); got.Content != want {
-		t.Errorf("cold content = %q, want %q", got.Content, want)
+	msgs := thread.Messages
+	got := outcomeText(t, msgs, "c1")
+	if want := wantReference("research-row-2", len(big)); got != want {
+		t.Errorf("cold content = %q, want %q", got, want)
 	}
 	if origin, err := cold.ReadToolOutput(context.Background(), "research", "research-row-2"); err != nil || origin != big {
 		t.Errorf("cold retrieval = %d bytes, %v; want the original", len(origin), err)
@@ -410,11 +394,11 @@ func TestReadToolOutput(t *testing.T) {
 		t.Errorf("rune-boundary read = %d bytes, %v; want the boundary-trimmed original", len(got), err)
 	}
 	// Structured output is never sliced into malformed JSON: the
-	// restore answers with the same overflow denial a catalog tool's
-	// delivered outcome would.
+	// restore answers with the same result-unavailable notice a catalog
+	// tool's delivered outcome would.
 	got, err = runs.ReadToolOutput(ctx, "research", "research-row-3")
-	if err != nil || !strings.Contains(got, `"code":"output_limit_exceeded"`) {
-		t.Errorf("overflow read = %q, %v; want the output_limit_exceeded denial", got, err)
+	if err != nil || got != backend.CallFactResultUnavailable.Notice("output_limit_exceeded") {
+		t.Errorf("overflow read = %q, %v; want the result-unavailable notice", got, err)
 	}
 	// An un-elided row's payload is already in the model's context: its
 	// reference reads as unknown, like every other unusable one.

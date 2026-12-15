@@ -63,9 +63,9 @@ typegen:
     @just require_tool tygo
     tygo generate
 
-# Refresh the embedded models.dev snapshot (flat id -> context map).
+# Refresh the embedded models.dev snapshot (flat id -> {context, output} limits).
 vendor-model-catalog:
-    @bin=$(command -v jq || command -v jaq) && test -n "$bin" && tmp=$(mktemp) && curl -fsSL https://models.dev/api.json | "$bin" -c 'reduce to_entries[] as $p ({}; reduce ($p.value.models // {} | to_entries[]) as $m (. ; if $m.value.limit.context and $m.value.limit.context > 0 and ((.[$m.key] // 10000000000) > $m.value.limit.context) then . + {($m.key): $m.value.limit.context} else . end))' > "$tmp" && mv "$tmp" backend/internal/modelcatalog/catalog.json
+    @bin=$(command -v jq || command -v jaq) && test -n "$bin" && tmp=$(mktemp) && curl -fsSL https://models.dev/api.json | "$bin" -c 'reduce to_entries[] as $p ({}; reduce ($p.value.models // {} | to_entries[]) as $m (. ; (.[$m.key] // {"context":0,"output":0}) as $prev | ($m.value.limit.context // 0) as $c | ($m.value.limit.output // 0) as $o | if ($c <= 0 and $o <= 0) then . else .[$m.key] = {"context": (if $c > 0 then (if $prev.context > 0 then ([$prev.context, $c] | min) else $c end) else $prev.context end), "output": (if $o > 0 then (if $prev.output > 0 then ([$prev.output, $o] | min) else $o end) else $prev.output end)} end))' > "$tmp" && mv "$tmp" backend/internal/modelcatalog/catalog.json
     @wc -c backend/internal/modelcatalog/catalog.json
 
 # Regenerate the committed featured catalog snapshot from the curated
@@ -95,6 +95,7 @@ build service: (validate_service service) (sqlc-generate-for service)
     go build -tags ava_webui -o "bin/$1" "./cmd/$1"
 
 # Run a service in dev: `go run` (ava: `serve`, plus `bun run dev` in ui/web).
+# ava starts with `-tags dev`, which adds the dev provider fixture.
 # Usage: just run-dev <service>. Uses :memory: unless AVA_DB is set.
 run-dev service: (validate_service service) (sqlc-generate-for service)
     #!/usr/bin/env bash
@@ -104,7 +105,7 @@ run-dev service: (validate_service service) (sqlc-generate-for service)
     set -m
     args=()
     if [ "$1" = "ava" ]; then args=(serve); fi
-    AVA_DB="${AVA_DB:-:memory:}" go run "./cmd/$1" "${args[@]}" &
+    AVA_DB="${AVA_DB:-:memory:}" go run -tags dev "./cmd/$1" "${args[@]}" &
     pid=$!
     ui_pid=""
     if [ "$1" = "ava" ]; then

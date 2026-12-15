@@ -49,6 +49,13 @@ CREATE TABLE IF NOT EXISTS threads (
     created_at          BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     previous_thread_id  TEXT,
+    -- The provider protocol this thread's history is bound to: the
+    -- first prompt stores the resolved model's protocol here, and
+    -- every later prompt or /compact must resolve to it. NULL means
+    -- unbound — either protocol may start the thread. The protocol, not
+    -- the provider, model, or URL, is the binding.
+    provider_protocol TEXT
+        CHECK (provider_protocol IN ('openai', 'anthropic')),
     -- Which of the two chain-growth ways this boundary is: a plain
     -- /new or a compaction successor, so a divider can label itself
     -- honestly instead of every rotation claiming "New session".

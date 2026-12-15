@@ -19,8 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -49,6 +47,27 @@ const compactSummaryMaxBytes = 32 << 10
 // of the window so a small window keeps most of itself for input.
 const summaryReserveTokens = 16 << 10
 
+// compactSummaryMaxTokens is the summarizer's request budget for
+// non-streamed Messages calls: at or below every non-streaming ceiling
+// the Messages SDK enforces — the ten-minute ceiling (21,333) and the
+// lower per-model entries (8,192) — so compaction works on every
+// Anthropic model. Never the 32,000 run cap; a smaller resolved
+// output limit still wins.
+const compactSummaryMaxTokens = 8_192
+
+// nonStreamingCfg fits a resolved endpoint for a non-streamed call:
+// the summarizer budget for Messages, unchanged for every other
+// protocol.
+func nonStreamingCfg(cfg backend.ResolvedModel) backend.ResolvedModel {
+	if cfg.ProviderProtocol != apitypes.ProviderProtocolAnthropic {
+		return cfg
+	}
+	if cfg.MaxOutputTokens <= 0 || cfg.MaxOutputTokens > compactSummaryMaxTokens {
+		cfg.MaxOutputTokens = compactSummaryMaxTokens
+	}
+	return cfg
+}
+
 // compactSummaryInstruction is the summarization request's system
 // message: the summary is continuation context, not a new instruction.
 const compactSummaryInstruction = `You are compressing an agent conversation so it can continue in a fresh thread. Summarize the transcript: preserve goals, constraints, decisions, relevant established facts, and unfinished work. Omit greetings and detail whose loss cannot change future work. Tool outputs may appear as bracketed omission notes or as elided-output placeholders naming the read_tool_output tool; their content is unavailable to you — never invent or guess it. This summary is continuation context, not a new user instruction. Reply with the summary only — no preamble, at most 600 words.`
@@ -58,11 +77,11 @@ const compactSummaryInstruction = `You are compressing an agent conversation so 
 // first has nothing to compress, the second would re-summarize a summary and
 // rotate while the pressure actually sits in fixed framing or the incoming
 // prompt. Material beyond a seeded summary keeps the history eligible.
-func compactionEligible(records []backend.AgentThreadMessage) bool {
-	if len(records) == 0 {
+func compactionEligible(msgs []*schema.AgenticMessage) bool {
+	if len(msgs) == 0 {
 		return false
 	}
-	if len(records) == 1 && records[0].IsSummary {
+	if len(msgs) == 1 && summarySeed(msgs[0]) {
 		return false
 	}
 	return true
@@ -94,19 +113,58 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 		return outcomeTerminalUnrecorded
 	}
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
-		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID)
+		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil)
 	}); err != nil {
 		return fail(err)
 	}
-
-	records, err := a.getAgentThread(claim.ctx, a.state.agentID)
+	// The compact reads the active thread itself: the summarizer's
+	// material and the binding the check decides against. The thread
+	// seams are required here exactly like the prompt path's.
+	if a.activeThreadID == nil || a.getAgentThread == nil || a.resolveModel == nil {
+		a.logger.Error().Str("agent_id", a.state.agentID).Msg("compact thread: lane seams unbound")
+		return fail(errors.New("lane has no thread source or model resolver configured"))
+	}
+	threadID, err := a.activeThreadID(claim.ctx, a.state.agentID)
 	if err != nil {
 		return fail(err)
 	}
-	// An empty thread has nothing to summarize and a lone summary would
-	// re-summarize itself and rotate for nothing: both complete as a
-	// no-op, without rotating — a fresh chain link would carry nothing.
-	if !compactionEligible(records) {
+	thread, err := a.getAgentThread(claim.ctx, a.state.agentID, threadID)
+	if err != nil {
+		return fail(err)
+	}
+	// An empty thread has nothing to summarize: it completes as a
+	// no-op, and no model resolution can fail it — there is no history
+	// to carry to one.
+	if len(thread.Messages) == 0 {
+		if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+			return a.journal.FinishItem(claim.ctx, a.state.agentID, msgID, apitypes.ItemCompleted, "", nil)
+		}); err != nil {
+			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
+		}
+		a.clearRunPrefix()
+		return outcomeSucceeded
+	}
+	cfg, err := a.resolveModel(claim.ctx, claim.item.model)
+	if err != nil {
+		return fail(err)
+	}
+	// The same protocol check a prompt runs, before any summarization
+	// request can carry the old thread's history to a mismatched
+	// provider. It precedes the eligibility no-op: a successor seeded
+	// with a summary is bound history too, and a mismatched model must
+	// not resolve as a silent success. The pinned message is the
+	// failure; nothing is sent and nothing rotates.
+	if err := checkThreadProtocol(thread.ProviderProtocol, cfg); err != nil {
+		return fail(err)
+	}
+	// The model's view of the history: a call left without a result
+	// rides the summary transcript with Ava's record, like every other
+	// compaction path.
+	replayed := replayView(thread.Messages)
+	// A lone summary would re-summarize itself and rotate for nothing:
+	// it completes as a no-op, without rotating — a fresh chain link
+	// would carry nothing.
+	if !compactionEligible(replayed) {
 		if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 			return a.journal.FinishItem(claim.ctx, a.state.agentID, msgID, apitypes.ItemCompleted, "", nil)
 		}); err != nil {
@@ -116,15 +174,10 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 		return outcomeSucceeded
 	}
 
-	cfg, err := a.resolveModel(claim.ctx, claim.item.model)
-	if err != nil {
-		return fail(err)
-	}
-
-	// Resolution answered zero — nothing declared, learned, cataloged,
-	// or stated by the endpoint's own listing. The lane never guesses
-	// a capacity: name the failure through the one path, before any
-	// scrubber resolution or model spend.
+	// Resolution answered zero — nothing declared, cataloged, or stated
+	// by the endpoint's own listing. The lane never guesses a capacity:
+	// name the failure through the one path, before any scrubber
+	// resolution or model spend.
 	if cfg.ContextWindowTokens <= 0 {
 		return fail(fmt.Errorf(
 			"no known context window for model %q — declare it on the provider's model entry or serve it from the endpoint or catalog",
@@ -144,8 +197,11 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 			return fail(fmt.Errorf("resolve scrubber: %w", err))
 		}
 		scrub = resolved.Scrubber
+		// The lane's failure logs read the live scrubber, exactly like a
+		// run's: the provider key is a known value for this lane's copies.
+		a.setRunScrubber(scrub, cfg.APIKey)
 	}
-	summary, err := a.summarizeForCompaction(claim.ctx, cfg, records, scrub)
+	summary, err := a.summarizeForCompaction(claim.ctx, cfg, replayed, scrub)
 	if err != nil {
 		// A stop mid-summarization settles quietly, like every run.
 		if errors.Is(err, errSummaryStopped) {
@@ -173,20 +229,34 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 var errSummaryStopped = errors.New("summarization stopped")
 
 // summarizeForCompaction is the shared summarization core: fit check,
-// in-memory reduction, one-shot Generate with stop-race, overflow
-// retry with window reporting, scrub, and bounds. Both callers — the
-// manual /compact lane and the pre-prompt checker — run this; only
-// their durable framing differs. cfg must carry a declared window;
-// scrub may be nil — the pattern battery fallback stays inside.
+// in-memory reduction, one-shot Generate with stop-race, one reduced
+// overflow retry sized by the resolved window, scrub, and bounds. All
+// three callers — the manual /compact lane, the pre-prompt checker and
+// the mid-loop checkpoint — run this; only their durable framing
+// differs. The provider key is added to the scrubber here, so every
+// caller gets it; scrub may be nil, and the pattern battery is the
+// fallback.
 func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.ResolvedModel,
-	records []backend.AgentThreadMessage, scrub *backend.Scrubber) (string, error) {
+	msgs []*schema.AgenticMessage, scrub *backend.Scrubber) (string, error) {
+	// The summarization's own request key is a known value for its
+	// error texts, like any run's.
+	a.setRunAPIKey(cfg.APIKey)
+	// The summary's scrubber knows that key whatever the caller
+	// resolved: a shorter known value inside the key would otherwise
+	// redact first and leave the rest of the key readable.
+	if scrub == nil {
+		scrub = backend.NewPatternScrubber()
+	}
+	if cfg.APIKey != "" {
+		scrub = scrub.PlusKnown(cfg.APIKey)
+	}
 	// The fit check measures the request the summarizer will receive —
 	// instruction plus transcript — against the model's window less the
 	// room the summary answer needs back.
 	window := cfg.ContextWindowTokens
 	reserve := min(summaryReserveTokens, window/4)
 	instructionTokens := estimateTokens(compactSummaryInstruction)
-	transcript := renderCompactionTranscript(records)
+	transcript := renderCompactionTranscript(msgs)
 	fits := func() bool {
 		return instructionTokens+estimateTokens(transcript)+reserve <= window
 	}
@@ -196,7 +266,7 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 		// oversized tool payloads substitute the neutral omission note
 		// — same floor, no restore promise — in memory. A compact that
 		// fails after this leaves the thread byte-identical.
-		transcript = renderCompactionTranscript(reduceForSummary(records))
+		transcript = renderCompactionTranscript(reduceForSummary(msgs))
 		reduced = true
 	}
 	if !fits() {
@@ -206,7 +276,7 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 		}
 	}
 
-	chatModel, err := createChatModel(ctx, cfg)
+	bridge, err := createModel(ctx, nonStreamingCfg(cfg))
 	if err != nil {
 		return "", err
 	}
@@ -217,15 +287,15 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 	// the moment the run is stopped, and the abandoned request dies
 	// with the two-minute context, its answer discarded.
 	type genResult struct {
-		out *schema.Message
+		out *schema.AgenticMessage
 		err error
 	}
-	generate := func() (*schema.Message, error) {
+	generate := func() (*schema.AgenticMessage, error) {
 		done := make(chan genResult, 1)
 		go func() {
-			out, err := chatModel.Generate(sctx, []*schema.Message{
-				schema.SystemMessage(compactSummaryInstruction),
-				schema.UserMessage(transcript),
+			out, err := bridge.Generate(sctx, []*schema.AgenticMessage{
+				schema.SystemAgenticMessage(compactSummaryInstruction),
+				schema.UserAgenticMessage(transcript),
 			})
 			done <- genResult{out: out, err: err}
 		}()
@@ -245,15 +315,11 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 		if !isContextOverflow(err) {
 			return "", err
 		}
-		// The provider rejected the request against a window smaller
-		// than the one resolution knew: record what it stated, and
-		// measure the retry against that truth.
-		limit := statedLimit(err)
-		if limit > 0 {
-			window = limit
-			reserve = min(summaryReserveTokens, window/4)
-		}
-		a.reportWindow(cfg.ProviderID, cfg.Model, limit)
+		// The provider rejected the request against the window
+		// resolution knew. The rejection earns exactly one reduced
+		// retry, and it never resizes that retry: the budget stays the
+		// resolved window, and a number quoted in the error is never
+		// adopted.
 		if reduced {
 			return "", err
 		}
@@ -269,10 +335,13 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 			return "", err
 		}
 	}
-	summary := fanOutScrubber(out.Content)
-	if scrub != nil {
-		summary, _ = scrub.ScrubString(out.Content)
+	// The summarization call obeys the same completion rule as a run:
+	// only a final answer is a summary — a tool request has no loop
+	// here.
+	if err := requireCompletedAnswer(out); err != nil {
+		return "", err
 	}
+	summary, _ := scrub.ScrubString(assistantText(out))
 	if summary == "" {
 		return "", errors.New("summarization returned no content")
 	}
@@ -294,51 +363,98 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 // mint transcript lines that read as another role's.
 var transcriptEscaper = strings.NewReplacer("\r", "\\r", "\n", "\\n")
 
-// renderCompactionTranscript renders the projected thread as the
+// renderCompactionTranscript renders the thread's messages as the
 // deterministic text the summarization request carries: one line per
-// message, elided payloads already replaced by their restore
-// placeholders, embedded newlines in content and tool names escaped so
-// nothing can forge a role-tagged line. Empty contents are skipped;
-// nothing is invented.
-func renderCompactionTranscript(records []backend.AgentThreadMessage) string {
+// message — or per outcome block of a tool message — with the
+// model-facing text the replay view already substituted (elided
+// placeholders and error texts included), embedded newlines in content
+// and tool names escaped so nothing can forge a role-tagged line.
+// Empty contents are skipped; nothing is invented.
+func renderCompactionTranscript(msgs []*schema.AgenticMessage) string {
 	var b strings.Builder
-	for _, m := range records {
-		if m.Content == "" {
+	for _, m := range msgs {
+		if m == nil {
 			continue
 		}
 		switch m.Role {
-		case apitypes.ThreadRoleUser:
-			b.WriteString("[user] ")
-		case apitypes.ThreadRoleAssistant:
-			b.WriteString("[assistant] ")
-		default: // tool
-			b.WriteString("[tool ")
-			b.WriteString(transcriptEscaper.Replace(m.ToolName))
-			b.WriteString("] ")
+		case schema.AgenticRoleTypeUser:
+			results := functionToolResults(m)
+			if len(results) == 0 {
+				if text := userText(m); text != "" {
+					b.WriteString("[user] ")
+					b.WriteString(transcriptEscaper.Replace(text))
+					b.WriteByte('\n')
+				}
+				continue
+			}
+			for _, r := range results {
+				text := toolResultText(r)
+				if text == "" {
+					continue
+				}
+				b.WriteString("[tool ")
+				b.WriteString(transcriptEscaper.Replace(r.Name))
+				b.WriteString("] ")
+				b.WriteString(transcriptEscaper.Replace(text))
+				b.WriteByte('\n')
+			}
+		case schema.AgenticRoleTypeAssistant:
+			if text := assistantText(m); text != "" {
+				b.WriteString("[assistant] ")
+				b.WriteString(transcriptEscaper.Replace(text))
+				b.WriteByte('\n')
+			}
 		}
-		b.WriteString(transcriptEscaper.Replace(m.Content))
-		b.WriteByte('\n')
 	}
 	return b.String()
 }
 
 // reduceForSummary projects the thread for a summarization request that
-// must fit the model's window: every tool message at or above the shake
+// must fit the model's window: every tool outcome at or above the shake
 // floor substitutes the neutral omission note — the same floor the
 // durable shake path uses, but text that promises no restore and needs
-// no row ID: the rolling records carry none. Nothing else is touched,
-// and the copy means the stored rows and their elision flags are never
-// modified: a compact that fails after this leaves the thread
-// byte-identical. Rows already elided durably arrive as their short
-// placeholder, below the floor, so they pass through unchanged.
-func reduceForSummary(records []backend.AgentThreadMessage) []backend.AgentThreadMessage {
-	out := make([]backend.AgentThreadMessage, len(records))
-	copy(out, records)
+// no row ID. Nothing else is touched, and the copy means the stored
+// messages are never modified: a compact that fails after this leaves
+// the thread byte-identical. Outcomes already elided durably arrive as
+// their short placeholder, below the floor, so they pass through
+// unchanged.
+func reduceForSummary(msgs []*schema.AgenticMessage) []*schema.AgenticMessage {
+	out := make([]*schema.AgenticMessage, len(msgs))
+	copy(out, msgs)
 	for i, m := range out {
-		if m.Role != apitypes.ThreadRoleTool || len(m.Content) < backend.ShakeMinResultBytes {
+		if m == nil {
 			continue
 		}
-		out[i].Content = omittedToolNote(len(m.Content))
+		reduced := false
+		blocks := make([]*schema.ContentBlock, len(m.ContentBlocks))
+		copy(blocks, m.ContentBlocks)
+		for j, b := range blocks {
+			if b == nil {
+				continue
+			}
+			r := b.FunctionToolResult
+			if r == nil {
+				continue
+			}
+			if len(toolResultText(r)) < backend.ShakeMinResultBytes {
+				continue
+			}
+			rc := *r
+			rc.Content = []*schema.FunctionToolResultContentBlock{{
+				Type: schema.FunctionToolResultContentBlockTypeText,
+				Text: &schema.UserInputText{Text: omittedToolNote(len(toolResultText(r)))},
+			}}
+			bc := *b
+			bc.FunctionToolResult = &rc
+			blocks[j] = &bc
+			reduced = true
+		}
+		if !reduced {
+			continue
+		}
+		mc := *m
+		mc.ContentBlocks = blocks
+		out[i] = &mc
 	}
 	return out
 }
@@ -370,56 +486,4 @@ func isContextOverflow(err error) bool {
 		}
 	}
 	return false
-}
-
-// overflowLimitPatterns find the token count an over-window rejection
-// states: a context/limit phrase followed by the count, or the maximum
-// side of an "N tokens > M" comparison. Each pattern requires the digit
-// run to end, so a longer number is never silently truncated.
-var overflowLimitPatterns = [...]*regexp.Regexp{
-	regexp.MustCompile(`(?i)context\D{0,24}(\d{1,9})(?:\D|$)`),
-	regexp.MustCompile(`(?i)\d{1,9}\s*tokens?\s*[>≥]\s*(\d{1,9})(?:\D|$)`),
-}
-
-// statedLimit parses the limit a rejection states; 0 when it states
-// none or names something outside the plausible window range.
-func statedLimit(err error) int {
-	if err == nil {
-		return 0
-	}
-	for _, pattern := range overflowLimitPatterns {
-		match := pattern.FindStringSubmatch(err.Error())
-		if match == nil {
-			continue
-		}
-		limit, convErr := strconv.Atoi(match[1])
-		if convErr != nil || limit <= 0 || limit > apitypes.MaxModelContextWindow {
-			continue
-		}
-		return limit
-	}
-	return 0
-}
-
-// windowNoteTimeout bounds the fire-and-forget write of a stated
-// window: the run already moved on, so the note must never outlive it.
-const windowNoteTimeout = 10 * time.Second
-
-// reportWindow hands a stated window to discovery without waiting on
-// it: the run's outcome never depends on the write, and an unbound
-// seam drops the lesson.
-func (a *UserAgent) reportWindow(providerID, model string, window int) {
-	if a.noteDiscoveredWindow == nil || providerID == "" || window <= 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(a.state.rootCtx), windowNoteTimeout)
-	go func() {
-		defer cancel()
-		if err := a.noteDiscoveredWindow(ctx, providerID, model, window); err != nil {
-			a.logger.Warn().
-				Str("error", a.scrubCopy(err.Error())).
-				Str("agent_id", a.state.agentID).
-				Msg("record discovered context window")
-		}
-	}()
 }

@@ -88,7 +88,7 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 		if _, err := runs.AcceptItem(ctx, "research", id, "p", "prompt", nil); err != nil {
 			t.Fatalf("accept %s: %v", id, err)
 		}
-		if _, _, err := runs.StartItem(ctx, "research", id); err != nil {
+		if _, _, err := runs.StartItem(ctx, "research", id, nil); err != nil {
 			t.Fatalf("start %s: %v", id, err)
 		}
 		if _, err := runs.FinishItem(ctx, "research", id, apitypes.ItemCompleted, "", nil); err != nil {
@@ -136,7 +136,7 @@ func TestRecoverySettlesOpenInvocations(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if _, err := runs.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", "{}"); err != nil {
@@ -185,11 +185,11 @@ func TestSyncSnapshotCarriesCancelledNotices(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "item-2", "ran", "prompt", nil); err != nil {
 		t.Fatalf("accept 2: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "item-2"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "item-2", nil); err != nil {
 		t.Fatalf("start 2: %v", err)
 	}
 	if _, err := runs.FinishItem(ctx, agent, "item-2", apitypes.ItemCompleted, "",
-		[]ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: "item-2"}}); err != nil {
+		[]ThreadMessageDraft{{RunID: "item-2", Message: avaTextMessage("done")}}); err != nil {
 		t.Fatalf("finish 2: %v", err)
 	}
 
@@ -244,7 +244,7 @@ func TestFinishItemSettlesOpenInvocations(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if _, err := runs.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", "{}"); err != nil {

@@ -7,8 +7,6 @@ package agent_test
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -18,29 +16,19 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestDrainInterruptsAndSettlesRuns(t *testing.T) {
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("par ")))
-		flusher.Flush()
-		// Park until the drain's interrupt cancels the request.
-		<-r.Context().Done()
-	}))
-	defer llm.Close()
-
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-		})
+	b := newStackBackend(t)
+	sess := testprovidertest.Session(t, parkedText("par "))
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
+	sqlDB := b.sqlDB
 
 	c, sc := wsPair(t)
 
-	itemID, err := admitItem(t, mgr, "agent-drain", "conn-1", sc, "hi", nil, "")
-	require.NoError(t, err)
+	itemID := submitStackEntry(t, mgr, "agent-drain", "conn-1", sc, "hi", &entry)
 
 	// The run is streaming its partial; wait for it to reach the
 	// wire so there is something worth settling.
@@ -74,11 +62,14 @@ func TestDrainInterruptsAndSettlesRuns(t *testing.T) {
 // manager's root context, and no replacement spawns behind it — the
 // gate would hold every claim anyway.
 func TestDrainStopsWorkersWithoutRespawn(t *testing.T) {
+	b := newStackBackend(t)
+	// Resolver-side failure injection: the scenario needs every run to
+	// fail at message level, so the stub stands in for the real
+	// resolver and the model is never reached.
 	failing := func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		return backend.ResolvedModel{}, errors.New("no default model set")
 	}
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: failing})
+	mgr := stackLaneManager(t, b, failing)
 
 	c, sc := wsPair(t)
 

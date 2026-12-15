@@ -1,20 +1,27 @@
 package backend_test
 
-// GetAgentThread pins the thread projection over durable rows: the
-// complete conversation reads back oldest-first with native assistant
-// call groups preserved (text, ids, names, verbatim arguments,
-// declared order), outcomes paired to their group, error rows
-// excluded, incomplete groups projected to their actual outcomes, and
-// corrupt structure rejected as an error — never a silent unpairing.
+// GetAgentThread pins the whole-message storage: a draft's complete
+// Eino message — blocks, response metadata, message and block extras —
+// round trips through the payload byte-identical; replay reads whole
+// messages in order, skips error rows, answers failed outcomes with
+// their recorded error text, and projects elided rows as the
+// placeholder naming them; the thread's protocol binding travels with
+// the read; and the write path rejects structure the replay
+// projection would treat as corruption.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudwego/eino/schema"
+	"github.com/cloudwego/eino/schema/openai"
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
@@ -22,43 +29,119 @@ import (
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
-func groupDraft(t *testing.T, runID, content string, calls ...backend.AgentThreadCall) backend.ThreadMessageDraft {
+// callSpec is one declared tool call a payload carries.
+type callSpec struct{ ID, Name, Args string }
+
+// payloadMessage builds the model's own assistant message: its text and one
+// function tool call block per entry, with the response metadata every
+// model-authored row carries.
+func payloadMessage(t *testing.T, content string, calls ...callSpec) *schema.AgenticMessage {
 	t.Helper()
-	raw, err := json.Marshal(calls)
-	if err != nil {
-		t.Fatalf("marshal calls: %v", err)
+	msg := &schema.AgenticMessage{
+		Role: schema.AgenticRoleTypeAssistant,
+		ResponseMeta: &schema.AgenticResponseMeta{
+			OpenAIExtension: &openai.ResponseMetaExtension{
+				ID: "resp-test", Status: openai.ResponseStatusCompleted,
+			},
+		},
 	}
+	if content != "" {
+		msg.ContentBlocks = append(msg.ContentBlocks, schema.NewContentBlock(&schema.AssistantGenText{Text: content}))
+	}
+	for _, c := range calls {
+		msg.ContentBlocks = append(msg.ContentBlocks, schema.NewContentBlock(&schema.FunctionToolCall{
+			CallID: c.ID, Name: c.Name, Arguments: c.Args,
+		}))
+	}
+	return msg
+}
+
+func mustPayload(t *testing.T, msg *schema.AgenticMessage) []byte {
+	t.Helper()
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	return raw
+}
+
+// groupDraft is one model-written assistant row: the whole message is
+// the payload.
+func groupDraft(t *testing.T, runID, content string, calls ...callSpec) backend.ThreadMessageDraft {
+	t.Helper()
 	return backend.ThreadMessageDraft{
-		Role: apitypes.ThreadRoleAssistant, Content: content,
-		RunID: runID, ToolCalls: raw,
+		RunID:   runID,
+		Message: payloadMessage(t, content, calls...),
 	}
 }
 
-func toolDraft(t *testing.T, runID, callID, name, args, result string, errText *string) backend.ThreadMessageDraft {
+// toolDraft is one tool outcome: a user message carrying the function
+// tool result block. The args parameter documents the paired call's
+// arguments — the outcome message itself carries none; display reads
+// them from the paired assistant row of the same run.
+func toolDraft(t *testing.T, runID, callID, name, _, result string, errText *string) backend.ThreadMessageDraft {
 	t.Helper()
-	env, err := json.Marshal(backend.ToolEnvelope{
-		Name: name, CallID: callID, Args: json.RawMessage(args),
-		Result: result, Error: errText,
-	})
-	if err != nil {
-		t.Fatalf("marshal envelope: %v", err)
+	msg := &schema.AgenticMessage{
+		Role: schema.AgenticRoleTypeUser,
+		ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.FunctionToolResult{
+			CallID: callID, Name: name,
+			Content: []*schema.FunctionToolResultContentBlock{{
+				Type: schema.FunctionToolResultContentBlockTypeText,
+				Text: &schema.UserInputText{Text: result},
+			}},
+		})},
 	}
-	return backend.ThreadMessageDraft{
-		Role: apitypes.ThreadRoleTool, Content: string(env),
-		RunID: runID,
+	if errText != nil {
+		msg.Extra = map[string]any{backend.ExtraToolError: *errText}
 	}
+	return backend.ThreadMessageDraft{RunID: runID, Message: msg}
 }
 
 func userDraft(content, runID string) backend.ThreadMessageDraft {
 	return backend.ThreadMessageDraft{
-		Role: apitypes.ThreadRoleUser, Content: content, RunID: runID,
+		RunID:   runID,
+		Message: schema.UserAgenticMessage(content),
 	}
 }
 
-// seedRows writes the drafts as thread rows directly: the projection under
-// test reads storage, and these fixtures pin row shapes the item write path
-// never produces (incomplete call groups, misplaced outcomes). created_at
-// rises with the draft order, exactly as the journal's writer mints it.
+// payloadCalls reads the function tool call blocks out of a message,
+// in declared order.
+func payloadCalls(t *testing.T, msg *schema.AgenticMessage) []*schema.FunctionToolCall {
+	t.Helper()
+	if msg == nil {
+		t.Fatal("no message on the projected row")
+	}
+	var out []*schema.FunctionToolCall
+	for _, b := range msg.ContentBlocks {
+		if b.FunctionToolCall != nil {
+			out = append(out, b.FunctionToolCall)
+		}
+	}
+	return out
+}
+
+// toolOutcome finds the replayed outcome message for one call id.
+func toolOutcome(t *testing.T, msgs []*schema.AgenticMessage, callID string) *schema.FunctionToolResult {
+	t.Helper()
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		for _, b := range m.ContentBlocks {
+			if b.FunctionToolResult != nil && b.FunctionToolResult.CallID == callID {
+				return b.FunctionToolResult
+			}
+		}
+	}
+	t.Fatalf("no projected outcome for call %q", callID)
+	return nil
+}
+
+// seedRows writes the drafts as thread rows directly: the projection
+// under test reads storage, and these fixtures pin row shapes the item
+// write path never produces (incomplete call groups, misplaced
+// outcomes). created_at rises with the draft order, exactly as the
+// journal's writer mints it.
 func seedRows(t *testing.T, sqlDB *sql.DB, agentID string, drafts []backend.ThreadMessageDraft) {
 	t.Helper()
 	base := time.Now().UnixMilli()
@@ -68,389 +151,554 @@ func seedRows(t *testing.T, sqlDB *sql.DB, agentID string, drafts []backend.Thre
 		if id == "" {
 			id = fmt.Sprintf("%s-row-%d", agentID, i)
 		}
-		var calls sql.NullString
-		if len(d.ToolCalls) > 0 {
-			calls = sql.NullString{String: string(d.ToolCalls), Valid: true}
+		role, payload := string(apitypes.ThreadRoleError), d.ErrorText
+		if d.Message != nil {
+			role = string(d.Message.Role)
+			raw, err := json.Marshal(d.Message)
+			if err != nil {
+				t.Fatalf("marshal row %d: %v", i, err)
+			}
+			payload = string(raw)
 		}
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload, is_summary)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, agentID, string(d.Role), d.Content, base+int64(i), d.RunID, calls, threadID,
+			id, agentID, threadID, d.RunID, base+int64(i), role, payload, seedFlag(d.IsSummary),
 		); err != nil {
 			t.Fatalf("seed row %d: %v", i, err)
 		}
 	}
 }
 
-func TestGetAgentThreadPreservesNativeGroups(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r1", Name: "Thread", Icon: "globe"})
-
-	// One run: prompt, two parallel calls declared in order a,b but
-	// completed b then a, then the answer.
-	drafts := []backend.ThreadMessageDraft{
-		userDraft("search", "t1"),
-		groupDraft(t, "t1", "looking",
-			backend.AgentThreadCall{ID: "call-a", Name: "web_search", Arguments: `{"q":"a"}`},
-			backend.AgentThreadCall{ID: "call-b", Name: "web_search", Arguments: `{"q":"b"}`},
-		),
-		toolDraft(t, "t1", "call-b", "web_search", `{"q":"b"}`, "b hits", nil),
-		toolDraft(t, "t1", "call-a", "web_search", `{"q":"a"}`, "a hits", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: "t1"},
+func seedFlag(b bool) int {
+	if b {
+		return 1
 	}
-	seedRows(t, sqlDB, "r1", drafts)
+	return 0
+}
 
-	msgs, err := svc.GetAgentThread(context.Background(), "r1")
+// activeThreadOf reads the stored pointer.
+func activeThreadOf(t *testing.T, sqlDB *sql.DB, agentID string) string {
+	t.Helper()
+	var id string
+	if err := sqlDB.QueryRow(
+		`SELECT active_thread_id FROM agents WHERE id = ?`, agentID).Scan(&id); err != nil {
+		t.Fatalf("read active thread: %v", err)
+	}
+	return id
+}
+
+// wantReference is the placeholder literal the projection emits — pinned
+// here so a wording change is a visible test failure.
+func wantReference(rowID string, size int) string {
+	return fmt.Sprintf("[elided tool output: %d bytes. Restore it with the read_tool_output tool: {\"reference\":%q}]", size, rowID)
+}
+
+// A stored message round trips whole: order, blocks, response
+// metadata, and message and block extras come back exactly as they
+// were written — the re-marshaled payload is byte-identical.
+func TestWholeMessageRoundTrip(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r-round", Name: "Thread", Icon: "globe"})
+	startedItem(t, svc, "r-round", "item-1", "hello")
+
+	reasoning := schema.NewContentBlock(&schema.Reasoning{Text: "thinking", Signature: "enc-1"})
+	reasoning.Extra = map[string]any{"openai-item-id": "rs_1", "openai-item-status": "completed"}
+	text := schema.NewContentBlock(&schema.AssistantGenText{Text: "hello"})
+	text.Extra = map[string]any{"openai-item-id": "msg_1", "openai-item-status": "completed", "openai-item-phase": "final_answer"}
+	call := schema.NewContentBlock(&schema.FunctionToolCall{CallID: "call-1", Name: "echo", Arguments: `{"q":"x"}`})
+	call.Extra = map[string]any{"openai-item-id": "fc_1", "openai-item-status": "completed"}
+	msg := &schema.AgenticMessage{
+		Role:          schema.AgenticRoleTypeAssistant,
+		ContentBlocks: []*schema.ContentBlock{reasoning, text, call},
+		ResponseMeta: &schema.AgenticResponseMeta{
+			OpenAIExtension: &openai.ResponseMetaExtension{ID: "resp_1", Status: openai.ResponseStatusCompleted},
+		},
+		Extra: map[string]any{"ava_note": "kept"},
+	}
+	want := mustPayload(t, msg)
+	if _, err := svc.AppendItemMessages(context.Background(), "r-round", "item-1",
+		[]backend.ThreadMessageDraft{{RunID: "item-1", Message: msg}}); err != nil {
+		t.Fatalf("append payload: %v", err)
+	}
+
+	thread, err := svc.GetAgentThread(context.Background(), "r-round", activeThreadOf(t, sqlDB, "r-round"))
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
+	if len(thread.Messages) != 2 || thread.Messages[1] == nil {
+		t.Fatalf("replay = %d messages, want the prompt and the payload row", len(thread.Messages))
+	}
+	again, err := json.Marshal(thread.Messages[1])
+	if err != nil {
+		t.Fatalf("marshal replayed message: %v", err)
+	}
+	if !bytes.Equal(again, want) {
+		t.Fatalf("round trip changed the message:\n first: %s\nsecond: %s", want, again)
+	}
+	if thread.ProviderProtocol != nil {
+		t.Errorf("binding = %v, want nil on an unbound thread", *thread.ProviderProtocol)
+	}
+}
+
+// Replay reads whole messages in order: the user row as its own user
+// message, the assistant group as the model's message, the outcome as
+// the result block, the terminal answer last.
+func TestGetAgentThreadPreservesWholeMessages(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r1", Name: "Thread", Icon: "globe"})
+
+	seedRows(t, sqlDB, "r1", []backend.ThreadMessageDraft{
+		userDraft("search", "t1"),
+		groupDraft(t, "t1", "looking",
+			callSpec{ID: "call-a", Name: "web_search", Args: `{"q":"a"}`},
+			callSpec{ID: "call-b", Name: "web_search", Args: `{"q":"b"}`}),
+		toolDraft(t, "t1", "call-b", "web_search", `{"q":"b"}`, "b hits", nil),
+		toolDraft(t, "t1", "call-a", "web_search", `{"q":"a"}`, "a hits", nil),
+		groupDraft(t, "t1", "done"),
+	})
+
+	thread, err := svc.GetAgentThread(context.Background(), "r1", activeThreadOf(t, sqlDB, "r1"))
+	if err != nil {
+		t.Fatalf("GetAgentThread: %v", err)
+	}
+	msgs := thread.Messages
 	if len(msgs) != 5 {
 		t.Fatalf("replay messages = %d, want 5", len(msgs))
 	}
-	if msgs[0].Role != apitypes.ThreadRoleUser || msgs[0].Content != "search" {
-		t.Errorf("msgs[0] = %s/%q", msgs[0].Role, msgs[0].Content)
+	if msgs[0].Role != schema.AgenticRoleTypeUser || userTextOf(msgs[0]) != "search" {
+		t.Errorf("msgs[0] = %s/%q, want the stored prompt", msgs[0].Role, userTextOf(msgs[0]))
 	}
-	if msgs[1].Role != apitypes.ThreadRoleAssistant || msgs[1].Content != "looking" {
-		t.Errorf("msgs[1] = %s/%q, want the group's text", msgs[1].Role, msgs[1].Content)
+	if msgs[1].Role != schema.AgenticRoleTypeAssistant {
+		t.Fatalf("msgs[1] role = %s, want assistant", msgs[1].Role)
 	}
-	if len(msgs[1].ToolCalls) != 2 {
-		t.Fatalf("group calls = %d, want 2", len(msgs[1].ToolCalls))
+	if got := assistantTextOf(msgs[1]); got != "looking" {
+		t.Errorf("group text = %q, want preserved", got)
 	}
-	if msgs[1].ToolCalls[0].ID != "call-a" || msgs[1].ToolCalls[1].ID != "call-b" {
-		t.Errorf("declared order lost: %+v", msgs[1].ToolCalls)
+	calls := payloadCalls(t, msgs[1])
+	if len(calls) != 2 || calls[0].CallID != "call-a" || calls[1].CallID != "call-b" {
+		t.Fatalf("declared order lost: %+v", calls)
 	}
-	if msgs[1].ToolCalls[0].Arguments != `{"q":"a"}` {
-		t.Errorf("arguments = %q, want verbatim", msgs[1].ToolCalls[0].Arguments)
+	if calls[0].Arguments != `{"q":"a"}` {
+		t.Errorf("arguments = %q, want verbatim", calls[0].Arguments)
 	}
-	// Outcomes follow in declared order, regardless of completion.
-	if msgs[2].ToolCallID != "call-a" || msgs[2].Content != "a hits" {
-		t.Errorf("msgs[2] = %s/%q, want call-a outcome first", msgs[2].ToolCallID, msgs[2].Content)
+	if resultText(toolOutcome(t, msgs, "call-a")) != "a hits" {
+		t.Errorf("call-a outcome = %q, want its result", resultText(toolOutcome(t, msgs, "call-a")))
 	}
-	if msgs[3].ToolCallID != "call-b" || msgs[3].Content != "b hits" {
-		t.Errorf("msgs[3] = %s/%q", msgs[3].ToolCallID, msgs[3].Content)
+	if resultText(toolOutcome(t, msgs, "call-b")) != "b hits" {
+		t.Errorf("call-b outcome = %q, want its result", resultText(toolOutcome(t, msgs, "call-b")))
 	}
-	if msgs[4].Role != apitypes.ThreadRoleAssistant || msgs[4].Content != "done" {
-		t.Errorf("msgs[4] = %s/%q, want the terminal answer", msgs[4].Role, msgs[4].Content)
-	}
-}
-
-func TestGetAgentThreadProjectsIncompleteGroup(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r2", Name: "Thread", Icon: "globe"})
-
-	// Two calls declared; only one outcome landed (interrupted run).
-	drafts := []backend.ThreadMessageDraft{
-		userDraft("search", "t1"),
-		groupDraft(t, "t1", "working",
-			backend.AgentThreadCall{ID: "call-a", Name: "web_search", Arguments: `{}`},
-			backend.AgentThreadCall{ID: "call-b", Name: "web_search", Arguments: `{}`},
-		),
-		toolDraft(t, "t1", "call-a", "web_search", `{}`, "a hits", nil),
-	}
-	seedRows(t, sqlDB, "r2", drafts)
-
-	msgs, err := svc.GetAgentThread(context.Background(), "r2")
-	if err != nil {
-		t.Fatalf("GetAgentThread: %v", err)
-	}
-	if len(msgs) != 3 {
-		t.Fatalf("replay messages = %d, want 3", len(msgs))
-	}
-	if len(msgs[1].ToolCalls) != 1 || msgs[1].ToolCalls[0].ID != "call-a" {
-		t.Errorf("projected calls = %+v, want only the answered call", msgs[1].ToolCalls)
-	}
-	if msgs[1].Content != "working" {
-		t.Errorf("group text = %q, want preserved", msgs[1].Content)
-	}
-	if msgs[2].ToolCallID != "call-a" {
-		t.Errorf("outcome = %s, want call-a", msgs[2].ToolCallID)
+	if got := assistantTextOf(msgs[4]); got != "done" {
+		t.Errorf("msgs[4] text = %q, want the terminal answer", got)
 	}
 }
 
-func TestGetAgentThreadKeepsTextOnlyInterruptedGroup(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r3", Name: "Thread", Icon: "globe"})
-
-	drafts := []backend.ThreadMessageDraft{
-		userDraft("search", "t1"),
-		groupDraft(t, "t1", "thinking out loud",
-			backend.AgentThreadCall{ID: "call-a", Name: "web_search", Arguments: `{}`},
-		),
-	}
-	seedRows(t, sqlDB, "r3", drafts)
-	msgs, err := svc.GetAgentThread(context.Background(), "r3")
-	if err != nil {
-		t.Fatalf("GetAgentThread: %v", err)
-	}
-	if len(msgs) != 2 {
-		t.Fatalf("replay messages = %d, want 2", len(msgs))
-	}
-	if len(msgs[1].ToolCalls) != 0 {
-		t.Errorf("text-only group kept calls: %+v", msgs[1].ToolCalls)
-	}
-	if msgs[1].Content != "thinking out loud" {
-		t.Errorf("group text = %q", msgs[1].Content)
-	}
-}
-
-func TestGetAgentThreadExcludesStructureOnlyGroup(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r4", Name: "Thread", Icon: "globe"})
-
-	// No text, no outcome: the group is display structure only.
-	drafts := []backend.ThreadMessageDraft{
-		userDraft("search", "t1"),
-		groupDraft(t, "t1", "",
-			backend.AgentThreadCall{ID: "call-a", Name: "web_search", Arguments: `{}`},
-		),
-	}
-	seedRows(t, sqlDB, "r4", drafts)
-	msgs, err := svc.GetAgentThread(context.Background(), "r4")
-	if err != nil {
-		t.Fatalf("GetAgentThread: %v", err)
-	}
-	if len(msgs) != 1 || msgs[0].Role != apitypes.ThreadRoleUser {
-		t.Fatalf("replay = %+v, want only the prompt", msgs)
-	}
-}
-
-// An elided tool row keeps its position and pairing; only its content
-// becomes the placeholder naming the stored row.
-func TestGetAgentThreadProjectsElidedOutcome(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r-elide", Name: "Thread", Icon: "globe"})
-
-	drafts := []backend.ThreadMessageDraft{
-		userDraft("search", "t1"),
-		groupDraft(t, "t1", "",
-			backend.AgentThreadCall{ID: "call-a", Name: "web_search", Arguments: `{"q":"x"}`},
-		),
-		toolDraft(t, "t1", "call-a", "web_search", `{"q":"x"}`, "a hits", nil),
-	}
-	seedRows(t, sqlDB, "r-elide", drafts)
-	if _, err := sqlDB.Exec(
-		`UPDATE thread_messages SET elided = 1 WHERE agent_id = 'r-elide' AND role = 'tool'`); err != nil {
-		t.Fatalf("mark elided: %v", err)
-	}
-
-	msgs, err := svc.GetAgentThread(context.Background(), "r-elide")
-	if err != nil {
-		t.Fatalf("GetAgentThread: %v", err)
-	}
-	if len(msgs) != 3 {
-		t.Fatalf("replay messages = %d, want the user, the call group, the outcome", len(msgs))
-	}
-	if len(msgs[1].ToolCalls) != 1 || msgs[1].ToolCalls[0].ID != "call-a" ||
-		msgs[1].ToolCalls[0].Arguments != `{"q":"x"}` {
-		t.Errorf("call group changed: %+v", msgs[1].ToolCalls)
-	}
-	outcome := msgs[2]
-	want := fmt.Sprintf("[elided tool output: %d bytes. Restore it with the read_tool_output tool: {\"reference\":%q}]",
-		len("a hits"), "r-elide-row-2")
-	if outcome.Role != apitypes.ThreadRoleTool || outcome.ToolCallID != "call-a" ||
-		outcome.ToolName != "web_search" || !outcome.Elided || outcome.Content != want {
-		t.Errorf("outcome = %+v, want the placeholder %q", outcome, want)
-	}
-}
-
-func TestGetAgentThreadMapsToolErrorToContent(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+// A failed outcome answers with its recorded error text — the same
+// model-facing rule the envelope projection always had.
+func TestGetAgentThreadAnswersFailedOutcomeWithErrText(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r5", Name: "Thread", Icon: "globe"})
 
 	errText := "backend down"
-	drafts := []backend.ThreadMessageDraft{
+	seedRows(t, sqlDB, "r5", []backend.ThreadMessageDraft{
 		userDraft("search", "t1"),
-		groupDraft(t, "t1", "",
-			backend.AgentThreadCall{ID: "call-a", Name: "web_search", Arguments: `{}`},
-		),
+		groupDraft(t, "t1", "", callSpec{ID: "call-a", Name: "web_search", Args: `{}`}),
 		toolDraft(t, "t1", "call-a", "web_search", `{}`, "partial", &errText),
-	}
-	seedRows(t, sqlDB, "r5", drafts)
-	msgs, err := svc.GetAgentThread(context.Background(), "r5")
+	})
+	thread, err := svc.GetAgentThread(context.Background(), "r5", activeThreadOf(t, sqlDB, "r5"))
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
-	if msgs[2].Content != "backend down" {
-		t.Errorf("tool content = %q, want the error text", msgs[2].Content)
+	if got := resultText(toolOutcome(t, thread.Messages, "call-a")); got != "backend down" {
+		t.Errorf("outcome text = %q, want the recorded error", got)
 	}
 }
 
-func TestGetAgentThreadRoundTripsJSONLiteralResults(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r6", Name: "Thread", Icon: "globe"})
+// An elided row replays as the placeholder naming it, sized by the
+// model-facing text; the stored payload is never rewritten.
+func TestGetAgentThreadProjectsElidedOutcome(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r-elide", Name: "Thread", Icon: "globe"})
 
-	results := []string{`"quoted"`, `null`, `{"a":1}`, "  spaced  ", ""}
-	drafts := []backend.ThreadMessageDraft{userDraft("go", "t1")}
-	calls := make([]backend.AgentThreadCall, len(results))
-	for i := range results {
-		calls[i] = backend.AgentThreadCall{
-			ID: fmt.Sprintf("call-%d", i), Name: "echo", Arguments: `{}`,
-		}
+	seedRows(t, sqlDB, "r-elide", []backend.ThreadMessageDraft{
+		userDraft("search", "t1"),
+		groupDraft(t, "t1", "", callSpec{ID: "call-a", Name: "web_search", Args: `{"q":"x"}`}),
+		toolDraft(t, "t1", "call-a", "web_search", `{"q":"x"}`, "a hits", nil),
+	})
+	if _, err := sqlDB.Exec(
+		`UPDATE thread_messages SET elided = 1 WHERE agent_id = 'r-elide' AND run_id = 't1' AND role = 'user'`); err != nil {
+		t.Fatalf("mark elided: %v", err)
 	}
-	drafts = append(drafts, groupDraft(t, "t1", "", calls...))
-	for i, r := range results {
-		drafts = append(drafts, toolDraft(t, "t1", calls[i].ID, "echo", `{}`, r, nil))
-	}
-	seedRows(t, sqlDB, "r6", drafts)
-	msgs, err := svc.GetAgentThread(context.Background(), "r6")
+	thread, err := svc.GetAgentThread(context.Background(), "r-elide", activeThreadOf(t, sqlDB, "r-elide"))
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
-	for i, want := range results {
-		got := msgs[2+i].Content
-		if got != want {
-			t.Errorf("result %d = %q, want %q", i, got, want)
-		}
+	got := resultText(toolOutcome(t, thread.Messages, "call-a"))
+	if want := wantReference("r-elide-row-2", len("a hits")); got != want {
+		t.Errorf("elided outcome = %q, want %q", got, want)
 	}
 }
 
-func TestGetAgentThreadScopesReusedIDsToTheirGroup(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r7", Name: "Thread", Icon: "globe"})
-
-	// Two model turns in one run reuse provider ids (call_0), and a
-	// later run repeats one again. Outcomes must pair positionally.
-	drafts := []backend.ThreadMessageDraft{
-		userDraft("first", "t1"),
-		groupDraft(t, "t1", "", backend.AgentThreadCall{ID: "call_0", Name: "a", Arguments: `{}`}),
-		toolDraft(t, "t1", "call_0", "a", `{}`, "first outcome", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "turn one", RunID: "t1"},
-		groupDraft(t, "t1", "", backend.AgentThreadCall{ID: "call_0", Name: "b", Arguments: `{}`}),
-		toolDraft(t, "t1", "call_0", "b", `{}`, "second outcome", nil),
-		{Role: apitypes.ThreadRoleAssistant, Content: "turn two", RunID: "t1"},
-		userDraft("again", "t2"),
-		groupDraft(t, "t2", "", backend.AgentThreadCall{ID: "call_0", Name: "c", Arguments: `{}`}),
-		toolDraft(t, "t2", "call_0", "c", `{}`, "third outcome", nil),
-	}
-	seedRows(t, sqlDB, "r7", drafts)
-	msgs, err := svc.GetAgentThread(context.Background(), "r7")
-	if err != nil {
-		t.Fatalf("GetAgentThread: %v", err)
-	}
-	var outcomes []string
-	for _, m := range msgs {
-		if m.Role == apitypes.ThreadRoleTool {
-			outcomes = append(outcomes, m.Content)
-		}
-	}
-	if len(outcomes) != 3 ||
-		outcomes[0] != "first outcome" || outcomes[1] != "second outcome" || outcomes[2] != "third outcome" {
-		t.Errorf("outcomes = %v, want each paired with its own group", outcomes)
-	}
-}
-
+// Error rows are display-only: they never feed the model.
 func TestGetAgentThreadExcludesErrorRows(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r8", Name: "Thread", Icon: "globe"})
 
-	drafts := []backend.ThreadMessageDraft{
+	seedRows(t, sqlDB, "r8", []backend.ThreadMessageDraft{
 		userDraft("visible", "t1"),
-		{Role: apitypes.ThreadRoleError, Content: "failed"},
-	}
-	seedRows(t, sqlDB, "r8", drafts)
-
-	msgs, err := svc.GetAgentThread(context.Background(), "r8")
+		{RunID: "t1", ErrorText: "failed"},
+	})
+	thread, err := svc.GetAgentThread(context.Background(), "r8", activeThreadOf(t, sqlDB, "r8"))
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].Content != "visible" {
-		t.Fatalf("replay = %+v, want only the conversation row", msgs)
+	if len(thread.Messages) != 1 || userTextOf(thread.Messages[0]) != "visible" {
+		t.Fatalf("replay = %+v, want only the conversation row", thread.Messages)
 	}
 }
 
-func TestGetAgentThreadRejectsCorruptStructure(t *testing.T) {
+// The binding is thread metadata: NULL reads as unbound, a stored
+// protocol reads back as itself, and an unknown thread fails.
+func TestGetAgentThreadCarriesBinding(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r-bind", Name: "Thread", Icon: "globe"})
+	ctx := context.Background()
+	threadID := activeThreadOf(t, sqlDB, "r-bind")
+
+	thread, err := svc.GetAgentThread(ctx, "r-bind", threadID)
+	if err != nil {
+		t.Fatalf("GetAgentThread: %v", err)
+	}
+	if thread.ProviderProtocol != nil {
+		t.Fatalf("binding = %v, want nil", *thread.ProviderProtocol)
+	}
+	if _, err := sqlDB.Exec(
+		`UPDATE threads SET provider_protocol = 'anthropic' WHERE agent_id = 'r-bind' AND id = ?`, threadID); err != nil {
+		t.Fatalf("bind thread: %v", err)
+	}
+	thread, err = svc.GetAgentThread(ctx, "r-bind", threadID)
+	if err != nil {
+		t.Fatalf("GetAgentThread bound: %v", err)
+	}
+	if thread.ProviderProtocol == nil || *thread.ProviderProtocol != apitypes.ProviderProtocolAnthropic {
+		t.Fatalf("binding = %+v, want anthropic", thread.ProviderProtocol)
+	}
+	if _, err := svc.GetAgentThread(ctx, "r-bind", "no-such-thread"); err == nil {
+		t.Fatal("unknown thread read succeeded, want an error")
+	}
+}
+
+// The write path rejects, before any row lands, the structures the
+// replay projection would treat as corruption.
+func TestInsertRowsRejectCorruptDrafts(t *testing.T) {
 	cases := []struct {
 		name   string
 		drafts func(t *testing.T) []backend.ThreadMessageDraft
 	}{
 		{
-			name: "undecodable envelope",
-			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
-				return []backend.ThreadMessageDraft{
-					userDraft("x", "t1"),
-					{Role: apitypes.ThreadRoleTool, Content: "{nope", RunID: "t1"},
-				}
-			},
-		},
-		{
-			name: "missing call id",
-			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
-				env, _ := json.Marshal(backend.ToolEnvelope{Name: "x", Result: ""})
-				return []backend.ThreadMessageDraft{
-					userDraft("x", "t1"),
-					{Role: apitypes.ThreadRoleTool, Content: string(env), RunID: "t1"},
-				}
-			},
-		},
-		{
 			name: "orphan outcome",
 			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
-				return []backend.ThreadMessageDraft{
-					userDraft("x", "t1"),
-					toolDraft(t, "t1", "call-z", "x", `{}`, "r", nil),
-				}
+				return []backend.ThreadMessageDraft{toolDraft(t, "t1", "call-z", "x", `{}`, "r", nil)}
 			},
 		},
 		{
-			name: "duplicate id within a group",
+			name: "duplicate id within one message",
 			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
-				raw, _ := json.Marshal([]backend.AgentThreadCall{
-					{ID: "dup", Name: "a", Arguments: `{}`},
-					{ID: "dup", Name: "b", Arguments: `{}`},
-				})
-				return []backend.ThreadMessageDraft{
-					userDraft("x", "t1"),
-					{Role: apitypes.ThreadRoleAssistant, ToolCalls: raw, RunID: "t1"},
-				}
+				return []backend.ThreadMessageDraft{groupDraft(t, "t1", "",
+					callSpec{ID: "dup", Name: "a", Args: `{}`},
+					callSpec{ID: "dup", Name: "b", Args: `{}`})}
 			},
 		},
 		{
-			name: "non-string result",
+			name: "call without a name",
 			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
-				return []backend.ThreadMessageDraft{
-					userDraft("x", "t1"),
-					groupDraft(t, "t1", "", backend.AgentThreadCall{ID: "call-1", Name: "x", Arguments: `{}`}),
-					{Role: apitypes.ThreadRoleTool, Content: `{"name":"x","callId":"call-1","result":{"a":1}}`, RunID: "t1"},
-				}
+				return []backend.ThreadMessageDraft{groupDraft(t, "t1", "", callSpec{ID: "c1", Name: "", Args: `{}`})}
+			},
+		},
+		{
+			name: "call block on a user row without a name",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				return []backend.ThreadMessageDraft{{
+					RunID: "t1",
+					Message: &schema.AgenticMessage{
+						Role: schema.AgenticRoleTypeUser,
+						ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.FunctionToolCall{
+							CallID: "c1", Name: "", Arguments: `{}`,
+						})},
+					},
+				}}
+			},
+		},
+		{
+			name: "outcome without a call id",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				return []backend.ThreadMessageDraft{toolDraft(t, "t1", "", "x", `{}`, "r", nil)}
+			},
+		},
+		{
+			name: "batch repeating a supplied row id",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				one := groupDraft(t, "t1", "one")
+				two := groupDraft(t, "t1", "two")
+				one.ID, two.ID = "dup", "dup"
+				return []backend.ThreadMessageDraft{one, two}
+			},
+		},
+		{
+			name: "summary marker outside a compaction thread",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				d := groupDraft(t, "t1", "fake summary")
+				d.IsSummary = true
+				return []backend.ThreadMessageDraft{d}
+			},
+		},
+		{
+			name: "error row without text",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				return []backend.ThreadMessageDraft{{RunID: "t1"}}
+			},
+		},
+		{
+			name: "system message is not storable",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				return []backend.ThreadMessageDraft{{RunID: "t1", Message: schema.SystemAgenticMessage("persona")}}
 			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sqlDB, svc := resolverDB(t, nil)
+			sqlDB, _, svc := resolverDB(t, nil)
 			testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "corrupt", Name: "Thread", Icon: "globe"})
-			// Seeded past the sink: the write path rejects these
-			// drafts outright, so the read side is pinned against
-			// rows only a foreign writer could create.
-			seedDraftsRaw(t, sqlDB, "corrupt", tc.drafts(t))
-			if _, err := svc.GetAgentThread(context.Background(), "corrupt"); err == nil {
-				t.Fatal("GetAgentThread succeeded, want a corruption error")
+			startedItem(t, svc, "corrupt", "item-1", "prompt")
+			if _, err := svc.AppendItemMessages(context.Background(), "corrupt", "item-1", tc.drafts(t)); err == nil {
+				t.Fatal("AppendItemMessages succeeded, want a structure rejection")
+			}
+			if rows := readThread(t, sqlDB, "corrupt"); len(rows) != 1 {
+				t.Fatalf("rows after rejected draft = %+v, want the prompt only", rows)
 			}
 		})
 	}
 }
 
-// seedDraftsRaw inserts drafts as rows directly, bypassing the sink's
-// validation — the fixture for read-side corruption pins.
-func seedDraftsRaw(t *testing.T, sqlDB *sql.DB, agentID string, drafts []backend.ThreadMessageDraft) {
-	t.Helper()
-	for i, d := range drafts {
-		_, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			fmt.Sprintf("raw-%s-%d", agentID, i), agentID, string(d.Role), d.Content,
-			time.Now().UnixMilli()+int64(i), d.RunID, string(d.ToolCalls), testdb.ThreadID(agentID),
-		)
-		if err != nil {
-			t.Fatalf("seed raw draft: %v", err)
-		}
+// The outcome's call must be declared by an EARLIER assistant row of
+// the same run — a same-batch draft that declares it later does not
+// count, and another run's declaration never does.
+func TestInsertRowsRequiresEarlierDeclaration(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "r-decl", Name: "Thread", Icon: "globe"})
+	startedItem(t, svc, "r-decl", "item-1", "prompt")
+
+	// Same batch, outcome first: the declaration must precede it.
+	if _, err := svc.AppendItemMessages(context.Background(), "r-decl", "item-1", []backend.ThreadMessageDraft{
+		toolDraft(t, "item-1", "call-1", "fetch", `{}`, "r", nil),
+		groupDraft(t, "item-1", "", callSpec{ID: "call-1", Name: "fetch", Args: `{}`}),
+	}); err == nil {
+		t.Fatal("outcome before its declaration accepted")
+	}
+	// The declaration commits; the outcome then lands, and a foreign
+	// run's outcome of the same id stays rejected.
+	if _, err := svc.AppendItemMessages(context.Background(), "r-decl", "item-1", []backend.ThreadMessageDraft{
+		groupDraft(t, "item-1", "", callSpec{ID: "call-1", Name: "fetch", Args: `{}`}),
+	}); err != nil {
+		t.Fatalf("append declaration: %v", err)
+	}
+	if _, err := svc.AppendItemMessages(context.Background(), "r-decl", "item-1", []backend.ThreadMessageDraft{
+		toolDraft(t, "item-1", "call-1", "fetch", `{}`, "ok", nil),
+	}); err != nil {
+		t.Fatalf("append answered outcome: %v", err)
+	}
+	if _, err := svc.AppendItemMessages(context.Background(), "r-decl", "item-1", []backend.ThreadMessageDraft{
+		toolDraft(t, "other-run", "call-1", "fetch", `{}`, "r", nil),
+	}); err == nil {
+		t.Fatal("foreign run's outcome accepted")
 	}
 }
 
+// summarySeedOf reports whether a message carries the compaction
+// summary marker.
+func summarySeedOf(msg *schema.AgenticMessage) bool {
+	seed, _ := msg.Extra[backend.ExtraIsSummary].(bool)
+	return seed
+}
+
+// readThread returns one agent's stored rows in replay order, decoded
+// into the shapes the assertions read.
+type storedRow struct {
+	ID      string
+	Role    string
+	Payload string
+	Elided  int64
+}
+
+func readThread(t *testing.T, sqlDB *sql.DB, agentID string) []storedRow {
+	t.Helper()
+	rows, err := db.New(sqlDB).ListActiveThreadRows(context.Background(), db.ListActiveThreadRowsParams{
+		ID:       agentID,
+		AgentID:  agentID,
+		ThreadID: testdb.ThreadID(agentID),
+	})
+	if err != nil {
+		t.Fatalf("read thread: %v", err)
+	}
+	out := make([]storedRow, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, storedRow{ID: r.ID, Role: r.Role, Payload: r.Payload, Elided: r.Elided})
+	}
+	return out
+}
+
+// userTextOf is the visible text of a user message's input blocks.
+func userTextOf(msg *schema.AgenticMessage) string {
+	var out strings.Builder
+	for _, b := range msg.ContentBlocks {
+		if b.UserInputText != nil {
+			out.WriteString(b.UserInputText.Text)
+		}
+	}
+	return out.String()
+}
+
+// assistantTextOf is the visible text of an assistant message's blocks.
+func assistantTextOf(msg *schema.AgenticMessage) string {
+	var out strings.Builder
+	for _, b := range msg.ContentBlocks {
+		if b.AssistantGenText != nil {
+			out.WriteString(b.AssistantGenText.Text)
+		}
+	}
+	return out.String()
+}
+
+// resultText is a function tool result block's model-facing text.
+func resultText(r *schema.FunctionToolResult) string {
+	if r == nil {
+		return ""
+	}
+	var out strings.Builder
+	for _, c := range r.Content {
+		if c != nil && c.Text != nil {
+			out.WriteString(c.Text.Text)
+		}
+	}
+	return out.String()
+}
+
 func TestGetAgentThreadUnknownAgentFails(t *testing.T) {
-	_, svc := resolverDB(t, nil)
-	_, err := svc.GetAgentThread(context.Background(), "ghost")
+	_, _, svc := resolverDB(t, nil)
+	_, err := svc.GetAgentThread(context.Background(), "ghost", "no-thread")
 	if !errors.Is(err, backend.ErrUnknownAgent) {
 		t.Fatalf("GetAgentThread error = %v, want ErrUnknownAgent", err)
+	}
+}
+
+// A stored payload shape every consumer would panic on — an empty role
+// or a null content block — is named as corruption, never dereferenced;
+// the write path rejects the same shape.
+func TestThreadMessagesRejectCorruptShapes(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "corrupt", Name: "Corrupt", Icon: "globe"})
+	ctx := context.Background()
+	threadID, err := svc.ActiveThreadID(ctx, "corrupt")
+	if err != nil {
+		t.Fatalf("ActiveThreadID: %v", err)
+	}
+	insert := func(id, payload string) {
+		t.Helper()
+		if _, err := sqlDB.Exec(
+			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload)
+			 VALUES (?, 'corrupt', ?, 'run-corrupt',
+			   (SELECT COALESCE(MAX(created_at), 0) + 1 FROM thread_messages), 'assistant', ?)`,
+			id, threadID, payload); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+
+	insert("null-block", `{"role":"assistant","content_blocks":[null]}`)
+	if _, err := svc.GetAgentThread(ctx, "corrupt", threadID); err == nil ||
+		!strings.Contains(err.Error(), "block 0 is null") {
+		t.Fatalf("GetAgentThread null-block err = %v, want the corrupt block named", err)
+	}
+	if _, err := sqlDB.Exec(`DELETE FROM thread_messages WHERE id = 'null-block'`); err != nil {
+		t.Fatalf("delete null-block: %v", err)
+	}
+
+	insert("no-role", `{"content_blocks":[]}`)
+	if _, err := svc.GetAgentThread(ctx, "corrupt", threadID); err == nil ||
+		!strings.Contains(err.Error(), "carries no role") {
+		t.Fatalf("GetAgentThread no-role err = %v, want the missing role named", err)
+	}
+	if _, err := sqlDB.Exec(`DELETE FROM thread_messages WHERE id = 'no-role'`); err != nil {
+		t.Fatalf("delete no-role: %v", err)
+	}
+
+	insert("bad-json", `{"role":"assistant"`)
+	if _, err := svc.GetAgentThread(ctx, "corrupt", threadID); err == nil ||
+		!strings.Contains(err.Error(), "bad-json") {
+		t.Fatalf("GetAgentThread bad-json err = %v, want the row named", err)
+	}
+	if _, err := sqlDB.Exec(`DELETE FROM thread_messages WHERE id = 'bad-json'`); err != nil {
+		t.Fatalf("delete bad-json: %v", err)
+	}
+
+	// The write path rejects the same draft shape before any row lands.
+	startedItem(t, svc, "corrupt", "item-corrupt", "hello")
+	_, err = svc.AppendItemMessages(ctx, "corrupt", "item-corrupt", []backend.ThreadMessageDraft{{
+		RunID: "item-corrupt",
+		Message: &schema.AgenticMessage{
+			Role:          schema.AgenticRoleTypeUser,
+			ContentBlocks: []*schema.ContentBlock{nil},
+		},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "block 0 is null") {
+		t.Fatalf("AppendItemMessages nil block err = %v, want the draft rejected", err)
+	}
+}
+
+// FailUnstartedItem settles an accepted row terminally with no thread
+// row; a started row is refused, so a racing settlement never overwrites
+// a real start.
+func TestFailUnstartedItemSettlesAcceptedOnly(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "unstarted", Name: "Unstarted", Icon: "globe"})
+	ctx := context.Background()
+
+	if _, err := svc.AcceptItem(ctx, "unstarted", "item-u", "hello", "prompt", nil); err != nil {
+		t.Fatalf("AcceptItem: %v", err)
+	}
+	batch, err := svc.FailUnstartedItem(ctx, "unstarted", "item-u", "no model")
+	if err != nil {
+		t.Fatalf("FailUnstartedItem: %v", err)
+	}
+	if batch == nil || len(batch.Events) != 1 || batch.Events[0].Kind != apitypes.LifecycleItemFinished {
+		t.Fatalf("batch = %+v, want one item_finished event", batch)
+	}
+	event := batch.Events[0]
+	if event.Outcome != apitypes.ItemFailed || event.Content != "hello" || event.Reason != "no model" || event.Model != nil {
+		t.Fatalf("event = %+v, want failed/hello/no model and no selection", event)
+	}
+	var state string
+	if err := sqlDB.QueryRow(`SELECT state FROM queue_items WHERE id = 'item-u'`).Scan(&state); err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if state != apitypes.ItemFailed {
+		t.Errorf("state = %q, want failed", state)
+	}
+	var rows int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'unstarted'`).Scan(&rows); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("thread rows = %d, want 0 (nothing was written)", rows)
+	}
+
+	// A started item is not this method's to settle.
+	if _, err := svc.AcceptItem(ctx, "unstarted", "item-s", "again", "prompt", nil); err != nil {
+		t.Fatalf("AcceptItem 2: %v", err)
+	}
+	if _, _, err := svc.StartItem(ctx, "unstarted", "item-s", nil); err != nil {
+		t.Fatalf("StartItem: %v", err)
+	}
+	if _, err := svc.FailUnstartedItem(ctx, "unstarted", "item-s", "late"); err == nil {
+		t.Fatal("FailUnstartedItem on a started item = nil error, want refusal")
 	}
 }

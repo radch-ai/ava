@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
+
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
@@ -62,18 +64,30 @@ func seedMessages(t *testing.T, sqlDB *sql.DB, agentID string, ids ...string) {
 }
 
 // seedMessagesAt seeds one thread's user rows at fixed ms steps from
-// base, so page order is deterministic within a thread.
+// base, so page order is deterministic within a thread. Each row's
+// payload is a whole user message whose text names the row id — the
+// display content the page assertions read.
 func seedMessagesAt(t *testing.T, sqlDB *sql.DB, agentID, threadID string, base int64, ids ...string) {
 	t.Helper()
 	for i, id := range ids {
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
 			 VALUES (?, ?, 'user', ?, ?, '', ?)`,
-			id, agentID, id, base+int64(i)*1000, threadID,
+			id, agentID, userPayload(t, id), base+int64(i)*1000, threadID,
 		); err != nil {
 			t.Fatalf("seed message %s: %v", id, err)
 		}
 	}
+}
+
+// userPayload marshals one plain user message as a stored payload.
+func userPayload(t *testing.T, text string) string {
+	t.Helper()
+	raw, err := json.Marshal(schema.UserAgenticMessage(text))
+	if err != nil {
+		t.Fatalf("marshal user message: %v", err)
+	}
+	return string(raw)
 }
 
 // seedTwoSessions seeds the canonical two-session fixture: the older
@@ -183,10 +197,16 @@ func TestGetThreadCarriesErrorRows(t *testing.T) {
 		{"m1", "user", "prompt"},
 		{"m2", "error", "no default model set"},
 	} {
+		// An error row's payload is the journal's plain failure text;
+		// every other row stores a whole message.
+		payload := seed.content
+		if seed.role != "error" {
+			payload = userPayload(t, seed.content)
+		}
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
+			`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
 			 VALUES (?, 'research', ?, ?, ?, '', 'research-t1')`,
-			seed.id, seed.role, seed.content, pageBase+int64(i)*1000,
+			seed.id, seed.role, payload, pageBase+int64(i)*1000,
 		); err != nil {
 			t.Fatalf("seed %s: %v", seed.id, err)
 		}
@@ -418,10 +438,10 @@ func TestGetThreadPredecessorWalk(t *testing.T) {
 func TestGetThreadKeysetTiebreak(t *testing.T) {
 	sqlDB, queries := threadStore(t)
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
-		 VALUES ('a', 'research', 'user', 'a', ?, '', 'research-t1'),
-		        ('b', 'research', 'user', 'b', ?, '', 'research-t1')`,
-		pageBase, pageBase); err != nil {
+		`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
+		 VALUES ('a', 'research', 'user', ?, ?, '', 'research-t1'),
+		        ('b', 'research', 'user', ?, ?, '', 'research-t1')`,
+		userPayload(t, "a"), pageBase, userPayload(t, "b"), pageBase); err != nil {
 		t.Fatalf("seed tied rows: %v", err)
 	}
 
@@ -459,9 +479,9 @@ func TestGetThreadInvalidCursor(t *testing.T) {
 }
 
 // Every cursor that names something this agent cannot read is a 400:
-// a foreign thread, a foreign agent's thread, a message of another
-// thread, and a hidden structure row (never displayable, so never an
-// anchor).
+// a foreign thread, a foreign agent's thread, and a message of another
+// thread. A hidden structure row anchors like any other — visibility is
+// the read's decision, not the cursor's.
 func TestGetThreadCursorValidation(t *testing.T) {
 	sqlDB, queries := threadStore(t)
 	seedMessages(t, sqlDB, "research", "m1")
@@ -481,7 +501,6 @@ func TestGetThreadCursorValidation(t *testing.T) {
 		"research-t1:nomessage",
 		"scribe-t1:",
 		"scribe-t1:s1",
-		"research-t2:h1",
 	} {
 		rec, err := serve(t, "GET /agent/{id}/thread", GetThread(queries),
 			http.MethodGet, "/agent/research/thread?cursor="+cursor, "")
@@ -491,6 +510,24 @@ func TestGetThreadCursorValidation(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("cursor %q code = %d, want 400", cursor, rec.Code)
 		}
+	}
+
+	// A hidden structure row is a legal anchor: the keyset places from
+	// it and the walk filters visibility on its own.
+	rec, err := serve(t, "GET /agent/{id}/thread", GetThread(queries),
+		http.MethodGet, "/agent/research/thread?cursor=research-t2:h1", "")
+	if err != nil {
+		t.Fatalf("serve structure-row cursor: %v", err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("structure-row cursor code = %d, want 200", rec.Code)
+	}
+	var page apitypes.ThreadPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("decode body %q: %v", rec.Body, err)
+	}
+	if got := strings.Join(pageIDs(page), ","); got != "research-t2,n1" {
+		t.Fatalf("items = %s, want the divider plus the row older than the hidden anchor", got)
 	}
 }
 
@@ -531,14 +568,16 @@ func TestGetThreadLimitRules(t *testing.T) {
 	}
 }
 
-// seedStructureRow writes a structure-only assistant record:
-// tool-call structure with no text, never rendered.
+// seedStructureRow writes a structure-only assistant record: a call
+// group with no visible text, hidden from the page.
 func seedStructureRow(t *testing.T, sqlDB *sql.DB, id string, createdAt int64) {
 	t.Helper()
+	payload := `{"role":"assistant","response_meta":{"openai_extension":{"status":"completed"}},` +
+		`"content_blocks":[{"type":"function_tool_call","function_tool_call":{"call_id":"c","name":"t","arguments":"{}"}}]}`
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id)
-		 VALUES (?, 'research', 'assistant', '', ?, 't1', '[{"id":"c","name":"t","arguments":"{}"}]', 'research-t2')`,
-		id, createdAt,
+		`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
+		 VALUES (?, 'research', 'assistant', ?, ?, 't1', 'research-t2')`,
+		id, payload, createdAt,
 	); err != nil {
 		t.Fatalf("seed structure row %s: %v", id, err)
 	}
@@ -550,16 +589,16 @@ func TestGetThreadFiltersStructureRowsBeforeLimit(t *testing.T) {
 	sqlDB, queries := threadStore(t)
 	activateThread(t, sqlDB, "research", "research-t2")
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
-		 VALUES ('m1', 'research', 'user', 'm1', ?, '', 'research-t2')`, pageBase); err != nil {
+		`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
+		 VALUES ('m1', 'research', 'user', ?, ?, '', 'research-t2')`, userPayload(t, "m1"), pageBase); err != nil {
 		t.Fatalf("seed m1: %v", err)
 	}
 	for i := range 25 {
 		seedStructureRow(t, sqlDB, fmt.Sprintf("h%02d", i), pageBase+int64(i+1))
 	}
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, thread_id)
-		 VALUES ('m2', 'research', 'user', 'm2', ?, '', 'research-t2')`, pageBase+100); err != nil {
+		`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
+		 VALUES ('m2', 'research', 'user', ?, ?, '', 'research-t2')`, userPayload(t, "m2"), pageBase+100); err != nil {
 		t.Fatalf("seed m2: %v", err)
 	}
 

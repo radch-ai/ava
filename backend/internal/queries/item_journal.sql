@@ -51,6 +51,15 @@ UPDATE queue_items
 SET state = 'cancelled', finished_ms = ?, reason = ?
 WHERE agent_id = ? AND id = ? AND state = 'accepted';
 
+-- name: FailAcceptedQueueItem :execrows
+-- accepted -> failed: a submission the lane cannot start (unresolvable
+-- model, mismatched thread protocol) settles terminally instead of
+-- staying accepted until restart recovery cancels it. The predicate
+-- keeps a raced start or settlement authoritative.
+UPDATE queue_items
+SET state = 'failed', finished_ms = ?, reason = ?
+WHERE agent_id = ? AND id = ? AND state = 'accepted';
+
 -- name: SetQueueItemTerminal :execrows
 -- started -> one terminal outcome. The predicate makes a second terminal
 -- write a no-op, so recovery and settlement can never contradict.

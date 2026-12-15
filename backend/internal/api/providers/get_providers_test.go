@@ -6,12 +6,12 @@ package providers
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -19,30 +19,41 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
+
+// providerAPI builds the providers route table over the real store: the
+// routes the UI's provider pages call, mount-relative and without auth.
+func providerAPI(t *testing.T, sqlDB *sql.DB) http.Handler {
+	t.Helper()
+	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
+	mux := http.NewServeMux()
+	mux.Handle("GET /providers", api.Log(zerolog.Nop(), GetProviders(queries, vaultStore)))
+	mux.Handle("GET /providers/{id}/models", api.Log(zerolog.Nop(), GetProviderModels(queries, vaultStore)))
+	mux.Handle("GET /models", api.Log(zerolog.Nop(), GetModels(queries, vaultStore)))
+	mux.Handle("POST /providers", api.Log(zerolog.Nop(), CreateProvider(queries, sqlDB, vaultStore)))
+	mux.Handle("PATCH /providers/{id}", api.Log(zerolog.Nop(), UpdateProvider(queries, sqlDB, vaultStore)))
+	mux.Handle("DELETE /providers/{id}", api.Log(zerolog.Nop(), DeleteProvider(queries, vaultStore)))
+	return mux
+}
 
 // do runs one route through a real ServeMux (PathValue needs it).
 func do(t *testing.T, sqlDB *sql.DB, method, target, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
-	mux := http.NewServeMux()
-	switch method {
-	case http.MethodGet:
-		mux.Handle("GET /providers", api.Log(zerolog.Nop(), GetProviders(queries, vaultStore)))
-		mux.Handle("GET /providers/{id}/models", api.Log(zerolog.Nop(), GetProviderModels(queries, vaultStore)))
-		mux.Handle("GET /models", api.Log(zerolog.Nop(), GetModels(queries, vaultStore)))
-	case http.MethodPost:
-		mux.Handle("POST /providers", api.Log(zerolog.Nop(), CreateProvider(queries, vaultStore)))
-	case http.MethodPatch:
-		mux.Handle("PATCH /providers/{id}", api.Log(zerolog.Nop(), UpdateProvider(queries, vaultStore)))
-	case http.MethodDelete:
-		mux.Handle("DELETE /providers/{id}", api.Log(zerolog.Nop(), DeleteProvider(queries, vaultStore)))
-	default:
-		t.Fatalf("unsupported method %s", method)
-	}
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
+	providerAPI(t, sqlDB).ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
 	return rec
+}
+
+// nextMillisecond waits for the wall clock's millisecond to advance.
+// providers.created_at is a millisecond clock and ListProviders orders
+// by created_at, id, so two saves in one millisecond would order by
+// their random ids.
+func nextMillisecond(t *testing.T) {
+	t.Helper()
+	start := time.Now().UnixMilli()
+	for time.Now().UnixMilli() == start {
+	}
 }
 
 // testMasterKey seals every test vault.
@@ -60,16 +71,6 @@ func newTestStore(t *testing.T, sqlDB *sql.DB) *vault.Store {
 		t.Fatalf("vault store: %v", err)
 	}
 	return vaultStore
-}
-
-// seedKey seals a provider key into the runtime vault directly — what
-// a keyed create or key patch leaves behind.
-func seedKey(t *testing.T, sqlDB *sql.DB, id, key string) {
-	t.Helper()
-	if err := newTestStore(t, sqlDB).Put(context.Background(),
-		vault.NameRuntime, ProviderEntryName(id), kindProvider, []byte(key), nil); err != nil {
-		t.Fatalf("seed key for %s: %v", id, err)
-	}
 }
 
 // body is the trimmed response body, for exact pins.
@@ -93,24 +94,26 @@ func TestGetProvidersEmptyStore(t *testing.T) {
 // key never leaves.
 func TestGetProvidersListsRows(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	for _, stmt := range []string{
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('p-1', 'OpenRouter', 'https://openrouter.ai/api/v1', '[{"id":"or/m1"}]')`,
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-1', 'Mistral', 'https://api.mistral.ai/v1', '[{"id":"mistral/m1","contextWindow":32000}]')`,
+	sess := keylessOpenAI(t)
+	api := providerAPI(t, sqlDB)
+	first := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "OpenRouter", "k")
+	nextMillisecond(t)
+	second := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "Mistral", "")
+	for _, patch := range []struct{ id, models string }{
+		{first, `{"models":[{"id":"or/m1"}]}`},
+		{second, `{"models":[{"id":"mistral/m1","contextWindow":32000}]}`},
 	} {
-		if _, err := sqlDB.Exec(stmt); err != nil {
-			t.Fatalf("seed provider: %v", err)
+		if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+patch.id, patch.models); rec.Code != http.StatusOK {
+			t.Fatalf("patch models: %d %s", rec.Code, body(rec))
 		}
 	}
-	seedKey(t, sqlDB, "p-1", "k")
 	rec := do(t, sqlDB, http.MethodGet, "/providers", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	want := `{"providers":[` +
-		`{"id":"p-1","name":"OpenRouter","baseUrl":"https://openrouter.ai/api/v1","hasKey":true,"models":[{"id":"or/m1"}]},` +
-		`{"id":"u-1","name":"Mistral","baseUrl":"https://api.mistral.ai/v1","hasKey":false,"models":[{"id":"mistral/m1","contextWindow":32000}]}]}` + "\n"
+		`{"id":"` + first + `","name":"OpenRouter","baseUrl":"` + sess.URL() + `","protocol":"openai","hasKey":true,"models":[{"id":"or/m1"}]},` +
+		`{"id":"` + second + `","name":"Mistral","baseUrl":"` + sess.URL() + `","protocol":"openai","hasKey":false,"models":[{"id":"mistral/m1","contextWindow":32000}]}]}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s\nwant %s", got, want)
 	}

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/cloudwego/eino/schema"
+
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 )
@@ -92,7 +94,7 @@ func (f *fakeJournal) AcceptItem(_ context.Context, agentID, itemID, content, ki
 	}), nil
 }
 
-func (f *fakeJournal) StartItem(_ context.Context, agentID, itemID string) (*backend.ItemStart, *backend.JournalBatch, error) {
+func (f *fakeJournal) StartItem(_ context.Context, agentID, itemID string, _ *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failStart != nil {
@@ -152,10 +154,7 @@ func (f *fakeJournal) AppendItemMessages(_ context.Context, agentID, itemID stri
 	if f.failAppend != nil {
 		return nil, f.failAppend
 	}
-	rows := make([]apitypes.ThreadMessage, 0, len(msgs))
-	for _, m := range msgs {
-		rows = append(rows, apitypes.ThreadMessage{ID: m.ID, Role: m.Role, Content: m.Content})
-	}
+	rows := fakeDraftRows(msgs)
 	f.writes = append(f.writes, fakeWrite{AgentID: agentID, ItemID: itemID,
 		Kind: apitypes.LifecycleMessageCommitted, Drafts: msgs, Rows: rows})
 	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
@@ -174,15 +173,29 @@ func (f *fakeJournal) FinishItem(_ context.Context, agentID, itemID, outcome, re
 		return nil, errors.New("item is not started")
 	}
 	item.state = outcome
-	rows := make([]apitypes.ThreadMessage, 0, len(msgs))
-	for _, m := range msgs {
-		rows = append(rows, apitypes.ThreadMessage{ID: m.ID, Role: m.Role, Content: m.Content})
-	}
+	rows := fakeDraftRows(msgs)
 	f.writes = append(f.writes, fakeWrite{AgentID: agentID, ItemID: itemID,
 		Kind: apitypes.LifecycleItemFinished, Drafts: msgs, Rows: rows})
 	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
 		Kind: apitypes.LifecycleItemFinished, ItemID: itemID, ItemKind: item.kind,
 		ThreadID: item.threadID, Rows: rows, Outcome: outcome, Reason: reason,
+	}), nil
+}
+
+func (f *fakeJournal) FailUnstartedItem(_ context.Context, agentID, itemID, reason string) (*backend.JournalBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failFinish != nil {
+		return nil, f.failFinish
+	}
+	item := f.items[fakeKey(agentID, itemID)]
+	if item == nil || item.state != "accepted" {
+		return nil, errors.New("item is not accepted")
+	}
+	item.state = apitypes.ItemFailed
+	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
+		Kind: apitypes.LifecycleItemFinished, ItemID: itemID, ItemKind: item.kind,
+		Content: item.content, Outcome: apitypes.ItemFailed, Reason: reason,
 	}), nil
 }
 
@@ -272,20 +285,27 @@ func (f *fakeJournal) RotateThreadMidRun(_ context.Context, agentID, itemID, sum
 		return nil, nil, errors.New("empty summary")
 	}
 	type row struct {
-		role      string
-		content   string
-		toolCalls bool
+		role          schema.AgenticRoleType
+		content       string
+		declaresCalls bool
 	}
 	var rows []row
 	for _, w := range f.writesFor(itemID) {
 		for _, d := range w.Drafts {
-			rows = append(rows, row{role: string(d.Role), content: d.Content, toolCalls: len(d.ToolCalls) > 0})
+			// The real rotation retains from the last assistant row whose
+			// payload declares calls. Every model-written row has a
+			// payload now, the terminal answer included.
+			if d.Message == nil {
+				continue // an error row never carries calls
+			}
+			rows = append(rows, row{role: d.Message.Role, content: fakeText(d.Message),
+				declaresCalls: len(functionToolCalls(d.Message)) > 0})
 		}
 	}
 	if retain == backend.RetainLatestBatch {
 		from := -1
 		for i := len(rows) - 1; i >= 0; i-- {
-			if rows[i].role == "assistant" && rows[i].toolCalls {
+			if rows[i].role == schema.AgenticRoleTypeAssistant && rows[i].declaresCalls {
 				from = i
 				break
 			}
@@ -389,4 +409,38 @@ func (f *fakeJournal) writesFor(itemID string) []fakeWrite {
 		}
 	}
 	return out
+}
+
+// fakeDraftRows derives one draft batch's wire rows the way the real
+// journal's display projection does, reduced to the shapes the lane
+// tests read: each draft's message role and its visible text, an error
+// draft's failure text. The envelope derivation the real projection
+// performs lives in the backend; its consumers are pinned there.
+func fakeDraftRows(msgs []backend.ThreadMessageDraft) []apitypes.ThreadMessage {
+	rows := make([]apitypes.ThreadMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Message == nil {
+			rows = append(rows, apitypes.ThreadMessage{ID: m.ID, Role: apitypes.ThreadRoleError, Content: m.ErrorText})
+			continue
+		}
+		rows = append(rows, apitypes.ThreadMessage{ID: m.ID, Role: fakeRole(m.Message), Content: fakeText(m.Message)})
+	}
+	return rows
+}
+
+// fakeRole maps one message role onto its wire row role.
+func fakeRole(msg *schema.AgenticMessage) apitypes.ThreadRole {
+	if msg.Role == schema.AgenticRoleTypeAssistant {
+		return apitypes.ThreadRoleAssistant
+	}
+	return apitypes.ThreadRoleUser
+}
+
+// fakeText is one message's visible text: assistant text blocks or user
+// input text.
+func fakeText(msg *schema.AgenticMessage) string {
+	if msg.Role == schema.AgenticRoleTypeAssistant {
+		return assistantText(msg)
+	}
+	return userText(msg)
 }

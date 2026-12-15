@@ -13,24 +13,42 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
 
-	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// toolTurnManager wires a lane whose one resolved tool reports through the
-// real journal, and returns the store its rows land in.
-func toolTurnManager(t *testing.T, echo *fakeTool, llmResponses []string) (*agent.UserAgentManager, *sql.DB) {
+// toolTurnOnMock wires a lane whose one resolved tool reports through the
+// real journal, and returns the store its rows land in with the
+// selection a prompt submits.
+func toolTurnOnMock(t *testing.T, echo *fakeTool, replies ...testprovider.Reply) (*agent.UserAgentManager, *sql.DB, apitypes.ModelEntry) {
 	t.Helper()
-	llm := newScriptedLLM(t, llmResponses...)
-	return journaledLane(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		Tools:          fixedTools(echo),
-	})
+	sess := testprovidertest.Session(t, replies...)
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	return mgr, b.sqlDB, entry
+}
+
+// payloadCalls reads one stored message's function call blocks, in
+// declared order.
+func payloadCalls(t *testing.T, msg *schema.AgenticMessage) []*schema.FunctionToolCall {
+	t.Helper()
+	if msg == nil {
+		t.Fatal("no message to read calls from")
+	}
+	var out []*schema.FunctionToolCall
+	for _, b := range msg.ContentBlocks {
+		if b.FunctionToolCall != nil {
+			out = append(out, b.FunctionToolCall)
+		}
+	}
+	return out
 }
 
 // toolOrder classifies one wire frame for the ordering assertions:
@@ -60,11 +78,12 @@ func toolOrder(t *testing.T, ev wstypes.Event) (stage string, lifecycle apitypes
 
 func TestToolTurnEmitsWireEventsInOrder(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	mgr, _ := toolTurnManager(t, echo,
-		[]string{toolCallChunk("echo_tool") + toolCallDone(), sseChunk("final answer")})
+	mgr, _, entry := toolTurnOnMock(t, echo,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "final answer"))
 
 	c, sc := wsPair(t)
-	itemID := submit(t, mgr, "agent-capwire", "conn-1", sc, "search for otters")
+	itemID := submitStackEntry(t, mgr, "agent-capwire", "conn-1", sc, "search for otters", &entry)
 
 	var call, result apitypes.LifecycleEvent
 	var order []string
@@ -104,36 +123,67 @@ func TestToolTurnEmitsWireEventsInOrder(t *testing.T) {
 
 func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	mgr, sqlDB := toolTurnManager(t, echo,
-		[]string{toolCallChunk("echo_tool") + toolCallDone(), sseChunk("final answer")})
+	mgr, sqlDB, entry := toolTurnOnMock(t, echo,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "final answer"))
 	c, sc := wsPair(t)
-	itemID := submit(t, mgr, "agent-cappersist", "conn-1", sc, "search for otters")
-	_, p := readUntilMessage(t, c)
-	require.Equal(t, "final answer", p.Content)
-
+	itemID := submitStackEntry(t, mgr, "agent-cappersist", "conn-1", sc, "search for otters", &entry)
 	// User row, the native assistant group, its outcome, then the
-	// settled answer.
+	// settled answer. The outcome is a user-role row whose message
+	// carries the result block; the derived tool display row rides the
+	// tool_finished event, so both halves are pinned here.
+	var outcomeRow apitypes.ThreadMessage
+	for {
+		ev := readEvent(t, c)
+		if ev.Type != wstypes.EventTypeLifecycle {
+			continue
+		}
+		done := false
+		for _, lc := range lifecycleBatch(t, ev) {
+			switch {
+			case lc.Kind == apitypes.LifecycleToolFinished:
+				outcomeRow = lc.Rows[0]
+			case lc.Kind == apitypes.LifecycleItemFinished && lc.Outcome == apitypes.ItemCompleted:
+				require.Equal(t, itemID, lc.ItemID)
+				require.Equal(t, "final answer", terminalText(lc.Rows))
+				done = true
+			}
+		}
+		if done {
+			break
+		}
+	}
+	require.Equal(t, apitypes.ThreadRoleTool, outcomeRow.Role)
+	var envelope wireEnvelope
+	require.NoError(t, json.Unmarshal([]byte(outcomeRow.Content), &envelope))
+
 	rows := storedRows(t, sqlDB, "agent-cappersist")
 	require.Len(t, rows, 4)
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
+	require.Equal(t, "search for otters", rows[0].Content)
 
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role)
 	require.Equal(t, itemID, rows[1].RunID)
-	var group []backend.AgentThreadCall
-	require.NoError(t, json.Unmarshal([]byte(rows[1].ToolCalls), &group))
+	group := payloadCalls(t, rows[1].Message)
 	require.Len(t, group, 1)
 	require.Equal(t, "echo_tool", group[0].Name)
 	require.Equal(t, `{"query":"plush otters"}`, group[0].Arguments,
 		"arguments ride verbatim as the model-authored string")
 
-	require.Equal(t, apitypes.ThreadRoleTool, rows[2].Role)
+	require.Equal(t, apitypes.ThreadRoleUser, rows[2].Role, "the outcome is a user-role row")
 	require.Equal(t, itemID, rows[2].RunID)
-	var envelope backend.ToolEnvelope
-	require.NoError(t, json.Unmarshal([]byte(rows[2].Content), &envelope))
+	outcome := toolResultOf(rows[2])
+	require.NotNil(t, outcome)
+	require.Equal(t, "echo_tool", outcome.Name)
+	require.Equal(t, group[0].CallID, outcome.CallID, "the outcome pairs with its assistant call")
+	require.Equal(t, "tool says hi", messageText(rows[2].Message),
+		"the result rides as the exact model-facing string")
+	require.Empty(t, rows[2].Message.Extra["ava_tool_error"], "a succeeded invocation records no error")
+
 	require.Equal(t, "echo_tool", envelope.Name)
-	require.Equal(t, group[0].ID, envelope.CallID, "the envelope pairs with its assistant call")
-	require.JSONEq(t, `{"query":"plush otters"}`, string(envelope.Args))
-	// The result rides as the exact model-facing string.
+	require.Equal(t, group[0].CallID, envelope.CallID)
+	require.JSONEq(t, `{"query":"plush otters"}`, string(envelope.Args),
+		"the display row's args come from the paired assistant call")
 	require.Equal(t, "tool says hi", envelope.Result)
 	require.Nil(t, envelope.Error)
 
@@ -149,11 +199,12 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 func TestToolFailureTextMatchesPersistedRow(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool",
 		err: fmt.Errorf("search backend down: %w", errors.New("timeout"))}
-	mgr, sqlDB := toolTurnManager(t, echo,
-		[]string{toolCallChunk("echo_tool") + toolCallDone(), sseChunk("never reached")})
+	mgr, sqlDB, entry := toolTurnOnMock(t, echo,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "never reached"))
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-capfail", "conn-1", sc, "search for otters")
+	submitStackEntry(t, mgr, "agent-capfail", "conn-1", sc, "search for otters", &entry)
 
 	var resultErr *string
 	for {
@@ -182,40 +233,15 @@ func TestToolFailureTextMatchesPersistedRow(t *testing.T) {
 		require.Len(t, rows, 3)
 		require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role,
 			"the failed run still carries its assistant call")
-		require.Equal(t, apitypes.ThreadRoleTool, rows[2].Role)
-		var envelope backend.ToolEnvelope
-		require.NoError(t, json.Unmarshal([]byte(rows[2].Content), &envelope))
-		require.NotNil(t, envelope.Error)
-		require.Equal(t, *resultErr, *envelope.Error)
+		require.Equal(t, apitypes.ThreadRoleUser, rows[2].Role, "the outcome is a user-role row")
+		outcome := toolResultOf(rows[2])
+		require.NotNil(t, outcome)
+		require.Equal(t, "echo_tool", outcome.Name)
+		require.Equal(t, "search backend down: timeout",
+			rows[2].Message.Extra["ava_tool_error"],
+			"the persisted outcome's marker carries the same rendered cause the wire reported")
 		return
 	}
-}
-
-// twoCallChunk renders one SSE frame carrying two complete tool calls
-// in a single assistant message.
-func twoCallChunk(name string) string {
-	payload := map[string]any{
-		"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
-		"model": "test-model",
-		"choices": []any{map[string]any{
-			"index": 0, "finish_reason": nil,
-			"delta": map[string]any{
-				"role": "assistant",
-				"tool_calls": []any{
-					map[string]any{
-						"index": 0, "id": "call-1", "type": "function",
-						"function": map[string]any{"name": name, "arguments": `{"query":"one"}`},
-					},
-					map[string]any{
-						"index": 1, "id": "call-2", "type": "function",
-						"function": map[string]any{"name": name, "arguments": `{"query":"two"}`},
-					},
-				},
-			},
-		}},
-	}
-	raw, _ := json.Marshal(payload)
-	return "data: " + string(raw) + "\n\n"
 }
 
 // One native assistant message with two calls is one recorded group: the
@@ -224,29 +250,32 @@ func twoCallChunk(name string) string {
 // provider call ids cannot collide.
 func TestToolGroupPreservesDeclaredOrder(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	mgr, sqlDB := toolTurnManager(t, echo,
-		[]string{twoCallChunk("echo_tool") + toolCallDone(), sseChunk("done")})
+	events := []testprovider.Event{testprovider.CreatedEvent("resp-1")}
+	events = append(events, testprovider.CallItemEvents(0, "fc-1", "call-1", "echo_tool", `{"query":"one"}`)...)
+	events = append(events, testprovider.CallItemEvents(1, "fc-2", "call-2", "echo_tool", `{"query":"two"}`)...)
+	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
+	mgr, sqlDB, entry := toolTurnOnMock(t, echo, testprovider.Stream(events...),
+		testprovider.TextStream("resp-2", "final_answer", "done"))
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-two", "conn-1", sc, "search twice")
+	submitStackEntry(t, mgr, "agent-two", "conn-1", sc, "search twice", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "done", p.Content)
 
 	rows := storedRows(t, sqlDB, "agent-two")
 	require.Len(t, rows, 5, "user, group, two outcomes, terminal")
-	var group []backend.AgentThreadCall
-	require.NoError(t, json.Unmarshal([]byte(rows[1].ToolCalls), &group))
+	group := payloadCalls(t, rows[1].Message)
 	require.Len(t, group, 2)
-	require.Equal(t, "call-1", group[0].ID)
-	require.Equal(t, "call-2", group[1].ID)
+	require.Equal(t, "call-1", group[0].CallID)
+	require.Equal(t, "call-2", group[1].CallID)
 	require.Equal(t, `{"query":"one"}`, group[0].Arguments)
 	require.Equal(t, `{"query":"two"}`, group[1].Arguments)
 
 	pairs := map[string]string{}
 	for _, row := range rows[2:4] {
-		var envelope backend.ToolEnvelope
-		require.NoError(t, json.Unmarshal([]byte(row.Content), &envelope))
-		pairs[envelope.CallID] = envelope.Result
+		outcome := toolResultOf(row)
+		require.NotNil(t, outcome)
+		pairs[outcome.CallID] = messageText(row.Message)
 	}
 	require.Equal(t, map[string]string{
 		"call-1": "tool says hi",

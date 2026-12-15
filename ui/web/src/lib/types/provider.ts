@@ -13,5 +13,6 @@ export type {
 	ModelGroup,
 	Provider,
 	ProviderModelsResponse,
+	ProviderProtocol,
 	UpdateProviderRequest
 } from '#lib/types/gen/apitypes.gen'

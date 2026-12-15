@@ -16,7 +16,7 @@ import (
 func TestDeleteProviderUserRow(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Mistral","baseUrl":"`+noAuthURL(t)+`","apiKey":"k-1"}`)
+		`{"name":"Mistral","baseUrl":"`+keylessOpenAI(t).URL()+`","apiKey":"k-1"}`)
 	id := createdID(t, created)
 
 	rec := do(t, sqlDB, http.MethodDelete, "/providers/"+id, "")
@@ -61,7 +61,7 @@ func TestDeleteProviderNullsModelOwner(t *testing.T) {
 		ID: "d1", Name: "Del", Icon: "globe",
 	})
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Mistral","baseUrl":"`+noAuthURL(t)+`"}`)
+		`{"name":"Mistral","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
 	id := createdID(t, created)
 	if _, err := sqlDB.Exec(
 		`INSERT INTO cron_jobs (id, agent_id, time, frequency, model, provider_id, prompt)

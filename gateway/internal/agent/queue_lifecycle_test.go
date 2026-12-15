@@ -8,8 +8,6 @@ package agent_test
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,45 +18,40 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// failThenQuick resolver: fails until flipped, then serves the given
-// SSE endpoint.
+// failThenQuick resolver: fails until flipped, then serves through the
+// real backend. (Resolver-side failure injection: the scenario needs
+// resolution itself to fail while work queues behind it.)
 type failThenQuick struct {
 	quick atomic.Bool
-	url   string
+	runs  *backend.RunService
 }
 
-func (f *failThenQuick) resolve(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
+func (f *failThenQuick) resolve(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 	if f.quick.Load() {
-		return backend.ResolvedModel{BaseURL: f.url, APIKey: "sk-test", Model: "test-model"}, nil
+		return f.runs.ResolveModel(ctx, entry)
 	}
 	return backend.ResolvedModel{}, context.DeadlineExceeded
 }
 
 func TestPausedPendingWorkStaysIntact(t *testing.T) {
-	quick := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("resumed")))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	defer quick.Close()
-	r := &failThenQuick{url: quick.URL}
+	b := newStackBackend(t)
+	quickSess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "resumed"))
+	entry := registerProvider(t, b, quickSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	r := &failThenQuick{runs: b.runs}
 
-	mgr := newJournaledManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   r.resolve,
-	})
+	mgr := stackLaneManager(t, b, r.resolve)
 
 	c, sc := wsPair(t)
 
 	// A claims and fails at message level while B already waits
 	// behind it — the gate arms because work was queued before the
 	// failure.
-	submit(t, mgr, "agent-paused", "conn-1", sc, "fails")
-	bID, err := admitItem(t, mgr, "agent-paused", "conn-1", sc, "survivor", nil, "")
+	submitStackEntry(t, mgr, "agent-paused", "conn-1", sc, "fails", &entry)
+	bID, err := admitItem(t, mgr, "agent-paused", "conn-1", sc, "survivor", &entry, "")
 	require.NoError(t, err)
 	readUntilError(t, c)
 	snapshot := readQueueState(t, c)
@@ -73,26 +66,28 @@ func TestPausedPendingWorkStaysIntact(t *testing.T) {
 		return agent.Worker(mgr, "agent-paused") == nil
 	}, 2*time.Second, 5*time.Millisecond, "paused waiting work releases the worker")
 
-	// The explicit selection resumes: B runs.
+	// The explicit selection resumes: B runs. The caller's current
+	// selection rides the send-now — a paused rebind would otherwise
+	// hand B default routing, and this stack has no default row.
 	r.quick.Store(true)
-	_, err = mgr.SendNow("agent-paused", bID, nil)
+	_, err = mgr.SendNow("agent-paused", bID, &entry)
 	require.NoError(t, err)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "resumed", p.Content)
 }
 
 func TestEmptyQueueFailureNeverPausesAndStateSurvivesEviction(t *testing.T) {
-	r := &failThenQuick{url: "http://unused"}
+	b := newStackBackend(t)
+	// Resolver-side failure injection: every resolution fails by
+	// design, so no provider is registered and the model never runs.
+	r := &failThenQuick{runs: b.runs}
 	resolverCalls := atomic.Int32{}
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		resolverCalls.Add(1)
 		return r.resolve(ctx, entry)
 	}
 
-	mgr := newJournaledManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   resolver,
-	})
+	mgr := stackLaneManager(t, b, resolver)
 
 	c, sc := wsPair(t)
 
@@ -125,27 +120,26 @@ func TestEmptyQueueFailureNeverPausesAndStateSurvivesEviction(t *testing.T) {
 }
 
 func TestStopInterruptsAndHoldsQueue(t *testing.T) {
-	parked := parkedStream(t)
-	defer parked.Close()
-	quick := quickStream(t)
-	defer quick.Close()
+	b := newStackBackend(t)
+	parkedSess := testprovidertest.Session(t, parkedText("slow "))
+	parkedEntry := registerProvider(t, b, parkedSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	quickSess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "quick answer"))
+	quickEntry := registerProvider(t, b, quickSess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	var quickHits atomic.Int32
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		if entry != nil && entry.ID == "quick" {
+		if entry != nil && entry.ProviderID == quickEntry.ProviderID {
 			quickHits.Add(1)
-			return backend.ResolvedModel{BaseURL: quick.URL, APIKey: "sk-test", Model: "test-model"}, nil
 		}
-		return backend.ResolvedModel{BaseURL: parked.URL, APIKey: "sk-test", Model: "test-model"}, nil
+		return b.runs.ResolveModel(ctx, entry)
 	}
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread, ResolveModel: resolver})
+	mgr := stackLaneManager(t, b, resolver)
 
 	c, sc := wsPair(t)
 
 	// A parks mid-stream with B waiting behind it.
-	submit(t, mgr, "agent-stop", "conn-1", sc, "slow question")
-	bID, err := admitItem(t, mgr, "agent-stop", "conn-1", sc, "b waits", &apitypes.ModelEntry{ID: "quick"}, "")
+	submitStackEntry(t, mgr, "agent-stop", "conn-1", sc, "slow question", &parkedEntry)
+	bID, err := admitItem(t, mgr, "agent-stop", "conn-1", sc, "b waits", &quickEntry, "")
 	require.NoError(t, err)
 	for {
 		ev := readEvent(t, c)

@@ -8,13 +8,10 @@ package agent_test
 // a quiet stop.
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,102 +20,113 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// contextMessage is one model-request message, with the structure the
-// replay assertions read.
-type contextMessage struct {
-	Role       string `json:"role"`
-	Content    string `json:"content"`
-	ToolCallID string `json:"tool_call_id,omitempty"`
-	ToolCalls  []struct {
-		ID       string `json:"id"`
-		Function struct {
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		} `json:"function"`
-	} `json:"tool_calls,omitempty"`
+// responsesInput is one replayed input item, with the fields the replay
+// assertions read.
+type responsesInput struct {
+	Type      string          `json:"type"`
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	ID        string          `json:"id"`
+	Status    string          `json:"status"`
+	Phase     string          `json:"phase"`
+	CallID    string          `json:"call_id"`
+	Name      string          `json:"name"`
+	Arguments string          `json:"arguments"`
+	Output    []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"output"`
+	EncryptedContent string `json:"encrypted_content"`
 }
 
-// failFirstResolver answers the pre-prompt checker's measurement with
-// an error — degrading it to a nil handoff — and serves every later
-// resolution from the given URL: the run's own seams then run in
-// their pre-checker order, which the parked-load tests below need.
-func failFirstResolver(url string) agent.ModelResolver {
+type responsesRequest struct {
+	Input []responsesInput `json:"input"`
+	Tools []responsesTool  `json:"tools"`
+}
+
+// responsesTool is one replayed tool declaration, flat as the Responses API
+// records it.
+type responsesTool struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+// contentText reads one input item's text: a plain string for
+// user and system messages, the output parts for an assistant message.
+func contentText(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &parts))
+	var out string
+	for _, p := range parts {
+		out += p.Text
+	}
+	return out
+}
+
+// failFirstStackResolver answers the pre-prompt checker's measurement
+// with an error — degrading it to a nil handoff — and serves every later
+// resolution from the real backend: the run's own seams then keep the
+// production path, and the registered provider answers the model call.
+func failFirstStackResolver(runs *backend.RunService) agent.ModelResolver {
 	var calls atomic.Int32
 	return func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		if calls.Add(1) == 1 {
 			return backend.ResolvedModel{}, errors.New("resolve unavailable")
 		}
-		return fixedResolver(url)(ctx, entry)
+		return runs.ResolveModel(ctx, entry)
 	}
 }
 
-type contextRequest struct {
-	Messages []contextMessage `json:"messages"`
+// contextMock is one scripted provider session on the shared mock:
+// the session a test registers through the real API, and its recording
+// for the request assertions.
+type contextMock struct {
+	sess *testprovidertest.Provider
 }
 
-// contextLLM serves one scripted SSE response per request, in order,
-// and records every raw request body.
-type contextLLM struct {
-	*httptest.Server
-	mu        sync.Mutex
-	bodies    []string
-	responses []string
-}
-
-func (s *contextLLM) requests() []contextRequest {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]contextRequest, len(s.bodies))
-	for i, b := range s.bodies {
-		_ = json.Unmarshal([]byte(b), &out[i])
+func (m *contextMock) recordedRequests(t *testing.T) []responsesRequest {
+	t.Helper()
+	raw := m.sess.ModelCalls()
+	out := make([]responsesRequest, len(raw))
+	for i, r := range raw {
+		require.NoError(t, json.Unmarshal([]byte(r.Body), &out[i]))
 	}
 	return out
 }
 
-func newContextLLM(t *testing.T, responses ...string) *contextLLM {
+func newContextMock(t *testing.T, replies ...testprovider.Reply) *contextMock {
 	t.Helper()
-	s := &contextLLM{responses: responses}
-	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body bytes.Buffer
-		_, _ = body.ReadFrom(r.Body)
-		s.mu.Lock()
-		s.bodies = append(s.bodies, body.String())
-		i := len(s.bodies) - 1
-		s.mu.Unlock()
-
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		if i < len(s.responses) {
-			_, _ = w.Write([]byte(s.responses[i]))
-		}
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
-	}))
-	t.Cleanup(s.Close)
-	return s
+	return &contextMock{sess: testprovidertest.Session(t, replies...)}
 }
 
-// contextBackend boots a migrated store and its backend, and seeds one
-// agent — the real append/replay path the gateway binds.
-func contextBackend(t *testing.T, agentID string) (*sql.DB, *backend.RunService) {
+// contextStack boots one real stack — store, control-plane API and run
+// service — and seeds the named agent's row and first thread: the real
+// append/replay path the gateway binds, with the provider a test
+// registers through the same backend's API.
+func contextStack(t *testing.T, agentID string) *stackBackend {
 	t.Helper()
-	sqlDB, err := sqlstore.OpenSQLite(":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x43}, 32), backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
-	require.NoError(t, err)
+	b := newStackBackend(t)
 	threadID := agentID + "-t1"
-	tx, err := sqlDB.Begin()
+	tx, err := b.sqlDB.Begin()
 	require.NoError(t, err)
 	_, err = tx.Exec(
 		`INSERT INTO agents (id, name, icon, soul_personality, soul_identity, operating_instructions, tools_context, active_thread_id)
@@ -127,11 +135,47 @@ func contextBackend(t *testing.T, agentID string) (*sql.DB, *backend.RunService)
 	_, err = tx.Exec(`INSERT INTO threads (id, agent_id) VALUES (?, ?)`, threadID, agentID)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
-	return sqlDB, svc
+	return b
 }
 
-// contextManager wires a manager whose persistence and replay are the
-// real backend methods; an optional sink override injects failures.
+// contextBackend is contextStack for callers that need only the store
+// and the run service.
+func contextBackend(t *testing.T, agentID string) (*sql.DB, *backend.RunService) {
+	t.Helper()
+	b := contextStack(t, agentID)
+	return b.sqlDB, b.runs
+}
+
+// stackSessionMock wraps one registered-able fixture session in the
+// mock's recording surface — received, recorded, gates and script
+// reloads all keep working while resolution runs the real backend.
+func stackSessionMock(t *testing.T, sess *testprovidertest.Provider) *mockLLM {
+	t.Helper()
+	return &mockLLM{Provider: sess, t: t}
+}
+
+// submitStackEntry is submit carrying an explicit model selection: the
+// lane resolves the registered provider row the entry names.
+func submitStackEntry(t *testing.T, mgr *agent.UserAgentManager, agentID, connID string, conn *websocket.Conn, content string, model *apitypes.ModelEntry) string {
+	t.Helper()
+	subscribe(mgr, agentID, connID, conn)
+	id, err := mgr.Submit(agentID, content, model, "")
+	require.NoError(t, err)
+	return id
+}
+
+// stackLaneManager wires one lane over a real stack with a caller-owned
+// resolver — the counting wrappers a few queue pins need — while the
+// thread seams and the lazy-seeding journal stay the backend's own.
+func stackLaneManager(t *testing.T, b *stackBackend, resolve agent.ModelResolver) *agent.UserAgentManager {
+	t.Helper()
+	return hookedManager(t, &agent.UserAgentManagerOptions{
+		ResolveModel:   resolve,
+		GetAgentThread: b.runs.GetAgentThread,
+		ActiveThreadID: b.runs.ActiveThreadID,
+	}, &journalHook{LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}})
+}
+
 var errSink = errors.New("sink unavailable")
 
 // queueStateUntil drains frames until a queue snapshot satisfies the
@@ -150,12 +194,16 @@ func queueStateUntil(t *testing.T, c *websocket.Conn, done func(wstypes.QueueSta
 	}
 }
 
-func contextManager(t *testing.T, llm *contextLLM, svc *backend.RunService,
+// contextManager wires a manager whose resolution, persistence and
+// replay are the real backend's own methods; an optional sink override
+// injects failures.
+func contextManager(t *testing.T, svc *backend.RunService, llm *contextMock,
 	hook *journalHook, tools ...tool.InvokableTool) *agent.UserAgentManager {
 	t.Helper()
 	opts := &agent.UserAgentManagerOptions{
-		ResolveModel:   fixedResolver(llm.URL),
+		ResolveModel:   svc.ResolveModel,
 		GetAgentThread: svc.GetAgentThread,
+		ActiveThreadID: svc.ActiveThreadID,
 	}
 	if len(tools) > 0 {
 		opts.Tools = fixedTools(tools...)
@@ -167,63 +215,59 @@ func contextManager(t *testing.T, llm *contextLLM, svc *backend.RunService,
 	return hookedManager(t, opts, hook)
 }
 
-// rawThreadRow is this file's private scan shape for one storage row:
-// the shared row type is backend-internal, and the assertions here
-// only read fields.
-type rawThreadRow struct {
-	ID        string
-	Role      apitypes.ThreadRole
-	Content   string
-	CreatedAt int64
-	RunID     string
-	ToolCalls string
-	ThreadID  string
+// threadRows reads one agent's stored rows through the shared scan —
+// the assertions here read the same fields every lane test does.
+func threadRows(t *testing.T, sqlDB *sql.DB, agentID string) []threadRow {
+	t.Helper()
+	return storedRows(t, sqlDB, agentID)
 }
 
-func threadRows(t *testing.T, sqlDB *sql.DB, agentID string) []rawThreadRow {
+// draftHasCalls reports whether a draft's message declares a function
+// call — the write the racing-stop test parks on.
+func draftHasCalls(t *testing.T, draft backend.ThreadMessageDraft) bool {
 	t.Helper()
-	rows, err := sqlDB.Query(
-		`SELECT id, role, content, created_at, run_id, COALESCE(tool_calls, ''), thread_id
-		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agentID)
-	require.NoError(t, err)
-	defer func() { _ = rows.Close() }()
-	var out []rawThreadRow
-	for rows.Next() {
-		var r rawThreadRow
-		require.NoError(t, rows.Scan(&r.ID, &r.Role, &r.Content, &r.CreatedAt, &r.RunID, &r.ToolCalls, &r.ThreadID))
-		out = append(out, r)
+	if draft.Message == nil {
+		return false
 	}
-	require.NoError(t, rows.Err())
-	return out
+	for _, b := range draft.Message.ContentBlocks {
+		if b.FunctionToolCall != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func TestNextRunReceivesPriorContext(t *testing.T) {
-	llm := newContextLLM(t, sseChunk("answer one"), sseChunk("answer two"))
-	sqlDB, svc := contextBackend(t, "agent-ctx")
-	mgr := contextManager(t, llm, svc, nil)
+	llm := newContextMock(t,
+		testprovider.TextStream("resp-1", "final_answer", "answer one"),
+		testprovider.TextStream("resp-2", "final_answer", "answer two"))
+	b := contextStack(t, "agent-ctx")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
+	mgr := contextManager(t, b.runs, llm, nil)
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-ctx", "conn-1", sc, "first")
+	submitStackEntry(t, mgr, "agent-ctx", "conn-1", sc, "first", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "answer one", p.Content)
-	submit(t, mgr, "agent-ctx", "conn-1", sc, "second")
+	submitStackEntry(t, mgr, "agent-ctx", "conn-1", sc, "second", &entry)
 	_, p2 := readUntilMessage(t, c)
 	require.Equal(t, "answer two", p2.Content)
 
-	reqs := llm.requests()
+	reqs := llm.recordedRequests(t)
 	require.Len(t, reqs, 2)
 
 	// The first run carries its prompt alone — the committed user row
 	// came back from the store and was not appended a second time.
-	require.Len(t, reqs[0].Messages, 1)
-	require.Equal(t, "user", reqs[0].Messages[0].Role)
-	require.Equal(t, "first", reqs[0].Messages[0].Content)
+	require.Len(t, reqs[0].Input, 1)
+	require.Equal(t, "user", reqs[0].Input[0].Role)
+	require.Equal(t, "first", contentText(t, reqs[0].Input[0].Content))
 
 	// The second run receives A before B — prompt, answer, prompt.
-	require.Len(t, reqs[1].Messages, 3)
-	require.Equal(t, "first", reqs[1].Messages[0].Content)
-	require.Equal(t, "answer one", reqs[1].Messages[1].Content)
-	require.Equal(t, "second", reqs[1].Messages[2].Content)
+	require.Len(t, reqs[1].Input, 3)
+	require.Equal(t, "first", contentText(t, reqs[1].Input[0].Content))
+	require.Equal(t, "answer one", contentText(t, reqs[1].Input[1].Content))
+	require.Equal(t, "second", contentText(t, reqs[1].Input[2].Content))
 
 	// One durable row per run message: no duplicated prompt.
 	var users int
@@ -233,136 +277,186 @@ func TestNextRunReceivesPriorContext(t *testing.T) {
 }
 
 func TestQueuedSubmissionsShareContext(t *testing.T) {
-	llm := newContextLLM(t, sseChunk("a"), sseChunk("b"))
-	_, svc := contextBackend(t, "agent-q")
-	mgr := contextManager(t, llm, svc, nil)
+	llm := newContextMock(t,
+		testprovider.TextStream("resp-1", "final_answer", "a"),
+		testprovider.TextStream("resp-2", "final_answer", "b"))
+	b := contextStack(t, "agent-q")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := contextManager(t, b.runs, llm, nil)
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-q", "conn-1", sc, "queued first")
-	_, err := admitItem(t, mgr, "agent-q", "conn-1", sc, "queued second", nil, "")
+	submitStackEntry(t, mgr, "agent-q", "conn-1", sc, "queued first", &entry)
+	_, err := admitItem(t, mgr, "agent-q", "conn-1", sc, "queued second", &entry, "")
 	require.NoError(t, err)
 	for range 2 {
 		_, p := readUntilMessage(t, c)
 		require.NotEmpty(t, p.Content)
 	}
 
-	reqs := llm.requests()
+	reqs := llm.recordedRequests(t)
 	require.Len(t, reqs, 2)
-	require.Equal(t, "queued first", reqs[0].Messages[0].Content)
-	require.Len(t, reqs[1].Messages, 3)
-	require.Equal(t, "a", reqs[1].Messages[1].Content)
-	require.Equal(t, "queued second", reqs[1].Messages[2].Content)
+	require.Equal(t, "queued first", contentText(t, reqs[0].Input[0].Content))
+	require.Len(t, reqs[1].Input, 3)
+	require.Equal(t, "a", contentText(t, reqs[1].Input[1].Content))
+	require.Equal(t, "queued second", contentText(t, reqs[1].Input[2].Content))
 }
 
 func TestToolContextReplayedWithCallIDs(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	llm := newContextLLM(t,
-		toolCallChunk("echo_tool")+toolCallDone(), sseChunk("after tool"), sseChunk("done"))
-	sqlDB, svc := contextBackend(t, "agent-tctx")
-	mgr := contextManager(t, llm, svc, nil, echo)
+	llm := newContextMock(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "after tool"),
+		testprovider.TextStream("resp-3", "final_answer", "done"))
+	b := contextStack(t, "agent-tctx")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
+	mgr := contextManager(t, b.runs, llm, nil, echo)
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-tctx", "conn-1", sc, "search for otters")
+	submitStackEntry(t, mgr, "agent-tctx", "conn-1", sc, "search for otters", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "after tool", p.Content)
-	submit(t, mgr, "agent-tctx", "conn-1", sc, "what did it say")
+	submitStackEntry(t, mgr, "agent-tctx", "conn-1", sc, "what did it say", &entry)
 	_, p2 := readUntilMessage(t, c)
 	require.Equal(t, "done", p2.Content)
 
-	reqs := llm.requests()
+	reqs := llm.recordedRequests(t)
 	require.Len(t, reqs, 3, "a tool run makes two model calls, the follow-up one")
 
 	// The react loop itself carries the turn within run one: its
 	// second model call sees the assistant call and its outcome.
-	inRun := reqs[1].Messages
+	inRun := reqs[1].Input
 	require.Len(t, inRun, 3)
-	require.Equal(t, "assistant", inRun[1].Role)
-	require.Equal(t, "call-1", inRun[1].ToolCalls[0].ID)
-	require.Equal(t, "tool", inRun[2].Role)
-	require.Equal(t, "call-1", inRun[2].ToolCallID)
+	require.Equal(t, "function_call", inRun[1].Type)
+	require.Equal(t, "call-1", inRun[1].CallID)
+	require.Equal(t, "echo_tool", inRun[1].Name)
+	require.Equal(t, `{"query":"plush otters"}`, inRun[1].Arguments)
+	require.Equal(t, "function_call_output", inRun[2].Type)
+	require.Equal(t, "call-1", inRun[2].CallID)
+	require.Equal(t, "tool says hi", inRun[2].Output[0].Text)
 
 	// The follow-up carries the tool turn before the new prompt,
 	// rebuilt from the durable rows.
-	second := reqs[2].Messages
+	second := reqs[2].Input
 	require.Len(t, second, 5)
 	require.Equal(t, "user", second[0].Role)
-	require.Equal(t, "search for otters", second[0].Content)
-	require.Equal(t, "assistant", second[1].Role)
-	require.Len(t, second[1].ToolCalls, 1)
-	require.Equal(t, "call-1", second[1].ToolCalls[0].ID)
-	require.Equal(t, "echo_tool", second[1].ToolCalls[0].Function.Name)
-	require.Equal(t, `{"query":"plush otters"}`, second[1].ToolCalls[0].Function.Arguments)
-	require.Equal(t, "tool", second[2].Role)
-	require.Equal(t, "call-1", second[2].ToolCallID)
-	require.Equal(t, "tool says hi", second[2].Content)
+	require.Equal(t, "search for otters", contentText(t, second[0].Content))
+	require.Equal(t, "function_call", second[1].Type)
+	require.Equal(t, "call-1", second[1].CallID)
+	require.Equal(t, "echo_tool", second[1].Name)
+	require.Equal(t, `{"query":"plush otters"}`, second[1].Arguments)
+	require.Equal(t, "function_call_output", second[2].Type)
+	require.Equal(t, "call-1", second[2].CallID)
+	require.Equal(t, "tool says hi", second[2].Output[0].Text)
 	require.Equal(t, "assistant", second[3].Role)
-	require.Equal(t, "after tool", second[3].Content)
+	require.Equal(t, "after tool", contentText(t, second[3].Content))
 	require.Equal(t, "user", second[4].Role)
-	require.Equal(t, "what did it say", second[4].Content)
+	require.Equal(t, "what did it say", contentText(t, second[4].Content))
 
 	// The durable rows — the tool outcome included — belong to the
 	// thread the run wrote in, resolved by the sink at write time.
+	// A tool outcome is a user-role message carrying its result block;
+	// the display-only "tool" role never appears in the stored table.
 	toolRows := 0
 	for _, row := range threadRows(t, sqlDB, "agent-tctx") {
 		require.Equal(t, "agent-tctx-t1", row.ThreadID)
-		if row.Role == apitypes.ThreadRoleTool {
+		if toolResultOf(row) != nil {
 			toolRows++
 		}
 	}
 	require.Equal(t, 1, toolRows, "one durable tool outcome row")
 }
 
-func TestColdRestartRebuildsContextFromReplay(t *testing.T) {
-	llm := newContextLLM(t, sseChunk("first answer"), sseChunk("second answer"))
-	sqlDB, svc := contextBackend(t, "agent-restart")
-	mgr := contextManager(t, llm, svc, nil)
+// The reasoning item a run stored comes back with its identity: item
+// ID, status and encrypted signature, rebuilt from the durable rows.
+func TestReasoningIdentityReplayedAfterReload(t *testing.T) {
+	llm := newContextMock(t,
+		testprovider.ReasoningStream("resp-1", "rs-1", "enc-1", "Thinking", "the answer"),
+		testprovider.TextStream("resp-2", "final_answer", "done"))
+	b := contextStack(t, "agent-reason-replay")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := contextManager(t, b.runs, llm, nil)
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-restart", "conn-1", sc, "old prompt")
+	submitStackEntry(t, mgr, "agent-reason-replay", "conn-1", sc, "think", &entry)
+	_, p := readUntilMessage(t, c)
+	require.Equal(t, "the answer", p.Content)
+	submitStackEntry(t, mgr, "agent-reason-replay", "conn-1", sc, "again", &entry)
+	_, p2 := readUntilMessage(t, c)
+	require.Equal(t, "done", p2.Content)
+
+	reqs := llm.recordedRequests(t)
+	require.Len(t, reqs, 2, "one model call per run")
+
+	var reasoning *responsesInput
+	for i := range reqs[1].Input {
+		if reqs[1].Input[i].Type == "reasoning" {
+			reasoning = &reqs[1].Input[i]
+		}
+	}
+	require.NotNil(t, reasoning, "the stored reasoning item is replayed")
+	require.Equal(t, "rs-1", reasoning.ID)
+	require.Equal(t, "completed", reasoning.Status)
+	require.Equal(t, "enc-1", reasoning.EncryptedContent)
+}
+
+func TestColdRestartRebuildsContextFromReplay(t *testing.T) {
+	llm := newContextMock(t,
+		testprovider.TextStream("resp-1", "final_answer", "first answer"),
+		testprovider.TextStream("resp-2", "final_answer", "second answer"))
+	b := contextStack(t, "agent-restart")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
+	mgr := contextManager(t, b.runs, llm, nil)
+
+	c, sc := wsPair(t)
+	submitStackEntry(t, mgr, "agent-restart", "conn-1", sc, "old prompt", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "first answer", p.Content)
 
 	// A fresh backend over the same store: the read is cold, exactly
 	// as after a restart.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x43}, 32), backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	require.NoError(t, err)
-	coldMgr := contextManager(t, llm, cold, nil)
-	submit(t, coldMgr, "agent-restart", "conn-1", sc, "new prompt")
+	coldMgr := contextManager(t, cold, llm, nil)
+	submitStackEntry(t, coldMgr, "agent-restart", "conn-1", sc, "new prompt", &entry)
 	_, p2 := readUntilMessage(t, c)
 	require.Equal(t, "second answer", p2.Content)
 
-	reqs := llm.requests()
+	reqs := llm.recordedRequests(t)
 	require.Len(t, reqs, 2)
-	msgs := reqs[1].Messages
-	require.Len(t, msgs, 3)
-	require.Equal(t, "old prompt", msgs[0].Content)
-	require.Equal(t, "first answer", msgs[1].Content)
-	require.Equal(t, "new prompt", msgs[2].Content)
+	require.Len(t, reqs[1].Input, 3)
+	require.Equal(t, "old prompt", contentText(t, reqs[1].Input[0].Content))
+	require.Equal(t, "first answer", contentText(t, reqs[1].Input[1].Content))
+	require.Equal(t, "new prompt", contentText(t, reqs[1].Input[2].Content))
 }
 
 func TestStopDuringReplayLoadIsQuietStop(t *testing.T) {
-	llm := newContextLLM(t, sseChunk("never reached"))
-	sqlDB, svc := contextBackend(t, "agent-stopload")
+	llm := newContextMock(t, testprovider.TextStream("resp-1", "final_answer", "never reached"))
+	b := contextStack(t, "agent-stopload")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
 
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	replay := func(ctx context.Context, agentID string) ([]backend.AgentThreadMessage, error) {
+	replay := func(ctx context.Context, _ string, _ string) (backend.AgentThread, error) {
 		once.Do(func() { close(started) })
 		<-release
-		return nil, ctx.Err()
+		return backend.AgentThread{}, ctx.Err()
 	}
 	// The pre-prompt checker resolves before it reads the thread, so
 	// a first-call resolver error degrades it to a nil handoff: the
 	// parked replay load below is then the run's own, exactly the
 	// stop-during-load scenario under test.
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   failFirstResolver(llm.URL),
+		ResolveModel:   failFirstStackResolver(b.runs),
+		ActiveThreadID: b.runs.ActiveThreadID,
 		GetAgentThread: replay,
-	}, &journalHook{LifecycleJournal: svc})
+	}, &journalHook{LifecycleJournal: b.runs})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-stopload", "conn-1", sc, "hi")
+	runID := submitStackEntry(t, mgr, "agent-stopload", "conn-1", sc, "hi", &entry)
 	<-started
 	mgr.Interrupt("agent-stopload")
 	close(release)
@@ -374,16 +468,23 @@ func TestStopDuringReplayLoadIsQuietStop(t *testing.T) {
 	})
 	require.False(t, snapshot.Paused, "a stop during load must not pause the queue")
 
-	rows := threadRows(t, sqlDB, "agent-stopload")
-	require.Len(t, rows, 1, "only the user row stands; no error row")
-	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
-	require.Empty(t, llm.requests(), "the model was never called")
+	// Nothing was persisted: the stop preceded the durable start, so
+	// no row stands — not the user's, not an error's.
+	require.Empty(t, threadRows(t, sqlDB, "agent-stopload"),
+		"a stop before the start writes nothing: no user row, no error row")
+	require.Equal(t, "accepted", itemStates(t, sqlDB, "agent-stopload")[runID],
+		"the stopped item stays accepted for restart recovery")
+	require.Empty(t, llm.sess.ModelCalls(), "the model was never called")
 }
 
 func TestToolRowPersistFailureFailsRun(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	llm := newContextLLM(t, toolCallChunk("echo_tool")+toolCallDone(), sseChunk("never shown"))
-	sqlDB, svc := contextBackend(t, "agent-tsink")
+	llm := newContextMock(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "never shown"))
+	b := contextStack(t, "agent-tsink")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
 
 	var sawTool bool
 	var mu sync.Mutex
@@ -393,12 +494,12 @@ func TestToolRowPersistFailureFailsRun(t *testing.T) {
 		mu.Unlock()
 		return nil, errSink
 	}}
-	mgr := contextManager(t, llm, svc, hook, echo)
+	mgr := contextManager(t, b.runs, llm, hook, echo)
 
 	c, sc := wsPair(t)
-	_, err := admitItem(t, mgr, "agent-tsink", "conn-1", sc, "search", nil, "")
+	_, err := admitItem(t, mgr, "agent-tsink", "conn-1", sc, "search", &entry, "")
 	require.NoError(t, err)
-	_, err = admitItem(t, mgr, "agent-tsink", "conn-1", sc, "waits behind", nil, "")
+	_, err = admitItem(t, mgr, "agent-tsink", "conn-1", sc, "waits behind", &entry, "")
 	require.NoError(t, err)
 
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
@@ -414,10 +515,9 @@ func TestToolRowPersistFailureFailsRun(t *testing.T) {
 
 	// The follow-up never reaches the model; the durable rows hold
 	// the user, the recorded group, and the error row — no outcome.
-	reqs := llm.requests()
-	for _, req := range reqs {
-		last := req.Messages[len(req.Messages)-1]
-		require.NotEqual(t, "waits behind", last.Content)
+	for _, req := range llm.recordedRequests(t) {
+		last := req.Input[len(req.Input)-1]
+		require.NotEqual(t, "waits behind", contentText(t, last.Content))
 	}
 	var roles []apitypes.ThreadRole
 	for _, row := range threadRows(t, sqlDB, "agent-tsink") {
@@ -438,30 +538,33 @@ func TestToolRowPersistFailureFailsRun(t *testing.T) {
 // B, whose rows and model input resolve to the new thread — thread
 // selection is execution-time, never admission-time.
 func TestThreadSwitchIsolatesModelContext(t *testing.T) {
-	llm := newContextLLM(t, sseChunk("answer B"))
-	sqlDB, svc := contextBackend(t, "agent-switch")
+	llm := newContextMock(t, testprovider.TextStream("resp-1", "final_answer", "answer B"))
+	b := contextStack(t, "agent-switch")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB, svc := b.sqlDB, b.runs
 
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	threads := func(ctx context.Context, agentID string) ([]backend.AgentThreadMessage, error) {
+	threads := func(ctx context.Context, agentID, threadID string) (backend.AgentThread, error) {
 		blocked := false
 		once.Do(func() { close(started); blocked = true })
 		if blocked {
 			<-release
-			return nil, ctx.Err()
+			return backend.AgentThread{}, ctx.Err()
 		}
-		return svc.GetAgentThread(ctx, agentID)
+		return svc.GetAgentThread(ctx, agentID, threadID)
 	}
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   failFirstResolver(llm.URL),
+		ResolveModel:   failFirstStackResolver(b.runs),
 		GetAgentThread: threads,
+		ActiveThreadID: svc.ActiveThreadID,
 	}, &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-switch", "conn-1", sc, "prompt A")
+	submitStackEntry(t, mgr, "agent-switch", "conn-1", sc, "prompt A", &entry)
 	<-started
-	bID, err := admitItem(t, mgr, "agent-switch", "conn-1", sc, "prompt B", nil, "")
+	bID, err := admitItem(t, mgr, "agent-switch", "conn-1", sc, "prompt B", &entry, "")
 	require.NoError(t, err)
 	mgr.Interrupt("agent-switch")
 	close(release)
@@ -476,7 +579,7 @@ func TestThreadSwitchIsolatesModelContext(t *testing.T) {
 	// commits the new thread, and the waiting prompt follows it.
 	cmdID, err := admitItem(t, mgr, "agent-switch", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
-	_, err = mgr.SendNow("agent-switch", cmdID, nil)
+	_, err = mgr.SendNow("agent-switch", cmdID, &entry)
 	require.NoError(t, err)
 	switched := readUntilCommandCompleted(t, c)
 	fresh := switched.ThreadID
@@ -489,33 +592,34 @@ func TestThreadSwitchIsolatesModelContext(t *testing.T) {
 	// The new thread's first model request carries its own prompt
 	// alone — A's T1 rows never reach it, and the model was never
 	// called for the stopped run at all.
-	reqs := llm.requests()
+	reqs := llm.recordedRequests(t)
 	require.Len(t, reqs, 1)
-	require.Len(t, reqs[0].Messages, 1)
-	require.Equal(t, "user", reqs[0].Messages[0].Role)
-	require.Equal(t, "prompt B", reqs[0].Messages[0].Content)
+	require.Len(t, reqs[0].Input, 1)
+	require.Equal(t, "user", reqs[0].Input[0].Role)
+	require.Equal(t, "prompt B", contentText(t, reqs[0].Input[0].Content))
 
+	// A stopped before its start wrote nothing: the checker's stop is
+	// a quiet stop, so only the successor's prompt and answer stand.
 	rows := threadRows(t, sqlDB, "agent-switch")
-	require.Len(t, rows, 3)
-	require.Equal(t, "prompt A", rows[0].Content)
-	require.Equal(t, "agent-switch-t1", rows[0].ThreadID)
-	require.Equal(t, "prompt B", rows[1].Content)
+	require.Len(t, rows, 2)
+	require.Equal(t, "prompt B", rows[0].Content)
+	require.Equal(t, fresh, rows[0].ThreadID)
+	require.Equal(t, "answer B", rows[1].Content)
 	require.Equal(t, fresh, rows[1].ThreadID)
-	require.Equal(t, "answer B", rows[2].Content)
-	require.Equal(t, fresh, rows[2].ThreadID)
 }
 
 func TestAssistantSettleFailureFailsRun(t *testing.T) {
-	llm := newContextLLM(t, sseChunk("streamed but not durable"))
-	_, svc := contextBackend(t, "agent-asink")
+	llm := newContextMock(t, testprovider.TextStream("resp-1", "final_answer", "streamed but not durable"))
+	b := contextStack(t, "agent-asink")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	hook := &journalHook{finishItem: func(context.Context, string, string, string, string, []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 		return nil, errSink
 	}}
-	mgr := contextManager(t, llm, svc, hook)
+	mgr := contextManager(t, b.runs, llm, hook)
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-asink", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-asink", "conn-1", sc, "hi", &entry)
 
 	var p wstypes.ErrorEvent
 	for {
@@ -532,15 +636,19 @@ func TestAssistantSettleFailureFailsRun(t *testing.T) {
 // failure: the persist classification wins over the cancel check.
 func TestPersistFailureRacingStopIsMessageFailure(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	llm := newContextLLM(t, toolCallChunk("echo_tool")+toolCallDone(), sseChunk("never shown"))
-	sqlDB, svc := contextBackend(t, "agent-race")
+	llm := newContextMock(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "never shown"))
+	b := contextStack(t, "agent-race")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB, svc := b.sqlDB, b.runs
 
 	var once sync.Once
 	inWrite := make(chan struct{})
 	releaseWrite := make(chan struct{})
 	hook := &journalHook{appendMessages: func(ctx context.Context, agentID, itemID string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 		for _, m := range msgs {
-			if m.Role == apitypes.ThreadRoleAssistant && len(m.ToolCalls) > 0 {
+			if m.Message != nil && m.Message.Role == schema.AgenticRoleTypeAssistant && draftHasCalls(t, m) {
 				once.Do(func() { close(inWrite) })
 				<-releaseWrite
 				return nil, errSink
@@ -548,10 +656,10 @@ func TestPersistFailureRacingStopIsMessageFailure(t *testing.T) {
 		}
 		return svc.AppendItemMessages(ctx, agentID, itemID, msgs)
 	}}
-	mgr := contextManager(t, llm, svc, hook, echo)
+	mgr := contextManager(t, svc, llm, hook, echo)
 
 	c, sc := wsPair(t)
-	_, err := admitItem(t, mgr, "agent-race", "conn-1", sc, "search", nil, "")
+	_, err := admitItem(t, mgr, "agent-race", "conn-1", sc, "search", &entry, "")
 	require.NoError(t, err)
 
 	// The stop is issued while the failing write is still parked: its

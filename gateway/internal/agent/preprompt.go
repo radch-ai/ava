@@ -6,9 +6,12 @@ package agent
 // tool-mass shake threshold below it — runs the existing engines in
 // their itemless forms. The prompt stays queued while any action runs;
 // it claims only after the checker settles, so its user row commits
-// once, directly into the resulting thread. Every seam failure of the
-// checker's own degrades to a nil handoff: the ordinary run path then
-// behaves exactly as before.
+// once, directly into the resulting thread. The checker also runs the
+// one thread-protocol check before any automation can spend the
+// thread's history; a mismatch degrades to a nil handoff, and the
+// run's own check then fails the prompt with the pinned message.
+// Every other seam failure of the checker's own degrades to a nil
+// handoff: the ordinary run path then behaves exactly as before.
 
 import (
 	"context"
@@ -17,7 +20,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend"
-	"github.com/radch-ai/ava/backend/apitypes"
 )
 
 const (
@@ -36,48 +38,70 @@ const (
 )
 
 // prePromptHandoff carries the checker's single read and resolutions
-// to the run: the projected records (post-rotation or post-shake when
-// either ran, plain otherwise — the incoming prompt is NOT among
-// them), the resolved model, persona instruction, and tool set. The
-// no-action path performs no second thread read and no second
+// to the run: the loaded thread (binding plus the pre-prompt messages,
+// post-rotation or post-shake when either ran — the incoming prompt is
+// NOT among them), the resolved model, persona instruction, and tool
+// set. The no-action path performs no second thread read and no second
 // resolution; the run appends the incoming prompt message and proceeds.
 type prePromptHandoff struct {
 	item        *queuedItem
-	records     []backend.AgentThreadMessage
+	thread      backend.AgentThread
 	cfg         backend.ResolvedModel
 	instruction string
 	tools       backend.RunTools
 }
 
-// prePromptTokens measures the projected complete request. Per record,
-// mirror mapAgentThread's text forms exactly (user: content;
-// assistant: content + each call's name+arguments; tool: tool name +
-// content); the tool-role sum doubles as toolMass — already-elided
-// rows project as ~50-byte placeholders and weigh accordingly.
+// matches reports whether the checker measured the item the claim
+// took, on the selection the run will actually resolve. A send-now
+// rebind makes the selection differ, and the stale handoff is dropped.
+func (h *prePromptHandoff) matches(claim *runClaim) bool {
+	if h == nil || h.item == nil || claim == nil || claim.item == nil {
+		return false
+	}
+	return h.item.id == claim.item.id && sameModelEntry(h.item.model, claim.item.model)
+}
+
+// prePromptTokens measures the projected complete request. Per message,
+// mirror the wire's text forms exactly: user content alone; the
+// assistant's whole wire text (text, reasoning text and signature, call
+// names and arguments); each tool outcome's name and model-facing text.
+// The tool-outcome sum doubles as toolMass — already-elided messages
+// project as ~50-byte placeholders and weigh accordingly.
 func prePromptTokens(instruction string, infos []*schema.ToolInfo,
-	records []backend.AgentThreadMessage, prompt string) (whole, toolMass int) {
+	msgs []*schema.AgenticMessage, prompt string) (whole, toolMass int) {
 	whole = estimateTokens(instruction)
 	for _, info := range infos {
 		raw, _ := json.Marshal(info)
 		whole += estimateTokens(string(raw))
 	}
-	for _, m := range records {
-		text := m.Content
-		switch m.Role {
-		case apitypes.ThreadRoleUser:
-			// content alone
-		case apitypes.ThreadRoleAssistant:
-			for _, tc := range m.ToolCalls {
-				text += tc.Name + tc.Arguments
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		text := wireText(m)
+		if results := functionToolResults(m); len(results) > 0 {
+			for _, r := range results {
+				outcome := r.Name + toolResultText(r)
+				toolMass += estimateTokens(outcome)
+				whole += estimateTokens(outcome) + perMessageOverheadTokens
 			}
-		default: // tool: the envelope's model-facing text
-			text = m.ToolName + m.Content
-			toolMass += estimateTokens(text)
+			continue
 		}
 		whole += estimateTokens(text) + perMessageOverheadTokens
 	}
 	whole += estimateTokens(prompt)
 	return whole, toolMass
+}
+
+// loadThread reads the agent's active thread once: the pointer, then
+// the binding and the replay messages, in the order the run consumes
+// them.
+func (a *UserAgent) loadThread(ctx context.Context) (backend.AgentThread, error) {
+	threadID, err := a.activeThreadID(ctx, a.state.agentID)
+	if err != nil {
+		return backend.AgentThread{}, err
+	}
+	return a.getAgentThread(ctx, a.state.agentID, threadID)
 }
 
 // prePromptCheck runs the lane-level automation for one queued prompt
@@ -87,7 +111,7 @@ func prePromptTokens(instruction string, infos []*schema.ToolInfo,
 func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePromptHandoff {
 	// Unbound seams — unit-test constructions and half-wired lanes —
 	// skip the checker; the run's own guards own their failures.
-	if a.resolveModel == nil || a.getAgentThread == nil || a.journal == nil {
+	if a.resolveModel == nil || a.activeThreadID == nil || a.getAgentThread == nil || a.journal == nil {
 		return nil
 	}
 	cfg, err := a.resolveModel(ctx, item.model)
@@ -96,20 +120,35 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 			Msg("pre-prompt check: resolve model; prompt runs unchecked")
 		return nil
 	}
-	records, err := a.getAgentThread(ctx, a.state.agentID)
+	thread, err := a.loadThread(ctx)
 	if err != nil {
 		a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
 			Msg("pre-prompt check: load thread; prompt runs unchecked")
 		return nil
 	}
+	// The model's view of the history: a call left without a result
+	// stays with Ava's record after it, so the measurement and the
+	// summary range read the same view the request will carry.
+	replayed := replayView(thread.Messages)
+	// The protocol check owns the thread before any automation may
+	// spend its history: a mismatched model gets no compaction, no
+	// shake, and no handoff — the run's own check fails the prompt
+	// with the pinned message, exactly like a failed start.
+	if err := checkThreadProtocol(thread.ProviderProtocol, cfg); err != nil {
+		a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
+			Msg("pre-prompt check: thread protocol mismatch; prompt fails at its own check")
+		return nil
+	}
 	// The persona mirrors the run's block: a missing config or a
-	// failed read fails open — a persona-less projection beats none.
+	// failed read fails open — a persona-less projection beats none —
+	// and the rule-only prompt is still measured, like the run's own.
 	instruction := ""
 	if a.getAgentConfig != nil {
 		cfg2, err := a.getAgentConfig(ctx, a.state.agentID)
 		if err != nil {
 			a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
 				Msg("pre-prompt check: fetch agent config; measuring without persona")
+			instruction = BuildSystemPrompt(nil)
 		} else {
 			instruction = BuildSystemPrompt(cfg2)
 		}
@@ -126,16 +165,15 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 	}
 	handoff := &prePromptHandoff{
 		item:        item,
-		records:     records,
+		thread:      thread,
 		cfg:         cfg,
 		instruction: instruction,
 		tools:       tools,
 	}
 	window := cfg.ContextWindowTokens
 	if window <= 0 {
-		// Resolution answered zero — nothing declared, learned,
-		// cataloged, or stated: skip automation entirely; the prompt
-		// still runs.
+		// Resolution answered zero — nothing declared, cataloged, or
+		// stated: skip automation entirely; the prompt still runs.
 		a.logger.Warn().Str("model", cfg.Model).Str("agent_id", a.state.agentID).
 			Msg("pre-prompt check: no known context window; automation skipped")
 		return handoff
@@ -146,12 +184,12 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 			// with no automation.
 			return nil
 		}
-		whole, toolMass := prePromptTokens(instruction, tools.Infos, records, item.content)
-		if compactionEligible(records) && whole*100 >= prePromptCompactThreshold*window {
+		whole, toolMass := prePromptTokens(instruction, tools.Infos, replayed, item.content)
+		if compactionEligible(replayed) && whole*100 >= prePromptCompactThreshold*window {
 			// Compact decides first, unconditionally: no preceding
 			// shake — the summary discards what a shake would reclaim.
 			a.setCompacting(true)
-			summary, err := a.summarizeForCompaction(ctx, cfg, records, tools.Scrubber)
+			summary, err := a.summarizeForCompaction(ctx, cfg, replayed, tools.Scrubber)
 			a.setCompacting(false)
 			if err != nil {
 				// Degrade: an unrequested maintenance step must not
@@ -175,14 +213,15 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 			// prompt — and the prompt then proceeds unchanged; an
 			// unfit request fails at the provider through the existing
 			// error path.
-			reloaded, err := a.getAgentThread(ctx, a.state.agentID)
+			reloaded, err := a.loadThread(ctx)
 			if err != nil {
 				a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
 					Msg("pre-prompt check: reload thread; prompt proceeds")
 				break
 			}
-			records = reloaded
-			handoff.records = reloaded
+			thread = reloaded
+			replayed = replayView(reloaded.Messages)
+			handoff.thread = reloaded
 			continue
 		}
 		if toolMass*100 > prePromptShakeToolThreshold*window {
@@ -198,14 +237,15 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 				// silent exit — proceed without a sound.
 				break
 			}
-			reloaded, err := a.getAgentThread(ctx, a.state.agentID)
+			reloaded, err := a.loadThread(ctx)
 			if err != nil {
 				a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
 					Msg("pre-prompt check: reload thread; prompt proceeds")
 				break
 			}
-			records = reloaded
-			handoff.records = reloaded
+			thread = reloaded
+			replayed = replayView(reloaded.Messages)
+			handoff.thread = reloaded
 			continue
 		}
 		break

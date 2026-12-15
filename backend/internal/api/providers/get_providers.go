@@ -37,11 +37,12 @@ func GetProviders(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 				return fmt.Errorf("read key state for provider %q: %w", row.ID, err)
 			}
 			out.Providers = append(out.Providers, apitypes.Provider{
-				ID:      row.ID,
-				Name:    row.Name,
-				BaseURL: row.BaseUrl,
-				HasKey:  hasKey,
-				Models:  custom,
+				ID:       row.ID,
+				Name:     row.Name,
+				BaseURL:  row.BaseUrl,
+				Protocol: apitypes.ProviderProtocol(row.Protocol),
+				HasKey:   hasKey,
+				Models:   custom,
 			})
 		}
 		return api.WriteJSON(w, http.StatusOK, out)

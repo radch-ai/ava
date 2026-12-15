@@ -9,7 +9,6 @@ package backend
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -29,17 +28,6 @@ const ShakeMinResultBytes = 2048
 // errUnknownReference is the retrieval answer for a reference that names
 // no tool row of the calling agent. A cross-agent id reads the same.
 var errUnknownReference = errors.New("unknown tool output reference")
-
-// envelopeText is the model-facing text of a stored tool envelope:
-// the result, or the recorded error text when the invocation failed.
-// Both the elision walk and the restore read answer through it, so the
-// which-field-is-the-text rule has one home.
-func envelopeText(env ToolEnvelope) string {
-	if env.Error != nil {
-		return *env.Error
-	}
-	return env.Result
-}
 
 // elidedReference is the placeholder the projection emits instead of an
 // elided tool result. It names the row so the agent can restore the
@@ -154,7 +142,7 @@ func (s *RunService) ShakeAgentContext(ctx context.Context, agentID string) (int
 // are uuids). The caller owns the transaction; this walk only mutates
 // row state.
 func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries, agentID, threadID, protectRunID string) (int, error) {
-	rows, err := qtx.ListShakeEligibleToolRows(ctx, db.ListShakeEligibleToolRowsParams{
+	rows, err := qtx.ListShakeCandidateRows(ctx, db.ListShakeCandidateRowsParams{
 		AgentID:  agentID,
 		ThreadID: threadID,
 		MinBytes: ShakeMinResultBytes,
@@ -167,18 +155,29 @@ func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries
 		if row.RunID == protectRunID {
 			continue
 		}
-		var env ToolEnvelope
-		if err := json.Unmarshal([]byte(row.Content), &env); err != nil {
-			return 0, fmt.Errorf("decode tool envelope (row %s): %w", row.ID, err)
+		msg, err := decodeMessage(row.ID, row.Payload)
+		if err != nil {
+			return 0, err
 		}
-		text := envelopeText(env)
-		if len(text) < ShakeMinResultBytes {
+		oversized := false
+		for _, b := range msg.ContentBlocks {
+			if b == nil {
+				continue
+			}
+			if b.FunctionToolResult == nil {
+				continue
+			}
+			if len(toolResultModelText(msg, b.FunctionToolResult)) >= ShakeMinResultBytes {
+				oversized = true
+				break
+			}
+		}
+		if !oversized {
 			continue
 		}
 		n, err := qtx.MarkThreadRowElided(ctx, db.MarkThreadRowElidedParams{
-			AgentID:  agentID,
-			ThreadID: threadID,
-			ID:       row.ID,
+			AgentID: agentID,
+			ID:      row.ID,
 		})
 		if err != nil {
 			return 0, fmt.Errorf("mark row %s elided: %w", row.ID, err)
@@ -197,7 +196,7 @@ func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries
 // every reference naming no elided row of this agent, empty included —
 // reads as unknown.
 func (s *RunService) ReadToolOutput(ctx context.Context, agentID, reference string) (string, error) {
-	content, err := s.queries.GetThreadToolRow(ctx, db.GetThreadToolRowParams{
+	payload, err := s.queries.GetThreadToolRow(ctx, db.GetThreadToolRowParams{
 		AgentID: agentID,
 		ID:      reference,
 	})
@@ -206,10 +205,19 @@ func (s *RunService) ReadToolOutput(ctx context.Context, agentID, reference stri
 	} else if err != nil {
 		return "", fmt.Errorf("read tool output: %w", err)
 	}
-	var env ToolEnvelope
-	if err := json.Unmarshal([]byte(content), &env); err != nil {
-		return "", fmt.Errorf("decode tool envelope (row %s): %w", reference, err)
+	msg, err := decodeMessage(reference, payload)
+	if err != nil {
+		return "", err
 	}
-	text := envelopeText(env)
-	return tooladmission.DeliveredOutcome(text), nil
+	for _, b := range msg.ContentBlocks {
+		if b == nil {
+			continue
+		}
+		if b.FunctionToolResult == nil {
+			continue
+		}
+		text := toolResultModelText(msg, b.FunctionToolResult)
+		return tooladmission.DeliveredOutcome(text), nil
+	}
+	return "", errUnknownReference
 }

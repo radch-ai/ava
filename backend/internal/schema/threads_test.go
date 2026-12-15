@@ -55,7 +55,7 @@ func TestThreadMessageMustBelongToAgent(t *testing.T) {
 
 	// A row can never name another agent's thread.
 	_, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, run_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id)
 		 VALUES ('x', 'a', 'user', 'leak', '', 'b-t1')`)
 	if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
 		t.Fatalf("cross-owner message err = %v, want foreign key rejection", err)
@@ -123,7 +123,7 @@ func TestThreadsCascadeWithAgent(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedAgentRow(t, sqlDB, "gone")
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, content, run_id, thread_id)
+		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id)
 		 VALUES ('m1', 'gone', 'user', 'hello', '', 'gone-t1')`); err != nil {
 		t.Fatalf("seed message: %v", err)
 	}
@@ -177,5 +177,29 @@ func TestInitialThreadHasNoPredecessor(t *testing.T) {
 		if previous.Valid {
 			t.Errorf("%s predecessor = %q, want NULL", id, previous.String)
 		}
+	}
+}
+
+// The protocol binding is one of the two known provider protocols or
+// nothing: NULL means unbound, and no other value stores.
+func TestThreadProviderProtocolCheck(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	seedAgentRow(t, sqlDB, "a")
+
+	for _, protocol := range []string{"openai", "anthropic"} {
+		if _, err := sqlDB.Exec(
+			`UPDATE threads SET provider_protocol = ? WHERE agent_id = 'a' AND id = 'a-t1'`,
+			protocol); err != nil {
+			t.Fatalf("bind %q: %v", protocol, err)
+		}
+	}
+	if _, err := sqlDB.Exec(
+		`UPDATE threads SET provider_protocol = NULL WHERE agent_id = 'a' AND id = 'a-t1'`); err != nil {
+		t.Fatalf("clear binding: %v", err)
+	}
+	_, err := sqlDB.Exec(
+		`UPDATE threads SET provider_protocol = 'other' WHERE agent_id = 'a' AND id = 'a-t1'`)
+	if err == nil || !strings.Contains(err.Error(), "CHECK") {
+		t.Fatalf("bind 'other' err = %v, want CHECK constraint failure", err)
 	}
 }

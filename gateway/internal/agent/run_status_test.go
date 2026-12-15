@@ -12,20 +12,21 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestRunBroadcastsWorkingTransitions(t *testing.T) {
-	llm := fakeOpenAI(t, "working done")
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "working done"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-working", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-working", "conn-1", sc, "hi", &entry)
 
 	// The run announces itself before any run output; the
 	// admission's durable event and snapshot may precede the
@@ -49,16 +50,14 @@ func TestRunBroadcastsWorkingTransitions(t *testing.T) {
 // the bracket's active stays true while the worker lives, so the
 // strip would show a live lane forever without an exit broadcast.
 func TestWorkerExitLowersLane(t *testing.T) {
-	llm := fakeOpenAI(t, "done")
-	defer llm.Close()
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "done"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-exit", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-exit", "conn-1", sc, "hi", &entry)
 
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "done", p.Content)

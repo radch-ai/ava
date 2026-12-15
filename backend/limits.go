@@ -7,6 +7,7 @@ package backend
 import (
 	"context"
 
+	"github.com/radch-ai/ava/backend/internal/security"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 )
 
@@ -29,3 +30,21 @@ func WithToolCallID(ctx context.Context, id string) context.Context {
 func NewPatternScrubber() *tooladmission.Scrubber {
 	return tooladmission.NewPatternScrubber()
 }
+
+// NewScrubber returns a scrubber over the given known values plus the
+// pattern battery — the same constructor the MCP toolset uses.
+func NewScrubber(known []string) *tooladmission.Scrubber {
+	return security.NewScrubber(known)
+}
+
+// CallFact is what Ava knows about a tool call when the result is its
+// own record rather than the tool's output; the gateway renders it
+// through Notice.
+type CallFact = tooladmission.CallFact
+
+// The facts a notice may state, beside the type for the gateway.
+const (
+	CallFactUnknown           = tooladmission.CallFactUnknown
+	CallFactNotRun            = tooladmission.CallFactNotRun
+	CallFactResultUnavailable = tooladmission.CallFactResultUnavailable
+)

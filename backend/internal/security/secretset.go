@@ -2,10 +2,12 @@ package security
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // SecretSet is a live registry of exact secret values a Scrubber can
@@ -25,10 +27,14 @@ type SecretSet struct {
 type knownSet struct {
 	known        []string
 	numericKnown map[string]struct{}
+	// originRunes maps each spelling to the rune length of the value it
+	// was compiled from: the write guard's floor measures the secret
+	// itself, never an escaped or encoded spelling that grew past it.
+	originRunes map[string]int
 }
 
 // emptyKnownSet is what an untouched set holds.
-var emptyKnownSet = &knownSet{numericKnown: map[string]struct{}{}}
+var emptyKnownSet = &knownSet{numericKnown: map[string]struct{}{}, originRunes: map[string]int{}}
 
 // NewSecretSet returns a set holding values.
 func NewSecretSet(values ...string) *SecretSet {
@@ -56,21 +62,31 @@ func (s *SecretSet) snapshot() *knownSet {
 func compileKnown(knownValues []string) *knownSet {
 	seen := make(map[string]struct{}, len(knownValues)*3)
 	var known []string
-	add := func(v string) {
+	origins := make(map[string]int, len(knownValues)*3)
+	add := func(v string, origin int) {
 		if v == "" {
 			return
 		}
 		if _, dup := seen[v]; dup {
+			// The same spelling can come from two values — a short
+			// value's encoded form and a longer literal: the floor
+			// must measure the longest origin.
+			if origin > origins[v] {
+				origins[v] = origin
+			}
 			return
 		}
 		seen[v] = struct{}{}
 		known = append(known, v)
+		origins[v] = origin
 	}
 	for _, v := range knownValues {
-		add(v)
-		add(url.QueryEscape(v))
+		origin := utf8.RuneCountInString(v)
+		add(v, origin)
+		add(url.QueryEscape(v), origin)
+		add(jsonSpelling(v), origin)
 		if user, pass, ok := strings.Cut(v, ":"); ok && user != "" && pass != "" {
-			add(base64.StdEncoding.EncodeToString([]byte(user + ":" + pass)))
+			add(base64.StdEncoding.EncodeToString([]byte(user+":"+pass)), origin)
 		}
 	}
 	slices.SortStableFunc(known, func(a, b string) int { return len(b) - len(a) })
@@ -80,7 +96,19 @@ func compileKnown(knownValues []string) *knownSet {
 			numeric[c] = struct{}{}
 		}
 	}
-	return &knownSet{known: known, numericKnown: numeric}
+	return &knownSet{known: known, numericKnown: numeric, originRunes: origins}
+}
+
+// jsonSpelling is how encoding/json writes v inside a JSON document,
+// without the surrounding quotes: `<`, `>` and `&` become `\u003c`,
+// `\u003e` and `\u0026`. A flat text field carrying a JSON document
+// spells the value this way.
+func jsonSpelling(v string) string {
+	encoded, err := json.Marshal(v)
+	if err != nil || len(encoded) < 2 {
+		return ""
+	}
+	return string(encoded[1 : len(encoded)-1])
 }
 
 // mergeKnown folds compiled sets into one longest-first match list, so
@@ -89,19 +117,27 @@ func mergeKnown(base *knownSet, sets []*knownSet) *knownSet {
 	seen := make(map[string]struct{})
 	var known []string
 	numeric := make(map[string]struct{})
-	add := func(v string) {
+	origins := make(map[string]int)
+	add := func(v string, origin int) {
 		if v == "" {
 			return
 		}
 		if _, dup := seen[v]; dup {
+			// The same spelling can come from two values — a short
+			// value's encoded form and a longer literal: the floor
+			// must measure the longest origin.
+			if origin > origins[v] {
+				origins[v] = origin
+			}
 			return
 		}
 		seen[v] = struct{}{}
 		known = append(known, v)
+		origins[v] = origin
 	}
 	if base != nil {
 		for _, v := range base.known {
-			add(v)
+			add(v, base.originRunes[v])
 		}
 		for n := range base.numericKnown {
 			numeric[n] = struct{}{}
@@ -109,12 +145,12 @@ func mergeKnown(base *knownSet, sets []*knownSet) *knownSet {
 	}
 	for _, set := range sets {
 		for _, v := range set.known {
-			add(v)
+			add(v, set.originRunes[v])
 		}
 		for n := range set.numericKnown {
 			numeric[n] = struct{}{}
 		}
 	}
 	slices.SortStableFunc(known, func(a, b string) int { return len(b) - len(a) })
-	return &knownSet{known: known, numericKnown: numeric}
+	return &knownSet{known: known, numericKnown: numeric, originRunes: origins}
 }

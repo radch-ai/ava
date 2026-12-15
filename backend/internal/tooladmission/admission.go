@@ -32,8 +32,8 @@ import (
 	"github.com/radch-ai/ava/backend/internal/security"
 )
 
-// Policy codes carried in a structured denial outcome. They are static:
-// never interpolated with arguments, results or remote text.
+// Policy codes carried in a denial notice. They are static: never
+// interpolated with arguments, results or remote text.
 const (
 	CodePolicyDenied        = "policy_denied"
 	CodeCredentialUseDenied = "credential_use_denied"
@@ -173,7 +173,7 @@ type admittingTool struct {
 func (t *admittingTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 
 // InvokableRun runs the ordered chain. Authorization, budget and audit
-// failures become structured denial outcomes — a normal tool result, so
+// failures become Ava's notice text — a normal tool result, so
 // the run survives: a safe policy denial is an outcome, not an
 // escalation prompt. A failed dispatch stays a Go error: the run fails
 // at message level, as before.
@@ -192,30 +192,51 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 	unregister := a.registry.Register(t.opts.AgentID, t.opts.ServerID, t.opts.CatalogID, cancel)
 	defer unregister()
 
+	// A pre-dispatch stage that fails with the call budget already
+	// stopped is a host decision, classified exactly as a lost capacity
+	// wait: an expired deadline is the deadline denial, recorded detached
+	// because the invocation context is done; a local cancel is an error,
+	// never a policy decision. Called only when ctx.Err() != nil.
+	stopped := func() (string, error) {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			a.recordDetached(t.opts, callID, "denial", CodeDeadlineExceeded, t.scrub)
+			return CallFactNotRun.Notice(CodeDeadlineExceeded), nil
+		}
+		return "", errors.New("canceled locally before dispatch; remote never called")
+	}
+
 	// Authorization before capacity: a denied call never queues behind
 	// admitted work, and denials stay fast even with a full budget.
-	if reason := a.authorize(ctx, t.opts); reason != "" {
-		a.record(ctx, t.opts, callID, "denial", reason, t.scrub)
-		return denialOutcome(reason), nil
+	reason, err := a.authorize(ctx, t.opts)
+	if err != nil {
+		if ctx.Err() != nil {
+			return stopped()
+		}
+		a.logger.Error().Err(err).Str("tool", t.opts.CatalogID).Msg("tool authorization unreadable")
+		reason = CodePolicyDenied
+	}
+	if reason != "" {
+		a.recordDenial(t.opts, callID, reason, t.scrub)
+		return CallFactNotRun.Notice(reason), nil
 	}
 
 	// Caller-supplied data is checked before any authorized
 	// credential injection. Arguments are never rewritten.
 	if len(argumentFindings(argumentsInJSON, t.scrub)) > 0 {
-		a.record(ctx, t.opts, callID, "denial", CodeCredentialUseDenied, t.scrub)
-		return denialOutcome(CodeCredentialUseDenied), nil
+		a.recordDenial(t.opts, callID, CodeCredentialUseDenied, t.scrub)
+		return CallFactNotRun.Notice(CodeCredentialUseDenied), nil
 	}
 
 	// Capacity is awaited, not rejected: excess calls wait for a slot and
 	// are admitted as one frees up, bounded by this call's own deadline.
-	reason, err := a.acquire(ctx, t.opts.ServerID)
+	reason, err = a.acquire(ctx, t.opts.ServerID)
 	if err != nil {
 		// A local cancel is not a policy decision: nobody denied it.
 		return "", errors.New("canceled locally while waiting for capacity; remote never called")
 	}
 	if reason != "" {
 		a.recordDetached(t.opts, callID, "denial", reason, t.scrub)
-		return denialOutcome(reason), nil
+		return CallFactNotRun.Notice(reason), nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// The wait won its race with expiry: the slots are handed back
@@ -223,7 +244,7 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 		a.release(t.opts.ServerID)
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			a.recordDetached(t.opts, callID, "denial", CodeDeadlineExceeded, t.scrub)
-			return denialOutcome(CodeDeadlineExceeded), nil
+			return CallFactNotRun.Notice(CodeDeadlineExceeded), nil
 		}
 		return "", errors.New("canceled locally while waiting for capacity; remote never called")
 	}
@@ -232,23 +253,37 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 	// The wait may have straddled a permission change, so authority is
 	// read again once capacity is held: the check that counts is the one
 	// immediately before dispatch.
-	if reason := a.authorize(ctx, t.opts); reason != "" {
-		a.record(ctx, t.opts, callID, "denial", reason, t.scrub)
-		return denialOutcome(reason), nil
+	reason, err = a.authorize(ctx, t.opts)
+	if err != nil {
+		if ctx.Err() != nil {
+			return stopped()
+		}
+		a.logger.Error().Err(err).Str("tool", t.opts.CatalogID).Msg("tool authorization unreadable")
+		reason = CodePolicyDenied
+	}
+	if reason != "" {
+		a.recordDenial(t.opts, callID, reason, t.scrub)
+		return CallFactNotRun.Notice(reason), nil
 	}
 
 	// While a previous outcome write is unrecorded, new
 	// admissions stay blocked until the trail recovers.
 	if err := a.recoverAudit(ctx); err != nil {
+		if ctx.Err() != nil {
+			return stopped()
+		}
 		a.logger.Error().Err(err).Str("tool", t.opts.CatalogID).Msg("tool audit still degraded")
-		return denialOutcome(CodeAuditUnavailable), nil
+		return CallFactNotRun.Notice(CodeAuditUnavailable), nil
 	}
 
 	// Durable admission before any external dispatch.
 	auditID, err := a.insertAdmission(ctx, t.opts, callID, t.scrub)
 	if err != nil {
+		if ctx.Err() != nil {
+			return stopped()
+		}
 		a.logger.Error().Err(err).Str("tool", t.opts.CatalogID).Msg("tool admission audit unavailable")
-		return denialOutcome(CodeAuditUnavailable), nil
+		return CallFactNotRun.Notice(CodeAuditUnavailable), nil
 	}
 
 	result, dispatchErr := t.inner.InvokableRun(ctx, argumentsInJSON, opts...)
@@ -258,7 +293,7 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			a.closeAudit(auditID, "error", CodeDeadlineExceeded)
-			return denialOutcome(CodeDeadlineExceeded), nil
+			return CallFactUnknown.Notice(CodeDeadlineExceeded), nil
 		case errors.Is(ctx.Err(), context.Canceled):
 			a.closeAudit(auditID, "error", "canceled")
 			return "", errors.New("canceled locally; remote outcome unknown")
@@ -273,7 +308,7 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 		bounded, overflowed := boundOutcome(scrubbed)
 		if overflowed {
 			a.closeAudit(auditID, "error", CodeOutputLimitExceeded)
-			return denialOutcome(CodeOutputLimitExceeded), nil
+			return CallFactResultUnavailable.Notice(CodeOutputLimitExceeded), nil
 		}
 		if len(bounded) != len(scrubbed) {
 			a.closeAudit(auditID, "error", CodeOutputLimitExceeded)
@@ -292,7 +327,7 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 		if len(findings) > 0 {
 			a.recordDetached(t.opts, callID, "redaction", "redacted", t.scrub)
 		}
-		return denialOutcome(CodeOutputLimitExceeded), nil
+		return CallFactResultUnavailable.Notice(CodeOutputLimitExceeded), nil
 	}
 	if len(findings) > 0 {
 		a.recordDetached(t.opts, callID, "redaction", "redacted", t.scrub)
@@ -315,12 +350,12 @@ func argumentFindings(args string, s *security.Scrubber) []security.Finding {
 	dec.UseNumber()
 	var tree any
 	if err := dec.Decode(&tree); err != nil {
-		_, findings := s.ScrubString(args)
+		_, findings := s.ScrubEscaped(args)
 		return findings
 	}
 	var trailing any
 	if dec.Decode(&trailing) != io.EOF {
-		_, findings := s.ScrubString(args)
+		_, findings := s.ScrubEscaped(args)
 		return findings
 	}
 	return s.ScrubFindingsIn(tree)
@@ -328,12 +363,12 @@ func argumentFindings(args string, s *security.Scrubber) []security.Finding {
 
 // scrubResult sanitizes one dispatch result: structured output is
 // scrubbed per string, so numeric tokens survive and the envelope stays
-// valid JSON; anything else takes the flat-text path.
+// valid JSON; anything else takes the escape-aware flat path.
 func scrubResult(s *security.Scrubber, in string) (string, []security.Finding) {
 	if out, findings, ok := s.ScrubJSON(in); ok {
 		return out, findings
 	}
-	return s.ScrubString(in)
+	return s.ScrubEscaped(in)
 }
 
 // callIDKey is the context key carrying the model's tool-call id.
@@ -357,8 +392,10 @@ func callIDFrom(ctx context.Context) string {
 
 // authorize folds the per-invocation policy check: the current global
 // switches, the owning server's switch and catalog state, the agent's
-// parent gate and its explicit opt-out. An unreadable policy fails closed.
-func (a *Admitter) authorize(ctx context.Context, opts Options) string {
+// parent gate and its explicit opt-out. A clean denial is a reason with
+// no error; a read that failed returns the error for the caller to
+// classify.
+func (a *Admitter) authorize(ctx context.Context, opts Options) (string, error) {
 	row, err := a.queries.AuthorizeToolCall(ctx, db.AuthorizeToolCallParams{
 		AgentID: opts.AgentID, ID: opts.CatalogID,
 	})
@@ -366,24 +403,23 @@ func (a *Admitter) authorize(ctx context.Context, opts Options) string {
 		if errors.Is(err, sql.ErrNoRows) {
 			// The policy view joins agents: an unknown agent or tool id
 			// resolves to no rows — a clean denial, not an unreadable policy.
-			return CodePolicyDenied
+			return CodePolicyDenied, nil
 		}
-		a.logger.Error().Err(err).Str("tool", opts.CatalogID).Msg("tool authorization unreadable")
-		return CodePolicyDenied
+		return "", err
 	}
 	switch {
 	case row.ToolEnabled != 1:
-		return CodePolicyDenied
+		return CodePolicyDenied, nil
 	case row.ServerID.Valid && row.ServerEnabled != 1:
-		return CodePolicyDenied
+		return CodePolicyDenied, nil
 	case row.ServerID.Valid && row.CatalogState != "active":
-		return CodePolicyDenied
+		return CodePolicyDenied, nil
 	case row.GateOn != 1:
-		return CodePolicyDenied
+		return CodePolicyDenied, nil
 	case row.LocallyDisabled:
-		return CodePolicyDenied
+		return CodePolicyDenied, nil
 	}
-	return ""
+	return "", nil
 }
 
 // acquire waits for this call's capacity: a per-server slot first (MCP
@@ -440,22 +476,6 @@ func (a *Admitter) serverSlot(serverID string) *semaphore.Weighted {
 	return slot
 }
 
-// denial is the structured policy outcome the model sees.
-type denial struct {
-	Error struct {
-		Code string `json:"code"`
-	} `json:"error"`
-}
-
-// denialOutcome renders one structured denial as a normal tool result.
-func denialOutcome(code string) string {
-	var out denial
-	out.Error.Code = code
-	// A static struct with a string field cannot fail to marshal.
-	encoded, _ := json.Marshal(out)
-	return string(encoded)
-}
-
 // boundOutcome enforces the delivered-output ceiling. Structured
 // output is never byte-sliced into malformed JSON: it is reported as an
 // overflow instead, and the caller returns a safe outcome.
@@ -479,7 +499,7 @@ func boundOutcome(s string) (bounded string, overflowed bool) {
 func DeliveredOutcome(s string) string {
 	bounded, overflowed := boundOutcome(s)
 	if overflowed {
-		return denialOutcome(CodeOutputLimitExceeded)
+		return CallFactResultUnavailable.Notice(CodeOutputLimitExceeded)
 	}
 	return bounded
 }

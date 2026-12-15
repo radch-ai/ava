@@ -29,6 +29,25 @@ func TestWatchedSetFollowsRotation(t *testing.T) {
 	}
 }
 
+// A derived scrubber keeps following its watched sets: a value
+// rotated out after PlusKnown stops redacting, while the added value
+// stays known.
+func TestPlusKnownFollowsRotation(t *testing.T) {
+	set := NewSecretSet("tok-old")
+	parent := NewScrubber(nil)
+	parent.Watch(set)
+	s := parent.PlusKnown("run-key")
+
+	set.Replace([]string{"tok-new"})
+	out, _ := s.ScrubString("old tok-old new tok-new key run-key")
+	if !strings.Contains(out, "tok-old") {
+		t.Fatalf("rotated-out value still redacted: %q", out)
+	}
+	if strings.Contains(out, "tok-new") || strings.Contains(out, "run-key") {
+		t.Fatalf("current values survived: %q", out)
+	}
+}
+
 // A longer watched token must redact before a shorter static value
 // inside it can split it: static values and watched sets share one
 // longest-first match list.

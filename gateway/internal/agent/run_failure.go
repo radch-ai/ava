@@ -100,10 +100,9 @@ func (a *UserAgent) failRun(ctx context.Context, msgID, message, toolName string
 		var drafts []backend.ThreadMessageDraft
 		if toolName == "" {
 			drafts = []backend.ThreadMessageDraft{{
-				ID:      uuid.NewString(),
-				Role:    apitypes.ThreadRoleError,
-				Content: message,
-				RunID:   msgID,
+				ID:        uuid.NewString(),
+				RunID:     msgID,
+				ErrorText: message,
 			}}
 		}
 		err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {

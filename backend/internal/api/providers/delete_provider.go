@@ -41,7 +41,7 @@ func DeleteProvider(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 			return fmt.Errorf("delete provider %q: %w", id, err)
 		}
 		// The deleted row leaves no cached listing behind either.
-		evictModelCache(row.BaseUrl)
+		evictModelCache(apitypes.ProviderProtocol(row.Protocol), row.BaseUrl)
 
 		return api.WriteJSON(w, http.StatusOK,
 			apitypes.DeleteProviderResponse{Message: "Provider deleted"})

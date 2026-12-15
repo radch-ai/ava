@@ -44,7 +44,9 @@ const (
 	DiscoveryTimeout = 10 * time.Second
 	// closeGrace bounds how long transport Close may block.
 	closeGrace = 3 * time.Second
-	// maxModelNameLen is OpenAI's stricter tool-name cap.
+	// maxModelNameLen keeps a minted tool name inside every supported
+	// provider's cap: Anthropic rejects names over 64 characters, so a
+	// name valid here is valid on all of them.
 	maxModelNameLen = 64
 	// MaxResponseBytes bounds one logical call's decoded response body,
 	// protocol framing included.

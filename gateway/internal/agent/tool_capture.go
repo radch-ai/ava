@@ -45,7 +45,7 @@ func (a *UserAgent) wrapTools(rec *runRecorder, resolved backend.RunTools) ([]to
 			return nil, errors.New("tool metadata: missing name")
 		}
 		wrapped = append(wrapped, &capturingTool{
-			inner: impl, info: info, rec: rec, scrub: a.scrubCopy,
+			inner: impl, info: info, rec: rec, scrub: a.scrubCopy, scrubArgs: a.scrubArguments,
 		})
 	}
 	return wrapped, nil
@@ -65,6 +65,9 @@ type capturingTool struct {
 	// scrub sanitizes every observable copy — arguments, result, error
 	// text — with the agent's known secrets.
 	scrub func(string) string
+	// scrubArgs sanitizes the JSON argument copy through the
+	// structured walk, which also decodes escaped spellings.
+	scrubArgs func(string) string
 }
 
 func (t *capturingTool) Info(context.Context) (*schema.ToolInfo, error) {
@@ -83,7 +86,7 @@ func (t *capturingTool) InvokableRun(ctx context.Context, args string, opts ...t
 	ctx = backend.WithToolCallID(ctx, callID)
 	// Every consumer sees a scrubbed copy of the arguments and the result;
 	// the dispatched arguments stay byte-identical.
-	displayArgs := t.cleanCopy(args)
+	displayArgs := t.scrubArgs(args)
 	invocationID := uuid.NewString()
 	// Recorded intent precedes the external effect: a journal that cannot
 	// hold it stops the invocation before the tool runs.

@@ -110,12 +110,12 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	apiHandler := authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute)
 
 	gw, err := gateway.New(&gateway.Config{
-		ResolveModel:         runSvc.ResolveModel,
-		Journal:              runSvc,
-		GetAgentConfig:       runSvc.GetAgentConfig,
-		Tools:                runSvc.AgentTools,
-		GetAgentThread:       runSvc.GetAgentThread,
-		NoteDiscoveredWindow: runSvc.RecordDiscoveredWindow,
+		ResolveModel:   runSvc.ResolveModel,
+		Journal:        runSvc,
+		GetAgentConfig: runSvc.GetAgentConfig,
+		Tools:          runSvc.AgentTools,
+		ActiveThreadID: runSvc.ActiveThreadID,
+		GetAgentThread: runSvc.GetAgentThread,
 	}, logger)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("Gateway init failed")

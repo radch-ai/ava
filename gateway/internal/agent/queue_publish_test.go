@@ -18,19 +18,21 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	agent "github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // The committed acceptance is published before the queue snapshot names
 // the item, so a live client's cursor never skips the accepted event's
 // positions — replay from the advanced cursor answers nothing new.
 func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
-	llm := fakeOpenAI(t, "done")
-	defer llm.Close()
-	mgr, sqlDB := journaledLane(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	b := newStackBackend(t)
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "done"))
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
-	itemID, err := admitItem(t, mgr, "agent-accept", "conn-1", sc, "hi", nil, wstypes.QueueItemKindPrompt)
+	itemID, err := admitItem(t, mgr, "agent-accept", "conn-1", sc, "hi", &entry, wstypes.QueueItemKindPrompt)
 	require.NoError(t, err)
 
 	// Durable admission first, runtime exposure second.
@@ -71,7 +73,6 @@ func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 			// Live cursor stays contiguous: the accepted event the
 			// subscriber applied is the whole journal — replay answers
 			// nothing new.
-			_ = sqlDB
 			return
 		}
 	}
@@ -81,27 +82,31 @@ func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 // reserved-next selection — the one path that otherwise bypasses the
 // pause gate — must not run ahead of an outcome nobody recorded.
 func TestUnrecordedTerminalHaltsLane(t *testing.T) {
-	llm := fakeOpenAI(t, "done")
-	defer llm.Close()
-	sqlDB, runs := journalFor(t)
+	b := newStackBackend(t)
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "done"))
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
 	hook := &journalHook{
-		LifecycleJournal: &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})},
+		LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})},
 		finishItem: func(context.Context, string, string, string, string, []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 			return nil, errors.New("terminal write unavailable")
 		},
 	}
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)}, hook)
+		ResolveModel:   b.runs.ResolveModel,
+		GetAgentThread: b.runs.GetAgentThread,
+		ActiveThreadID: b.runs.ActiveThreadID,
+	}, hook)
 
 	c, sc := wsPair(t)
-	first, err := admitItem(t, mgr, "agent-halt", "conn-1", sc, "one", nil, wstypes.QueueItemKindPrompt)
+	first, err := admitItem(t, mgr, "agent-halt", "conn-1", sc, "one", &entry, wstypes.QueueItemKindPrompt)
 	require.NoError(t, err)
 
 	// The run ends without a terminal record: the transient error is
 	// the only report, and the lane must halt behind it.
 	readUntilError(t, c)
 
-	second, err := mgr.Submit("agent-halt", "two", nil, wstypes.QueueItemKindPrompt)
+	second, err := mgr.Submit("agent-halt", "two", &entry, wstypes.QueueItemKindPrompt)
 	require.NoError(t, err)
 	_, err = mgr.SendNow("agent-halt", second, nil)
 	require.NoError(t, err)

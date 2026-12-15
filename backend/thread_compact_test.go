@@ -1,16 +1,18 @@
 package backend_test
 
 // /compact's durable half: ExecuteCompaction seeds the successor thread
-// with the summary as its first assistant message, links it to the
-// formerly active thread, swaps the pointer, and settles the item — all
-// in one transaction whose two events (thread_changed then
-// item_finished) are the committed transition's whole report.
+// with the summary as its first user message (the continuation frame),
+// links it to the formerly active thread, swaps the pointer, and
+// settles the item — all in one transaction whose two events
+// (thread_changed then item_finished) are the committed transition's
+// whole report.
 
 import (
 	"context"
 	"strings"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
@@ -27,7 +29,7 @@ func runCompaction(t *testing.T, runs *backend.RunService, agentID, itemID, summ
 	if _, err := runs.AcceptItem(ctx, agentID, itemID, "", "compact", nil); err != nil {
 		t.Fatalf("accept compact: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agentID, itemID); err != nil {
+	if _, _, err := runs.StartItem(ctx, agentID, itemID, nil); err != nil {
 		t.Fatalf("start compact: %v", err)
 	}
 	return runs.ExecuteCompaction(ctx, agentID, itemID, summary)
@@ -75,18 +77,18 @@ func TestExecuteCompactionSeedsSummaryAndActivates(t *testing.T) {
 	}
 
 	// The successor carries exactly the seeded summary as its first
-	// assistant message, keyed to the item that minted it.
+	// user message, keyed to the item that minted it.
 	var (
-		role, content, runID string
+		role, payload, runID string
 		rows                 int
 	)
 	if err := sqlDB.QueryRow(
-		`SELECT role, content, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
-		agent, activated.ID).Scan(&role, &content, &runID); err != nil {
+		`SELECT role, payload, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
+		agent, activated.ID).Scan(&role, &payload, &runID); err != nil {
 		t.Fatal(err)
 	}
-	if role != "assistant" || content != summary || runID != "compact-1" {
-		t.Errorf("seeded row = (%q, %q, %q), want (assistant, summary, compact-1)", role, content, runID)
+	if role != "user" || payload != string(mustPayload(t, summaryMessage(summary))) || runID != "compact-1" {
+		t.Errorf("seeded row = (%q, %q, %q), want (user, summary, compact-1)", role, payload, runID)
 	}
 	if err := sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
@@ -133,7 +135,7 @@ func TestExecuteCompactionRejectsWrongItem(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "shake-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "shake-1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.ExecuteCompaction(ctx, agent, "shake-1", "summary"); err == nil {
@@ -158,7 +160,7 @@ func TestExecuteCompactionEmptySummaryRejected(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "compact-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "compact-1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.ExecuteCompaction(ctx, agent, "compact-1", ""); err == nil {
@@ -205,12 +207,14 @@ func TestExecuteCompactionRestartReplaysSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen backend: %v", err)
 	}
-	msgs, err := cold.GetAgentThread(ctx, "research")
+	thread, err := cold.GetAgentThread(ctx, "research", activeThreadOf(t, sqlDB, "research"))
 	if err != nil {
 		t.Fatalf("cold GetAgentThread: %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].Role != "assistant" || msgs[0].Content != summary {
-		t.Fatalf("cold projection = %+v, want exactly the summary as an assistant message", msgs)
+	msgs := thread.Messages
+	if len(msgs) != 1 || msgs[0].Role != schema.AgenticRoleTypeUser ||
+		userTextOf(msgs[0]) != summary {
+		t.Fatalf("cold projection = %+v, want exactly the summary as a user message", msgs)
 	}
 
 	// The active display page leads with the Compacted divider and its
@@ -320,14 +324,14 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 
 	// The summary is the successor's single row, keyed to the tagged
 	// prompt item.
-	var role, content, runID string
+	var role, payload, runID string
 	if err := sqlDB.QueryRow(
-		`SELECT role, content, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
-		agent, activated.ID).Scan(&role, &content, &runID); err != nil {
+		`SELECT role, payload, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
+		agent, activated.ID).Scan(&role, &payload, &runID); err != nil {
 		t.Fatal(err)
 	}
-	if role != "assistant" || content != summary || runID != "prompt-1" {
-		t.Errorf("seeded row = (%q, %q, %q), want (assistant, summary, prompt-1)", role, content, runID)
+	if role != "user" || payload != string(mustPayload(t, summaryMessage(summary))) || runID != "prompt-1" {
+		t.Errorf("seeded row = (%q, %q, %q), want (user, summary, prompt-1)", role, payload, runID)
 	}
 
 	// Exactly one journal event: thread_changed carrying the divider
@@ -372,7 +376,7 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "cmd-1", summary); err == nil {
 		t.Error("compact-kind tag succeeded")
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "prompt-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "prompt-1", nil); err != nil {
 		t.Fatalf("start prompt item: %v", err)
 	}
 	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "prompt-1", summary); err == nil {
@@ -448,7 +452,7 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 		if _, err := runs.AcceptItem(ctx, agent, item, "run it", "prompt", nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
+		if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
 			t.Fatal(err)
 		}
 		seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
@@ -468,28 +472,26 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 		if len(batch.Events) != 1 || batch.Events[0].Kind != apitypes.LifecycleConversationRefresh {
 			t.Fatalf("events = %+v, want the single conversation_refresh", batch.Events)
 		}
-		projection, err := runs.GetAgentThread(ctx, agent)
+		projection, err := runs.GetAgentThread(ctx, agent, activated.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantRoles := []apitypes.ThreadRole{
-			apitypes.ThreadRoleAssistant, apitypes.ThreadRoleUser,
-			apitypes.ThreadRoleAssistant, apitypes.ThreadRoleTool,
+		msgs := projection.Messages
+		if len(msgs) != 4 {
+			t.Fatalf("projection rows = %d, want 4 (summary, user, assistant, outcome)", len(msgs))
 		}
-		if len(projection) != len(wantRoles) {
-			t.Fatalf("projection rows = %d, want %d (summary, user, assistant, tool)",
-				len(projection), len(wantRoles))
+		if msgs[0].Role != schema.AgenticRoleTypeUser ||
+			userTextOf(msgs[0]) != "midrun summary" || !summarySeedOf(msgs[0]) {
+			t.Errorf("projection[0] = %+v, want the seeded summary message", msgs[0])
 		}
-		for i, want := range wantRoles {
-			if projection[i].Role != want {
-				t.Errorf("projection[%d] role = %q, want %q", i, projection[i].Role, want)
-			}
+		if msgs[1].Role != schema.AgenticRoleTypeUser || userTextOf(msgs[1]) != "run it" {
+			t.Errorf("projection[1] = %+v, want the retained prompt", msgs[1])
 		}
-		if projection[0].Content != "midrun summary" || !projection[0].IsSummary {
-			t.Errorf("projection[0] = %+v, want the seeded summary", projection[0])
+		if msgs[2].Role != schema.AgenticRoleTypeAssistant || assistantTextOf(msgs[2]) != "looking" {
+			t.Errorf("projection[2] = %+v, want the retained group", msgs[2])
 		}
-		if projection[3].Content != "tool outcome payload" {
-			t.Errorf("tool row content = %q, want the full referenced payload", projection[3].Content)
+		if got := resultText(toolOutcome(t, msgs, "c1")); got != "tool outcome payload" {
+			t.Errorf("tool outcome = %q, want the full referenced payload", got)
 		}
 	})
 }

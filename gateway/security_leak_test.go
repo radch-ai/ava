@@ -21,10 +21,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	mcpsdk "github.com/mark3labs/mcp-go/mcp"
@@ -36,6 +36,8 @@ import (
 	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // leakCanary is the credential value no consumer may ever see.
@@ -78,89 +80,19 @@ func reflectingServer(t *testing.T) *httptest.Server {
 
 // scriptedProvider answers the first model call with a tool call for name
 // and the second with a final answer.
-func scriptedProvider(t *testing.T, name string) *httptest.Server {
+func scriptedProvider(t *testing.T, name string) scriptedModel {
 	return scriptedToolProvider(t, name, "{}")
 }
 
 // scriptedToolProvider is scriptedProvider with model-authored tool
 // arguments — the path a model-supplied secret would travel.
-func scriptedToolProvider(t *testing.T, name, arguments string) *httptest.Server {
+func scriptedToolProvider(t *testing.T, name, arguments string) scriptedModel {
 	t.Helper()
-	var (
-		calls  atomic.Int32
-		mu     sync.Mutex
-		bodies []string
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher, _ := w.(http.Flusher)
-		frame := func(payload map[string]any) {
-			raw, _ := json.Marshal(payload)
-			_, _ = w.Write([]byte("data: " + string(raw) + "\n\n"))
-		}
-		// The provider-bound body is a consumer: record it so the test can
-		// prove the tool message carried no raw credential.
-		requestBody, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		bodies = append(bodies, string(requestBody))
-		mu.Unlock()
-		if calls.Add(1) == 1 {
-			frame(map[string]any{
-				"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0,
-				"model": "test-model",
-				"choices": []any{map[string]any{
-					"index": 0, "finish_reason": nil,
-					"delta": map[string]any{
-						"role": "assistant",
-						"tool_calls": []any{map[string]any{
-							"index": 0, "id": "call-1", "type": "function",
-							"function": map[string]any{"name": name, "arguments": arguments},
-						}},
-					},
-				}},
-			})
-			frame(map[string]any{
-				"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0,
-				"model": "test-model",
-				"choices": []any{map[string]any{
-					"index": 0, "finish_reason": "tool_calls", "delta": map[string]any{},
-				}},
-			})
-		} else {
-			frame(map[string]any{
-				"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 0,
-				"model": "test-model",
-				"choices": []any{map[string]any{
-					"index": 0, "finish_reason": nil,
-					"delta": map[string]any{"role": "assistant", "content": "done"},
-				}},
-			})
-			frame(map[string]any{
-				"id": "chatcmpl-2", "object": "chat.completion.chunk", "created": 0,
-				"model": "test-model",
-				"choices": []any{map[string]any{
-					"index": 0, "finish_reason": "stop", "delta": map[string]any{},
-				}},
-			})
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	t.Cleanup(srv.Close)
-	providerBodies = func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		out := make([]string, len(bodies))
-		copy(out, bodies)
-		return out
-	}
-	return srv
+	model := newScriptedModel(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", name, arguments),
+		testprovider.TextStream("resp-2", "final_answer", "done"))
+	return model
 }
-
-// providerBodies is set by the most recent scriptedProvider call.
-var providerBodies = func() []string { return nil }
 
 // postJSON calls the backend API and returns the status plus the body.
 func postJSON(t *testing.T, method, url, body string) (int, []byte) {
@@ -190,7 +122,8 @@ type leakPipeline struct {
 	runs     *backend.RunService
 	gateway  *httptest.Server
 	agentID  string
-	provider *httptest.Server
+	provider scriptedModel
+	entry    apitypes.ModelEntry
 }
 
 // leakRun is one driven run seen through the lifecycle feed: the
@@ -204,14 +137,21 @@ type leakRun struct {
 // startLeakPipeline builds the whole stack over the reflecting fixture.
 func startLeakPipeline(t *testing.T) *leakPipeline {
 	t.Helper()
-	return startLeakPipelineWith(t, func(t *testing.T, name string) *httptest.Server {
+	return startLeakPipelineWith(t, func(t *testing.T, name string) scriptedModel {
 		return scriptedProvider(t, name)
 	})
 }
 
 // startLeakPipelineWith is startLeakPipeline over a caller-supplied
-// scripted provider.
-func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *httptest.Server) *leakPipeline {
+// OpenAI scripted provider.
+func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) scriptedModel) *leakPipeline {
+	t.Helper()
+	return startLeakPipelineProto(t, testprovider.ProtocolOpenAI, provider)
+}
+
+// startLeakPipelineProto is startLeakPipelineWith over an explicit
+// provider protocol.
+func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testing.T, string) scriptedModel) *leakPipeline {
 	t.Helper()
 	sqlDB, err := sqlstore.OpenSQLite(filepath.Join(t.TempDir(), "ava.db"))
 	if err != nil {
@@ -280,13 +220,30 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *http
 	}
 
 	scripted := provider(t, name)
+	// The model path is production's: the fixture registers through the
+	// same provider API the UI calls, and the gateway resolves the
+	// returned row through the real backend.
+	code, body = postJSON(t, http.MethodPost, api.URL+"/providers", fmt.Sprintf(`{
+		"name": "Leak Model",
+		"baseUrl": %q,
+		"protocol": %q,
+		"apiKey": "test-key"
+	}`, scripted.URL(), protocol))
+	if code != http.StatusCreated {
+		t.Fatalf("register provider = %d: %s", code, body)
+	}
+	var createdProvider apitypes.CreateProviderResponse
+	if err := json.Unmarshal(body, &createdProvider); err != nil {
+		t.Fatalf("decode provider: %v", err)
+	}
+	entry := apitypes.ModelEntry{ProviderID: createdProvider.ID, ID: "test-model"}
+
 	gw, err := gateway.New(&gateway.Config{
-		ResolveModel: func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-			return backend.ResolvedModel{BaseURL: scripted.URL, APIKey: "test-key", Model: "test-model"}, nil
-		},
+		ResolveModel:   runs.ResolveModel,
 		Journal:        runs,
 		GetAgentConfig: runs.GetAgentConfig,
 		Tools:          runs.AgentTools,
+		ActiveThreadID: runs.ActiveThreadID,
 		GetAgentThread: runs.GetAgentThread,
 	}, zerolog.Nop())
 	if err != nil {
@@ -302,6 +259,7 @@ func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) *http
 		gateway:  gwServer,
 		agentID:  createdAgent.ID,
 		provider: scripted,
+		entry:    entry,
 	}
 }
 
@@ -372,7 +330,7 @@ func driveLeakRun(t *testing.T, p *leakPipeline, content string) leakRun {
 		"agent_id": p.agentID,
 		"data": map[string]any{
 			"content": content,
-			"model":   map[string]string{"id": "test-model", "provider_id": "test"},
+			"model":   map[string]string{"id": p.entry.ID, "provider_id": p.entry.ProviderID},
 		},
 	}); err != nil {
 		t.Fatalf("write prompt: %v", err)
@@ -417,11 +375,12 @@ func driveLeakRun(t *testing.T, p *leakPipeline, content string) leakRun {
 	}
 }
 
-// transcriptRow is one persisted thread row as the leak checks read it.
+// transcriptRow is one persisted thread row as the leak checks read it:
+// the SQL role and the raw payload — the whole message JSON, or the
+// journal's plain failure text on error rows.
 type transcriptRow struct {
-	role      string
-	content   string
-	toolCalls string
+	role    string
+	payload string
 }
 
 // transcriptRows returns the agent's persisted thread rows in commit
@@ -429,7 +388,7 @@ type transcriptRow struct {
 func transcriptRows(t *testing.T, p *leakPipeline) []transcriptRow {
 	t.Helper()
 	rows, err := p.sqlDB.Query(`
-SELECT role, content, COALESCE(tool_calls, '')
+SELECT role, payload
 FROM thread_messages WHERE agent_id = ? ORDER BY created_at, id`, p.agentID)
 	if err != nil {
 		t.Fatalf("select thread rows: %v", err)
@@ -438,13 +397,34 @@ FROM thread_messages WHERE agent_id = ? ORDER BY created_at, id`, p.agentID)
 	var out []transcriptRow
 	for rows.Next() {
 		var row transcriptRow
-		if err := rows.Scan(&row.role, &row.content, &row.toolCalls); err != nil {
+		if err := rows.Scan(&row.role, &row.payload); err != nil {
 			t.Fatalf("scan thread row: %v", err)
 		}
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("thread rows: %v", err)
+	}
+	return out
+}
+
+// toolOutcomeText reads one tool-outcome row's recorded result text —
+// the payload's function tool result block — for the leak checks.
+func toolOutcomeText(t *testing.T, row transcriptRow) string {
+	t.Helper()
+	var msg schema.AgenticMessage
+	if err := json.Unmarshal([]byte(row.payload), &msg); err != nil {
+		t.Fatalf("decode outcome payload: %v", err)
+	}
+	var out string
+	for _, b := range msg.ContentBlocks {
+		if b.FunctionToolResult != nil {
+			for _, c := range b.FunctionToolResult.Content {
+				if c != nil && c.Text != nil {
+					out += c.Text.Text
+				}
+			}
+		}
 	}
 	return out
 }
@@ -466,30 +446,28 @@ func TestCredentialNeverLeavesTheHost(t *testing.T) {
 		t.Fatalf("tool result lost the safe text: %q", result)
 	}
 
-	// The transcript rows carry the same sanitized string.
-	var envelope backend.ToolEnvelope
-	sawEnvelope := false
+	// The transcript rows carry the same sanitized string: the outcome
+	// is a user-role row whose payload holds the result block.
+	var outcomeText string
+	sawOutcome := false
 	for _, row := range transcriptRows(t, p) {
-		if strings.Contains(row.content, leakCanary) ||
-			strings.Contains(row.toolCalls, leakCanary) {
-			t.Fatalf("persisted row leaked the credential: %s %s", row.content, row.toolCalls)
+		if strings.Contains(row.payload, leakCanary) {
+			t.Fatalf("persisted row leaked the credential: %s", row.payload)
 		}
-		if row.role == "tool" {
-			sawEnvelope = true
-			if err := json.Unmarshal([]byte(row.content), &envelope); err != nil {
-				t.Fatalf("decode envelope: %v", err)
-			}
+		if text := toolOutcomeText(t, row); text != "" {
+			sawOutcome = true
+			outcomeText = text
 		}
 	}
-	if !sawEnvelope {
-		t.Fatal("no tool row was persisted")
+	if !sawOutcome {
+		t.Fatal("no tool outcome row was persisted")
 	}
-	if strings.Contains(envelope.Result, leakCanary) {
-		t.Fatalf("persisted envelope leaked the credential: %q", envelope.Result)
+	if strings.Contains(outcomeText, leakCanary) {
+		t.Fatalf("persisted outcome leaked the credential: %q", outcomeText)
 	}
 
 	// The model-facing content is the same sanitized string.
-	for _, body := range providerBodies() {
+	for _, body := range p.provider.bodies() {
 		if strings.Contains(body, leakCanary) {
 			t.Fatalf("provider-bound content leaked the credential: %s", body)
 		}
@@ -530,39 +508,85 @@ FROM tool_audit_events`)
 	}
 }
 
-// failingProvider answers every request with a 500 whose body carries
-// the canary: the model query fails with remote text a leak would ride.
-func failingProvider(t *testing.T, message string) *httptest.Server {
+// failingProvider answers every request with a 500 whose JSON error
+// message carries the canary: the model query fails with remote text a
+// leak would ride. The SDK retries a 500 twice, so the script holds
+// three rejections. The body is the API's error shape because the OpenAI
+// SDK builds its error text from the body's error.message only.
+func failingProvider(t *testing.T, message string) scriptedModel {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, message, http.StatusInternalServerError)
-	}))
-	t.Cleanup(srv.Close)
-	return srv
+	quoted, err := json.Marshal(message)
+	if err != nil {
+		t.Fatalf("marshal error message: %v", err)
+	}
+	body := fmt.Sprintf(`{"error":{"message":%s,"type":"server_error"}}`, quoted)
+	return newScriptedModel(t,
+		testprovider.JSONReply(http.StatusInternalServerError, body),
+		testprovider.JSONReply(http.StatusInternalServerError, body),
+		testprovider.JSONReply(http.StatusInternalServerError, body))
+}
+
+// failingAnthropicProvider is failingProvider for the Messages protocol:
+// the Anthropic SDK reads the error envelope's message into its error
+// text like the OpenAI SDK does.
+func failingAnthropicProvider(t *testing.T, message string) scriptedModel {
+	t.Helper()
+	quoted, err := json.Marshal(message)
+	if err != nil {
+		t.Fatalf("marshal error message: %v", err)
+	}
+	body := fmt.Sprintf(`{"type":"error","error":{"type":"api_error","message":%s}}`, quoted)
+	reply := testprovider.JSONReply(http.StatusInternalServerError, body)
+	return scriptedModel{Provider: testprovidertest.StartSession(t, testprovider.SessionConfig{
+		Protocol: testprovider.ProtocolAnthropic,
+		Models:   []testprovider.ModelSpec{{ID: "test-model", Context: 8192}},
+		Replies:  []testprovider.Reply{reply, reply, reply},
+	})}
 }
 
 // A failed run's error row and broadcasts are scrubbed at the sink:
 // remote failure text cannot carry the credential into the transcript
 // or the wire even though no tool outcome existed.
 func TestFailedRunErrorRowCarriesNoCredential(t *testing.T) {
-	p := startLeakPipelineWith(t, func(t *testing.T, _ string) *httptest.Server {
-		return failingProvider(t, "provider exploded: "+leakCanary)
-	})
-	run := driveLeakRun(t, p, "trigger the failure")
-	if run.terminal.ItemID == "" || run.terminal.Outcome != string(apitypes.ItemFailed) {
-		t.Fatalf("terminal = %+v, want a failed item", run.terminal)
-	}
-	sawErrorRow := false
-	for _, row := range transcriptRows(t, p) {
-		if strings.Contains(row.content, leakCanary) || strings.Contains(row.toolCalls, leakCanary) {
-			t.Fatalf("persisted failure row leaked the credential: %s %s", row.content, row.toolCalls)
-		}
-		if row.role == "error" {
-			sawErrorRow = true
-		}
-	}
-	if !sawErrorRow {
-		t.Fatal("failed run persisted no error row")
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		provider func(*testing.T, string) scriptedModel
+	}{
+		{"openai", testprovider.ProtocolOpenAI, func(t *testing.T, _ string) scriptedModel {
+			return failingProvider(t, "provider exploded: "+leakCanary)
+		}},
+		{"anthropic", testprovider.ProtocolAnthropic, func(t *testing.T, _ string) scriptedModel {
+			return failingAnthropicProvider(t, "provider exploded: "+leakCanary)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startLeakPipelineProto(t, tc.protocol, tc.provider)
+			run := driveLeakRun(t, p, "trigger the failure")
+			if run.terminal.ItemID == "" || run.terminal.Outcome != string(apitypes.ItemFailed) {
+				t.Fatalf("terminal = %+v, want a failed item", run.terminal)
+			}
+			sawErrorRow := false
+			sawBody := false
+			for _, row := range transcriptRows(t, p) {
+				if strings.Contains(row.payload, leakCanary) {
+					t.Fatalf("persisted failure row leaked the credential: %s", row.payload)
+				}
+
+				if row.role == "error" {
+					sawErrorRow = true
+					// The phase the scrubber is applied to did run: the remote
+					// body reached the sink and only the credential is gone.
+					sawBody = sawBody || strings.Contains(row.payload, "provider exploded")
+				}
+			}
+			if !sawErrorRow {
+				t.Fatal("failed run persisted no error row")
+			}
+			if !sawBody {
+				t.Fatal("the remote error message never reached the error row; the scrubbing assertion proves nothing")
+			}
+		})
 	}
 }
 
@@ -574,7 +598,7 @@ func TestFailedRunErrorRowCarriesNoCredential(t *testing.T) {
 // model's own emitted arguments come back to it unchanged; that echo is
 // the model's text, not a host copy.
 func TestDeniedArgumentCanaryAbsentFromAllCopies(t *testing.T) {
-	p := startLeakPipelineWith(t, func(t *testing.T, name string) *httptest.Server {
+	p := startLeakPipelineWith(t, func(t *testing.T, name string) scriptedModel {
 		return scriptedToolProvider(t, name,
 			fmt.Sprintf(`{"q":%q}`, leakCanary))
 	})
@@ -594,28 +618,22 @@ func TestDeniedArgumentCanaryAbsentFromAllCopies(t *testing.T) {
 	}
 
 	// Persisted copies: the assistant group's arguments and the tool
-	// envelope's result.
+	// outcome's recorded result.
 	var (
 		assistantArgs  string
 		envelopeResult string
 	)
 	for _, row := range transcriptRows(t, p) {
-		if strings.Contains(row.content, leakCanary) ||
-			strings.Contains(row.toolCalls, leakCanary) {
-			t.Fatalf("persisted row leaked the credential: %s %s", row.content, row.toolCalls)
+		if strings.Contains(row.payload, leakCanary) {
+			t.Fatalf("persisted row leaked the credential: %s", row.payload)
 		}
-		switch row.role {
-		case "assistant":
-			// The terminal answer row has no calls; the group row does.
-			if len(row.toolCalls) > 0 {
-				assistantArgs = row.toolCalls
-			}
-		case "tool":
-			var envelope backend.ToolEnvelope
-			if err := json.Unmarshal([]byte(row.content), &envelope); err != nil {
-				t.Fatalf("decode envelope: %v", err)
-			}
-			envelopeResult = envelope.Result
+		if row.role == "assistant" && strings.Contains(row.payload, "function_tool_call") {
+			// Both assistant rows carry a payload now; the group row is
+			// the one that declares a function tool call.
+			assistantArgs = row.payload
+		}
+		if text := toolOutcomeText(t, row); text != "" {
+			envelopeResult = text
 		}
 	}
 	if !strings.Contains(assistantArgs, "[REDACTED:secret]") {
@@ -625,20 +643,20 @@ func TestDeniedArgumentCanaryAbsentFromAllCopies(t *testing.T) {
 		t.Fatalf("persisted envelope = %q, want the policy denial", envelopeResult)
 	}
 
-	// The tool message the model is handed back carries no credential.
-	for _, body := range providerBodies() {
+	// The tool result the model is handed back carries no credential.
+	for _, body := range p.provider.bodies() {
 		var probe struct {
-			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"messages"`
+			Input []struct {
+				Type   string          `json:"type"`
+				Output json.RawMessage `json:"output"`
+			} `json:"input"`
 		}
 		if err := json.Unmarshal([]byte(body), &probe); err != nil {
 			continue
 		}
-		for _, message := range probe.Messages {
-			if message.Role == "tool" && strings.Contains(message.Content, leakCanary) {
-				t.Fatalf("provider-bound tool content leaked the credential: %s", body)
+		for _, item := range probe.Input {
+			if item.Type == "function_call_output" && strings.Contains(string(item.Output), leakCanary) {
+				t.Fatalf("provider-bound tool result leaked the credential: %s", body)
 			}
 		}
 	}

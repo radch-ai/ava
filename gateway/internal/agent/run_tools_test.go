@@ -7,10 +7,10 @@ package agent_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,100 +25,9 @@ import (
 
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
-
-// toolsRequest is the request body shape the tool tests read.
-type toolsRequest struct {
-	Messages []struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	} `json:"messages"`
-	Tools []struct {
-		Function struct {
-			Name string `json:"name"`
-		} `json:"function"`
-	} `json:"tools"`
-}
-
-// toolCallChunk renders one SSE frame carrying a complete tool call.
-func toolCallChunk(name string) string {
-	payload := map[string]any{
-		"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
-		"model": "test-model",
-		"choices": []any{map[string]any{
-			"index": 0, "finish_reason": nil,
-			"delta": map[string]any{
-				"role": "assistant",
-				"tool_calls": []any{map[string]any{
-					"index": 0, "id": "call-1", "type": "function",
-					"function": map[string]any{
-						"name":      name,
-						"arguments": `{"query":"plush otters"}`,
-					},
-				}},
-			},
-		}},
-	}
-	raw, _ := json.Marshal(payload)
-	return "data: " + string(raw) + "\n\n"
-}
-
-// toolCallDone renders the SSE frame that ends a tool-call turn.
-func toolCallDone() string {
-	payload := map[string]any{
-		"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
-		"model": "test-model",
-		"choices": []any{map[string]any{
-			"index": 0, "finish_reason": "tool_calls",
-			"delta": map[string]any{},
-		}},
-	}
-	raw, _ := json.Marshal(payload)
-	return "data: " + string(raw) + "\n\n"
-}
-
-// scriptedLLM serves one scripted SSE response per request, in
-// order, and records every request body the model call carried.
-type scriptedLLM struct {
-	*httptest.Server
-	mu        sync.Mutex
-	bodies    []toolsRequest
-	responses []string
-}
-
-func (s *scriptedLLM) requests() []toolsRequest {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]toolsRequest, len(s.bodies))
-	copy(out, s.bodies)
-	return out
-}
-
-// newScriptedLLM builds the fake the tool tests assert against.
-func newScriptedLLM(t *testing.T, responses ...string) *scriptedLLM {
-	t.Helper()
-	s := &scriptedLLM{responses: responses}
-	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req toolsRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		s.mu.Lock()
-		s.bodies = append(s.bodies, req)
-		i := len(s.bodies) - 1
-		s.mu.Unlock()
-
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		var frames string
-		if i < len(s.responses) {
-			frames = s.responses[i]
-		}
-		_, _ = w.Write([]byte(frames))
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
-	}))
-	t.Cleanup(s.Close)
-	return s
-}
 
 // fakeTool is an invokable test tool: it answers a fixed result or
 // a fixed error and records the arguments it ran with.
@@ -179,71 +88,88 @@ func fixedTools(ts ...tool.InvokableTool) agent.AgentToolsFunc {
 	}
 }
 
+// stackRecorded parses the generation requests the session served, in
+// order — the listing probe a registration causes is control-plane
+// traffic, not a model call.
+func stackRecorded(t *testing.T, sess *testprovidertest.Provider) []responsesRequest {
+	t.Helper()
+	raw := stackRequests(t, sess, http.MethodPost, "/responses")
+	out := make([]responsesRequest, 0, len(raw))
+	for _, r := range raw {
+		var req responsesRequest
+		require.NoError(t, json.Unmarshal([]byte(r.Body), &req))
+		out = append(out, req)
+	}
+	return out
+}
+
+// toolTurnManager wires a lane to a registered provider with one fake
+// tool, and returns the store its rows land in with the selection a
+// prompt submits.
+func toolTurnManager(t *testing.T, echo *fakeTool, replies ...testprovider.Reply) (*agent.UserAgentManager, *sql.DB, apitypes.ModelEntry) {
+	t.Helper()
+	sess := testprovidertest.Session(t, replies...)
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	return mgr, b.sqlDB, entry
+}
+
 // A selected tool that cannot describe itself fails the run before
 // the model is called — never silently dropped from the offered set.
 func TestToolMetadataFailureFailsRun(t *testing.T) {
 	broken := &fakeTool{name: "echo_tool", infoErr: errors.New("schema unavailable")}
-	llm := newScriptedLLM(t, sseChunk("never reached"))
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			Tools:          fixedTools(broken),
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(broken)})
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-toolinfo", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-toolinfo", "conn-1", sc, "hi", &entry)
 
 	ev := readUntilError(t, c)
 	require.Equal(t, wstypes.EventTypeError, ev.Type)
 	require.Contains(t,
 		eventPayload[wstypes.ErrorEvent](t, ev).Message, "schema unavailable")
-	require.Empty(t, llm.requests(), "the model must not be called")
+	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
 }
 
 // backend.RunTools crosses the module boundary as parallel slices; a
 // mismatched pair must fail the run, never panic mid-wrap.
 func TestMismatchedToolResolutionFailsRun(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool"}
-	llm := newScriptedLLM(t, sseChunk("never reached"))
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			Tools: func(context.Context, string) (backend.RunTools, error) {
-				return backend.RunTools{Impls: []tool.InvokableTool{echo}}, nil
-			},
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		Tools: func(context.Context, string) (backend.RunTools, error) {
+			return backend.RunTools{Impls: []tool.InvokableTool{echo}}, nil
+		},
+	})
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-toolmismatch", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-toolmismatch", "conn-1", sc, "hi", &entry)
 
 	ev := readUntilError(t, c)
 	require.Equal(t, wstypes.EventTypeError, ev.Type)
 	require.Contains(t, eventPayload[wstypes.ErrorEvent](t, ev).Message,
 		"impl/info length mismatch")
-	require.Empty(t, llm.requests(), "the model must not be called")
+	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
 }
 
 func TestToolTurnFeedsResultAndStreamsAnswer(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	llm := newScriptedLLM(t,
-		toolCallChunk("echo_tool")+toolCallDone(),
-		sseChunk("final answer"))
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			Tools:          fixedTools(echo),
-		})
+	sess := testprovidertest.Session(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "final answer"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-tools", "conn-1", sc, "search for otters")
+	submitStackEntry(t, mgr, "agent-tools", "conn-1", sc, "search for otters", &entry)
 
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "final answer", p.Content)
@@ -251,23 +177,21 @@ func TestToolTurnFeedsResultAndStreamsAnswer(t *testing.T) {
 	// The tool ran once with the model's arguments.
 	require.Equal(t, []string{`{"query":"plush otters"}`}, echo.ranWith())
 
-	reqs := llm.requests()
+	reqs := stackRecorded(t, sess)
 	require.Len(t, reqs, 2, "model called twice: tool turn then answer turn")
 	// Turn one offered exactly the enabled tool.
 	require.Len(t, reqs[0].Tools, 1)
-	require.Equal(t, "echo_tool", reqs[0].Tools[0].Function.Name)
+	require.Equal(t, "echo_tool", reqs[0].Tools[0].Name)
 	// Turn two carried the tool's result back to the model.
-	var toolMsg *struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	}
-	for i := range reqs[1].Messages {
-		if reqs[1].Messages[i].Role == "tool" {
-			toolMsg = &reqs[1].Messages[i]
+	var toolMsg *responsesInput
+	for i := range reqs[1].Input {
+		if reqs[1].Input[i].Type == "function_call_output" {
+			toolMsg = &reqs[1].Input[i]
 		}
 	}
-	require.NotNil(t, toolMsg, "second turn carries a tool message")
-	require.Equal(t, "tool says hi", toolMsg.Content)
+	require.NotNil(t, toolMsg, "second turn carries a tool output item")
+	require.Len(t, toolMsg.Output, 1)
+	require.Equal(t, "tool says hi", toolMsg.Output[0].Text)
 }
 
 // countingInfoTool counts metadata reads: the run must resolve the
@@ -287,22 +211,20 @@ func TestToolResolutionCountedPerRun(t *testing.T) {
 	echo := &countingInfoTool{fakeTool: &fakeTool{name: "echo_tool", result: "tool says hi"}}
 	snapshot := fixedTools(echo)
 	var resolves atomic.Int64
-	llm := newScriptedLLM(t,
-		toolCallChunk("echo_tool")+toolCallDone(),
-		sseChunk("final answer"))
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
-				resolves.Add(1)
-				return snapshot(ctx, agentID)
-			},
-		})
+	sess := testprovidertest.Session(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "final answer"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
+			resolves.Add(1)
+			return snapshot(ctx, agentID)
+		},
+	})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-toolcount", "conn-1", sc, "search for otters")
+	submitStackEntry(t, mgr, "agent-toolcount", "conn-1", sc, "search for otters", &entry)
 
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "final answer", p.Content)
@@ -315,57 +237,50 @@ func TestToolResolutionCountedPerRun(t *testing.T) {
 func TestFetchedToolsAreAllOffered(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "unused"}
 	weather := &fakeTool{name: "weather_tool", result: "sunny"}
-	llm := newScriptedLLM(t, sseChunk("no tools needed"))
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			Tools:          fixedTools(echo, weather),
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "no tools needed"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo, weather)})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-filter", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-filter", "conn-1", sc, "hi", &entry)
 
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "no tools needed", p.Content)
 
-	reqs := llm.requests()
+	reqs := stackRecorded(t, sess)
 	require.Len(t, reqs, 1)
 	require.Len(t, reqs[0].Tools, 2, "everything the fetch returned is offered")
-	require.Equal(t, "echo_tool", reqs[0].Tools[0].Function.Name)
-	require.Equal(t, "weather_tool", reqs[0].Tools[1].Function.Name)
+	require.Equal(t, "echo_tool", reqs[0].Tools[0].Name)
+	require.Equal(t, "weather_tool", reqs[0].Tools[1].Name)
 }
 
 func TestEmptyFetchAttachesNoTools(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "unused"}
-	llm := newScriptedLLM(t, sseChunk("plain answer"))
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			Tools:          fixedTools(),
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "plain answer"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-notools", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-notools", "conn-1", sc, "hi", &entry)
 
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "plain answer", p.Content)
 
-	reqs := llm.requests()
+	reqs := stackRecorded(t, sess)
 	require.Len(t, reqs, 1)
 	require.Empty(t, reqs[0].Tools, "empty fetch attaches nothing")
 	require.Empty(t, echo.ranWith())
 }
 func TestToolFailureErrorsRun(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", err: errors.New("search backend down")}
-	mgr, sqlDB := toolTurnManager(t, echo,
-		[]string{toolCallChunk("echo_tool") + toolCallDone(), sseChunk("never reached")})
+	mgr, sqlDB, entry := toolTurnManager(t, echo,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "never reached"))
 
 	c, sc := wsPair(t)
-	itemID := submit(t, mgr, "agent-toolfail", "conn-1", sc, "search for otters")
+	itemID := submitStackEntry(t, mgr, "agent-toolfail", "conn-1", sc, "search for otters", &entry)
 
 	// The whole report is durable: read until the item's failed
 	// outcome commits, and never accept a transient error frame for a
@@ -394,71 +309,70 @@ func TestToolFailureErrorsRun(t *testing.T) {
 
 	// A tool failure fails the whole run: the claim-written user row
 	// stands with the native assistant group and the failed
-	// invocation's outcome row — its error kept in the envelope — and
-	// no terminal assistant row joins them. The queue is not paused: a
-	// tool failure is not a message failure.
+	// invocation's outcome row — its error kept in the message's Extra
+	// marker — and no terminal assistant row joins them. The queue is
+	// not paused: a tool failure is not a message failure.
 	rows := storedRows(t, sqlDB, "agent-toolfail")
 	require.Len(t, rows, 3, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
 	require.Equal(t, "search for otters", rows[0].Content)
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role, "the turn's assistant call group")
-	require.Equal(t, apitypes.ThreadRoleTool, rows[2].Role)
+	require.Equal(t, apitypes.ThreadRoleUser, rows[2].Role, "the outcome is a user-role row")
 	require.Equal(t, itemID, rows[2].RunID, "the outcome row names its run like every other row")
-	var envelope backend.ToolEnvelope
-	require.NoError(t, json.Unmarshal([]byte(rows[2].Content), &envelope))
-	require.Equal(t, "echo_tool", envelope.Name)
-	require.Equal(t, "call-1", envelope.CallID)
-	require.Equal(t, "search backend down", *envelope.Error)
+	outcome := toolResultOf(rows[2])
+	require.NotNil(t, outcome)
+	require.Equal(t, "echo_tool", outcome.Name)
+	require.Equal(t, "call-1", outcome.CallID)
+	require.Equal(t, "search backend down", rows[2].Message.Extra["ava_tool_error"],
+		"the failed invocation's cause rides the Extra marker")
 }
 
 // A failed fetch fails the run outright — never a silent tool-less
 // default — and the model is never called.
 func TestToolFetchFailureFailsRun(t *testing.T) {
-	llm := newScriptedLLM(t, sseChunk("never reached"))
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			Tools: func(context.Context, string) (backend.RunTools, error) {
-				return backend.RunTools{}, errors.New("tools store unreachable")
-			},
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		Tools: func(context.Context, string) (backend.RunTools, error) {
+			return backend.RunTools{}, errors.New("tools store unreachable")
+		},
+	})
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-toolsread", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-toolsread", "conn-1", sc, "hi", &entry)
 
 	ev := readUntilError(t, c)
 	require.Equal(t, wstypes.EventTypeError, ev.Type)
 	require.Contains(t,
 		eventPayload[wstypes.ErrorEvent](t, ev).Message, "tools store unreachable")
-	require.Empty(t, llm.requests(), "the model must not be called")
+	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
 }
 
 // A stop during tool setup is a quiet stop: no error event, no
 // error row — the user message stands alone.
 func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
-	llm := newScriptedLLM(t, sseChunk("never reached"))
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	entered := make(chan struct{})
-	mgr, sqlDB := journaledLane(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			// The checker resolves before it fetches tools, so the
-			// first-call error degrades it to a nil handoff: the
-			// parked tools fetch below is the run's own — the
-			// stop-during-tool-setup scenario under test.
-			ResolveModel: failFirstResolver(llm.URL),
-			Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
-				close(entered)
-				<-ctx.Done()
-				return backend.RunTools{}, ctx.Err()
-			},
-		})
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		// The first resolution fails, so the checker degrades to a nil
+		// handoff and the parked tools fetch below is the run's own —
+		// the stop-during-tool-setup scenario under test. Later
+		// resolutions run the registered provider.
+		ResolveModel: failFirstStackResolver(b.runs),
+		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
+			close(entered)
+			<-ctx.Done()
+			return backend.RunTools{}, ctx.Err()
+		},
+	})
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-toolstop", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-toolstop", "conn-1", sc, "hi", &entry)
 
 	select {
 	case <-entered:
@@ -486,10 +400,10 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 	}
 
 	// The user row stands alone: a stop writes no error row.
-	rows := storedRows(t, sqlDB, "agent-toolstop")
+	rows := storedRows(t, b.sqlDB, "agent-toolstop")
 	require.Len(t, rows, 1, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
-	require.Empty(t, llm.requests(), "the model must not be called")
+	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
 }
 
 // After a tool turn commits, a mid-run join's prefix carries only
@@ -498,35 +412,19 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 // them instead of repeating them.
 func TestPrefixExcludesCommittedTurns(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	unpark := func() { releaseOnce.Do(func() { close(release) }) }
+	turn1 := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")},
+		testprovider.MessageItemEvents(0, "msg-1", "final_answer", "turn one text ")...)
+	turn1 = append(turn1, testprovider.CallItemEvents(1, "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`)...)
+	turn1 = append(turn1, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
+	sess := testprovidertest.Session(t, testprovider.Stream(turn1...), heldText("release", "final answer"))
+	unpark := func() { sess.OpenGate("release") }
 	t.Cleanup(unpark)
-	var turns atomic.Int64
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		turn := turns.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		if turn == 1 {
-			_, _ = w.Write([]byte(sseChunk("turn one text ")))
-			_, _ = w.Write([]byte(toolCallChunk("echo_tool")))
-			_, _ = w.Write([]byte(toolCallDone()))
-		} else {
-			<-release // park inside turn two: the join happens here
-			_, _ = w.Write([]byte(sseChunk("final answer")))
-		}
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
-	}))
-	t.Cleanup(llm.Close)
 
-	mgr, sqlDB := journaledLane(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		Tools:          fixedTools(echo),
-	})
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 	c1, sc1 := wsPair(t)
-	itemID := submit(t, mgr, "agent-prefix", "conn-1", sc1, "search")
+	itemID := submitStackEntry(t, mgr, "agent-prefix", "conn-1", sc1, "search", &entry)
 
 	// Wait for the turn-one commit: its tool_finished event is the
 	// durable proof the invocation's outcome row landed.
@@ -586,8 +484,9 @@ func TestPrefixExcludesCommittedTurns(t *testing.T) {
 	require.Equal(t, 1, committed, "exactly one message_committed turn")
 	require.Equal(t, 1, toolRows, "exactly one tool outcome row")
 	var toolCount int
-	require.NoError(t, sqlDB.QueryRow(
-		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-prefix' AND role = 'tool'`).
+	require.NoError(t, b.sqlDB.QueryRow(
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-prefix'
+		 AND role = 'user' AND payload LIKE '%"function_tool_result"%'`).
 		Scan(&toolCount))
 	require.Equal(t, 1, toolCount)
 

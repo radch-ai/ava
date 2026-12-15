@@ -11,6 +11,7 @@ import type {
 	SubagentIdentity
 } from '../types/agent.ts'
 import type { CatalogServerDetail } from '../types/catalog.ts'
+import type { ProviderProtocol } from '../types/provider.ts'
 /** A provider row as the mock stores it — apiKey included but never
  * sent in a response (hasKey is the response field). ids are opaque
  * (uuid), never derived from the name. models are the operator's
@@ -19,6 +20,9 @@ export interface ProviderRow {
 	id: string
 	name: string
 	baseUrl: string
+	/** The wire protocol the row speaks; seeds Anthropic for the
+	 * anthropic connection, openai elsewhere. */
+	protocol: ProviderProtocol
 	apiKey: string
 	models: ProviderModelRow[]
 }
@@ -419,6 +423,7 @@ const PROVIDER_SEEDS: ProviderRow[] = PROVIDER_SEED_DATA.map((row) => ({
 	id: row.id,
 	name: row.name,
 	baseUrl: row.baseUrl,
+	protocol: row.id === 'anthropic' ? 'anthropic' : 'openai',
 	apiKey: '',
 	models: []
 }))

@@ -22,7 +22,7 @@ import (
 // baseUrl, apiKey, and the wholesale models replace. Every check
 // (shape, ownership, connection) runs before any write, so a
 // rejected patch changes nothing.
-func UpdateProvider(queries *db.Queries, vaultStore *vault.Store) api.Handler {
+func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 		r.Body = http.MaxBytesReader(w, r.Body, maxProviderBodyBytes)
@@ -40,6 +40,20 @@ func UpdateProvider(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 			return api.WriteError(w, http.StatusBadRequest,
 				"Invalid baseUrl: must be an http(s) URL")
 		}
+		if req.Protocol != nil {
+			// An explicit empty value is not "absent": it would fall
+			// through the create default and rewrite the row's
+			// protocol. Only a named constant is a protocol.
+			trimmed := strings.TrimSpace(*req.Protocol)
+			if trimmed == "" {
+				return api.WriteError(w, http.StatusBadRequest,
+					"protocol must be openai or anthropic")
+			}
+			if _, ok := parseProviderProtocol(trimmed); !ok {
+				return api.WriteError(w, http.StatusBadRequest,
+					"protocol must be openai or anthropic")
+			}
+		}
 		if req.Models != nil {
 			if problem := modelListProblem(*req.Models); problem != "" {
 				return api.WriteError(w, http.StatusBadRequest, problem)
@@ -55,7 +69,21 @@ func UpdateProvider(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 			return fmt.Errorf("read provider %q: %w", id, err)
 		}
 		name, baseURL, modelsJSON := row.Name, row.BaseUrl, row.Models
-		apiKey := providerKey(r.Context(), vaultStore, id)
+		protocol := apitypes.ProviderProtocol(row.Protocol)
+		// Only a probe that reuses the stored key needs it: a supplied
+		// key overrides it, and a patch that touches no connection
+		// field never probes. Reading it unconditionally would let a
+		// corrupt vault entry block replacing or removing that very
+		// key, and block name-only edits.
+		probed := req.BaseURL != nil || req.APIKey != nil || req.Protocol != nil
+		var apiKey string
+		if probed && req.APIKey == nil {
+			apiKey, err = providerKey(r.Context(), vaultStore, id)
+			if err != nil {
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+				return err
+			}
+		}
 		custom, err := DecodeModels(modelsJSON)
 		if err != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
@@ -69,6 +97,9 @@ func UpdateProvider(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 		}
 		if req.BaseURL != nil {
 			baseURL = *req.BaseURL
+		}
+		if req.Protocol != nil {
+			protocol, _ = parseProviderProtocol(*req.Protocol)
 		}
 		if req.APIKey != nil {
 			apiKey = *req.APIKey
@@ -86,47 +117,64 @@ func UpdateProvider(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 		}
 
 		// A patch touching the connection re-verifies the effective
-		// configuration — keyed or keyless — before saving.
-		probed := req.BaseURL != nil || req.APIKey != nil
+		// configuration — keyed or keyless — before saving, and saves
+		// the SDK base URL normalized for the effective protocol.
 		if probed {
-			if err := probeConnection(r.Context(), baseURL, apiKey); err != nil {
+			baseURL = NormalizeBaseURL(protocol, baseURL)
+			if err := probeConnection(r.Context(), baseURL, apiKey, protocol); err != nil {
 				return api.WriteError(w, http.StatusBadRequest,
 					"Connection check failed: "+err.Error())
 			}
 		}
 
-		if err := queries.UpdateProvider(r.Context(), db.UpdateProviderParams{
-			Name: name, BaseUrl: baseURL,
+		// The row and its key follow the same transaction: a failed key
+		// write must not leave the new connection paired with the old
+		// credential.
+		tx, err := sqlDB.BeginTx(r.Context(), nil)
+		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return fmt.Errorf("begin provider update %q: %w", id, err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		qtx := queries.WithTx(tx)
+		updated, err := qtx.UpdateProvider(r.Context(), db.UpdateProviderParams{
+			Name: name, BaseUrl: baseURL, Protocol: string(protocol),
 			Models: encodeModels(custom), ID: id,
-		}); err != nil {
+		})
+		if err != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("update provider %q: %w", id, err)
 		}
-
-		// A repointed baseUrl orphans the limits the departed endpoint
-		// stated in overflow errors: clear them so nothing stale speaks
-		// for the row. Best-effort, like the overflow write itself.
-		if req.BaseURL != nil && *req.BaseURL != row.BaseUrl {
-			_ = queries.SetDiscoveredContextWindows(r.Context(), db.SetDiscoveredContextWindowsParams{
-				DiscoveredContextWindows: encodeDiscoveredWindows(map[string]int{}),
-				ID:                       id,
-			})
+		if updated == 0 {
+			// The row was deleted while the probe ran: nothing to pair
+			// a key with, so the transaction rolls back without one.
+			return api.WriteError(w, http.StatusNotFound,
+				fmt.Sprintf("Provider %q not found", id))
 		}
 
 		// The key entry follows the row: replace on a supplied key,
 		// remove on an explicit empty one.
 		if req.APIKey != nil {
 			if *req.APIKey == "" {
-				if err := vaultStore.Delete(r.Context(), vault.NameRuntime,
+				if err := vaultStore.DeleteThrough(r.Context(), qtx, vault.NameRuntime,
 					ProviderEntryName(id)); err != nil && !errors.Is(err, vault.ErrNotFound) {
 					_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 					return fmt.Errorf("remove key for provider %q: %w", id, err)
 				}
-			} else if err := vaultStore.Put(r.Context(), vault.NameRuntime,
+			} else if err := vaultStore.PutThrough(r.Context(), qtx, vault.NameRuntime,
 				ProviderEntryName(id), kindProvider, []byte(*req.APIKey), nil); err != nil {
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 				return fmt.Errorf("seal key for provider %q: %w", id, err)
 			}
+		}
+		if err := tx.Commit(); err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return fmt.Errorf("commit provider update %q: %w", id, err)
+		}
+		// A moved connection leaves no cached listing under the old
+		// protocol and URL.
+		if baseURL != row.BaseUrl || protocol != apitypes.ProviderProtocol(row.Protocol) {
+			evictModelCache(apitypes.ProviderProtocol(row.Protocol), row.BaseUrl)
 		}
 
 		provider, err := buildProvider(r.Context(), queries, vaultStore, id)

@@ -8,60 +8,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
-
-// openAIRequest is the request body shape the persona test reads.
-type openAIRequest struct {
-	Messages []struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	} `json:"messages"`
-}
-
-// recordingLLM streams one answer as a single-delta SSE turn and
-// records the request body the model call carried.
-type recordingLLM struct {
-	*httptest.Server
-	mu   sync.Mutex
-	body []byte
-}
-
-func (s *recordingLLM) lastRequest() openAIRequest {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var req openAIRequest
-	_ = json.Unmarshal(s.body, &req)
-	return req
-}
-
-// newRecordingLLM builds the fake the persona tests assert against.
-func newRecordingLLM(t *testing.T, reply string) *recordingLLM {
-	t.Helper()
-	s := &recordingLLM{}
-	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		s.mu.Lock()
-		s.body = b
-		s.mu.Unlock()
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk(reply)))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	t.Cleanup(s.Close)
-	return s
-}
 
 // fixedConfig serves one config to every lane.
 func fixedConfig(cfg *apitypes.AgentConfig) agent.AgentConfigSource {
@@ -79,51 +35,106 @@ func TestRunLeadsModelCallWithPersona(t *testing.T) {
 			ToolsContext:          textPtr("Prefer search."),
 		},
 	}
-	llm := newRecordingLLM(t, "hello from the model")
-
-	_, svc := contextBackend(t, "agent-persona")
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		GetAgentThread: svc.GetAgentThread,
-		ResolveModel:   fixedResolver(llm.URL),
-		GetAgentConfig: fixedConfig(cfg),
-	}, &journalHook{LifecycleJournal: svc})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hello from the model"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{GetAgentConfig: fixedConfig(cfg)})
 
 	c, sc := wsPair(t)
-
-	submit(t, mgr, "agent-persona", "conn-1", sc, "hi")
-
+	_, err := admitItem(t, mgr, "agent-persona", "conn-1", sc, "hi", &entry, "")
+	require.NoError(t, err)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "hello from the model", p.Content)
 
-	req := llm.lastRequest()
-	require.NotEmpty(t, req.Messages)
-	require.Equal(t, "system", req.Messages[0].Role)
-	require.Equal(t, agent.BuildSystemPrompt(cfg), req.Messages[0].Content)
-	require.GreaterOrEqual(t, len(req.Messages), 2)
-	require.Equal(t, "user", req.Messages[1].Role)
+	// The generation request only: registration's listing probe is
+	// recorded control-plane traffic, not a model call.
+	posts := stackRequests(t, sess, http.MethodPost, "/responses")
+	require.NotEmpty(t, posts)
+	var req responsesRequest
+	require.NoError(t, json.Unmarshal([]byte(posts[0].Body), &req))
+	require.NotEmpty(t, req.Input)
+	require.Equal(t, "system", req.Input[0].Role)
+	require.Equal(t, agent.BuildSystemPrompt(cfg), contentText(t, req.Input[0].Content))
+	require.GreaterOrEqual(t, len(req.Input), 2)
+	require.Equal(t, "user", req.Input[1].Role)
 }
 
 func TestRunConfigFetchFailureStillAnswers(t *testing.T) {
-	llm := newRecordingLLM(t, "still answering")
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread,
-			ResolveModel:   fixedResolver(llm.URL),
-			GetAgentConfig: func(ctx context.Context, agentID string) (*apitypes.AgentConfig, error) {
-				return nil, errors.New("db down")
-			},
-		})
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "still answering"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		GetAgentConfig: func(ctx context.Context, agentID string) (*apitypes.AgentConfig, error) {
+			return nil, errors.New("db down")
+		},
+	})
 
 	c, sc := wsPair(t)
-
-	submit(t, mgr, "agent-persona-less", "conn-1", sc, "hi")
+	_, err := admitItem(t, mgr, "agent-persona-less", "conn-1", sc, "hi", &entry, "")
+	require.NoError(t, err)
 
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "still answering", p.Content)
 
-	// Persona-less: no system message leads the run.
-	for _, m := range llm.lastRequest().Messages {
-		require.NotEqual(t, "system", m.Role)
+	// Persona-less but never rule-less: the system message is the
+	// notices section alone, exactly what an empty agent config builds.
+	posts := stackRequests(t, sess, http.MethodPost, "/responses")
+	require.NotEmpty(t, posts)
+	var req responsesRequest
+	require.NoError(t, json.Unmarshal([]byte(posts[0].Body), &req))
+	require.GreaterOrEqual(t, len(req.Input), 2)
+	require.Equal(t, "system", req.Input[0].Role)
+	require.Equal(t, agent.BuildSystemPrompt(nil), contentText(t, req.Input[0].Content))
+	require.Equal(t, "user", req.Input[1].Role)
+}
+
+// claudePersonaRequest is the Messages request shape the persona twin
+// reads: the hoisted system blocks and each message's role.
+type claudePersonaRequest struct {
+	System []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"system"`
+	Messages []struct {
+		Role string `json:"role"`
+	} `json:"messages"`
+}
+
+// The Anthropic twin of the persona pin: the same config over a
+// Messages-protocol stack — the persona hoists to the top-level system
+// field exactly once, and the messages start at the user turn with no
+// in-band system copy.
+func TestRunLeadsModelCallWithPersonaAnthropic(t *testing.T) {
+	cfg := &apitypes.AgentConfig{
+		AgentEditableFields: apitypes.AgentEditableFields{
+			Soul:                  &apitypes.SoulConfig{Personality: "You are warm.", Identity: "A research companion."},
+			OperatingInstructions: textPtr("house rules"),
+			UserContext:           textPtr("Lives in Lyon."),
+			ToolsContext:          textPtr("Prefer search."),
+		},
+	}
+	sess := anthropicSession(t, testprovider.ClaudeTextStream("resp-a1", "anthropic answer"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{GetAgentConfig: fixedConfig(cfg)})
+
+	c, sc := wsPair(t)
+
+	_, err := admitItem(t, mgr, "agent-persona-claude", "conn-1", sc, "hi", &entry, "")
+	require.NoError(t, err)
+
+	_, p := readUntilMessage(t, c)
+	require.Equal(t, "anthropic answer", p.Content)
+
+	posts := stackRequests(t, sess, http.MethodPost, "/v1/messages")
+	require.NotEmpty(t, posts)
+	var req claudePersonaRequest
+	require.NoError(t, json.Unmarshal([]byte(posts[0].Body), &req))
+	require.Len(t, req.System, 1, "the persona rides the top-level system exactly once")
+	require.Equal(t, agent.BuildSystemPrompt(cfg), req.System[0].Text)
+	require.NotEmpty(t, req.Messages)
+	require.Equal(t, "user", req.Messages[0].Role)
+	for _, m := range req.Messages {
+		require.NotEqual(t, "system", m.Role, "no in-band system copy may ride the messages")
 	}
 }

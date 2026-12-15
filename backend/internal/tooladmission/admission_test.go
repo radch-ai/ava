@@ -1,6 +1,6 @@
 package tooladmission_test
 
-// The admission chain: authorization, structured denials, budgets,
+// The admission chain: authorization, denial notices, budgets,
 // audit-before-dispatch, deadlines, cancellation, scrubbing and output
 // bounds.
 
@@ -108,6 +108,228 @@ func (h *harness) wrap(fake *fakeTool) tool.InvokableTool {
 	return h.admitter.Wrap(fake, fake.toolInfo(), h.opts)
 }
 
+// dbHook wraps the harness database and runs before the nth query whose
+// text contains match; replace, when set, is sent instead of every
+// matching QueryRowContext. It stops or breaks one chosen stage without
+// a seam in production code.
+type dbHook struct {
+	db.DBTX
+	match   string
+	nth     int
+	seen    int
+	before  func()
+	replace string
+}
+
+func (h *dbHook) hit(query string) bool {
+	if !strings.Contains(query, h.match) {
+		return false
+	}
+	h.seen++
+	if h.seen == h.nth {
+		h.before()
+	}
+	return true
+}
+
+func (h *dbHook) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	h.hit(query)
+	return h.DBTX.ExecContext(ctx, query, args...)
+}
+
+func (h *dbHook) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	h.hit(query)
+	return h.DBTX.QueryContext(ctx, query, args...)
+}
+
+func (h *dbHook) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if h.hit(query) && h.replace != "" {
+		return h.DBTX.QueryRowContext(ctx, h.replace)
+	}
+	return h.DBTX.QueryRowContext(ctx, query, args...)
+}
+
+// hooked builds an admitter whose database goes through hook.
+func (h *harness) hooked(hook *dbHook) *tooladmission.Admitter {
+	return tooladmission.New(db.New(hook), tooladmission.DefaultLimits(), h.registry, zerolog.Nop())
+}
+
+// A budget that is already stopped when the first policy read runs is a
+// host decision, not a policy one: an expired deadline is the deadline
+// denial with its row kept, a cancel is a local error.
+func TestStoppedBudgetAtFirstPolicyRead(t *testing.T) {
+	newFake := func() *fakeTool {
+		return &fakeTool{run: func(context.Context, string) (string, error) { return "ran", nil }}
+	}
+
+	t.Run("expired", func(t *testing.T) {
+		h := newHarness(t, tooladmission.DefaultLimits())
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		t.Cleanup(cancel)
+		fake := newFake()
+		result, err := h.wrap(fake).InvokableRun(ctx, `{}`)
+		if err != nil {
+			t.Fatalf("expired call errored: %v", err)
+		}
+		if code := noticeReason(t, result); code != tooladmission.CodeDeadlineExceeded {
+			t.Fatalf("notice = %q, want deadline_exceeded", result)
+		}
+		if fact := noticeFact(t, result); fact != tooladmission.CallFactNotRun {
+			t.Fatalf("fact = %v, want not run", fact)
+		}
+		if got := fake.calls.Load(); got != 0 {
+			t.Fatalf("expired call dispatched %d times", got)
+		}
+		found := false
+		for _, ev := range h.auditEvents() {
+			if ev.Event == tooladmission.EventDenial && ev.ReasonCode == tooladmission.CodeDeadlineExceeded {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("no deadline denial row")
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		h := newHarness(t, tooladmission.DefaultLimits())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fake := newFake()
+		result, err := h.wrap(fake).InvokableRun(ctx, `{}`)
+		if err == nil || !strings.Contains(err.Error(), "canceled locally") {
+			t.Fatalf("canceled call = %q, %v; want a local cancel error", result, err)
+		}
+		if result != "" {
+			t.Fatalf("canceled call returned %q with an error", result)
+		}
+		if got := fake.calls.Load(); got != 0 {
+			t.Fatalf("canceled call dispatched %d times", got)
+		}
+		if events := h.auditEvents(); len(events) != 0 {
+			t.Fatalf("canceled call left %d audit rows", len(events))
+		}
+	})
+}
+
+// A policy read that fails with the budget live fails closed: the call
+// is denied by policy and the denial reaches the trail.
+func TestUnreadablePolicyStaysPolicyDenied(t *testing.T) {
+	h := newHarness(t, tooladmission.DefaultLimits())
+	hook := &dbHook{
+		DBTX: h.sqlDB, match: "-- name: AuthorizeToolCall", nth: 1,
+		before: func() {}, replace: "SELECT 1",
+	}
+	fake := &fakeTool{run: func(context.Context, string) (string, error) { return "ran", nil }}
+	result, err := h.hooked(hook).Wrap(fake, fake.toolInfo(), h.opts).InvokableRun(t.Context(), `{}`)
+	if err != nil {
+		t.Fatalf("unreadable policy errored: %v", err)
+	}
+	if code := noticeReason(t, result); code != tooladmission.CodePolicyDenied {
+		t.Fatalf("notice = %q, want policy_denied", result)
+	}
+	if fact := noticeFact(t, result); fact != tooladmission.CallFactNotRun {
+		t.Fatalf("fact = %v, want not run", fact)
+	}
+	if got := fake.calls.Load(); got != 0 {
+		t.Fatalf("denied call dispatched %d times", got)
+	}
+	events := h.auditEvents()
+	if len(events) != 1 || events[0].Event != tooladmission.EventDenial || events[0].ReasonCode != tooladmission.CodePolicyDenied {
+		t.Fatalf("audit rows = %+v, want one policy_denied denial", events)
+	}
+}
+
+// A cancel that lands at any later pre-dispatch stage is a local error:
+// the call never dispatched and no policy or audit denial is reported.
+func TestCanceledAtLaterStages(t *testing.T) {
+	t.Run("re_authorize", func(t *testing.T) {
+		h := newHarness(t, tooladmission.DefaultLimits())
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hook := &dbHook{DBTX: h.sqlDB, match: "-- name: AuthorizeToolCall", nth: 2, before: cancel}
+		fake := &fakeTool{run: func(context.Context, string) (string, error) { return "ran", nil }}
+		result, err := h.hooked(hook).Wrap(fake, fake.toolInfo(), h.opts).InvokableRun(ctx, `{}`)
+		if err == nil || !strings.Contains(err.Error(), "canceled locally") {
+			t.Fatalf("call = %q, %v; want a local cancel error", result, err)
+		}
+		if result != "" || fake.calls.Load() != 0 {
+			t.Fatalf("result = %q after %d dispatches, want none", result, fake.calls.Load())
+		}
+	})
+
+	t.Run("admission_insert", func(t *testing.T) {
+		h := newHarness(t, tooladmission.DefaultLimits())
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hook := &dbHook{DBTX: h.sqlDB, match: "-- name: InsertAuditEvent", nth: 1, before: cancel}
+		fake := &fakeTool{run: func(context.Context, string) (string, error) { return "ran", nil }}
+		result, err := h.hooked(hook).Wrap(fake, fake.toolInfo(), h.opts).InvokableRun(ctx, `{}`)
+		if err == nil || !strings.Contains(err.Error(), "canceled locally") {
+			t.Fatalf("call = %q, %v; want a local cancel error", result, err)
+		}
+		if result != "" || fake.calls.Load() != 0 {
+			t.Fatalf("result = %q after %d dispatches, want none", result, fake.calls.Load())
+		}
+	})
+
+	t.Run("audit_recovery", func(t *testing.T) {
+		h := newHarness(t, tooladmission.DefaultLimits())
+		fake := &fakeTool{run: func(context.Context, string) (string, error) { return "observed", nil }}
+		var cancel context.CancelFunc
+		hook := &dbHook{DBTX: h.sqlDB, match: "-- name: UpdateAuditOutcome", nth: 2, before: func() { cancel() }}
+		wrapped := h.hooked(hook).Wrap(fake, fake.toolInfo(), h.opts)
+		if _, err := h.sqlDB.Exec(`CREATE TRIGGER fail_outcome BEFORE UPDATE ON tool_audit_events
+			BEGIN SELECT RAISE(ABORT, 'audit down'); END;`); err != nil {
+			t.Fatalf("install trigger: %v", err)
+		}
+		if _, err := wrapped.InvokableRun(t.Context(), `{}`); err != nil {
+			t.Fatalf("first call: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result, err := wrapped.InvokableRun(ctx, `{}`)
+		if err == nil || !strings.Contains(err.Error(), "canceled locally") {
+			t.Fatalf("call = %q, %v; want a local cancel error", result, err)
+		}
+		if result != "" || fake.calls.Load() != 1 {
+			t.Fatalf("result = %q after %d dispatches, want only the first call's", result, fake.calls.Load())
+		}
+	})
+}
+
+// A real policy denial keeps its notice and its row even when the budget
+// stops during the denial write.
+func TestPolicyDenialKeepsItsRowWhenTheBudgetStops(t *testing.T) {
+	h := newHarness(t, tooladmission.DefaultLimits())
+	if _, err := h.queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{
+		Enabled: 0, ID: "gh:search",
+	}); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hook := &dbHook{DBTX: h.sqlDB, match: "-- name: InsertAuditEvent", nth: 1, before: func() { cancel() }}
+	fake := &fakeTool{run: func(context.Context, string) (string, error) { return "ran", nil }}
+	result, err := h.hooked(hook).Wrap(fake, fake.toolInfo(), h.opts).InvokableRun(ctx, `{}`)
+	if err != nil {
+		t.Fatalf("denied call errored: %v", err)
+	}
+	if code := noticeReason(t, result); code != tooladmission.CodePolicyDenied {
+		t.Fatalf("notice = %q, want policy_denied", result)
+	}
+	if fact := noticeFact(t, result); fact != tooladmission.CallFactNotRun {
+		t.Fatalf("fact = %v, want not run", fact)
+	}
+	if got := fake.calls.Load(); got != 0 {
+		t.Fatalf("denied call dispatched %d times", got)
+	}
+	events := h.auditEvents()
+	if len(events) != 1 || events[0].Event != tooladmission.EventDenial || events[0].ReasonCode != tooladmission.CodePolicyDenied {
+		t.Fatalf("audit rows = %+v, want one policy_denied denial", events)
+	}
+}
+
 // seedBuiltin installs one server-less built-in through the boot-sync
 // upsert (UpsertTool): built-ins install globally ON, so every agent
 // inherits it. It returns the options the built-in's wrapper carries.
@@ -126,29 +348,56 @@ func (h *harness) seedBuiltin(toolID string) tooladmission.Options {
 	}
 }
 
-// denialCode decodes a structured denial's code, failing on any other
-// shape.
-func denialCode(t *testing.T, result string) string {
-	t.Helper()
-	var out struct {
-		Error struct {
-			Code string `json:"code"`
-		} `json:"error"`
+// parseNotice reads the fact and the reason code out of a notice.
+func parseNotice(result string) (tooladmission.CallFact, string, bool) {
+	line, rest, ok := strings.Cut(result, "\n")
+	if !ok || !strings.HasSuffix(result, "not the tool's answer.") {
+		return 0, "", false
 	}
-	if err := json.Unmarshal([]byte(result), &out); err != nil || out.Error.Code == "" {
-		t.Fatalf("result = %q, want a structured denial", result)
+	var fact tooladmission.CallFact
+	switch line {
+	case "[tool call: not run]":
+		fact = tooladmission.CallFactNotRun
+	case "[tool call: outcome unknown]":
+		fact = tooladmission.CallFactUnknown
+	case "[tool call: result unavailable]":
+		fact = tooladmission.CallFactResultUnavailable
+	default:
+		return 0, "", false
 	}
-	return out.Error.Code
+	lead, _, ok := strings.Cut(rest, ". ")
+	if !ok || !strings.HasPrefix(lead, "Reason: ") {
+		return 0, "", false
+	}
+	return fact, strings.TrimPrefix(lead, "Reason: "), true
 }
 
-// denyOnce runs one call and returns its denial code.
+func noticeReason(t *testing.T, result string) string {
+	t.Helper()
+	_, reason, ok := parseNotice(result)
+	if !ok {
+		t.Fatalf("result = %q, want a tool call notice", result)
+	}
+	return reason
+}
+
+func noticeFact(t *testing.T, result string) tooladmission.CallFact {
+	t.Helper()
+	fact, _, ok := parseNotice(result)
+	if !ok {
+		t.Fatalf("result = %q, want a tool call notice", result)
+	}
+	return fact
+}
+
+// denyOnce runs one call and returns the reason its notice states.
 func (h *harness) denyOnce(fake *fakeTool) string {
 	h.t.Helper()
 	result, err := h.wrap(fake).InvokableRun(h.t.Context(), `{"q":"x"}`)
 	if err != nil {
 		h.t.Fatalf("denial returned an error: %v", err)
 	}
-	return denialCode(h.t, result)
+	return noticeReason(h.t, result)
 }
 
 // auditEvents lists one tool's audit rows in order.
@@ -222,7 +471,7 @@ func TestUnknownAgentDeniedWithoutErrorLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodePolicyDenied {
+	if code := noticeReason(t, result); code != tooladmission.CodePolicyDenied {
 		t.Fatalf("denial code = %q, want policy_denied", code)
 	}
 	if fake.calls.Load() != 0 {
@@ -319,15 +568,16 @@ func TestCapacityWaitDeadlineExceeded(t *testing.T) {
 	<-started
 
 	waiterOpts := h.opts
-	waiterOpts.Timeout = 30 * time.Millisecond
+	waiterOpts.Timeout = 300 * time.Millisecond
 	waiter := &fakeTool{run: func(context.Context, string) (string, error) { return "waited", nil }}
 	result, err := h.admitter.Wrap(waiter, waiter.toolInfo(), waiterOpts).
 		InvokableRun(context.Background(), `{}`)
 	if err != nil {
 		t.Fatalf("waiter errored: %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodeDeadlineExceeded {
-		t.Fatalf("code = %q, want deadline_exceeded", code)
+	if code := noticeReason(t, result); code != tooladmission.CodeDeadlineExceeded ||
+		noticeFact(t, result) != tooladmission.CallFactNotRun {
+		t.Fatalf("notice = %q, want not run by deadline_exceeded", result)
 	}
 	if waiter.calls.Load() != 0 {
 		t.Fatalf("timed-out waiter dispatched %d times", waiter.calls.Load())
@@ -384,7 +634,7 @@ func TestWaiterRechecksAuthorization(t *testing.T) {
 	if out.err != nil {
 		t.Fatalf("waiter errored: %v", out.err)
 	}
-	if code := denialCode(t, out.result); code != tooladmission.CodePolicyDenied {
+	if code := noticeReason(t, out.result); code != tooladmission.CodePolicyDenied {
 		t.Fatalf("code = %q, want policy_denied after the wait", code)
 	}
 	if waiter.calls.Load() != 0 {
@@ -426,7 +676,7 @@ func TestOutboundCredentialUseDenied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("denial errored: %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodeCredentialUseDenied {
+	if code := noticeReason(t, result); code != tooladmission.CodeCredentialUseDenied {
 		t.Fatalf("code = %q, want credential_use_denied", code)
 	}
 	if fake.calls.Load() != 0 {
@@ -452,7 +702,7 @@ func TestOutboundNumericCredentialDenied(t *testing.T) {
 		if err != nil {
 			t.Fatalf("denial errored for %q: %v", args, err)
 		}
-		if code := denialCode(t, result); code != tooladmission.CodeCredentialUseDenied {
+		if code := noticeReason(t, result); code != tooladmission.CodeCredentialUseDenied {
 			t.Fatalf("code = %q for %q, want credential_use_denied", code, args)
 		}
 	}
@@ -473,12 +723,14 @@ func TestOutboundTrailingCredentialDenied(t *testing.T) {
 		`{"q":"x"} canary-secret-value`,
 		`{"q":"x"}{"secret":"canary-secret-value"}`,
 		"\xef\xbb\xbf" + `{"q":"canary-secret-value"}`,
+		`{"q":"x"} \u0063anary-secret-value`,
+		`{"q":"\u0063anary-secret-value"`,
 	} {
 		result, err := h.wrap(fake).InvokableRun(t.Context(), args)
 		if err != nil {
 			t.Fatalf("denial errored for %q: %v", args, err)
 		}
-		if code := denialCode(t, result); code != tooladmission.CodeCredentialUseDenied {
+		if code := noticeReason(t, result); code != tooladmission.CodeCredentialUseDenied {
 			t.Fatalf("code = %q for %q, want credential_use_denied", code, args)
 		}
 	}
@@ -507,27 +759,43 @@ func TestResultScrubbed(t *testing.T) {
 		t.Fatalf("result = %q, want the static marker", result)
 	}
 
+	// A malformed result gets the same escape-aware flat pass.
+	h2 := newHarness(t, tooladmission.DefaultLimits())
+	h2.opts.KnownSecrets = []string{"canary-secret-value"}
+	escaped := &fakeTool{run: func(context.Context, string) (string, error) {
+		return `{"echo":"\u0063anary-secret-value"`, nil
+	}}
+	got, err := h2.wrap(escaped).InvokableRun(t.Context(), `{}`)
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	if strings.Contains(got, "canary-secret-value") || !strings.Contains(got, "[REDACTED:secret]") {
+		t.Fatalf("malformed escaped result = %q, want the secret redacted", got)
+	}
+
 	// One admission row closes into its terminal state; the redaction is
 	// its own point-in-time record.
-	events := h.auditEvents()
-	var closedAdmission, sawRedaction bool
-	for _, event := range events {
-		switch event.Event {
-		case tooladmission.EventAdmission:
-			closedAdmission = event.State == "terminal" && event.Decision == "complete"
-		case tooladmission.EventRedaction:
-			sawRedaction = true
-		}
-		for _, nullable := range []sql.NullString{
-			event.AgentID, event.ServerID, event.ToolID, event.ToolCallID,
-		} {
-			if strings.Contains(nullable.String, "canary-secret-value") {
-				t.Fatalf("audit row stored the secret: %+v", event)
+	for _, hh := range []*harness{h, h2} {
+		events := hh.auditEvents()
+		var closedAdmission, sawRedaction bool
+		for _, event := range events {
+			switch event.Event {
+			case tooladmission.EventAdmission:
+				closedAdmission = event.State == "terminal" && event.Decision == "complete"
+			case tooladmission.EventRedaction:
+				sawRedaction = true
+			}
+			for _, nullable := range []sql.NullString{
+				event.AgentID, event.ServerID, event.ToolID, event.ToolCallID,
+			} {
+				if strings.Contains(nullable.String, "canary-secret-value") {
+					t.Fatalf("audit row stored the secret: %+v", event)
+				}
 			}
 		}
-	}
-	if !closedAdmission || !sawRedaction {
-		t.Fatalf("audit events = %+v, want a closed admission and a redaction", events)
+		if !closedAdmission || !sawRedaction {
+			t.Fatalf("audit events = %+v, want a closed admission and a redaction", events)
+		}
 	}
 }
 
@@ -569,8 +837,9 @@ func TestOutcomeBoundStructured(t *testing.T) {
 	if err != nil {
 		t.Fatalf("call: %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodeOutputLimitExceeded {
-		t.Fatalf("code = %q, want output_limit_exceeded", code)
+	if code := noticeReason(t, result); code != tooladmission.CodeOutputLimitExceeded ||
+		noticeFact(t, result) != tooladmission.CallFactResultUnavailable {
+		t.Fatalf("notice = %q, want result unavailable by output_limit_exceeded", result)
 	}
 	if strings.Contains(result, "xxxx") {
 		t.Fatal("partial structured body surfaced")
@@ -618,7 +887,7 @@ func TestCancellationMidFlight(t *testing.T) {
 // reporting a rollback.
 func TestDeadlineExceeded(t *testing.T) {
 	h := newHarness(t, tooladmission.DefaultLimits())
-	h.opts.Timeout = 50 * time.Millisecond
+	h.opts.Timeout = 300 * time.Millisecond
 	fake := &fakeTool{run: func(ctx context.Context, _ string) (string, error) {
 		<-ctx.Done()
 		return "", ctx.Err()
@@ -630,10 +899,14 @@ func TestDeadlineExceeded(t *testing.T) {
 		t.Fatalf("expired call errored: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("call took %v despite a 50ms budget", elapsed)
+		t.Fatalf("call took %v despite a 300ms budget", elapsed)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodeDeadlineExceeded {
-		t.Fatalf("code = %q, want deadline_exceeded", code)
+	if code := noticeReason(t, result); code != tooladmission.CodeDeadlineExceeded ||
+		noticeFact(t, result) != tooladmission.CallFactUnknown {
+		t.Fatalf("notice = %q, want outcome unknown by deadline_exceeded", result)
+	}
+	if fake.calls.Load() != 1 {
+		t.Fatalf("dispatched %d times, want 1: an expiry before dispatch is a different outcome", fake.calls.Load())
 	}
 }
 
@@ -658,6 +931,7 @@ func TestConcurrentAdmissionDoesNotOverspend(t *testing.T) {
 	limits.ConcurrencyPerServer = 2
 	limits.ConcurrencyGlobal = 3
 	h := newHarness(t, limits)
+	h.opts.Timeout = 10 * time.Second
 
 	var inFlight, peak atomic.Int32
 	fake := &fakeTool{run: func(context.Context, string) (string, error) {
@@ -735,7 +1009,7 @@ func TestOutcomeFailureBlocksAdmissionsUntilRecovered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("blocked call errored: %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodeAuditUnavailable {
+	if code := noticeReason(t, result); code != tooladmission.CodeAuditUnavailable {
 		t.Fatalf("code = %q, want audit_unavailable", code)
 	}
 	if fake.calls.Load() != 1 {
@@ -761,11 +1035,11 @@ func TestOutcomeFailureBlocksAdmissionsUntilRecovered(t *testing.T) {
 	}
 }
 
-// Every structured denial carries exactly a code — no retry hint, no
-// prose — so the model sees a policy outcome. Each case is produced by
-// the real chain, not by the renderer alone.
-func TestDenialOutcomeShape(t *testing.T) {
-	// runDenial returns the raw structured outcome of one call.
+// Every denial reaches the one notice format and states exactly what
+// the chain knows: the reason code verbatim, and the fact it holds.
+// Each case is produced by the real chain, not by the renderer alone.
+func TestDenialNoticeShape(t *testing.T) {
+	// runDenial returns the raw notice text of one call.
 	runDenial := func(t *testing.T, h *harness, fake *fakeTool) string {
 		t.Helper()
 		result, err := h.wrap(fake).InvokableRun(t.Context(), `{}`)
@@ -805,7 +1079,7 @@ func TestDenialOutcomeShape(t *testing.T) {
 		},
 		tooladmission.CodeDeadlineExceeded: func(t *testing.T) string {
 			h := newHarness(t, tooladmission.DefaultLimits())
-			h.opts.Timeout = 20 * time.Millisecond
+			h.opts.Timeout = 300 * time.Millisecond
 			fake := &fakeTool{run: func(ctx context.Context, _ string) (string, error) {
 				<-ctx.Done()
 				return "", ctx.Err()
@@ -834,18 +1108,21 @@ func TestDenialOutcomeShape(t *testing.T) {
 	}
 
 	for code, produce := range denyWith {
-		encoded := produce(t)
-		var out struct {
-			Error map[string]any `json:"error"`
+		notice := produce(t)
+		if got := noticeReason(t, notice); got != code {
+			t.Fatalf("%s: notice states %q, want the code verbatim", code, got)
 		}
-		if err := json.Unmarshal([]byte(encoded), &out); err != nil {
-			t.Fatalf("%s: not JSON: %q", code, encoded)
+		// Every code reaches the one text format, and each states exactly
+		// the fact the admission chain knows.
+		want := tooladmission.CallFactNotRun
+		switch code {
+		case tooladmission.CodeDeadlineExceeded:
+			want = tooladmission.CallFactUnknown
+		case tooladmission.CodeOutputLimitExceeded:
+			want = tooladmission.CallFactResultUnavailable
 		}
-		if out.Error["code"] != code {
-			t.Fatalf("code = %v, want %q", out.Error["code"], code)
-		}
-		if len(out.Error) != 1 {
-			t.Fatalf("%s: denial carries %v, want the code alone", code, out.Error)
+		if got := noticeFact(t, notice); got != want {
+			t.Fatalf("%s: fact = %v, want %v", code, got, want)
 		}
 	}
 }
@@ -880,7 +1157,7 @@ func TestBuiltinExecutesWithoutServerGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("denied builtin errored: %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodePolicyDenied {
+	if code := noticeReason(t, result); code != tooladmission.CodePolicyDenied {
 		t.Fatalf("code = %q, want policy_denied", code)
 	}
 	if fake.calls.Load() != 1 {
@@ -1108,7 +1385,7 @@ func TestEscapedCredentialArgumentDenied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("denial errored: %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodeCredentialUseDenied {
+	if code := noticeReason(t, result); code != tooladmission.CodeCredentialUseDenied {
 		t.Fatalf("code = %q, want credential_use_denied", code)
 	}
 	if fake.calls.Load() != 0 {
@@ -1138,8 +1415,8 @@ func TestOutcomeExactLimitPasses(t *testing.T) {
 
 // The failure channel is bounded and scrubbed like a result. An
 // oversized plain-text error truncates inside the ceiling without
-// leaking the secret (and the redaction is recorded); a JSON-shaped
-// oversized error comes back as the output_limit_exceeded denial shape.
+// leaking the secret (and the redaction is recorded); an oversized
+// JSON-shaped error comes back as the result-unavailable notice.
 func TestErrorPathBounded(t *testing.T) {
 	h := newHarness(t, tooladmission.DefaultLimits())
 	h.opts.KnownSecrets = []string{"canary-secret-value"}
@@ -1161,9 +1438,9 @@ func TestErrorPathBounded(t *testing.T) {
 		t.Fatalf("error tail = %q, want the truncation marker", err.Error()[len(err.Error())-40:])
 	}
 
-	// A JSON-valid oversized error body takes the structured overflow
-	// arm: like the success path, the denial is a normal tool result —
-	// the run survives, no message-level failure.
+	// A JSON-valid oversized error body takes the overflow arm: like the
+	// success path, the notice is a normal tool result — the run
+	// survives, no message-level failure.
 	structured := &fakeTool{run: func(context.Context, string) (string, error) {
 		return "", errors.New(`"` + strings.Repeat("x", tooladmission.MaxDeliveredBytes) + `"`)
 	}}
@@ -1171,8 +1448,9 @@ func TestErrorPathBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("structured error path returned error %v", err)
 	}
-	if code := denialCode(t, result); code != tooladmission.CodeOutputLimitExceeded {
-		t.Fatalf("result = %q, want the output_limit_exceeded denial", result)
+	if code := noticeReason(t, result); code != tooladmission.CodeOutputLimitExceeded ||
+		noticeFact(t, result) != tooladmission.CallFactResultUnavailable {
+		t.Fatalf("notice = %q, want result unavailable by output_limit_exceeded", result)
 	}
 
 	var sawRedaction, sawLimit bool

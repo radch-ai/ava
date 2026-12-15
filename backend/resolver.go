@@ -5,26 +5,29 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
-	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
 // ResolvedModel is a model selection resolved to a callable endpoint:
-// the provider's base URL, its unsealed API key, the model id, and
-// that model's context window in tokens — the capacity budget every
-// window-aware decision measures against. ProviderID names the row the
-// pair resolved through, so a lane can report a window it learns back
-// to discovery. In-process only — the key never crosses a wire.
+// the provider's base URL, its unsealed API key, the model id, the
+// protocol the bridge follows, and the model's resolved limits. The
+// context window is the capacity budget every window-aware decision
+// measures against; MaxOutputTokens is the Anthropic request cap (0
+// lets construction apply the fallback) and stays 0 for OpenAI, whose
+// Responses call leaves max_output_tokens unset. ProviderID names the
+// row the pair resolved through. In-process only — the key never
+// crosses a wire.
 type ResolvedModel struct {
 	ProviderID          string
 	BaseURL             string
 	APIKey              string
 	Model               string
+	ProviderProtocol    apitypes.ProviderProtocol
 	ContextWindowTokens int
+	MaxOutputTokens     int
 }
 
 // ResolveModel maps a model selection to its endpoint — the call the
@@ -34,11 +37,12 @@ type ResolvedModel struct {
 // system models are never stored — so membership is not checked.
 //
 // The context window is resolved, never assumed: a declared entry,
-// then a limit the endpoint stated in an overflow, then the catalog,
-// then the endpoint's own live listing — the only tier that costs a
-// fetch, taken last so local answers win. Nothing known answers zero
-// rather than guessing, because prompt runs consume no window; the
-// compact lane names the failure.
+// then the catalog, then the endpoint's own live listing — the only
+// tier that costs a fetch, taken last so local answers win. Nothing
+// known answers zero rather than guessing, because prompt runs consume
+// no window; the compact lane names the failure. The Anthropic output
+// cap comes from the catalog or the same listing fetch; OpenAI keeps it
+// zero.
 func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntry) (ResolvedModel, error) {
 	if entry == nil {
 		def, err := s.queries.GetDefaultModel(ctx)
@@ -57,51 +61,46 @@ func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntr
 		return ResolvedModel{}, fmt.Errorf("read provider %s: %w", entry.ProviderID, err)
 	}
 	key, _, err := s.vaultStore.Get(ctx, vault.NameRuntime, providers.ProviderEntryName(entry.ProviderID))
-	if err != nil {
+	if err != nil && !errors.Is(err, vault.ErrNotFound) {
 		return ResolvedModel{}, fmt.Errorf("read key for provider %s: %w", entry.ProviderID, err)
 	}
+	// No vault entry means the connection is keyless: the bridges pass
+	// the empty key and their SDK defaults apply. Other vault errors
+	// stay failures.
 	declared, err := providers.DecodeModels(row.Models)
 	if err != nil {
 		return ResolvedModel{}, fmt.Errorf("decode models for provider %s: %w", entry.ProviderID, err)
 	}
-	discovered, err := providers.DecodeDiscoveredWindows(row.DiscoveredContextWindows)
-	if err != nil {
-		return ResolvedModel{}, fmt.Errorf("decode discovered windows for provider %s: %w", entry.ProviderID, err)
+	protocol := apitypes.ProviderProtocol(row.Protocol)
+	window, _ := providers.ResolveWindow(declared, s.catalog, entry.ID)
+	var output int
+	if protocol == apitypes.ProviderProtocolAnthropic {
+		output = providers.ResolveOutputWindow(nil, s.catalog, entry.ID)
 	}
-	window, _ := providers.ResolveWindow(declared, discovered, s.catalog, entry.ID)
-	if window <= 0 {
+	if window <= 0 || (protocol == apitypes.ProviderProtocolAnthropic && output <= 0) {
 		// Last tier: the endpoint's own listing, fetched live and
-		// cached briefly. A failed or windowless fetch is a miss —
-		// the compact lane names the model, prompt runs continue on zero.
-		window, _ = providers.ResolveWindow(declared,
-			providers.ListingWindows(ctx, row.BaseUrl, string(key)), s.catalog, entry.ID)
+		// cached briefly. One fetch supplies both limits. A failed or
+		// windowless fetch is a miss — the compact lane names the
+		// model, prompt runs continue on zero.
+		windows, outputs := providers.ListingLimits(ctx, row.BaseUrl, string(key), protocol)
+		if window <= 0 {
+			// Last context tier: the listing must name this exact id —
+			// the suffix fallback belongs to the catalog alone.
+			window = windows[entry.ID]
+		}
+		if protocol == apitypes.ProviderProtocolAnthropic && output <= 0 {
+			// The listing tier only: the catalog was already read
+			// above, so the fetch supplies the missing cap alone.
+			output = providers.ResolveOutputWindow(outputs, nil, entry.ID)
+		}
 	}
 	return ResolvedModel{
 		ProviderID:          entry.ProviderID,
 		BaseURL:             row.BaseUrl,
 		APIKey:              string(key),
 		Model:               entry.ID,
+		ProviderProtocol:    protocol,
 		ContextWindowTokens: window,
+		MaxOutputTokens:     output,
 	}, nil
-}
-
-// RecordDiscoveredWindow merges one endpoint-stated window into the
-// provider's discovered map — the reactive half of discovery: a request
-// that failed against a smaller window than anything known teaches the
-// row, so the next run sizes itself correctly. One statement per
-// write, so concurrent discovery writers cannot drop each other's
-// entries. Best-effort; the caller is already handling a failure.
-func (s *RunService) RecordDiscoveredWindow(ctx context.Context, providerID, model string, window int) error {
-	if providerID == "" || model == "" || window <= 0 ||
-		window > apitypes.MaxModelContextWindow {
-		return nil
-	}
-	if err := s.queries.SetDiscoveredContextWindow(ctx, db.SetDiscoveredContextWindowParams{
-		Path:   "$." + strconv.Quote(model),
-		Window: int64(window),
-		ID:     providerID,
-	}); err != nil {
-		return fmt.Errorf("persist discovered window for provider %s: %w", providerID, err)
-	}
-	return nil
 }

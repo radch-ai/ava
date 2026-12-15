@@ -52,13 +52,17 @@ type invState struct {
 // assistant-message hook and the tool wrapper's outcome capture, and
 // keeps the run's invocation registry for the prefix snapshot.
 type runRecorder struct {
-	*adk.TypedBaseChatModelAgentMiddleware[*schema.Message]
+	*adk.TypedBaseChatModelAgentMiddleware[*schema.AgenticMessage]
 
 	runID   string
 	emitCtx context.Context
 	lane    *UserAgent
 	// scrub sanitizes the copies this recorder persists.
 	scrub func(string) string
+	// protocol is the run's provider protocol: it decides how a
+	// reasoning block's text is treated. A thread replays only to its
+	// bound protocol, so the writer's protocol is the reader's.
+	protocol apitypes.ProviderProtocol
 
 	// writeMu serializes the closed-check and the journal sink across
 	// persist/recordStart/recordOutcome and close: a late callback
@@ -71,7 +75,7 @@ type runRecorder struct {
 	writeMu sync.Mutex
 	mu      sync.Mutex
 	closed  bool
-	last    *schema.Message // the group's text and, at the end, the terminal answer
+	last    *schema.AgenticMessage // the group's payload and, at the end, the terminal answer
 	// invocations is the registry; order records first-start order so
 	// the prefix snapshot is stable rather than map-ordered.
 	invocations map[string]*invState
@@ -83,7 +87,7 @@ type runRecorder struct {
 // item's execution thread was resolved when the item started.
 func newRunRecorder(lane *UserAgent, runID string, emitCtx context.Context) *runRecorder {
 	return &runRecorder{
-		TypedBaseChatModelAgentMiddleware: &adk.TypedBaseChatModelAgentMiddleware[*schema.Message]{},
+		TypedBaseChatModelAgentMiddleware: &adk.TypedBaseChatModelAgentMiddleware[*schema.AgenticMessage]{},
 		runID:                             runID,
 		emitCtx:                           emitCtx,
 		lane:                              lane,
@@ -99,14 +103,14 @@ func newRunRecorder(lane *UserAgent, runID string, emitCtx context.Context) *run
 // call, so the group's tools never run.
 func (r *runRecorder) AfterModelRewriteState(
 	ctx context.Context,
-	state *adk.TypedChatModelAgentState[*schema.Message],
-	mc *adk.TypedModelContext[*schema.Message],
-) (context.Context, *adk.TypedChatModelAgentState[*schema.Message], error) {
+	state *adk.TypedChatModelAgentState[*schema.AgenticMessage],
+	_ *adk.TypedModelContext[*schema.AgenticMessage],
+) (context.Context, *adk.TypedChatModelAgentState[*schema.AgenticMessage], error) {
 	if state == nil || len(state.Messages) == 0 {
 		return ctx, state, nil
 	}
 	msg := state.Messages[len(state.Messages)-1]
-	if msg == nil || msg.Role != schema.Assistant {
+	if msg == nil || msg.Role != schema.AgenticRoleTypeAssistant {
 		return ctx, state, nil
 	}
 
@@ -114,46 +118,125 @@ func (r *runRecorder) AfterModelRewriteState(
 	r.last = msg
 	r.mu.Unlock()
 
-	if len(msg.ToolCalls) == 0 {
-		// The terminal answer; settlement owns its row so the text is
+	// The one completion signal every provider fills. A stream cut
+	// before its terminal event leaves the status in progress, so it is
+	// refused here like any other unfinished answer.
+	if err := requireCompleted(msg); err != nil {
+		return ctx, state, err
+	}
+
+	calls := functionToolCalls(msg)
+	if len(calls) == 0 {
+		// The terminal answer; settlement owns its row so the payload is
 		// persisted exactly once.
 		return ctx, state, nil
 	}
 
-	calls := make([]backend.AgentThreadCall, 0, len(msg.ToolCalls))
-	seen := make(map[string]struct{}, len(msg.ToolCalls))
-	for _, tc := range msg.ToolCalls {
-		if tc.ID == "" {
+	seen := make(map[string]struct{}, len(calls))
+	for _, c := range calls {
+		if c.CallID == "" {
 			return ctx, state, errors.New("assistant tool call has no id")
 		}
-		if tc.Function.Name == "" {
-			return ctx, state, fmt.Errorf("assistant tool call %q has no name", tc.ID)
+		if c.Name == "" {
+			return ctx, state, fmt.Errorf("assistant tool call %q has no name", c.CallID)
 		}
-		if _, dup := seen[tc.ID]; dup {
-			return ctx, state, fmt.Errorf("assistant message repeats call id %q", tc.ID)
+		if _, dup := seen[c.CallID]; dup {
+			return ctx, state, fmt.Errorf("assistant message repeats call id %q", c.CallID)
 		}
-		seen[tc.ID] = struct{}{}
-		// The dispatched arguments are the model's bytes, untouched; the
-		// persisted copy is sanitized.
-		calls = append(calls, backend.AgentThreadCall{
-			ID:        tc.ID,
-			Name:      tc.Function.Name,
-			Arguments: r.cleanCopy(tc.Function.Arguments),
-		})
+		seen[c.CallID] = struct{}{}
 	}
-	group, err := json.Marshal(calls)
+	payload, err := r.storedCopy(msg)
 	if err != nil {
-		return ctx, state, fmt.Errorf("marshal tool calls: %w", err)
+		return ctx, state, err
 	}
 	if err := r.persist([]backend.ThreadMessageDraft{{
-		Role:      apitypes.ThreadRoleAssistant,
-		Content:   r.cleanCopy(msg.Content),
-		RunID:     r.runID,
-		ToolCalls: group,
+		RunID:   r.runID,
+		Message: payload,
 	}}); err != nil {
 		return ctx, state, err
 	}
 	return ctx, state, nil
+}
+
+// storedCopy builds the message to persist: a deep copy of the model's
+// own message, scrubbed on the copy immediately before the write, so
+// what rides the wire is the only thing kept. Marshalling and
+// unmarshalling first means the stored bytes are exactly what a reload
+// decodes. Ordinary text and tool arguments scrub; Claude's signed
+// thinking — a reasoning block carrying a signature under the Anthropic
+// protocol — must survive unchanged, so a secret the scrubber detects
+// inside it fails the write rather than storing or altering the field.
+func (r *runRecorder) storedCopy(msg *schema.AgenticMessage) (*schema.AgenticMessage, error) {
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal model message: %w", err)
+	}
+	var copy schema.AgenticMessage
+	if err := json.Unmarshal(raw, &copy); err != nil {
+		return nil, fmt.Errorf("reload model message: %w", err)
+	}
+	for _, b := range copy.ContentBlocks {
+		if b == nil {
+			continue
+		}
+		switch {
+		case b.AssistantGenText != nil:
+			b.AssistantGenText.Text = r.cleanCopy(b.AssistantGenText.Text)
+		case b.FunctionToolCall != nil:
+			// JSON-aware: valid arguments decode in the structured
+			// walk, and the malformed fallback decodes escapes too.
+			b.FunctionToolCall.Arguments = r.lane.scrubArguments(b.FunctionToolCall.Arguments)
+		case b.FunctionToolResult != nil:
+			for _, c := range b.FunctionToolResult.Content {
+				if c != nil && c.Text != nil {
+					c.Text.Text = r.cleanCopy(c.Text.Text)
+				}
+			}
+		case b.Reasoning != nil:
+			// The two bridges put different things in the same fields:
+			// OpenAI keeps an opaque encrypted payload in Signature and
+			// a summary in Text (safe to scrub); Claude's thinking text
+			// is signed over, so altering it invalidates the signature
+			// and a detected secret must fail the write instead. The
+			// protocol the run wrote through decides.
+			if r.protocol == apitypes.ProviderProtocolAnthropic && b.Reasoning.Signature != "" {
+				if r.lane.hasSecret(b.Reasoning.Text) {
+					return nil, fmt.Errorf("scrub would alter signed thinking text (signature %q…)", firstRunes(b.Reasoning.Signature))
+				}
+				continue
+			}
+			b.Reasoning.Text = r.cleanCopy(b.Reasoning.Text)
+			if b.Reasoning.OpenAIExtension != nil {
+				for _, c := range b.Reasoning.OpenAIExtension.Content {
+					if c != nil {
+						c.Text = r.cleanCopy(c.Text)
+					}
+				}
+			}
+		}
+	}
+	// Whatever a secret sits in now is a field the scrubber must not
+	// touch — a signature, opaque provider metadata, a block Ava does
+	// not rewrite. Storing it would leak; rewriting it would invalidate
+	// the replay. The write fails through the recorder's error path.
+	stored, err := json.Marshal(&copy)
+	if err != nil {
+		return nil, fmt.Errorf("marshal stored message: %w", err)
+	}
+	if r.lane.hasSecret(string(stored)) {
+		return nil, errors.New("stored message carries a secret in a field that must stay unchanged")
+	}
+	return &copy, nil
+}
+
+// firstRunes renders a short hint of a signature for a failure message:
+// enough to name the block, never the opaque payload it protects.
+func firstRunes(s string) string {
+	runes := []rune(s)
+	if len(runes) > 12 {
+		return string(runes[:12])
+	}
+	return s
 }
 
 // cleanCopy sanitizes one persisted copy through the lane's scrubber.
@@ -324,14 +407,39 @@ func (r *runRecorder) isClosed() bool {
 	return r.closed
 }
 
-// terminalContent returns the terminal assistant turn's text — the
-// row settlement persists. A stopped run keeps the accumulated
-// streamed text instead.
-func (r *runRecorder) terminalContent(fallback string) string {
+// terminalDraft builds the terminal answer's row: the model's whole
+// scrubbed message when the run completed a turn, or the accumulated
+// streamed text alone — an Ava-written assistant message — for a
+// stopped run. A stored copy that cannot be built is an error: a
+// terminal row without one would replay as Ava-written text on the
+// next run.
+func (r *runRecorder) terminalDraft(fallback string) (backend.ThreadMessageDraft, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.last != nil && len(r.last.ToolCalls) == 0 {
-		return r.last.Content
+	last := r.last
+	r.mu.Unlock()
+	if last != nil && len(functionToolCalls(last)) == 0 {
+		payload, err := r.storedCopy(last)
+		if err != nil {
+			return backend.ThreadMessageDraft{}, err
+		}
+		return backend.ThreadMessageDraft{
+			RunID:   r.runID,
+			Message: payload,
+		}, nil
 	}
-	return fallback
+	return backend.ThreadMessageDraft{
+		RunID:   r.runID,
+		Message: avaAssistantText(r.cleanCopy(fallback)),
+	}, nil
+}
+
+// avaAssistantText builds the assistant text message Ava writes
+// itself — a stopped run's partial answer: one text block, no
+// response metadata, so replay sends it as an output message without
+// item IDs or status.
+func avaAssistantText(text string) *schema.AgenticMessage {
+	return &schema.AgenticMessage{
+		Role:          schema.AgenticRoleTypeAssistant,
+		ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.AssistantGenText{Text: text})},
+	}
 }

@@ -4,11 +4,11 @@ package providers
 // model ids.
 
 import (
-	"database/sql"
 	"net/http"
 	"testing"
 
 	"github.com/radch-ai/ava/backend/internal/testdb"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // A keyed provider serves its live list; a keyless provider serves
@@ -16,22 +16,26 @@ import (
 // not null — when the endpoint rejects it.
 func TestGetProviderModelsUserProvider(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := fakeProvider(t).URL
-	for _, stmt := range []string{
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-1', 'Fake', '` + url + `', '[{"id":"custom-1"}]')`,
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-2', 'Local', '` + noAuthURL(t) + `', '[]')`,
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-3', 'Rejected', '` + url + `', '[]')`,
-	} {
-		if _, err := sqlDB.Exec(stmt); err != nil {
-			t.Fatalf("seed provider: %v", err)
-		}
+	keyed := keyedOpenAI(t)
+	local := keylessOpenAI(t)
+	api := providerAPI(t, sqlDB)
+	u1 := testprovidertest.SaveProvider(t, api, keyed.URL(), "openai", "Fake", "k-1")
+	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+u1,
+		`{"models":[{"id":"custom-1"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("patch models: %d %s", rec.Code, body(rec))
 	}
-	seedKey(t, sqlDB, "u-1", "k-1")
+	u2 := testprovidertest.SaveProvider(t, api, local.URL(), "openai", "Local", "")
+	// A keyless row against an auth-required listing cannot be saved
+	// through the API (the probe rejects it); reads must still answer
+	// an empty list for it.
+	if _, err := sqlDB.Exec(
+		`INSERT INTO providers (id, name, base_url, models)
+		 VALUES ('u-3', 'Rejected', '` + keyed.URL() + `', '[]')`,
+	); err != nil {
+		t.Fatalf("seed rejected provider: %v", err)
+	}
 
-	rec := do(t, sqlDB, http.MethodGet, "/providers/u-1/models", "")
+	rec := do(t, sqlDB, http.MethodGet, "/providers/"+u1+"/models", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
@@ -41,7 +45,7 @@ func TestGetProviderModelsUserProvider(t *testing.T) {
 		t.Errorf("body = %s, want %s", got, want)
 	}
 
-	rec = do(t, sqlDB, http.MethodGet, "/providers/u-2/models", "")
+	rec = do(t, sqlDB, http.MethodGet, "/providers/"+u2+"/models", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
@@ -56,19 +60,6 @@ func TestGetProviderModelsUserProvider(t *testing.T) {
 	if got := body(rec); got != `{"systemModels":[]}` {
 		t.Errorf("body = %s, want empty list", got)
 	}
-}
-
-// storedWindows reads one provider's discovered map straight from the
-// row — the durable half of discovery.
-func storedWindows(t *testing.T, sqlDB *sql.DB, id string) string {
-	t.Helper()
-	var raw string
-	if err := sqlDB.QueryRow(
-		`SELECT discovered_context_windows FROM providers WHERE id = ?`, id,
-	).Scan(&raw); err != nil {
-		t.Fatalf("read discovered windows for %s: %v", id, err)
-	}
-	return raw
 }
 
 func TestGetProviderModelsNotFound(t *testing.T) {

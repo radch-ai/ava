@@ -22,7 +22,7 @@ func midRunItem(t *testing.T, runs *backend.RunService, agent, itemID string) {
 	if _, err := runs.AcceptItem(ctx, agent, itemID, "run the research", "prompt", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, itemID); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, itemID, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runs.AppendItemMessages(ctx, agent, itemID, []backend.ThreadMessageDraft{
@@ -42,17 +42,16 @@ func midRunItem(t *testing.T, runs *backend.RunService, agent, itemID string) {
 type midRunRow struct {
 	ID        string
 	Role      string
-	Content   string
+	Payload   string
 	CreatedAt int64
 	RunID     string
-	ToolCalls string
 	ThreadID  string
 }
 
 func storedRows(t *testing.T, sqlDB *sql.DB, agent string) []midRunRow {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, role, content, created_at, run_id, COALESCE(tool_calls, ''), thread_id
+		`SELECT id, role, payload, created_at, run_id, thread_id
 		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agent)
 	if err != nil {
 		t.Fatalf("list rows: %v", err)
@@ -61,7 +60,7 @@ func storedRows(t *testing.T, sqlDB *sql.DB, agent string) []midRunRow {
 	var out []midRunRow
 	for rows.Next() {
 		var r midRunRow
-		if err := rows.Scan(&r.ID, &r.Role, &r.Content, &r.CreatedAt, &r.RunID, &r.ToolCalls, &r.ThreadID); err != nil {
+		if err := rows.Scan(&r.ID, &r.Role, &r.Payload, &r.CreatedAt, &r.RunID, &r.ThreadID); err != nil {
 			t.Fatalf("scan row: %v", err)
 		}
 		out = append(out, r)
@@ -268,7 +267,7 @@ func TestRotateThreadMidRunGuards(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "item-2", "plain", "prompt", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "item-2"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "item-2", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.RotateThreadMidRun(ctx, agent, "item-2", "s", backend.RetainLatestBatch); err == nil {
@@ -279,7 +278,7 @@ func TestRotateThreadMidRunGuards(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "compact-1"); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "compact-1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.RotateThreadMidRun(ctx, agent, "compact-1", "s", backend.RetainCurrentRun); err == nil {
@@ -295,16 +294,6 @@ func TestRotateThreadMidRunGuards(t *testing.T) {
 	}
 
 	assertNothingRotated(t, sqlDB, agent)
-}
-
-func activeThreadOf(t *testing.T, sqlDB *sql.DB, agent string) string {
-	t.Helper()
-	var thread string
-	if err := sqlDB.QueryRow(
-		`SELECT active_thread_id FROM agents WHERE id = ?`, agent).Scan(&thread); err != nil {
-		t.Fatalf("read active thread: %v", err)
-	}
-	return thread
 }
 
 func itemThreadOf(t *testing.T, sqlDB *sql.DB, agent, item string) string {

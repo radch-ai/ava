@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/radch-ai/ava/backend/internal/testdb"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // Keyless empty store: no groups — system models exist only once a
@@ -28,19 +29,20 @@ func TestGetModelsEmptyStore(t *testing.T) {
 // dropped from the groups.
 func TestGetModelsMergesLiveAndCustom(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := fakeProvider(t).URL
-	for _, stmt := range []string{
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-1', 'Fake', '` + url + `', '[{"id":"live-a"},{"id":"custom-1"}]')`,
-		// Custom-only row against a rejecting endpoint: no group.
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-2', 'Empty', '` + url + `', '[]')`,
-	} {
-		if _, err := sqlDB.Exec(stmt); err != nil {
-			t.Fatalf("seed provider: %v", err)
-		}
+	sess := keyedOpenAI(t)
+	id := testprovidertest.SaveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai", "Fake", "k-1")
+	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+id,
+		`{"models":[{"id":"live-a"},{"id":"custom-1"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("patch models: %d %s", rec.Code, body(rec))
 	}
-	seedKey(t, sqlDB, "u-1", "k-1")
+	// A keyless row against an auth-required listing cannot be saved
+	// through the API (the probe rejects it); reads must still drop it.
+	if _, err := sqlDB.Exec(
+		`INSERT INTO providers (id, name, base_url, models)
+		 VALUES ('u-2', 'Empty', '` + sess.URL() + `', '[]')`,
+	); err != nil {
+		t.Fatalf("seed rejected provider: %v", err)
+	}
 
 	rec := do(t, sqlDB, http.MethodGet, "/models", "")
 	if rec.Code != http.StatusOK {
@@ -49,9 +51,9 @@ func TestGetModelsMergesLiveAndCustom(t *testing.T) {
 	// Custom "live-a" wins the dedupe; the rejected row contributes
 	// nothing.
 	want := `{"groups":[{"providerName":"Fake","models":[` +
-		`{"id":"custom-1","providerId":"u-1"},` +
-		`{"id":"live-a","providerId":"u-1"},` +
-		`{"id":"live-z","providerId":"u-1"}]}]}` + "\n"
+		`{"id":"custom-1","providerId":"` + id + `"},` +
+		`{"id":"live-a","providerId":"` + id + `"},` +
+		`{"id":"live-z","providerId":"` + id + `"}]}]}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s\nwant %s", got, want)
 	}
@@ -60,19 +62,15 @@ func TestGetModelsMergesLiveAndCustom(t *testing.T) {
 // Providers sharing a display name merge into one group.
 func TestGetModelsMergesGroupsByName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := fakeProvider(t).URL
-	for _, stmt := range []string{
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-1', 'OpenAI', '` + url + `', '[]')`,
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-2', 'OpenAI', '` + url + `', '[{"id":"custom-1"},{"id":"live-z"}]')`,
-	} {
-		if _, err := sqlDB.Exec(stmt); err != nil {
-			t.Fatalf("seed provider: %v", err)
-		}
+	sess := keyedOpenAI(t)
+	api := providerAPI(t, sqlDB)
+	first := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "OpenAI", "k-1")
+	nextMillisecond(t)
+	second := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "OpenAI", "k-1")
+	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+second,
+		`{"models":[{"id":"custom-1"},{"id":"live-z"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("patch models: %d %s", rec.Code, body(rec))
 	}
-	seedKey(t, sqlDB, "u-1", "k-1")
-	seedKey(t, sqlDB, "u-2", "k-1")
 
 	rec := do(t, sqlDB, http.MethodGet, "/models", "")
 	if rec.Code != http.StatusOK {
@@ -80,11 +78,11 @@ func TestGetModelsMergesGroupsByName(t *testing.T) {
 	}
 	// "live-a"/"live-z" on both rows: two entries each.
 	want := `{"groups":[{"providerName":"OpenAI","models":[` +
-		`{"id":"custom-1","providerId":"u-2"},` +
-		`{"id":"live-a","providerId":"u-1"},` +
-		`{"id":"live-a","providerId":"u-2"},` +
-		`{"id":"live-z","providerId":"u-1"},` +
-		`{"id":"live-z","providerId":"u-2"}]}]}` + "\n"
+		`{"id":"custom-1","providerId":"` + second + `"},` +
+		`{"id":"live-a","providerId":"` + first + `"},` +
+		`{"id":"live-a","providerId":"` + second + `"},` +
+		`{"id":"live-z","providerId":"` + first + `"},` +
+		`{"id":"live-z","providerId":"` + second + `"}]}]}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s\nwant %s", got, want)
 	}
@@ -93,16 +91,10 @@ func TestGetModelsMergesGroupsByName(t *testing.T) {
 // The grouped catalog never leaks keys or base URLs.
 func TestGetModelsCarriesNoConfig(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	url := fakeProvider(t).URL
-	if _, err := sqlDB.Exec(
-		`INSERT INTO providers (id, name, base_url, models)
-		 VALUES ('u-1', 'Fake', '` + url + `', '[]')`,
-	); err != nil {
-		t.Fatalf("seed provider: %v", err)
-	}
-	seedKey(t, sqlDB, "u-1", "k-1")
+	sess := keyedOpenAI(t)
+	testprovidertest.SaveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai", "Fake", "k-1")
 	rec := do(t, sqlDB, http.MethodGet, "/models", "")
-	if b := body(rec); strings.Contains(b, `"k-1"`) || strings.Contains(b, url) || strings.Contains(b, "baseUrl") {
+	if b := body(rec); strings.Contains(b, `"k-1"`) || strings.Contains(b, sess.URL()) || strings.Contains(b, "baseUrl") {
 		t.Errorf("body leaks connection config: %s", b)
 	}
 }

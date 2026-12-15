@@ -20,7 +20,6 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend"
-	"github.com/radch-ai/ava/backend/apitypes"
 )
 
 // midLoopCompactThreshold is the whole-context share of the resolved
@@ -33,7 +32,7 @@ const midLoopCompactThreshold = 80 // percent of the resolved window
 // needs was resolved at run setup — no per-checkpoint refetch,
 // re-resolution, or history re-read.
 type midLoopCompactor struct {
-	adk.TypedBaseChatModelAgentMiddleware[*schema.Message]
+	adk.TypedBaseChatModelAgentMiddleware[*schema.AgenticMessage]
 	lane    *UserAgent
 	itemID  string
 	cfg     backend.ResolvedModel
@@ -45,9 +44,9 @@ type midLoopCompactor struct {
 	instruction string
 	toolInfos   []*schema.ToolInfo
 
-	// olderRecords is the pre-prompt boundary captured at run setup —
+	// olderMessages is the pre-prompt boundary captured at run setup —
 	// the ordinary path's summary range, reused without a refetch.
-	olderRecords []backend.AgentThreadMessage
+	olderMessages []*schema.AgenticMessage
 	// olderIsSummaryOnly reports a boundary that is already only a
 	// seeded compaction summary: rolling fallback applies.
 	olderIsSummaryOnly bool
@@ -61,17 +60,20 @@ type midLoopCompactor struct {
 // request of the SAME item continues in the successor.
 func (m *midLoopCompactor) BeforeModelRewriteState(
 	ctx context.Context,
-	state *adk.TypedChatModelAgentState[*schema.Message],
-	_ *adk.TypedModelContext[*schema.Message],
-) (context.Context, *adk.TypedChatModelAgentState[*schema.Message], error) {
+	state *adk.TypedChatModelAgentState[*schema.AgenticMessage],
+	_ *adk.TypedModelContext[*schema.AgenticMessage],
+) (context.Context, *adk.TypedChatModelAgentState[*schema.AgenticMessage], error) {
 	if m == nil || m.lane == nil || state == nil || m.lane.journal == nil {
 		return ctx, state, nil
 	}
 	// Unknown capacity skips the percentage policy — no invented
 	// window. No completed turn yet means the pre-prompt check
-	// owns this boundary (or there is nothing to measure).
+	// owns this boundary (or there is nothing to measure). The
+	// boundary is expressed in state.Messages indexes: the saved
+	// count is a replay-message count, and the checkpoint list
+	// carries the persona frames ahead of that view.
 	window := m.cfg.ContextWindowTokens
-	if window <= 0 || len(state.Messages) <= m.olderPrefixCount+1 {
+	if window <= 0 || len(state.Messages) <= m.boundary(state)+1 {
 		return ctx, state, nil
 	}
 
@@ -81,7 +83,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 	// response — the new tool results, counted exactly once.
 	last := -1
 	for i := len(state.Messages) - 1; i >= 0; i-- {
-		if state.Messages[i] != nil && state.Messages[i].Role == schema.Assistant {
+		if state.Messages[i] != nil && state.Messages[i].Role == schema.AgenticRoleTypeAssistant {
 			last = i
 			break
 		}
@@ -90,9 +92,9 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 		return ctx, state, nil
 	}
 	baseline := 0
-	if usage := state.Messages[last].ResponseMeta; usage != nil && usage.Usage != nil &&
-		usage.Usage.TotalTokens > 0 {
-		baseline = usage.Usage.TotalTokens
+	if usage := state.Messages[last].ResponseMeta; usage != nil && usage.TokenUsage != nil &&
+		usage.TokenUsage.TotalTokens > 0 {
+		baseline = usage.TokenUsage.TotalTokens
 	} else {
 		baseline = estimateWireTokens(m.instruction, m.toolInfos, state.Messages[:last+1])
 	}
@@ -104,13 +106,13 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 	// Range selection: the saved older prefix when one exists beyond a
 	// seeded summary; rolling fallback otherwise.
 	var (
-		selected []backend.AgentThreadMessage
+		selected []*schema.AgenticMessage
 		retain   backend.MidRunRetainMode
 	)
-	ordinary := !m.olderIsSummaryOnly && len(m.olderRecords) > 0
-	cut := m.olderPrefixCount
+	ordinary := !m.olderIsSummaryOnly && len(m.olderMessages) > 0
+	cut := m.boundary(state)
 	if ordinary {
-		selected = m.olderRecords
+		selected = m.olderMessages
 		retain = backend.RetainCurrentRun
 	} else {
 		// The latest native batch: the last assistant message that
@@ -119,7 +121,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 		b := -1
 		for i := len(state.Messages) - 1; i >= 0; i-- {
 			msg := state.Messages[i]
-			if msg != nil && msg.Role == schema.Assistant && len(msg.ToolCalls) > 0 {
+			if msg != nil && msg.Role == schema.AgenticRoleTypeAssistant && len(functionToolCalls(msg)) > 0 {
 				b = i
 				break
 			}
@@ -129,10 +131,10 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 		}
 		// Never rewrite an unchanged summary with no new material
 		// beyond it — the selected range must outgrow the boundary.
-		if b <= m.olderPrefixCount {
+		if b <= m.boundary(state) {
 			return ctx, state, nil
 		}
-		selected = messagesToRecords(state.Messages[:b])
+		selected = state.Messages[:b]
 		retain = backend.RetainLatestBatch
 		cut = b
 	}
@@ -178,33 +180,50 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 		return ctx, state, nil
 	}
 
-	// Replace the in-memory context: the seeded summary ahead of the
-	// retained tail (the prompt and its turns for ordinary, the
-	// latest batch for rolling). The framework persists this state;
-	// the next request of the same item runs against it.
+	// Replace the in-memory context: the persona frames, then the
+	// seeded summary ahead of the retained tail (the prompt and its
+	// turns for ordinary, the latest batch for rolling). The
+	// framework persists this state; the next request of the same
+	// item runs against it.
 	//
-	// The seed's wire role: every model request must carry a
-	// user-role message. Ordinary keeps the retained prompt, so its
-	// assistant frame already does; rolling summarizes the prompt
-	// itself, and its continuation would otherwise go out with none —
-	// message-shape-strict providers (z.ai's coding endpoint among
-	// them) reject such lists outright. The rolling checkpoint rides
-	// as a user-side frame; the durable seeded row stays
-	// assistant-role for display and replay.
-	seed := schema.AssistantMessage(summary, nil)
-	if !ordinary {
-		seed = schema.UserMessage(summary)
-	}
-	kept := make([]*schema.Message, 0, len(state.Messages)-cut+1)
-	kept = append(kept, seed)
+	// The seed is a user-role continuation frame, matching the durable
+	// seeded row in the successor: every model request must carry a
+	// user-role message, and a summary is continuation context, not an
+	// assistant answer.
+	prefix := state.Messages[:m.personaPrefixLen(state)]
+	kept := make([]*schema.AgenticMessage, 0, len(prefix)+1+len(state.Messages)-cut)
+	kept = append(kept, prefix...)
+	kept = append(kept, schema.UserAgenticMessage(summary))
 	kept = append(kept, state.Messages[cut:]...)
 	state.Messages = kept
 	// The boundary is now the seeded summary alone: a later checkpoint
 	// of this run takes rolling fallback against it.
 	m.olderPrefixCount = 1
 	m.olderIsSummaryOnly = true
-	m.olderRecords = nil
+	m.olderMessages = nil
 	return ctx, state, nil
+}
+
+// personaPrefixLen counts the leading system frames the runner puts
+// ahead of the replay view: the agent's instruction. They are not
+// replay messages and are never rewritten by compaction.
+func (m *midLoopCompactor) personaPrefixLen(state *adk.TypedChatModelAgentState[*schema.AgenticMessage]) int {
+	offset := 0
+	for offset < len(state.Messages) {
+		msg := state.Messages[offset]
+		if msg == nil || msg.Role != schema.AgenticRoleTypeSystem {
+			break
+		}
+		offset++
+	}
+	return offset
+}
+
+// boundary is the state.Messages index where the current run's
+// retained tail starts: the persona frames plus the saved
+// replay-message count.
+func (m *midLoopCompactor) boundary(state *adk.TypedChatModelAgentState[*schema.AgenticMessage]) int {
+	return m.personaPrefixLen(state) + m.olderPrefixCount
 }
 
 // estimateWireTokens measures one request slice the way the pre-prompt
@@ -215,7 +234,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 // the assistant's content, so it counts too; the durable records the
 // pre-prompt estimator measures never carry any. Measuring a delta passes
 // an empty instruction and no tools.
-func estimateWireTokens(instruction string, infos []*schema.ToolInfo, msgs []*schema.Message) int {
+func estimateWireTokens(instruction string, infos []*schema.ToolInfo, msgs []*schema.AgenticMessage) int {
 	total := estimateTokens(instruction)
 	for _, info := range infos {
 		raw, _ := json.Marshal(info)
@@ -225,47 +244,7 @@ func estimateWireTokens(instruction string, infos []*schema.ToolInfo, msgs []*sc
 		if msg == nil {
 			continue
 		}
-		text := msg.Content
-		if msg.Role == schema.Tool {
-			text = msg.ToolName + msg.Content
-		}
-		if msg.Role == schema.Assistant {
-			text += msg.ReasoningContent
-			for _, tc := range msg.ToolCalls {
-				text += tc.Function.Name + tc.Function.Arguments
-			}
-		}
-		total += estimateTokens(text) + perMessageOverheadTokens
+		total += estimateTokens(wireText(msg)) + perMessageOverheadTokens
 	}
 	return total
-}
-
-// messagesToRecords is mapAgentThread's inverse: the summarizer's
-// selected range as thread records. Row ids stay empty — the
-// transcript renders role, content, and tool names only.
-func messagesToRecords(msgs []*schema.Message) []backend.AgentThreadMessage {
-	out := make([]backend.AgentThreadMessage, 0, len(msgs))
-	for _, msg := range msgs {
-		if msg == nil {
-			continue
-		}
-		switch msg.Role {
-		case schema.User:
-			out = append(out, backend.AgentThreadMessage{Role: apitypes.ThreadRoleUser, Content: msg.Content})
-		case schema.Assistant:
-			rec := backend.AgentThreadMessage{Role: apitypes.ThreadRoleAssistant, Content: msg.Content}
-			for _, tc := range msg.ToolCalls {
-				rec.ToolCalls = append(rec.ToolCalls, backend.AgentThreadCall{
-					ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
-				})
-			}
-			out = append(out, rec)
-		case schema.Tool:
-			out = append(out, backend.AgentThreadMessage{
-				Role: apitypes.ThreadRoleTool, Content: msg.Content,
-				ToolCallID: msg.ToolCallID, ToolName: msg.ToolName,
-			})
-		}
-	}
-	return out
 }

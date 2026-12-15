@@ -55,23 +55,36 @@ func TestProviderModelsDefaultsEmpty(t *testing.T) {
 	}
 }
 
-// Discovery owns the other column: a row nobody has probed carries an
-// empty object, never NULL.
-func TestProviderDiscoveredWindowsDefaultEmpty(t *testing.T) {
+// The protocol a provider speaks is stored and constrained: an
+// absent value means openai, both real protocols are accepted, and
+// any other spelling is rejected by the schema.
+func TestProviderProtocolCheck(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	if _, err := sqlDB.Exec(
-		`INSERT INTO providers (id, name, base_url) VALUES ('p2', 'P2', 'https://p2.dev/v1')`,
+		`INSERT INTO providers (id, name, base_url) VALUES ('p1', 'P1', 'https://p1.dev/v1')`,
 	); err != nil {
 		t.Fatalf("seed provider: %v", err)
 	}
-	var windows string
+	var protocol string
 	if err := sqlDB.QueryRow(
-		`SELECT discovered_context_windows FROM providers WHERE id = 'p2'`,
-	).Scan(&windows); err != nil {
-		t.Fatalf("read discovered windows: %v", err)
+		`SELECT protocol FROM providers WHERE id = 'p1'`,
+	).Scan(&protocol); err != nil {
+		t.Fatalf("read protocol: %v", err)
 	}
-	if windows != "{}" {
-		t.Errorf("discovered_context_windows default = %q, want {}", windows)
+	if protocol != "openai" {
+		t.Errorf("protocol default = %q, want openai", protocol)
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT INTO providers (id, name, base_url, protocol)
+		 VALUES ('p2', 'P2', 'https://p2.dev/v1', 'anthropic')`,
+	); err != nil {
+		t.Fatalf("anthropic protocol rejected: %v", err)
+	}
+	if _, err := sqlDB.Exec(
+		`INSERT INTO providers (id, name, base_url, protocol)
+		 VALUES ('p3', 'P3', 'https://p3.dev/v1', 'other')`,
+	); err == nil {
+		t.Fatal("protocol 'other' accepted, want CHECK rejection")
 	}
 }
 

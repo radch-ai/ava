@@ -1,4 +1,4 @@
--- Thread display and model-context reads, reference-aware.
+-- Thread display and replay reads, reference-aware.
 --
 -- A mid-loop rotation stores its retained tail as ordered references
 -- (thread_context_refs) into the successor thread instead of moving
@@ -18,12 +18,12 @@
 -- position), and the thread's own new rows sort chronologically after
 -- them (band 2) -- placement order, never source timestamps.
 --
--- Display queries keep the visibility predicate (role != 'assistant'
--- OR content != ''): structure-only call rows never consume a page
--- slot. Both the display read and ListActiveThreadRows -- the model
--- replay scope -- return is_summary: the wire marks a compaction
--- successor's seeded summary row, and the gateway tells it from an
--- ordinary assistant row.
+-- Rows carry the whole Eino message as one JSON payload; there is no
+-- display-text column, so visibility is decided in Go: the page reads
+-- return raw rows (an assistant message without visible text never
+-- consumes a page slot once decoded) and the sort triple stays the
+-- cursor anchor. Both the display read and ListActiveThreadRows -- the
+-- model replay scope -- keep the reference placement.
 --
 -- sqlc's analyzer resolves the recursive CTE only from the statement's
 -- top level, so the target's chain depth joins in as a second `chain`
@@ -31,9 +31,10 @@
 -- sort triple as an explicit disjunction for the same reason.
 
 -- name: ListThreadPageRows :many
--- One thread's visible display rows, newest-first window starting at
--- its newest row. Empty assistant rows (structure-only) are excluded
--- here, before the limit: they never consume a page slot.
+-- One thread's raw rows, newest-first window starting at its newest
+-- row. Visibility is a payload fact, so the page read keeps every row:
+-- the Go walk above this query drops hidden assistant rows and
+-- continues the keyset while the visible page is short.
 WITH RECURSIVE chain(thread_id, depth) AS (
     SELECT a.active_thread_id AS thread_id, 0 AS depth FROM agents a WHERE a.id = ?
     UNION ALL
@@ -41,15 +42,15 @@ WITH RECURSIVE chain(thread_id, depth) AS (
     FROM threads t JOIN chain ON t.id = chain.thread_id
     WHERE t.previous_thread_id IS NOT NULL
 )
-SELECT id, role, content, created_at, is_summary FROM (
+SELECT id, run_id, role, payload, created_at, is_summary,
+       sort_ms AS placement_ms, band AS placement_band, CAST(sort_seq AS TEXT) AS placement_seq FROM (
     SELECT m.created_at AS sort_ms,
            CASE WHEN m.is_summary = 1 THEN 0 ELSE 2 END AS band,
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
-           m.id AS id, m.role AS role, m.content AS content, m.created_at AS created_at,
-           m.is_summary AS is_summary
+           m.id AS id, m.run_id AS run_id, m.role AS role, m.payload AS payload,
+           m.created_at AS created_at, m.is_summary AS is_summary
     FROM thread_messages m
     WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
-      AND (m.role != 'assistant' OR m.content != '')
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r
           JOIN chain c ON c.thread_id = r.thread_id
@@ -61,11 +62,10 @@ SELECT id, role, content, created_at, is_summary FROM (
                AND s.is_summary = 1
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
-           src.id, src.role, src.content, src.created_at, src.is_summary
+           src.id, src.run_id, src.role, src.payload, src.created_at, src.is_summary
     FROM thread_context_refs r
     JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
     WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
-      AND (src.role != 'assistant' OR src.content != '')
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r2
           JOIN chain c2 ON c2.thread_id = r2.thread_id
@@ -76,7 +76,7 @@ ORDER BY sort_ms DESC, band DESC, sort_seq DESC
 LIMIT sqlc.arg(row_limit);
 
 -- name: ListThreadPageRowsBefore :many
--- The same page strictly older than an anchor row's placement key
+-- The same raw rows strictly older than an anchor row's placement key
 -- (keyset continuation on the sort triple), so paging walks the union
 -- -- own rows and references alike -- in display order.
 WITH RECURSIVE chain(thread_id, depth) AS (
@@ -86,15 +86,15 @@ WITH RECURSIVE chain(thread_id, depth) AS (
     FROM threads t JOIN chain ON t.id = chain.thread_id
     WHERE t.previous_thread_id IS NOT NULL
 )
-SELECT id, role, content, created_at, is_summary FROM (
+SELECT id, run_id, role, payload, created_at, is_summary,
+       sort_ms AS placement_ms, band AS placement_band, CAST(sort_seq AS TEXT) AS placement_seq FROM (
     SELECT m.created_at AS sort_ms,
            CASE WHEN m.is_summary = 1 THEN 0 ELSE 2 END AS band,
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
-           m.id AS id, m.role AS role, m.content AS content, m.created_at AS created_at,
-           m.is_summary AS is_summary
+           m.id AS id, m.run_id AS run_id, m.role AS role, m.payload AS payload,
+           m.created_at AS created_at, m.is_summary AS is_summary
     FROM thread_messages m
     WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
-      AND (m.role != 'assistant' OR m.content != '')
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r
           JOIN chain c ON c.thread_id = r.thread_id
@@ -106,11 +106,10 @@ SELECT id, role, content, created_at, is_summary FROM (
                AND s.is_summary = 1
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
-           src.id, src.role, src.content, src.created_at, src.is_summary
+           src.id, src.run_id, src.role, src.payload, src.created_at, src.is_summary
     FROM thread_context_refs r
     JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
     WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
-      AND (src.role != 'assistant' OR src.content != '')
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r2
           JOIN chain c2 ON c2.thread_id = r2.thread_id
@@ -125,9 +124,10 @@ ORDER BY sort_ms DESC, band DESC, sort_seq DESC
 LIMIT sqlc.arg(row_limit);
 
 -- name: GetThreadMessageMeta :one
--- Cursor anchor validation: the message must be a row the target
--- thread displays -- physically stored there or carried by one of its
--- references. Returns the placement key the keyset read binds.
+-- Cursor anchor validation: the message must be a raw row the target
+-- thread holds -- physically stored there or carried by one of its
+-- references. Visibility is decided in Go, so a hidden anchor places
+-- like any other row. Returns the placement key the keyset read binds.
 -- sql.ErrNoRows means invalid cursor.
 WITH RECURSIVE chain(thread_id, depth) AS (
     SELECT a.active_thread_id AS thread_id, 0 AS depth FROM agents a WHERE a.id = ?
@@ -140,10 +140,9 @@ SELECT sort_ms AS created_at, band, CAST(sort_seq AS TEXT) AS id FROM (
     SELECT m.created_at AS sort_ms,
            CASE WHEN m.is_summary = 1 THEN 0 ELSE 2 END AS band,
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
-           m.id AS id, m.role AS role, m.content AS content, m.created_at AS created_at
+           m.id AS id
     FROM thread_messages m
     WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
-      AND (m.role != 'assistant' OR m.content != '')
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r
           JOIN chain c ON c.thread_id = r.thread_id
@@ -156,11 +155,10 @@ SELECT sort_ms AS created_at, band, CAST(sort_seq AS TEXT) AS id FROM (
                AND s.is_summary = 1
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
-           src.id, src.role, src.content, src.created_at
+           src.id
     FROM thread_context_refs r
     JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
     WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
-      AND (src.role != 'assistant' OR src.content != '')
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r2
           JOIN chain c2 ON c2.thread_id = r2.thread_id
@@ -173,7 +171,9 @@ WHERE placed.id = sqlc.arg(anchor_id);
 -- The given thread's rows -- model replay scope, fed the agent's
 -- active pointer by the caller. Unfiltered: the model sees structure
 -- rows and every role; placement follows the same reference rules as
--- the display projection, with the seeded summary first.
+-- the display projection, with the seeded summary first. The payload
+-- is the whole Eino message; the replay read substitutes elision
+-- placeholders in Go.
 WITH RECURSIVE chain(thread_id, depth) AS (
     SELECT a.active_thread_id AS thread_id, 0 AS depth FROM agents a WHERE a.id = ?
     UNION ALL
@@ -181,13 +181,11 @@ WITH RECURSIVE chain(thread_id, depth) AS (
     FROM threads t JOIN chain ON t.id = chain.thread_id
     WHERE t.previous_thread_id IS NOT NULL
 )
-SELECT id, role, content, created_at, run_id, tool_calls, elided, is_summary FROM (
+SELECT id, role, payload, elided FROM (
     SELECT m.created_at AS sort_ms,
            CASE WHEN m.is_summary = 1 THEN 0 ELSE 2 END AS band,
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
-           m.id AS id, m.role AS role, m.content AS content, m.created_at AS created_at,
-           m.run_id AS run_id, m.tool_calls AS tool_calls,
-           m.elided AS elided, m.is_summary AS is_summary
+           m.id AS id, m.role AS role, m.payload AS payload, m.elided AS elided
     FROM thread_messages m
     WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
       AND NOT EXISTS (
@@ -201,8 +199,7 @@ SELECT id, role, content, created_at, run_id, tool_calls, elided, is_summary FRO
                AND s.is_summary = 1
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
-           src.id, src.role, src.content, src.created_at,
-           src.run_id, src.tool_calls, src.elided, src.is_summary
+           src.id, src.role, src.payload, src.elided
     FROM thread_context_refs r
     JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
     WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
@@ -214,6 +211,50 @@ SELECT id, role, content, created_at, run_id, tool_calls, elided, is_summary FRO
 )
 ORDER BY sort_ms ASC, band ASC, sort_seq ASC;
 
+-- name: GetThreadProviderProtocol :one
+-- The replay binding of one thread, scoped to its agent. NULL means
+-- unbound. sql.ErrNoRows means the thread does not exist for this
+-- agent.
+SELECT provider_protocol FROM threads
+WHERE agent_id = ? AND id = ?;
+
+-- name: BindThreadProtocol :execrows
+-- The first prompt's binding: stores the resolved model's protocol on
+-- the thread in the same transaction that writes the prompt row. The
+-- guard is the whole policy -- only an unbound thread with no
+-- non-error, non-summary row may bind, so a raced or stale attempt
+-- silently matches nothing and the caller proceeds unbound-or-checked.
+UPDATE threads SET provider_protocol = ?
+WHERE threads.agent_id = ? AND threads.id = ?
+  AND provider_protocol IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM thread_messages m
+      WHERE m.agent_id = threads.agent_id AND m.thread_id = threads.id
+        AND m.role != 'error' AND m.is_summary = 0);
+
+-- name: CopyThreadBinding :execrows
+-- Inheritance for an automatic rotation's successor: the new thread
+-- takes the predecessor's binding -- continuing the thread keeps its
+-- protocol. A NULL predecessor binding clears nothing (the successor
+-- starts NULL already); the row count is not interesting.
+UPDATE threads
+SET provider_protocol = (SELECT t.provider_protocol FROM threads t
+                         WHERE t.agent_id = ? AND t.id = ?)
+WHERE threads.agent_id = ? AND threads.id = ?;
+
+-- name: ListRunAssistantPayloads :many
+-- One run's assistant messages, oldest-first: the call declarations
+-- validation checks against and the display envelope's paired-call
+-- args come from these payloads. created_at and id ride along as the
+-- placement key: a tool outcome pairs with the latest declaration at
+-- or before its own position. Scoped by run alone -- run ids are
+-- item ids, unique per agent, and a mid-run rotation places one
+-- run's rows across linked threads, so a thread predicate would lose
+-- the predecessor's declarations.
+SELECT payload, created_at, id FROM thread_messages
+WHERE agent_id = ? AND run_id = ? AND role = 'assistant'
+ORDER BY created_at ASC, id ASC;
+
 -- name: GetThreadNewestRun :one
 -- /shake's protection anchor: the newest row's run, whatever its
 -- role -- the active exchange is the thread's newest run, which may
@@ -224,39 +265,42 @@ WHERE agent_id = ? AND thread_id = ?
 ORDER BY created_at DESC, id DESC
 LIMIT 1;
 
--- name: ListShakeEligibleToolRows :many
--- /shake's selection: every tool row of this thread that still carries
--- a payload worth replacing. octet_length counts bytes -- length()
--- counts characters and would drop multibyte payloads past the byte
--- floor -- and is only a prefilter: the envelope JSON is never shorter
--- than the result it wraps, so no elidable row is lost, but the exact
--- size check stays with the caller, which decodes the envelope.
-SELECT id, run_id, content FROM thread_messages
-WHERE agent_id = ? AND thread_id = ? AND role = 'tool' AND elided = 0
-  AND octet_length(content) >= CAST(sqlc.arg(min_bytes) AS INTEGER)
+-- name: ListShakeCandidateRows :many
+-- /shake's selection prefilter: the thread's un-elided user rows whose
+-- payload reaches the byte floor, oldest-first. octet_length counts
+-- bytes -- length() counts characters and would drop multibyte payloads
+-- past the byte floor -- and the payload JSON never shrinks below the
+-- result text it wraps, so no elidable row is lost; the exact checks
+-- (a FunctionToolResult block; the model-facing text at or above the
+-- floor) stay with the caller, which decodes the payload.
+SELECT id, run_id, payload FROM thread_messages
+WHERE agent_id = ? AND thread_id = ? AND role = 'user' AND elided = 0
+  AND octet_length(payload) >= CAST(sqlc.arg(min_bytes) AS INTEGER)
 ORDER BY created_at ASC, id ASC;
 
 -- name: MarkThreadRowElided :execrows
--- Flips one tool row to the elided placeholder. The elided = 0 predicate
+-- Flips one row to the elided placeholder. The elided = 0 predicate
 -- makes the write idempotent: a repeat affects zero rows.
 UPDATE thread_messages SET elided = 1
-WHERE agent_id = ? AND thread_id = ? AND id = ? AND elided = 0 AND role = 'tool';
+WHERE agent_id = ? AND id = ? AND elided = 0;
 
 -- name: GetThreadToolRow :one
--- Retrieval read: one elided tool row's stored content, scoped to this
+-- Retrieval read: one elided row's stored payload, scoped to this
 -- agent. sql.ErrNoRows covers every unusable reference -- unknown,
 -- another agent's, or a row whose payload is already in context. No
 -- thread predicate is deliberate: a reference carried into a successor
 -- thread by compaction must keep resolving, and one agent's threads
 -- share one principal.
-SELECT content FROM thread_messages
-WHERE agent_id = ? AND id = ? AND role = 'tool' AND elided = 1;
+SELECT payload FROM thread_messages
+WHERE agent_id = ? AND id = ? AND elided = 1;
 
 -- name: InsertThreadMessage :exec
 -- One run message; the caller mints the id and the ms timestamp.
--- run_id groups the queue item's rows; tool_calls is the assistant
--- row's model-authored call group as JSON [{"id","name","arguments"}];
+-- run_id groups the queue item's rows; payload is the complete Eino
+-- message as JSON, or the journal's plain error text on 'error' rows;
 -- thread_id is the active thread the sink resolves at write time;
--- is_summary marks a compaction successor's seeded summary row.
-INSERT INTO thread_messages (id, agent_id, role, content, created_at, run_id, tool_calls, thread_id, is_summary)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+-- is_summary marks a compaction successor's seeded summary row. elided
+-- keeps its column default: only the shake engine marks rows elided,
+-- by id (MarkThreadRowElided).
+INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload, is_summary)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);

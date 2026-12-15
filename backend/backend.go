@@ -262,9 +262,9 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("GET /models", api.Log(logger, providers.GetModels(queries, vaultStore)))
 	mux.Handle("GET /providers/{id}/models",
 		api.Log(logger, providers.GetProviderModels(queries, vaultStore)))
-	mux.Handle("POST /providers", api.Log(logger, providers.CreateProvider(queries, vaultStore)))
+	mux.Handle("POST /providers", api.Log(logger, providers.CreateProvider(queries, sqlDB, vaultStore)))
 	mux.Handle("PATCH /providers/{id}",
-		api.Log(logger, providers.UpdateProvider(queries, vaultStore)))
+		api.Log(logger, providers.UpdateProvider(queries, sqlDB, vaultStore)))
 	mux.Handle("DELETE /providers/{id}",
 		api.Log(logger, providers.DeleteProvider(queries, vaultStore)))
 
@@ -272,6 +272,10 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("GET /vault", api.Log(logger, vaults.GetVault(vaultStore)))
 	mux.Handle("PUT /vault/{name}", api.Log(logger, vaults.PutSecret(vaultStore)))
 	mux.Handle("DELETE /vault/{name}", api.Log(logger, vaults.DeleteSecret(vaultStore)))
+
+	if err := seedDevProviders(context.Background(), queries, logger); err != nil {
+		return nil, nil, nil, fmt.Errorf("dev providers: %w", err)
+	}
 
 	return mux, sessions, runs, nil
 }

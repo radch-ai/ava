@@ -28,7 +28,8 @@ const snapshot = `{
   },
   "openai": {
     "models": {
-      "openai/gpt-4o": {"limit": {"context": 128000}}
+      "openai/gpt-4o": {"limit": {"context": 128000}},
+      "lab/output-only": {"limit": {"output": 4096}}
     }
   }
 }`
@@ -76,17 +77,20 @@ func TestLookupExactSuffixAndAmbiguity(t *testing.T) {
 		{"", 0, false},
 	}
 	for _, tc := range cases {
-		window, ok := c.Lookup(tc.id)
-		if window != tc.window || ok != tc.ok {
-			t.Errorf("Lookup(%q) = (%d, %t), want (%d, %t)", tc.id, window, ok, tc.window, tc.ok)
+		limits, ok := c.Lookup(tc.id)
+		if limits.Context != tc.window || ok != tc.ok {
+			t.Errorf("Lookup(%q) = (%+v, %t), want context %d / %t", tc.id, limits, ok, tc.window, tc.ok)
+		}
+		if ok && limits.Output != 0 {
+			t.Errorf("Lookup(%q) output = %d, want 0 (NewFromMap carries no output)", tc.id, limits.Output)
 		}
 	}
 }
 
 func TestNilCatalogLookupMisses(t *testing.T) {
 	var c *Catalog
-	if window, ok := c.Lookup("openai/gpt-4o"); ok || window != 0 {
-		t.Fatalf("nil Lookup = (%d, %t), want (0, false)", window, ok)
+	if limits, ok := c.Lookup("openai/gpt-4o"); ok || limits != (Limits{}) {
+		t.Fatalf("nil Lookup = (%+v, %t), want (Limits{}, false)", limits, ok)
 	}
 }
 
@@ -98,9 +102,12 @@ func TestEmbeddedSnapshotParses(t *testing.T) {
 	if len(flat) == 0 {
 		t.Fatal("embedded snapshot carries no models")
 	}
-	for id, window := range flat {
-		if window <= 0 || window > apitypes.MaxModelContextWindow {
-			t.Fatalf("embedded snapshot carries %q with impossible window %d", id, window)
+	for id, limits := range flat {
+		if limits.Context <= 0 && limits.Output <= 0 {
+			t.Fatalf("embedded snapshot carries %q with no limit", id)
+		}
+		if limits.Context > apitypes.MaxModelContextWindow || limits.Output > apitypes.MaxModelContextWindow {
+			t.Fatalf("embedded snapshot carries %q with an impossible limit %+v", id, limits)
 		}
 	}
 
@@ -117,16 +124,19 @@ func TestEmbeddedSnapshotParses(t *testing.T) {
 	// which model this is; the vendor prefix is the fixed anchor.
 	var anchorID string
 	var anchorWindow int
-	for id, window := range flat {
+	for id, limits := range flat {
+		if limits.Context <= 0 {
+			continue
+		}
 		if strings.HasPrefix(id, "anthropic/") && (anchorID == "" || id < anchorID) {
-			anchorID, anchorWindow = id, window
+			anchorID, anchorWindow = id, limits.Context
 		}
 	}
 	if anchorID == "" {
 		t.Fatal("embedded snapshot carries no anthropic/ model")
 	}
-	if got, ok := c.Lookup(anchorID); !ok || got != anchorWindow {
-		t.Fatalf("Lookup(%q) = (%d, %t), want (%d, true)", anchorID, got, ok, anchorWindow)
+	if got, ok := c.Lookup(anchorID); !ok || got.Context != anchorWindow {
+		t.Fatalf("Lookup(%q) = (%+v, %t), want context %d", anchorID, got, ok, anchorWindow)
 	}
 }
 
@@ -139,8 +149,11 @@ func TestLoadFetchesPrunesAndPersists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got, ok := c.Lookup("anthropic/claude-sonnet-4"); !ok || got != 200000 {
-		t.Fatalf("fetched snapshot lookup = (%d, %t), want (200000, true)", got, ok)
+	if got, ok := c.Lookup("anthropic/claude-sonnet-4"); !ok || got != (Limits{Context: 200000, Output: 64000}) {
+		t.Fatalf("fetched snapshot lookup = (%+v, %t), want both limits", got, ok)
+	}
+	if got, ok := c.Lookup("lab/output-only"); !ok || got != (Limits{Output: 4096}) {
+		t.Fatalf("output-only lookup = (%+v, %t), want context missing and output 4096", got, ok)
 	}
 	if _, ok := c.Lookup("lab/null-context"); ok {
 		t.Fatal("null context was kept")
@@ -153,12 +166,15 @@ func TestLoadFetchesPrunesAndPersists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read cache: %v", err)
 	}
-	var persisted map[string]int
+	var persisted map[string]Limits
 	if err := json.Unmarshal(body, &persisted); err != nil {
 		t.Fatalf("parse cache: %v", err)
 	}
-	if len(persisted) != 2 || persisted["openai/gpt-4o"] != 128000 {
-		t.Fatalf("cache = %v, want the two sized models", persisted)
+	if len(persisted) != 3 || persisted["openai/gpt-4o"] != (Limits{Context: 128000}) {
+		t.Fatalf("cache = %v, want the three limited models", persisted)
+	}
+	if got := persisted["anthropic/claude-sonnet-4"]; got.Output != 64000 {
+		t.Fatalf("cache output = %+v, want 64000 persisted beside the context", got)
 	}
 	info, err := os.Stat(cachePath)
 	if err != nil {
@@ -195,9 +211,9 @@ func TestLoadEmptyURLNeverFetches(t *testing.T) {
 	if len(flat) == 0 {
 		t.Fatal("embedded snapshot carries no models")
 	}
-	for id, window := range flat {
-		if got, ok := c.Lookup(id); !ok || got != window {
-			t.Fatalf("embedded lookup(%q) = (%d, %t), want (%d, true)", id, got, ok, window)
+	for id, limits := range flat {
+		if got, ok := c.Lookup(id); !ok || got != limits {
+			t.Fatalf("embedded lookup(%q) = (%+v, %t), want %+v", id, got, ok, limits)
 		}
 		break
 	}
@@ -217,8 +233,8 @@ func TestLoadFallsBackToCacheOnFetchFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got, ok := c.Lookup("cached/model"); !ok || got != 4321 {
-		t.Fatalf("cache fallback lookup = (%d, %t), want (4321, true)", got, ok)
+	if got, ok := c.Lookup("cached/model"); !ok || got.Context != 4321 || got.Output != 0 {
+		t.Fatalf("cache fallback lookup = (%+v, %t), want legacy context 4321 with no output", got, ok)
 	}
 }
 
@@ -243,9 +259,9 @@ func TestLoadCacheFallbackRejectsWindowlessCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode embedded: %v", err)
 	}
-	for id, window := range embedded {
-		if got, ok := c.Lookup(id); !ok || got != window {
-			t.Fatalf("embedded id %s lost to a windowless cache (ok=%t window=%d)", id, ok, got)
+	for id, limits := range embedded {
+		if got, ok := c.Lookup(id); !ok || got != limits {
+			t.Fatalf("embedded id %s lost to a windowless cache (ok=%t limits=%+v)", id, ok, got)
 		}
 		break
 	}
@@ -268,9 +284,9 @@ func TestLoadRejectsWindowlessSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode embedded snapshot: %v", err)
 	}
-	for id, window := range flat {
-		if got, ok := c.Lookup(id); !ok || got != window {
-			t.Fatalf("embedded lookup(%q) = (%d, %t), want (%d, true)", id, got, ok, window)
+	for id, limits := range flat {
+		if got, ok := c.Lookup(id); !ok || got != limits {
+			t.Fatalf("embedded lookup(%q) = (%+v, %t), want %+v", id, got, ok, limits)
 		}
 		break
 	}
@@ -335,8 +351,8 @@ func TestLoadTakesSmallestOnCrossProviderCollision(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load: %v", err)
 		}
-		if got, ok := c.Lookup("shared/model"); !ok || got != 131072 {
-			t.Fatalf("collision lookup = (%d, %t), want (131072, true)", got, ok)
+		if got, ok := c.Lookup("shared/model"); !ok || got.Context != 131072 {
+			t.Fatalf("collision lookup = (%+v, %t), want context 131072", got, ok)
 		}
 	}
 }
@@ -369,8 +385,36 @@ func TestDecodeFlatDropsNonPositive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decodeFlat: %v", err)
 	}
-	if len(flat) != 1 || flat["ok/model"] != 100 {
+	if len(flat) != 1 || flat["ok/model"] != (Limits{Context: 100}) {
 		t.Fatalf("decodeFlat = %v, want only ok/model", flat)
+	}
+}
+
+// One decoder reads both shapes: the object form (context and output,
+// each independent) and the legacy number form (context only) older
+// caches carry.
+func TestDecodeFlatLegacyAndObjectShapes(t *testing.T) {
+	flat, err := decodeFlat([]byte(`{
+		"legacy/model": 8000,
+		"both/model": {"context": 1000, "output": 200},
+		"output-only/model": {"context": null, "output": 32000},
+		"junk/model": {"context": 0, "output": -1}
+	}`))
+	if err != nil {
+		t.Fatalf("decodeFlat: %v", err)
+	}
+	want := map[string]Limits{
+		"legacy/model":      {Context: 8000},
+		"both/model":        {Context: 1000, Output: 200},
+		"output-only/model": {Output: 32000},
+	}
+	if len(flat) != len(want) {
+		t.Fatalf("decodeFlat = %v, want %v", flat, want)
+	}
+	for id, limits := range want {
+		if flat[id] != limits {
+			t.Errorf("decodeFlat[%q] = %+v, want %+v", id, flat[id], limits)
+		}
 	}
 }
 
@@ -393,8 +437,8 @@ func TestLoadCacheFallbackDropsNonPositive(t *testing.T) {
 	if _, ok := c.Lookup("zero/alpha"); ok {
 		t.Fatal("zero window resolved from cache")
 	}
-	if got, ok := c.Lookup("ok/beta"); !ok || got != 500 {
-		t.Fatalf("cache fallback lookup = (%d, %t), want (500, true)", got, ok)
+	if got, ok := c.Lookup("ok/beta"); !ok || got.Context != 500 {
+		t.Fatalf("cache fallback lookup = (%+v, %t), want context 500", got, ok)
 	}
 }
 
@@ -408,4 +452,26 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not met within 2s")
+}
+
+// Ambiguity is decided per field: ids that agree on the context window
+// keep the suffix's context even when their output caps differ, and the
+// other way around.
+func TestLookupSuffixAmbiguityIsPerField(t *testing.T) {
+	c := &Catalog{}
+	c.set(map[string]Limits{
+		"vendor-a/shared-ctx": {Context: 128000, Output: 32000},
+		"vendor-b/shared-ctx": {Context: 128000, Output: 64000},
+		"vendor-c/shared-out": {Context: 100000, Output: 16000},
+		"vendor-d/shared-out": {Context: 200000, Output: 16000},
+	})
+	if limits, ok := c.Lookup("shared-ctx"); !ok || limits.Context != 128000 || limits.Output != 0 {
+		t.Fatalf("Lookup(shared-ctx) = (%+v, %t), want context 128000 and no output", limits, ok)
+	}
+	if limits, ok := c.Lookup("shared-out"); !ok || limits.Context != 0 || limits.Output != 16000 {
+		t.Fatalf("Lookup(shared-out) = (%+v, %t), want output 16000 and no context", limits, ok)
+	}
+	if limits, ok := c.Lookup("my-gateway/shared-ctx"); !ok || limits.Context != 128000 || limits.Output != 0 {
+		t.Fatalf("Lookup(my-gateway/shared-ctx) = (%+v, %t), want context 128000 and no output", limits, ok)
+	}
 }

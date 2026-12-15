@@ -41,7 +41,7 @@ func (a *UserAgent) executeCommandRun(claim *runClaim, emitCtx context.Context, 
 	// The started batch and the running projection land in one
 	// publication section, exactly like a prompt's start.
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
-		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID)
+		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil)
 	}); err != nil {
 		a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("start " + name)
 		a.failRun(emitCtx, msgID, "persist "+name+" start: "+err.Error(), "")

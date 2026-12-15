@@ -2,13 +2,14 @@
 	import { Button } from '#components/ui/button'
 	import { Input } from '#components/ui/input'
 	import { Label } from '#components/ui/label'
+	import * as Select from '#components/ui/select'
 	import {
 		createProvider,
 		deleteProvider,
 		getModelsByProvider,
 		updateProvider
 	} from '#lib/services/providers'
-	import type { Provider } from '#lib/types/provider'
+	import type { Provider, ProviderProtocol } from '#lib/types/provider'
 
 	let {
 		provider,
@@ -28,6 +29,9 @@
 		return {
 			name: provider?.name ?? '',
 			baseUrl: provider?.baseUrl ?? '',
+			// The protocol selects the listing probe and the run bridge;
+			// a new provider defaults to openai.
+			protocol: provider?.protocol ?? 'openai',
 			// One box per model: the model id is all a model is. The
 			// window rides the row, so renaming an id keeps its value.
 			models: declared.map((m) => m.id),
@@ -40,6 +44,16 @@
 	const initial = initialDraft()
 	let name = $state(initial.name)
 	let baseUrl = $state(initial.baseUrl)
+	let protocol = $state<ProviderProtocol>(initial.protocol)
+	const protocolOptions: Array<{ value: ProviderProtocol; label: string }> = [
+		{ value: 'openai', label: 'OpenAI-compatible (Responses)' },
+		{ value: 'anthropic', label: 'Anthropic-compatible (Messages)' }
+	]
+	function protocolLabel(value: ProviderProtocol): string {
+		return (
+			protocolOptions.find((option) => option.value === value)?.label ?? value
+		)
+	}
 	// Blank key keeps the stored one — the server never echoes keys,
 	// only hasKey.
 	let apiKey = $state('')
@@ -94,12 +108,15 @@
 				await updateProvider(provider.id, {
 					name,
 					baseUrl,
+					// Only a changed protocol rides the patch: a protocol
+					// change re-probes the connection server-side.
+					...(protocol !== provider.protocol ? { protocol } : {}),
 					apiKey: apiKey === '' ? undefined : apiKey,
 					models: entries
 				})
 			} else {
 				// Create carries the key as-is: '' = keyless.
-				await createProvider({ name, baseUrl, apiKey })
+				await createProvider({ name, baseUrl, protocol, apiKey })
 			}
 			onsaved()
 		} catch (e) {
@@ -150,6 +167,19 @@
 				placeholder="https://openrouter.ai/api/v1"
 				required
 			/>
+		</div>
+		<div class="space-y-1.5 sm:col-span-2">
+			<Label for="{provider?.id ?? 'new'}-protocol">Protocol</Label>
+			<Select.Root type="single" bind:value={protocol}>
+				<Select.Trigger id="{provider?.id ?? 'new'}-protocol" class="w-full">
+					{protocolLabel(protocol)}
+				</Select.Trigger>
+				<Select.Content>
+					{#each protocolOptions as option (option.value)}
+						<Select.Item value={option.value} label={option.label} />
+					{/each}
+				</Select.Content>
+			</Select.Root>
 		</div>
 		<div class="space-y-1.5 sm:col-span-2">
 			<Label for="{provider?.id ?? 'new'}-key">API key</Label>

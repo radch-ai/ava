@@ -48,6 +48,7 @@ import type {
 	PrepareOAuthResponse,
 	StartOAuthResponse
 } from '../types/oauth.ts'
+import type { ProviderProtocol } from '../types/provider.ts'
 import type {
 	AgentMcpPreference,
 	AgentTool,
@@ -200,6 +201,20 @@ function trimSpace(text: string): string {
 	return text.replace(EDGE_SPACE, '')
 }
 
+// parseProtocol reads a JSON protocol field the way the API's decoder
+// does: absent or null is absent (the pointer field cannot tell them
+// apart), a string is trimmed, and any other JSON type fails decode.
+function parseProtocol(
+	raw: unknown
+): 'absent' | 'decode' | 'blank' | 'unnamed' | ProviderProtocol {
+	if (raw === undefined || raw === null) return 'absent'
+	if (typeof raw !== 'string') return 'decode'
+	const protocol = trimSpace(raw)
+	if (protocol === '') return 'blank'
+	if (protocol === 'openai' || protocol === 'anthropic') return protocol
+	return 'unnamed'
+}
+
 /**
  * The backend reads each optional field through a pointer, so a JSON
  * null is an absent field: it never overwrites what is stored.
@@ -299,6 +314,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		id: row.id,
 		name: row.name,
 		baseUrl: row.baseUrl,
+		protocol: row.protocol,
 		hasKey: row.apiKey !== '',
 		models: [...row.models].sort((a, b) => a.id.localeCompare(b.id))
 	})
@@ -2015,9 +2031,17 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			const body = await readBody<{
 				name?: string
 				baseUrl?: string
+				protocol?: unknown
 				apiKey?: string
 			}>(request)
 			if (body instanceof HttpResponse) return body
+			const parsed = parseProtocol(body.protocol)
+			if (parsed === 'decode') {
+				return HttpResponse.json(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
 			const name = trimSpace(body.name ?? '')
 			if (name === '') {
 				return HttpResponse.json(
@@ -2032,12 +2056,21 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 400 }
 				)
 			}
+			if (parsed === 'unnamed') {
+				return HttpResponse.json(
+					{ message: 'protocol must be openai or anthropic' },
+					{ status: 400 }
+				)
+			}
+			const protocol: ProviderProtocol =
+				parsed === 'absent' || parsed === 'blank' ? 'openai' : parsed
 			const failure = connectionCheck(body.apiKey ?? '')
 			if (failure) return failure
 			const row = {
 				id: crypto.randomUUID(),
 				name,
 				baseUrl,
+				protocol,
 				apiKey: body.apiKey ?? '',
 				models: [] as ProviderModelRow[]
 			}
@@ -2050,10 +2083,18 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			const body = await readBody<{
 				name?: string
 				baseUrl?: string
+				protocol?: unknown
 				apiKey?: string
 				models?: ProviderModelRow[]
 			}>(request)
 			if (body instanceof HttpResponse) return body
+			const parsed = parseProtocol(body.protocol)
+			if (parsed === 'decode') {
+				return HttpResponse.json(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
 			if (body.name !== undefined && trimSpace(body.name) === '') {
 				return HttpResponse.json(
 					{ message: 'Provider name is required' },
@@ -2065,6 +2106,16 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ message: 'Invalid baseUrl: must be an http(s) URL' },
 					{ status: 400 }
 				)
+			}
+			if (parsed === 'blank' || parsed === 'unnamed') {
+				return HttpResponse.json(
+					{ message: 'protocol must be openai or anthropic' },
+					{ status: 400 }
+				)
+			}
+			let protocol: ProviderProtocol | undefined
+			if (parsed !== 'absent') {
+				protocol = parsed
 			}
 			if (body.models !== undefined) {
 				const kept = new Set<string>()
@@ -2118,7 +2169,11 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			// A connection-touching patch re-checks the effective
 			// configuration — keyed or keyless — before anything mutates.
-			if (body.apiKey !== undefined || body.baseUrl !== undefined) {
+			if (
+				body.apiKey !== undefined ||
+				body.baseUrl !== undefined ||
+				protocol !== undefined
+			) {
 				const failure = connectionCheck(
 					body.apiKey === undefined ? row.apiKey : body.apiKey
 				)
@@ -2126,6 +2181,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			if (body.name !== undefined) row.name = body.name
 			if (body.baseUrl !== undefined) row.baseUrl = body.baseUrl
+			if (protocol !== undefined) row.protocol = protocol
 			if (body.apiKey !== undefined) row.apiKey = body.apiKey
 			return HttpResponse.json(providerView(row))
 		}),

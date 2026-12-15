@@ -7,10 +7,10 @@ package agent_test
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -18,32 +18,9 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
-
-// parkedStream flushes one delta, then parks until the request
-// context dies — the send-now interrupt is the only release.
-func parkedStream(t *testing.T) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("slow ")))
-		flusher.Flush()
-		<-r.Context().Done()
-	}))
-}
-
-// quickStream answers one short run immediately.
-func quickStream(t *testing.T) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("quick answer")))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-}
 
 // TestClaimSnapshotPrecedesFirstChunk pins the ordering the UI
 // depends on: the queue publishes the waiting→executing transition —
@@ -51,15 +28,13 @@ func quickStream(t *testing.T) *httptest.Server {
 // streamed output, so a subscriber shows the user's message
 // immediately instead of waiting for the run to settle.
 func TestClaimSnapshotPrecedesFirstChunk(t *testing.T) {
-	quick := quickStream(t)
-	defer quick.Close()
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: fixedResolver(quick.URL)})
+	b := newStackBackend(t)
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "quick answer"))
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
-	itemID := submit(t, mgr, "agent-claim-order", "conn-1", sc, "visible early")
+	itemID := submitStackEntry(t, mgr, "agent-claim-order", "conn-1", sc, "visible early", &entry)
 
 	for {
 		ev := readEvent(t, c)
@@ -81,31 +56,31 @@ func TestClaimSnapshotPrecedesFirstChunk(t *testing.T) {
 }
 
 func TestSendNowInterruptsActiveAndRunsSelectedNext(t *testing.T) {
-	parked := parkedStream(t)
-	defer parked.Close()
-	quick := quickStream(t)
-	defer quick.Close()
+	b := newStackBackend(t)
+	parkedSess := testprovidertest.Session(t, parkedText("slow "))
+	parkedEntry := registerProvider(t, b, parkedSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	quickSess := testprovidertest.Session(t,
+		testprovider.TextStream("resp-1", "final_answer", "quick answer"),
+		testprovider.TextStream("resp-2", "final_answer", "quick answer"))
+	quickEntry := registerProvider(t, b, quickSess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	var quickHits atomic.Int32
-	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		if entry != nil && entry.ID == "quick" {
+	resolve := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
+		if entry != nil && entry.ProviderID == quickEntry.ProviderID {
 			quickHits.Add(1)
-			return backend.ResolvedModel{BaseURL: quick.URL, APIKey: "sk-test", Model: "test-model"}, nil
 		}
-		return backend.ResolvedModel{BaseURL: parked.URL, APIKey: "sk-test", Model: "test-model"}, nil
+		return b.runs.ResolveModel(ctx, entry)
 	}
 
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: resolver})
+	mgr := stackLaneManager(t, b, resolve)
 
 	c, sc := wsPair(t)
 
 	// A parks mid-stream; B and C wait behind it, both quick.
-	submit(t, mgr, "agent-sendnow", "conn-1", sc, "slow question")
-	_, err := admitItem(t, mgr, "agent-sendnow", "conn-1", sc, "b waits", &apitypes.ModelEntry{ID: "quick"}, "")
+	submitStackEntry(t, mgr, "agent-sendnow", "conn-1", sc, "slow question", &parkedEntry)
+	_, err := admitItem(t, mgr, "agent-sendnow", "conn-1", sc, "b waits", &quickEntry, "")
 	require.NoError(t, err)
-	cID, err := admitItem(t, mgr, "agent-sendnow", "conn-1", sc, "c chosen", &apitypes.ModelEntry{ID: "quick"}, "")
+	cID, err := admitItem(t, mgr, "agent-sendnow", "conn-1", sc, "c chosen", &quickEntry, "")
 	require.NoError(t, err)
 
 	// The parked run's first chunk is on the wire.
@@ -135,4 +110,74 @@ func TestSendNowInterruptsActiveAndRunsSelectedNext(t *testing.T) {
 	_, trailing := readUntilMessage(t, c)
 	require.Equal(t, "quick answer", trailing.Content)
 	require.Equal(t, int32(2), quickHits.Load(), "the selected item ran exactly once")
+}
+
+// A repeat send-now for the already-reserved item is an idempotent ack:
+// with the selection unchanged, the reserved item's running pre-prompt
+// checker keeps measuring instead of being cancelled.
+func TestSendNowRepeatLeavesCheckerRunning(t *testing.T) {
+	b := newStackBackend(t)
+	parkedSess := testprovidertest.Session(t, parkedText("slow "))
+	parkedEntry := registerProvider(t, b, parkedSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	quickSess := testprovidertest.Session(t,
+		testprovider.TextStream("resp-1", "final_answer", "quick answer"),
+		testprovider.TextStream("resp-2", "final_answer", "quick answer"))
+	quickEntry := registerProvider(t, b, quickSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	parkDone := make(chan error, 1)
+	var free sync.Once
+	unpark := func() { free.Do(func() { close(release) }) }
+	defer unpark()
+	var calls atomic.Int32
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
+			if calls.Add(1) == 2 {
+				close(entered)
+				select {
+				case <-release:
+					parkDone <- nil
+				case <-ctx.Done():
+					parkDone <- ctx.Err()
+				}
+			}
+			if ctx.Err() != nil {
+				return backend.RunTools{}, ctx.Err()
+			}
+			return backend.RunTools{}, nil
+		},
+	})
+
+	c, sc := wsPair(t)
+	submitStackEntry(t, mgr, "agent-sendnow-ack", "conn-1", sc, "slow question", &parkedEntry)
+	second := submitStackEntry(t, mgr, "agent-sendnow-ack", "conn-1", sc, "quick question", &quickEntry)
+	for {
+		ev := readEvent(t, c)
+		if ev.Type == wstypes.EventTypeMessageChunk {
+			break
+		}
+	}
+
+	_, err := mgr.SendNow("agent-sendnow-ack", second, &quickEntry)
+	require.NoError(t, err)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the reserved item's checker never reached Tools (calls: %d)", calls.Load())
+	}
+
+	// The repeat carries the same selection on a healthy queue: an
+	// idempotent ack, so the checker must not be cancelled.
+	_, err = mgr.SendNow("agent-sendnow-ack", second, &quickEntry)
+	require.NoError(t, err)
+	select {
+	case err := <-parkDone:
+		t.Fatalf("a repeat send_now cancelled the reserved item's checker: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	unpark()
+	_, msg := readUntilMessage(t, c)
+	require.Equal(t, "quick answer", msg.Content)
 }

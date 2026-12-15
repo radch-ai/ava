@@ -8,46 +8,16 @@ package agent_test
 // wire or lands in the thread.
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
-	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
-
-// sseReasoningChunk renders one chat.completion.chunk SSE frame whose
-// delta carries reasoning_content instead of content.
-func sseReasoningChunk(delta string) string {
-	payload := map[string]any{
-		"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
-		"model": "test-model",
-		"choices": []any{map[string]any{
-			"index": 0, "finish_reason": nil,
-			"delta": map[string]any{"role": "assistant", "reasoning_content": delta},
-		}},
-	}
-	raw, _ := json.Marshal(payload)
-	return "data: " + string(raw) + "\n\n"
-}
-
-// reasoningServer streams one reasoning phase then one answer delta.
-func reasoningServer(t *testing.T) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseReasoningChunk("pondering")))
-		flusher.Flush()
-		_, _ = w.Write([]byte(sseChunk("the answer")))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-}
 
 // nextLaneStatus reads events until the next lane_status and returns
 // its payload; queue traffic and committed lifecycle facts in between
@@ -68,21 +38,18 @@ func nextLaneStatus(t *testing.T, c *websocket.Conn) wstypes.LaneStatus {
 	}
 }
 
-func TestRunSignalsReasoningPhases(t *testing.T) {
-	llm := reasoningServer(t)
-	defer llm.Close()
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+// The same pin on the mock: a reasoning item, then an answer, flips
+// the lane's reasoning flag on and off.
+func TestRunSignalsReasoningPhasesOnTheMock(t *testing.T) {
+	s := testprovidertest.Session(t,
+		testprovider.ReasoningStream("resp-1", "rs-1", "enc-1", "pondering", "the answer"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
+	submitStackEntry(t, mgr, "agent-reason-mock", "conn-1", sc, "hi", &entry)
 
-	submit(t, mgr, "agent-reason", "conn-1", sc, "hi")
-
-	// The run brackets itself with working; reasoning flips on at
-	// the first reasoning token — before any run output — and off
-	// when the answer starts.
 	started := nextLaneStatus(t, c)
 	require.True(t, started.Working)
 	require.False(t, started.Reasoning)
@@ -93,7 +60,6 @@ func TestRunSignalsReasoningPhases(t *testing.T) {
 	answering := nextLaneStatus(t, c)
 	require.False(t, answering.Reasoning)
 
-	// Only the answer streams; the settled record is content alone.
 	_, settled := readUntilMessage(t, c)
 	require.Equal(t, "the answer", settled.Content)
 
@@ -103,24 +69,19 @@ func TestRunSignalsReasoningPhases(t *testing.T) {
 }
 
 func TestReasoningSignalResetsWhenTheStreamEndsUnanswered(t *testing.T) {
-	// A stream that ends after reasoning, without ever answering,
+	// A response that closes after reasoning, without ever answering,
 	// still lowers the flag — the run cannot end mid-thought.
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseReasoningChunk("only thinking")))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	defer llm.Close()
-
-	mgr := newJournaledManager(t,
-		&agent.UserAgentManagerOptions{
-			GetAgentThread: emptyThread, ResolveModel: fixedResolver(llm.URL)})
+	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")},
+		testprovider.ReasoningItemEvents(0, "rs-1", "enc-1", "only thinking")...)
+	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
+	s := testprovidertest.Session(t, testprovider.Stream(events...))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := stackManager(t, b, nil)
 
 	c, sc := wsPair(t)
 
-	submit(t, mgr, "agent-reason-end", "conn-1", sc, "hi")
+	submitStackEntry(t, mgr, "agent-reason-end", "conn-1", sc, "hi", &entry)
 
 	started := nextLaneStatus(t, c)
 	require.True(t, started.Working)

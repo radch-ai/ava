@@ -29,8 +29,13 @@ func GetProviderModels(queries *db.Queries, vaultStore *vault.Store) api.Handler
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("read provider %q: %w", id, err)
 		}
-		models := systemModels(r.Context(), row.BaseUrl,
-			providerKey(r.Context(), vaultStore, id))
+		key, err := providerKey(r.Context(), vaultStore, id)
+		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return err
+		}
+		models := systemModels(r.Context(), row.BaseUrl, key,
+			apitypes.ProviderProtocol(row.Protocol))
 		return api.WriteJSON(w, http.StatusOK,
 			apitypes.ProviderModelsResponse{SystemModels: systemModelIDs(models)})
 	}

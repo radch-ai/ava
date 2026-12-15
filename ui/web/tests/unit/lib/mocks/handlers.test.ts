@@ -703,6 +703,154 @@ describe('mock API handlers', () => {
 			expect(listed.providers.find((p) => p.id === id)?.hasKey).toBe(true)
 		})
 
+		it('stores the provider protocol and validates it on create and patch', async () => {
+			const created = await fetch(`${BASE}/providers`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					name: 'Claude',
+					baseUrl: 'https://api.anthropic.com/v1',
+					protocol: 'anthropic',
+					apiKey: ''
+				})
+			})
+			expect(created.status).toBe(201)
+			const { id } = (await created.json()) as { id: string }
+
+			// An explicit empty protocol takes the create default, like the API.
+			const blank = await fetch(`${BASE}/providers`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					name: 'Blank',
+					baseUrl: 'https://api.example/v1',
+					protocol: ''
+				})
+			})
+			expect(blank.status).toBe(201)
+			const blankBody = (await blank.json()) as { id: string }
+			const listed = (await (await fetch(`${BASE}/providers`)).json()) as {
+				providers: Array<{ id: string; protocol: string }>
+			}
+			expect(listed.providers.find((p) => p.id === id)?.protocol).toBe(
+				'anthropic'
+			)
+			expect(
+				listed.providers.find((p) => p.id === blankBody.id)?.protocol
+			).toBe('openai')
+
+			const bad = await fetch(`${BASE}/providers`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					name: 'Bad',
+					baseUrl: 'https://api.example/v1',
+					protocol: 'other'
+				})
+			})
+			expect(bad.status).toBe(400)
+
+			// A protocol change rides the patch; an explicit empty one is 400.
+			const switched = await fetch(`${BASE}/providers/${id}`, {
+				method: 'PATCH',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ protocol: 'openai' })
+			})
+			expect(switched.status).toBe(200)
+			const switchedBody = (await switched.json()) as { protocol: string }
+			expect(switchedBody.protocol).toBe('openai')
+
+			const empty = await fetch(`${BASE}/providers/${id}`, {
+				method: 'PATCH',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ protocol: '  ' })
+			})
+			expect(empty.status).toBe(400)
+
+			// JSON null is absent, like the API's pointer field: create takes
+			// the default and a patch leaves the stored protocol alone.
+			const nullCreate = await fetch(`${BASE}/providers`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					name: 'Null',
+					baseUrl: 'https://api.example/v1',
+					protocol: null
+				})
+			})
+			expect(nullCreate.status).toBe(201)
+			const nullBody = (await nullCreate.json()) as { id: string }
+			const afterNull = (await (await fetch(`${BASE}/providers`)).json()) as {
+				providers: Array<{ id: string; protocol: string }>
+			}
+			expect(
+				afterNull.providers.find((p) => p.id === nullBody.id)?.protocol
+			).toBe('openai')
+			const nullPatchProvider = await fetch(`${BASE}/providers`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					name: 'Null Patch Claude',
+					baseUrl: 'https://api.anthropic.com/v1',
+					protocol: 'anthropic',
+					apiKey: ''
+				})
+			})
+			expect(nullPatchProvider.status).toBe(201)
+			const nullPatchID = ((await nullPatchProvider.json()) as { id: string })
+				.id
+			const nullPatch = await fetch(`${BASE}/providers/${nullPatchID}`, {
+				method: 'PATCH',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ protocol: null })
+			})
+			expect(nullPatch.status).toBe(200)
+			const nullPatchBody = (await nullPatch.json()) as { protocol: string }
+			expect(nullPatchBody.protocol).toBe('anthropic')
+
+			// A non-string protocol fails JSON decode in the API: 400 Invalid
+			// request body on both routes, never a handler exception.
+			for (const [method, url] of [
+				['POST', `${BASE}/providers`],
+				['PATCH', `${BASE}/providers/${id}`]
+			] as const) {
+				const response = await fetch(url, {
+					method,
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({
+						name: 'Number',
+						baseUrl: 'https://api.example/v1',
+						protocol: 123
+					})
+				})
+				expect(response.status).toBe(400)
+				expect(await response.json()).toEqual({
+					message: 'Invalid request body'
+				})
+			}
+
+			// The API decodes the body before validating fields, so a
+			// non-string protocol wins even when other fields are bad.
+			for (const [method, url] of [
+				['POST', `${BASE}/providers`],
+				['PATCH', `${BASE}/providers/${id}`]
+			] as const) {
+				const response = await fetch(url, {
+					method,
+					headers: { 'content-type': 'application/json' },
+					body: JSON.stringify({
+						name: '',
+						baseUrl: 'not-a-url',
+						protocol: 123
+					})
+				})
+				expect(response.status).toBe(400)
+				expect(await response.json()).toEqual({
+					message: 'Invalid request body'
+				})
+			}
+		})
+
 		it('replaces the model list on PATCH and keeps a blank apiKey', async () => {
 			const created = await fetch(`${BASE}/providers`, {
 				method: 'POST',

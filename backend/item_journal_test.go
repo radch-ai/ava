@@ -107,7 +107,7 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("cursor = %q, want the v1 shape at position 1", accepted.Cursor)
 	}
 
-	start, started, err := runs.StartItem(ctx, agent, item)
+	start, started, err := runs.StartItem(ctx, agent, item, nil)
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -129,12 +129,9 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 	}
 
 	// A mid-run call group commits as one message_committed event.
-	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{{
-		Role:      apitypes.ThreadRoleAssistant,
-		Content:   "checking",
-		RunID:     item,
-		ToolCalls: []byte(`[{"id":"call-1","name":"fetch","arguments":"{}"}]`),
-	}}); err != nil {
+	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{
+		groupDraft(t, item, "checking", callSpec{ID: "call-1", Name: "fetch", Args: `{}`}),
+	}); err != nil {
 		t.Fatalf("append item messages: %v", err)
 	}
 
@@ -155,7 +152,11 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 	if outcomeRow.Role != apitypes.ThreadRoleTool || outcomeRow.Content == "" {
 		t.Fatalf("tool outcome row = %+v, want the committed envelope", outcomeRow)
 	}
-	var envelope backend.ToolEnvelope
+	var envelope struct {
+		Name   string `json:"name"`
+		CallID string `json:"callId"`
+		Result string `json:"result"`
+	}
 	if err := json.Unmarshal([]byte(outcomeRow.Content), &envelope); err != nil {
 		t.Fatalf("decode envelope: %v", err)
 	}
@@ -167,7 +168,7 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 	}
 
 	finished, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "", []backend.ThreadMessageDraft{{
-		Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: item,
+		RunID: item, Message: payloadMessage(t, "done"),
 	}})
 	if err != nil {
 		t.Fatalf("finish: %v", err)
@@ -237,7 +238,7 @@ func TestFinishItemRollbackLeavesNeitherRowNorEvent(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	rowsBefore := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = ?`, agent)
@@ -250,7 +251,7 @@ func TestFinishItemRollbackLeavesNeitherRowNorEvent(t *testing.T) {
 		t.Fatalf("create trigger: %v", err)
 	}
 	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: item}}); err == nil {
+		[]backend.ThreadMessageDraft{{RunID: item, Message: payloadMessage(t, "done")}}); err == nil {
 		t.Fatal("finish succeeded with the journal write broken, want an error")
 	}
 	if got := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = ?`, agent); got != rowsBefore {
@@ -266,7 +267,7 @@ func TestFinishItemRollbackLeavesNeitherRowNorEvent(t *testing.T) {
 		t.Fatalf("drop trigger: %v", err)
 	}
 	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "done", RunID: item}}); err != nil {
+		[]backend.ThreadMessageDraft{{RunID: item, Message: payloadMessage(t, "done")}}); err != nil {
 		t.Fatalf("finish after rollback: %v", err)
 	}
 }
@@ -279,7 +280,7 @@ func TestThreadSwitchBatchReplaysWhole(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "/new", "new_thread", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	start, _, err := runs.StartItem(ctx, agent, item)
+	start, _, err := runs.StartItem(ctx, agent, item, nil)
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -341,7 +342,7 @@ func TestReplayCursorBounds(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemStopped, "", nil); err != nil {
@@ -449,11 +450,11 @@ func TestSyncSnapshotPairsPageWithHead(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
-		[]backend.ThreadMessageDraft{{Role: apitypes.ThreadRoleAssistant, Content: "hi", RunID: item}}); err != nil {
+		[]backend.ThreadMessageDraft{{RunID: item, Message: payloadMessage(t, "hi")}}); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
 
@@ -504,7 +505,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	if _, err := first.AcceptItem(ctx, "research", "running", "was running", "prompt", nil); err != nil {
 		t.Fatalf("accept running: %v", err)
 	}
-	if _, _, err := first.StartItem(ctx, "research", "running"); err != nil {
+	if _, _, err := first.StartItem(ctx, "research", "running", nil); err != nil {
 		t.Fatalf("start running: %v", err)
 	}
 	var runningThread string
@@ -516,7 +517,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	if _, err := first.AcceptItem(ctx, "research", "settled", "done already", "prompt", nil); err != nil {
 		t.Fatalf("accept settled: %v", err)
 	}
-	if _, _, err := first.StartItem(ctx, "research", "settled"); err != nil {
+	if _, _, err := first.StartItem(ctx, "research", "settled", nil); err != nil {
 		t.Fatalf("start settled: %v", err)
 	}
 	if _, err := first.FinishItem(ctx, "research", "settled", apitypes.ItemCompleted, "", nil); err != nil {
@@ -549,7 +550,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	}
 	var notice, noticeThread string
 	if err := reopened.QueryRow(
-		`SELECT content, thread_id FROM thread_messages WHERE agent_id = 'research' AND role = 'error'`).
+		`SELECT payload, thread_id FROM thread_messages WHERE agent_id = 'research' AND role = 'error'`).
 		Scan(&notice, &noticeThread); err != nil {
 		t.Fatalf("read notice: %v", err)
 	}
@@ -558,7 +559,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 			notice, noticeThread)
 	}
 	if n := countRows(t, reopened,
-		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'research' AND content = 'never ran'`); n != 0 {
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'research' AND payload LIKE '%never ran%'`); n != 0 {
 		t.Errorf("queued submission rows = %d, want none", n)
 	}
 

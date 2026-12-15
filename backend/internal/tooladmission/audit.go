@@ -192,6 +192,13 @@ func (a *Admitter) recordDetached(opts Options, callID, event, reason string, sc
 	a.record(ctx, opts, callID, event, reason, scrub)
 }
 
+// recordDenial writes a denial event detached from the invocation: the
+// budget can stop during the policy read or its write, and a denial row
+// is trail that must never be dropped. A denial is not part of the call.
+func (a *Admitter) recordDenial(opts Options, callID, reason string, scrub *security.Scrubber) {
+	a.recordDetached(opts, callID, EventDenial, reason, scrub)
+}
+
 // pruneAudit is the retention sweep, run only by the StartPrune
 // ticker: age expiry first, then the cap on completed records.
 func pruneAudit(ctx context.Context, queries *db.Queries, logger zerolog.Logger) {

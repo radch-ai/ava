@@ -10,11 +10,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/coder/websocket"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,8 @@ import (
 	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 var testKey = []byte("0123456789abcdef0123456789abcdef")
@@ -85,33 +88,100 @@ func readTerminal(t *testing.T, c *websocket.Conn, itemID string) apitypes.Lifec
 }
 
 // threadRowsFor reads one agent's stored rows in display order — the durable
-// half assertions compare against the wire feed.
+// half assertions compare against the wire feed. Each row carries the SQL
+// discriminator plus the payload decoded into the whole message (nil on
+// journal error rows, whose payload is the plain failure text); Content is
+// the decoded message's visible text — the error row's failure text on
+// error rows.
 type threadRow struct {
 	ID        string
 	Role      apitypes.ThreadRole
 	Content   string
+	Payload   string
 	CreatedAt int64
 	RunID     string
-	ToolCalls string
 	ThreadID  string
+	Elided    bool
+	IsSummary bool
+	Message   *schema.AgenticMessage
 }
 
 func storedRows(t *testing.T, sqlDB *sql.DB, agentID string) []threadRow {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, role, content, created_at, run_id, COALESCE(tool_calls, ''), thread_id
+		`SELECT id, role, payload, created_at, run_id, thread_id, elided, is_summary
 		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agentID)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	var out []threadRow
 	for rows.Next() {
 		var row threadRow
-		require.NoError(t, rows.Scan(&row.ID, &row.Role, &row.Content, &row.CreatedAt,
-			&row.RunID, &row.ToolCalls, &row.ThreadID))
+		var elided, summary int
+		require.NoError(t, rows.Scan(&row.ID, &row.Role, &row.Payload, &row.CreatedAt,
+			&row.RunID, &row.ThreadID, &elided, &summary))
+		row.Elided, row.IsSummary = elided == 1, summary == 1
+		if row.Role == apitypes.ThreadRoleError {
+			// An error row's payload is the journal's plain failure text.
+			row.Content = row.Payload
+			out = append(out, row)
+			continue
+		}
+		var msg schema.AgenticMessage
+		require.NoError(t, json.Unmarshal([]byte(row.Payload), &msg))
+		row.Message = &msg
+		row.Content = messageText(&msg)
 		out = append(out, row)
 	}
 	require.NoError(t, rows.Err())
 	return out
+}
+
+// messageText is one stored message's visible text: assistant text
+// blocks, user input text, and a tool outcome's model-facing result —
+// the display projection's text without its envelope derivation, whose
+// wire-row assertions read the committed events instead.
+func messageText(msg *schema.AgenticMessage) string {
+	var out strings.Builder
+	for _, b := range msg.ContentBlocks {
+		switch {
+		case b.AssistantGenText != nil:
+			out.WriteString(b.AssistantGenText.Text)
+		case b.UserInputText != nil:
+			out.WriteString(b.UserInputText.Text)
+		case b.FunctionToolResult != nil:
+			for _, c := range b.FunctionToolResult.Content {
+				if c != nil && c.Text != nil {
+					out.WriteString(c.Text.Text)
+				}
+			}
+		}
+	}
+	return out.String()
+}
+
+// toolResultOf returns a row's function tool result block — the outcome
+// rows the old SQL roles named "tool", identified by their payload now.
+func toolResultOf(row threadRow) *schema.FunctionToolResult {
+	if row.Message == nil {
+		return nil
+	}
+	for _, b := range row.Message.ContentBlocks {
+		if b.FunctionToolResult != nil {
+			return b.FunctionToolResult
+		}
+	}
+	return nil
+}
+
+// wireEnvelope is a tool display row's content contract — the JSON the
+// UI's ThreadContent parses — as the committed events carry it. The
+// journal derives it from the stored payload plus the paired call.
+type wireEnvelope struct {
+	Name   string          `json:"name"`
+	CallID string          `json:"callId,omitempty"`
+	Args   json.RawMessage `json:"args"`
+	Result string          `json:"result"`
+	Error  *string         `json:"error,omitempty"`
 }
 
 // itemStates reads one agent's item bookkeeping by id.
@@ -213,16 +283,16 @@ type journalHook struct {
 	compactThread  func(ctx context.Context, agentID, itemID, summary string) (*backend.ActivatedThread, *backend.JournalBatch, error)
 	appendMessages func(ctx context.Context, agentID, itemID string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error)
 	finishItem     func(ctx context.Context, agentID, itemID, outcome, reason string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error)
-	startItem      func(ctx context.Context, agentID, itemID string) (*backend.ItemStart, *backend.JournalBatch, error)
+	startItem      func(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error)
 	toolFinished   func(ctx context.Context, agentID, itemID, invocationID, result string, errText *string) (*backend.JournalBatch, error)
 	shakeAgent     func(ctx context.Context, agentID string) (int, error)
 }
 
-func (h *journalHook) StartItem(ctx context.Context, agentID, itemID string) (*backend.ItemStart, *backend.JournalBatch, error) {
+func (h *journalHook) StartItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
 	if h.startItem != nil {
-		return h.startItem(ctx, agentID, itemID)
+		return h.startItem(ctx, agentID, itemID, bind)
 	}
-	return h.LifecycleJournal.StartItem(ctx, agentID, itemID)
+	return h.LifecycleJournal.StartItem(ctx, agentID, itemID, bind)
 }
 
 func (h *journalHook) AppendItemMessages(ctx context.Context, agentID, itemID string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
@@ -290,25 +360,6 @@ func hookedManager(t *testing.T, opts *agent.UserAgentManagerOptions, hook *jour
 	return agent.NewUserAgentManager(zerolog.Nop(), opts)
 }
 
-// gatedStream serves a model that flushes "par ", parks until released, then
-// streams "tial" and finishes — a run that is genuinely mid-flight.
-func gatedStream(t *testing.T) (url string, release chan struct{}) {
-	t.Helper()
-	release = make(chan struct{})
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(sseChunk("par ")))
-		flusher.Flush()
-		<-release
-		_, _ = w.Write([]byte(sseChunk("tial")))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	t.Cleanup(llm.Close)
-	return llm.URL, release
-}
-
 // journaledLane builds a manager over a real journal (agents seeded on
 // first admission) and returns the store its rows land in, for tests
 // that assert the durable half alongside the wire feed.
@@ -321,3 +372,60 @@ func journaledLane(t *testing.T, opts *agent.UserAgentManagerOptions) (*agent.Us
 	opts.Journal = &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
 	return agent.NewUserAgentManager(zerolog.Nop(), opts), sqlDB
 }
+
+// mockLLM is one fake provider session on the fixture: the scripted replies
+// serve the lane's requests in order, and received reports every model-call
+// body — the assertion surface for what left the host.
+type mockLLM struct {
+	*testprovidertest.Provider
+	t *testing.T
+}
+
+func (s *mockLLM) received() []string {
+	calls := s.ModelCalls()
+	out := make([]string, 0, len(calls))
+	for _, r := range calls {
+		out = append(out, r.Body)
+	}
+	return out
+}
+
+// recorded parses every received body into the input it replayed.
+func (s *mockLLM) recorded() []responsesRequest {
+	raw := s.received()
+	out := make([]responsesRequest, 0, len(raw))
+	for _, body := range raw {
+		var req responsesRequest
+		require.NoError(s.t, json.Unmarshal([]byte(body), &req))
+		out = append(out, req)
+	}
+	return out
+}
+
+// waitForRequests blocks until the session has recorded n model calls.
+func waitForRequests(t *testing.T, llm *mockLLM, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for llm.ModelCallCount() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("the model received %d requests, want %d", llm.ModelCallCount(), n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// heldText is one text answer whose stream pauses before closing, after its
+// deltas, until the named gate opens — the prefix reaches the client, then
+// the run waits.
+func heldText(gate string, deltas ...string) testprovider.Reply {
+	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-hold")},
+		testprovider.MessageItemEvents(0, "msg_1", "final_answer", deltas...)...)
+	events = append(events, testprovider.CompletedEvent("resp-hold", testprovider.Usage{Input: 12, Output: 3}))
+	events[3+len(deltas)].Hold = gate // the part-done event
+	return testprovider.Stream(events...)
+}
+
+// parkedText is one text answer whose stream never finishes: its last event
+// waits on a gate no test opens, so the stream ends only when the client
+// goes away.
+func parkedText(delta string) testprovider.Reply { return heldText("never", delta) }

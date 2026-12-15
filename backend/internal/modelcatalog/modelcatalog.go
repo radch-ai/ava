@@ -1,8 +1,8 @@
-// Package modelcatalog answers a model's context window from the
-// vendored models.dev snapshot, refreshed from the network when one is
-// configured. It is the last tier of context-window resolution: a model
-// the operator did not declare and the endpoint did not size may still
-// be known here.
+// Package modelcatalog answers a model's context window and output cap
+// from the vendored models.dev snapshot, refreshed from the network when
+// one is configured. It is the middle tier of limit resolution: a model
+// the operator did not declare may still be known here; the endpoint's
+// own listing is the last tier.
 package modelcatalog
 
 import (
@@ -42,12 +42,21 @@ const (
 //go:embed catalog.json
 var embeddedCatalog []byte
 
-// Catalog is a model id → context-window map plus a suffix index for
-// bare ids. A nil catalog is usable: it knows nothing.
+// Limits are the two token limits a model entry can state: the input
+// context window and the output cap. Zero means the entry did not
+// report that limit — the values are independent, and a missing one
+// never borrows the other.
+type Limits struct {
+	Context int `json:"context,omitempty"`
+	Output  int `json:"output,omitempty"`
+}
+
+// Catalog is a model id → limits map plus a suffix index for bare ids.
+// A nil catalog is usable: it knows nothing.
 type Catalog struct {
 	mu          sync.Mutex
-	exact       map[string]int
-	suffix      map[string]int
+	exact       map[string]Limits
+	suffix      map[string]Limits
 	url         string
 	cachePath   string
 	logger      zerolog.Logger
@@ -75,8 +84,8 @@ func Load(url, cachePath string, logger zerolog.Logger) (*Catalog, error) {
 			Msg("model catalog fetch failed — using the last known snapshot")
 		// The attempt counts as this process's refresh: a lookup that
 		// misses right after boot must not download a second time. A
-		// readable cache with at least one window outranks the embedded
-		// snapshot; a windowless one is a miss — the fetch path's own
+		// readable cache with at least one limit outranks the embedded
+		// snapshot; an empty one is a miss — the fetch path's own
 		// invariant, so drift cannot discard a good snapshot. The next
 		// successful fetch replaces both.
 		c.stampRefresh()
@@ -94,29 +103,30 @@ func Load(url, cachePath string, logger zerolog.Logger) (*Catalog, error) {
 	return c, nil
 }
 
-// NewFromMap builds a catalog from a literal map — tests, no I/O.
+// NewFromMap builds a catalog from a literal id → context-window map —
+// tests, no I/O. Entries carry a context window only.
 func NewFromMap(m map[string]int) *Catalog {
-	exact := make(map[string]int, len(m))
+	exact := make(map[string]Limits, len(m))
 	for id, window := range m {
-		exact[id] = window
+		exact[id] = Limits{Context: window}
 	}
 	c := &Catalog{}
 	c.set(exact)
 	return c
 }
 
-// Lookup resolves a model id's context window: an exact hit first, then
-// the id's last segment (vendor-prefixed ids differ per provider). A
-// miss schedules one background refresh when a url is configured; this
-// call never waits on the network.
-func (c *Catalog) Lookup(id string) (int, bool) {
+// Lookup resolves a model id's limits: an exact hit first, then the
+// id's last segment (vendor-prefixed ids differ per provider). A miss
+// schedules one background refresh when a url is configured; this call
+// never waits on the network.
+func (c *Catalog) Lookup(id string) (Limits, bool) {
 	if c == nil || id == "" {
-		return 0, false
+		return Limits{}, false
 	}
 	c.mu.Lock()
-	window, ok := c.exact[id]
+	limits, ok := c.exact[id]
 	if !ok {
-		window, ok = c.suffix[suffixOf(id)]
+		limits, ok = c.suffix[suffixOf(id)]
 	}
 	refresh := false
 	if !ok && c.url != "" && time.Since(c.lastRefresh) >= refreshInterval {
@@ -125,15 +135,15 @@ func (c *Catalog) Lookup(id string) (int, bool) {
 	}
 	c.mu.Unlock()
 	if ok {
-		return window, true
+		return limits, true
 	}
 	if refresh {
 		go c.refresh()
 	}
-	return 0, false
+	return Limits{}, false
 }
 
-func (c *Catalog) set(exact map[string]int) {
+func (c *Catalog) set(exact map[string]Limits) {
 	suffix := buildSuffix(exact)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -183,95 +193,153 @@ func suffixOf(id string) string {
 	return id
 }
 
-// buildSuffix indexes bare ids. A suffix two ids share with different
-// windows is ambiguous and dropped: no match beats a wrong one.
-func buildSuffix(exact map[string]int) map[string]int {
-	suffix := make(map[string]int, len(exact))
-	ambiguous := make(map[string]bool, 0)
-	for id, window := range exact {
+// buildSuffix indexes bare ids. Ambiguity is decided per field: a suffix
+// whose ids agree on the context window keeps it even when their output
+// caps differ, and vice versa; a field two ids disagree on is dropped
+// (no match beats a wrong one).
+func buildSuffix(exact map[string]Limits) map[string]Limits {
+	context := make(map[string]int, len(exact))
+	output := make(map[string]int, len(exact))
+	for id, limits := range exact {
 		key := suffixOf(id)
-		if ambiguous[key] {
-			continue
+		context[key] = mergeSuffixField(context[key], limits.Context)
+		output[key] = mergeSuffixField(output[key], limits.Output)
+	}
+	suffix := make(map[string]Limits, len(exact))
+	for key, ctx := range context {
+		out := output[key]
+		limits := Limits{}
+		if ctx > 0 {
+			limits.Context = ctx
 		}
-		if prev, ok := suffix[key]; ok {
-			if prev != window {
-				delete(suffix, key)
-				ambiguous[key] = true
-			}
-			continue
+		if out > 0 {
+			limits.Output = out
 		}
-		suffix[key] = window
+		if limits.Context > 0 || limits.Output > 0 {
+			suffix[key] = limits
+		}
 	}
 	return suffix
 }
 
-// decodeFlat parses the flat map shape: model id → context window.
-// Values that cannot be a capacity (non-positive, or past the exported
-// ceiling) are dropped so no consumer ever sees them as a hit.
-func decodeFlat(body []byte) (map[string]int, error) {
-	var flat map[string]int
-	if err := json.Unmarshal(body, &flat); err != nil {
+// mergeSuffixField folds one limit across the ids sharing a suffix: 0 is
+// "not reported" and never conflicts, equal positive values agree, and
+// two different positive values mark the field ambiguous (-1).
+func mergeSuffixField(prev, next int) int {
+	if prev < 0 || next <= 0 {
+		return prev
+	}
+	if prev == 0 || prev == next {
+		return next
+	}
+	return -1
+}
+
+// decodeFlat parses the snapshot shape: model id → limits. Entries may
+// be the object form {"context":N,"output":M} or the legacy flat number
+// form (context only) older caches carry. Values that cannot be a limit
+// (non-positive, or past the exported ceiling) are dropped so no
+// consumer ever sees them as a hit.
+func decodeFlat(body []byte) (map[string]Limits, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
-	filtered := make(map[string]int, len(flat))
-	for id, window := range flat {
-		if window <= 0 || window > apitypes.MaxModelContextWindow {
+	filtered := make(map[string]Limits, len(raw))
+	for id, value := range raw {
+		limits, ok := decodeLimits(value)
+		if !ok {
 			continue
 		}
-		filtered[id] = window
+		filtered[id] = limits
 	}
 	return filtered, nil
 }
 
+// decodeLimits reads one entry: the object limit shape, or the legacy
+// number form (a context window, no output cap).
+func decodeLimits(raw json.RawMessage) (Limits, bool) {
+	var object struct {
+		Context *int `json:"context"`
+		Output  *int `json:"output"`
+	}
+	if err := json.Unmarshal(raw, &object); err == nil {
+		limits := Limits{
+			Context: validLimit(object.Context),
+			Output:  validLimit(object.Output),
+		}
+		return limits, limits != Limits{}
+	}
+	var window int
+	if err := json.Unmarshal(raw, &window); err != nil {
+		return Limits{}, false
+	}
+	limits := Limits{Context: validLimit(&window)}
+	return limits, limits != Limits{}
+}
+
+// validLimit maps one stated number to a usable limit; absent, zero, or
+// absurd values mean "not reported".
+func validLimit(value *int) int {
+	if value == nil || *value <= 0 || *value > apitypes.MaxModelContextWindow {
+		return 0
+	}
+	return *value
+}
+
 // modelsDevProvider is models.dev's per-provider shape, pruned to the
-// one field resolution reads.
+// limit fields resolution reads.
 type modelsDevProvider struct {
 	Models map[string]struct {
 		Limit struct {
 			Context *int `json:"context"`
+			Output  *int `json:"output"`
 		} `json:"limit"`
 	} `json:"models"`
 }
 
-// prune flattens models.dev's provider → models → limit.context tree.
-// Values that cannot be a capacity are skipped, and a model id two
-// providers disagree about keeps the smallest — the tightest stated
-// bound governs, matching the listing rule. A snapshot with no windows
+// prune flattens models.dev's provider → models → limit tree. Each
+// limit is validated independently, and a model id two providers
+// disagree about keeps the smallest per field — the tightest stated
+// bound governs, matching the listing rule. A snapshot with no limits
 // at all is schema drift, not an empty catalog — refusing it keeps a
 // good snapshot in place.
-func prune(body []byte) (map[string]int, error) {
+func prune(body []byte) (map[string]Limits, error) {
 	var providers map[string]modelsDevProvider
 	if err := json.Unmarshal(body, &providers); err != nil {
 		return nil, fmt.Errorf("parse catalog: %w", err)
 	}
-	flat := make(map[string]int, len(providers)*8)
+	flat := make(map[string]Limits, len(providers)*8)
 	for _, provider := range providers {
 		for id, model := range provider.Models {
-			if model.Limit.Context == nil {
+			context := validLimit(model.Limit.Context)
+			output := validLimit(model.Limit.Output)
+			if context == 0 && output == 0 {
 				continue
 			}
-			context := *model.Limit.Context
-			if context <= 0 || context > apitypes.MaxModelContextWindow {
-				continue
+			prev := flat[id]
+			if context > 0 && (prev.Context == 0 || context < prev.Context) {
+				prev.Context = context
 			}
-			if prev, ok := flat[id]; !ok || context < prev {
-				flat[id] = context
+			if output > 0 && (prev.Output == 0 || output < prev.Output) {
+				prev.Output = output
 			}
+			flat[id] = prev
 		}
 	}
 	if len(flat) == 0 {
-		return nil, errors.New("catalog snapshot carried no model context windows")
+		return nil, errors.New("catalog snapshot carried no model limits")
 	}
 	return flat, nil
 }
 
-func fetch(url string) (map[string]int, error) {
+func fetch(url string) (map[string]Limits, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 	defer cancel()
 	return fetchContext(ctx, url)
 }
 
-func fetchContext(ctx context.Context, url string) (map[string]int, error) {
+func fetchContext(ctx context.Context, url string) (map[string]Limits, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -297,7 +365,7 @@ func fetchContext(ctx context.Context, url string) (map[string]int, error) {
 // readCache parses the persisted snapshot; no path is a miss. The
 // cache directory is operator-owned, so a symlink here is the
 // operator's own file; the read is capped like the download.
-func readCache(path string) (map[string]int, error) {
+func readCache(path string) (map[string]Limits, error) {
 	if path == "" {
 		return nil, errors.New("no cache path")
 	}
@@ -318,7 +386,7 @@ func readCache(path string) (map[string]int, error) {
 
 // writeCache persists the snapshot atomically: a reader never sees a
 // half-written file, and an empty path skips persistence.
-func writeCache(path string, flat map[string]int) error {
+func writeCache(path string, flat map[string]Limits) error {
 	if path == "" {
 		return nil
 	}

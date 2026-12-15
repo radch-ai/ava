@@ -24,17 +24,17 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 		}
 		cfgSrc                          = func(context.Context, string) (*apitypes.AgentConfig, error) { return nil, nil }
 		tools                           = func(context.Context, string) (backend.RunTools, error) { return backend.RunTools{}, nil }
-		thread                          = func(context.Context, string) ([]backend.AgentThreadMessage, error) { return nil, nil }
-		noteWind                        = func(context.Context, string, string, int) error { return nil }
+		threadID                        = func(context.Context, string) (string, error) { return "", nil }
+		thread                          = func(context.Context, string, string) (backend.AgentThread, error) { return backend.AgentThread{}, nil }
 		journal  agent.LifecycleJournal = &backend.RunService{}
 	)
 	cfg := &Config{
-		ResolveModel:         resolve,
-		Journal:              journal,
-		GetAgentConfig:       cfgSrc,
-		Tools:                tools,
-		GetAgentThread:       thread,
-		NoteDiscoveredWindow: noteWind,
+		ResolveModel:   resolve,
+		Journal:        journal,
+		GetAgentConfig: cfgSrc,
+		Tools:          tools,
+		ActiveThreadID: threadID,
+		GetAgentThread: thread,
 	}
 	opts := managerOptions(cfg)
 	funcs := []struct {
@@ -45,8 +45,8 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 		{"ResolveModel", cfg.ResolveModel, opts.ResolveModel},
 		{"GetAgentConfig", cfg.GetAgentConfig, opts.GetAgentConfig},
 		{"Tools", cfg.Tools, opts.Tools},
+		{"ActiveThreadID", cfg.ActiveThreadID, opts.ActiveThreadID},
 		{"GetAgentThread", cfg.GetAgentThread, opts.GetAgentThread},
-		{"NoteDiscoveredWindow", cfg.NoteDiscoveredWindow, opts.NoteDiscoveredWindow},
 	}
 	for _, f := range funcs {
 		if reflect.ValueOf(f.want).Pointer() != reflect.ValueOf(f.got).Pointer() {

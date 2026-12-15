@@ -14,7 +14,6 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
-	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
@@ -27,7 +26,7 @@ func switchThread(t *testing.T, svc *backend.RunService, agentID, itemID string)
 	if _, err := svc.AcceptItem(ctx, agentID, itemID, "/new", "new_thread", nil); err != nil {
 		t.Fatalf("accept %s: %v", itemID, err)
 	}
-	if _, _, err := svc.StartItem(ctx, agentID, itemID); err != nil {
+	if _, _, err := svc.StartItem(ctx, agentID, itemID, nil); err != nil {
 		t.Fatalf("start %s: %v", itemID, err)
 	}
 	activated, _, err := svc.ExecuteThreadSwitch(ctx, agentID, itemID)
@@ -35,7 +34,7 @@ func switchThread(t *testing.T, svc *backend.RunService, agentID, itemID string)
 }
 
 func TestExecuteThreadSwitchSwapsPointer(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "lc1", Name: "Thread", Icon: "globe"})
 	ctx := context.Background()
 
@@ -67,12 +66,12 @@ func TestExecuteThreadSwitchSwapsPointer(t *testing.T) {
 	if oldRows != 1 {
 		t.Fatalf("old thread rows = %d, want 1", oldRows)
 	}
-	empty, err := svc.GetAgentThread(ctx, "lc1")
+	emptyThread, err := svc.GetAgentThread(ctx, "lc1", fresh)
 	if err != nil {
 		t.Fatalf("replay new thread: %v", err)
 	}
-	if len(empty) != 0 {
-		t.Fatalf("new thread rows = %d, want 0", len(empty))
+	if len(emptyThread.Messages) != 0 {
+		t.Fatalf("new thread rows = %d, want 0", len(emptyThread.Messages))
 	}
 
 	// Each switch mints another identity.
@@ -148,7 +147,7 @@ func TestExecuteThreadSwitchLinksPredecessor(t *testing.T) {
 	if active := activeThread(t, reopenedDB, "lc-chain"); active != res2.ID {
 		t.Errorf("active thread after restart = %q, want %q", active, res2.ID)
 	}
-	if _, err := reopened.GetAgentThread(context.Background(), "lc-chain"); err != nil {
+	if _, err := reopened.GetAgentThread(context.Background(), "lc-chain", activeThreadOf(t, reopenedDB, "lc-chain")); err != nil {
 		t.Fatalf("GetAgentThread after restart: %v", err)
 	}
 }
@@ -156,12 +155,12 @@ func TestExecuteThreadSwitchLinksPredecessor(t *testing.T) {
 // A failed switch leaves no half-made thread: the insert rolls back with
 // the pointer swap it belongs to.
 func TestExecuteThreadSwitchRollbackLeavesNoThread(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "lc-rb", Name: "Rollback", Icon: "globe"})
 	if _, err := svc.AcceptItem(context.Background(), "lc-rb", "cmd-1", "/new", "new_thread", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := svc.StartItem(context.Background(), "lc-rb", "cmd-1"); err != nil {
+	if _, _, err := svc.StartItem(context.Background(), "lc-rb", "cmd-1", nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	before := countThreads(t, sqlDB)
@@ -205,7 +204,7 @@ func activeThread(t *testing.T, sqlDB *sql.DB, agentID string) string {
 }
 
 func TestExecuteThreadSwitchUnknownItemFails(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+	sqlDB, _, svc := resolverDB(t, nil)
 	ctx := context.Background()
 
 	before := countThreads(t, sqlDB)
@@ -229,7 +228,7 @@ func countThreads(t *testing.T, sqlDB *sql.DB) int {
 }
 
 func TestGetAgentThreadIsScopedToActiveThread(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "sc", Name: "Thread", Icon: "globe"})
 	ctx := context.Background()
 
@@ -241,12 +240,12 @@ func TestGetAgentThreadIsScopedToActiveThread(t *testing.T) {
 	second := secondRes.ID
 	startedItem(t, svc, "sc", "item-2", "second thread")
 
-	msgs, err := svc.GetAgentThread(ctx, "sc")
+	thread, err := svc.GetAgentThread(ctx, "sc", second)
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
-	if len(msgs) != 1 || msgs[0].Content != "second thread" {
-		t.Fatalf("scoped replay = %+v, want only the active thread's row", msgs)
+	if len(thread.Messages) != 1 || userTextOf(thread.Messages[0]) != "second thread" {
+		t.Fatalf("scoped replay = %+v, want only the active thread's row", thread.Messages)
 	}
 	if second == testdb.ThreadID("sc") {
 		t.Fatal("the fresh thread must be a new identity")
@@ -281,19 +280,19 @@ func TestActiveThreadSurvivesRestart(t *testing.T) {
 	if active := activeThread(t, reopenedDB, "persist"); active != created {
 		t.Fatalf("active thread after restart = %q, want %q", active, created)
 	}
-	msgs, err := reopened.GetAgentThread(ctx, "persist")
+	thread, err := reopened.GetAgentThread(ctx, "persist", created)
 	if err != nil {
 		t.Fatalf("GetAgentThread after restart: %v", err)
 	}
-	if len(msgs) != 0 {
-		t.Fatalf("messages in the fresh thread = %d, want 0", len(msgs))
+	if len(thread.Messages) != 0 {
+		t.Fatalf("messages in the fresh thread = %d, want 0", len(thread.Messages))
 	}
 }
 
 // The initial thread is visible before any prompt: creation is eager,
 // not lazy.
 func TestNewAgentHasEmptyInitialThread(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "fresh", Name: "Thread", Icon: "globe"})
 	ctx := context.Background()
 
@@ -301,19 +300,19 @@ func TestNewAgentHasEmptyInitialThread(t *testing.T) {
 	if active != testdb.ThreadID("fresh") {
 		t.Fatalf("initial active thread = %q, want the seeded %q", active, testdb.ThreadID("fresh"))
 	}
-	msgs, err := svc.GetAgentThread(ctx, "fresh")
+	thread, err := svc.GetAgentThread(ctx, "fresh", active)
 	if err != nil {
 		t.Fatalf("GetAgentThread: %v", err)
 	}
-	if len(msgs) != 0 {
-		t.Fatalf("initial thread rows = %d, want 0", len(msgs))
+	if len(thread.Messages) != 0 {
+		t.Fatalf("initial thread rows = %d, want 0", len(thread.Messages))
 	}
 }
 
 // Item writes and thread switches share one writer: an item's rows land
 // whole in the thread it started in, never straddling a concurrent swap.
 func TestConcurrentSwitchAndAppendStayWhole(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
+	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "race", Name: "Thread", Icon: "globe"})
 	ctx := context.Background()
 
@@ -335,8 +334,8 @@ func TestConcurrentSwitchAndAppendStayWhole(t *testing.T) {
 			if _, err := svc.AppendItemMessages(ctx, "race", fmt.Sprintf("item-%d", i),
 				[]backend.ThreadMessageDraft{{
 					ID:      fmt.Sprintf("answer-%d", i),
-					Role:    apitypes.ThreadRoleAssistant,
-					Content: "a",
+					RunID:   fmt.Sprintf("item-%d", i),
+					Message: payloadMessage(t, "a"),
 				}}); err != nil {
 				errCh <- fmt.Errorf("append %d: %w", i, err)
 			}

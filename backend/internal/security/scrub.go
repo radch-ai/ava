@@ -11,8 +11,11 @@ import (
 	"math/big"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Redaction markers are static: a kind, never a prefix, suffix or any
@@ -92,14 +95,28 @@ func NewPatternScrubber() *Scrubber {
 }
 
 // NewScrubber scrubs exact known values plus the pattern battery. Each
-// value also registers its URL-encoded spelling and, for `user:pass`
-// shaped values, its Basic-auth base64 form — the representations that
-// actually reach the wire.
+// value also registers its URL-encoded spelling, its JSON spelling, and,
+// for `user:pass` shaped values, its Basic-auth base64 form — the
+// representations that actually reach the wire.
 func NewScrubber(knownValues []string) *Scrubber {
 	return &Scrubber{
 		base:     compileKnown(knownValues),
 		patterns: patternBattery,
 	}
+}
+
+// PlusKnown returns a scrubber that also redacts values, sharing the
+// pattern battery and any watched sets. Use it to make a run-specific
+// value — a provider credential — a known secret for that run's copies;
+// the structured walk then catches escaped spellings an exact string
+// replacement misses.
+func (s *Scrubber) PlusKnown(values ...string) *Scrubber {
+	if s == nil || len(values) == 0 {
+		return s
+	}
+	out := &Scrubber{patterns: s.patterns, watched: s.watched}
+	out.base = mergeKnown(s.base, []*knownSet{compileKnown(values)})
+	return out
 }
 
 // Watch makes the scrubber follow sets: their values redact exactly
@@ -186,6 +203,152 @@ func (s *Scrubber) ScrubString(in string) (string, []Finding) {
 // marker renders one redaction placeholder for a kind.
 func marker(kind string) string {
 	return "[REDACTED:" + kind + "]"
+}
+
+// ScrubEscaped scrubs one text whose spellings may use JSON \uXXXX
+// escapes — the shape malformed tool arguments take. It decodes the
+// escapes (other bytes stay as written), finds known values and pattern
+// matches in both the decoded text and the raw text, and replaces only
+// the matched raw ranges with the static markers, so no other byte of
+// the caller's text changes.
+func (s *Scrubber) ScrubEscaped(in string) (string, []Finding) {
+	if in == "" || s == nil {
+		return in, nil
+	}
+	if !strings.Contains(in, "\\u") && !strings.Contains(in, "\\/") && !strings.Contains(in, "\\\\") {
+		return s.ScrubString(in)
+	}
+	decoded, rawIdx, escaped := unescapeUnicode(in)
+	if !escaped {
+		return s.ScrubString(in)
+	}
+	type span struct {
+		lo, hi int // raw byte range
+		kind   string
+	}
+	var spans []span
+	set := s.matchSet()
+	collect := func(text string, index func(int) int) {
+		add := func(lo, hi int, kind string) {
+			if lo < hi {
+				spans = append(spans, span{index(lo), index(hi), kind})
+			}
+		}
+		for _, v := range set.known {
+			if v == "" {
+				continue
+			}
+			for from := 0; from < len(text); {
+				i := strings.Index(text[from:], v)
+				if i < 0 {
+					break
+				}
+				add(from+i, from+i+len(v), KnownKind)
+				from += i + len(v)
+			}
+		}
+		for _, p := range s.patterns {
+			for _, loc := range p.re.FindAllStringIndex(text, -1) {
+				add(loc[0], loc[1], p.kind)
+			}
+		}
+	}
+	collect(decoded, func(i int) int { return rawIdx[i] })
+	collect(in, func(i int) int { return i })
+	if len(spans) == 0 {
+		return in, nil
+	}
+	slices.SortFunc(spans, func(a, b span) int {
+		if a.lo != b.lo {
+			return a.lo - b.lo
+		}
+		return b.hi - a.hi
+	})
+	var out strings.Builder
+	out.Grow(len(in))
+	var findings []Finding
+	pos := 0
+	for i := 0; i < len(spans); {
+		// Overlapping matches merge into one span: a known value that
+		// continues past a shape match is still redacted whole, and a
+		// known-value match keeps its kind.
+		merged := spans[i]
+		for i++; i < len(spans) && spans[i].lo <= merged.hi; i++ {
+			if spans[i].hi > merged.hi {
+				merged.hi = spans[i].hi
+			}
+			if spans[i].kind == KnownKind {
+				merged.kind = KnownKind
+			}
+		}
+		out.WriteString(in[pos:merged.lo])
+		out.WriteString(marker(merged.kind))
+		findings = noteFindings(findings, []Finding{{Kind: merged.kind}})
+		pos = merged.hi
+	}
+	out.WriteString(in[pos:])
+	return out.String(), findings
+}
+
+// unescapeUnicode decodes JSON \uXXXX escapes (surrogate pairs included)
+// and \/ escapes, treats \\ as one literal backslash, and leaves every
+// other byte as written. rawIdx maps each decoded byte, plus a final
+// sentinel, to its offset in in.
+func unescapeUnicode(in string) (string, []int, bool) {
+	var b strings.Builder
+	b.Grow(len(in))
+	rawIdx := make([]int, 0, len(in)+1)
+	escaped := false
+	for i := 0; i < len(in); {
+		if in[i] != '\\' || i+1 >= len(in) {
+			b.WriteByte(in[i])
+			rawIdx = append(rawIdx, i)
+			i++
+			continue
+		}
+		switch in[i+1] {
+		case '\\':
+			// An escaped backslash is one literal backslash; the next
+			// byte is not an escape start.
+			escaped = true
+			b.WriteByte('\\')
+			rawIdx = append(rawIdx, i)
+			i += 2
+			continue
+		case '/':
+			escaped = true
+			b.WriteByte('/')
+			rawIdx = append(rawIdx, i)
+			i += 2
+			continue
+		case 'u':
+			if i+6 <= len(in) {
+				if v, err := strconv.ParseUint(in[i+2:i+6], 16, 32); err == nil {
+					r, end := rune(v), i+6
+					if utf16.IsSurrogate(r) && end+6 <= len(in) && in[end] == '\\' && in[end+1] == 'u' {
+						if low, err2 := strconv.ParseUint(in[end+2:end+6], 16, 32); err2 == nil {
+							if pair := utf16.DecodeRune(r, rune(low)); pair != utf8.RuneError {
+								r, end = pair, end+6
+							}
+						}
+					}
+					escaped = true
+					start := b.Len()
+					b.WriteRune(r)
+					for k := start; k < b.Len(); k++ {
+						rawIdx = append(rawIdx, i)
+					}
+					i = end
+					continue
+				}
+			}
+		}
+		b.WriteByte(in[i])
+		rawIdx = append(rawIdx, i)
+		i++
+	}
+	rawIdx = append(rawIdx, len(in))
+	return b.String(), rawIdx, escaped
 }
 
 // ScrubJSON redacts known values and pattern matches inside string values
@@ -293,6 +456,119 @@ func (s *Scrubber) ScrubFindingsIn(value any) []Finding {
 	}
 	walk(value)
 	return findings
+}
+
+// HighConfidenceFindingsIn reports the credential kinds a decoded JSON
+// value needs for a write guard: a recognized credential shape outside a
+// longer token run, or a known value at least minRunes runes long.
+// Shorter known values stay redactable in ordinary text but cannot make
+// opaque data unwritable: call IDs, statuses, and base64 signatures
+// routinely contain them by coincidence. A known value that is a
+// substring of the redaction marker is never matched: a stored copy
+// carrying the marker cannot fail on its own redaction.
+func (s *Scrubber) HighConfidenceFindingsIn(value any, minRunes int) []Finding {
+	if s == nil || minRunes <= 0 {
+		return nil
+	}
+	set := s.matchSet()
+	known := set.known
+	// knownRunes is the length of the value a spelling was compiled from:
+	// a short secret whose escaped or encoded spelling grew past the
+	// floor is still a short secret. A spelling with no recorded origin
+	// stays below any positive floor.
+	knownRunes := func(spelling string) int {
+		return set.originRunes[spelling]
+	}
+	var findings []Finding
+	var walk func(any)
+	walk = func(v any) {
+		switch value := v.(type) {
+		case map[string]any:
+			for k, item := range value {
+				walk(k)
+				walk(item)
+			}
+		case []any:
+			for _, item := range value {
+				walk(item)
+			}
+		case json.Number:
+			literal := value.String()
+			canonical := canonicalNumber(literal)
+			for _, knownValue := range known {
+				if knownRunes(knownValue) < minRunes {
+					continue
+				}
+				if knownValue == literal || (canonical != "" && canonicalNumber(knownValue) == canonical) {
+					findings = noteFindings(findings, []Finding{{Kind: KnownKind}})
+					break
+				}
+			}
+		case string:
+			for _, knownValue := range known {
+				if knownRunes(knownValue) >= minRunes &&
+					!strings.Contains(marker(KnownKind), knownValue) &&
+					strings.Contains(value, knownValue) {
+					findings = noteFindings(findings, []Finding{{Kind: KnownKind}})
+					break
+				}
+			}
+			for _, p := range s.patterns {
+				if delimitedMatch(p.re, value) {
+					findings = noteFindings(findings, []Finding{{Kind: p.kind}})
+				}
+			}
+		}
+	}
+	walk(value)
+	return findings
+}
+
+// tokenRunMargin is how many token bytes a run must add around a shape
+// match before the match counts as text inside a longer run (a
+// ciphertext blob) rather than a credential glued to identifier affixes
+// (a filename suffix, a KEY_ prefix, markdown emphasis).
+const tokenRunMargin = 32
+
+// delimitedMatch reports whether re matches value outside a longer token
+// run. A match embedded in a long run of base64url characters — an
+// encrypted reasoning payload, say — is a coincidence, not a credential:
+// the run continues past the shape by more than identifier affixes do.
+func delimitedMatch(re *regexp.Regexp, value string) bool {
+	for _, loc := range re.FindAllStringIndex(value, -1) {
+		if tokenRunExtension(value, loc[0], loc[1]) >= tokenRunMargin {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// tokenRunExtension counts the token bytes the run continues directly
+// before and after the match, stopping at tokenRunMargin: that is all
+// delimitedMatch compares against.
+func tokenRunExtension(value string, lo, hi int) int {
+	run := 0
+	for i := lo - 1; i >= 0 && isTokenByte(value[i]); i-- {
+		run++
+		if run >= tokenRunMargin {
+			return run
+		}
+	}
+	for i := hi; i < len(value) && isTokenByte(value[i]); i++ {
+		run++
+		if run >= tokenRunMargin {
+			return run
+		}
+	}
+	return run
+}
+
+// isTokenByte is the base64url alphabet plus the characters identifiers
+// are built from.
+func isTokenByte(b byte) bool {
+	return b == '-' || b == '_' ||
+		(b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 // knownNumber reports whether one JSON number literal spells a known

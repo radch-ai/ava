@@ -8,11 +8,10 @@ package backend_test
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -23,26 +22,77 @@ import (
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // resolverDB boots a fresh backend over its own seeded database and
-// hands back its run service; catalog is the resolver's last tier.
-func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, *backend.RunService) {
+// hands back its store, its API handler and its run service; catalog
+// is the resolver's middle tier (the listing is the last).
+func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, http.Handler, *backend.RunService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", catalog, backend.OAuthConfig{})
+	api, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", catalog, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
-	return sqlDB, svc
+	return sqlDB, api, svc
 }
 
+// openaiFixture is a keyless OpenAI-compatible fixture listing models.
+func openaiFixture(t *testing.T, models ...testprovider.ModelSpec) *testprovidertest.Provider {
+	t.Helper()
+	return testprovidertest.StartSession(t, testprovider.SessionConfig{
+		Protocol: testprovider.ProtocolOpenAI,
+		Models:   models,
+	})
+}
+
+// anthropicFixture is a keyless Messages fixture listing models.
+func anthropicFixture(t *testing.T, models ...testprovider.ModelSpec) *testprovidertest.Provider {
+	t.Helper()
+	return testprovidertest.StartSession(t, testprovider.SessionConfig{
+		Protocol: testprovider.ProtocolAnthropic,
+		Models:   models,
+	})
+}
+
+// saveProvider saves a fixture provider through the real API and returns
+// its minted id.
+func saveProvider(t *testing.T, api http.Handler, sess *testprovidertest.Provider, protocol, key string) string {
+	t.Helper()
+	return testprovidertest.SaveProvider(t, api, sess.URL(), protocol, "resolver-"+protocol, key)
+}
+
+// patchModels replaces the provider's declared models through PATCH.
+func patchModels(t *testing.T, api http.Handler, id, models string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/providers/"+id,
+		strings.NewReader(`{"models":`+models+`}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch models for %s: %d %s", id, rec.Code, rec.Body.String())
+	}
+}
+
+// seedProvider inserts a provider row directly: the states these tests
+// need (an unreachable stored base URL, an unknown id) are ones the save
+// endpoint cannot produce because it probes before inserting.
 func seedProvider(t *testing.T, sqlDB *sql.DB, id, baseURL string) {
 	t.Helper()
 	if _, err := sqlDB.ExecContext(context.Background(),
 		`INSERT INTO providers (id, name, base_url) VALUES (?, ?, ?)`,
 		id, id+"-name", baseURL); err != nil {
 		t.Fatalf("seed provider %s: %v", id, err)
+	}
+}
+
+// seedProviderProtocol sets the stored wire protocol a row speaks.
+func seedProviderProtocol(t *testing.T, sqlDB *sql.DB, id, protocol string) {
+	t.Helper()
+	if _, err := sqlDB.ExecContext(context.Background(),
+		`UPDATE providers SET protocol = ? WHERE id = ?`, protocol, id); err != nil {
+		t.Fatalf("seed protocol for %s: %v", id, err)
 	}
 }
 
@@ -73,21 +123,22 @@ func seedProviderKey(t *testing.T, sqlDB *sql.DB, id, key string) {
 }
 
 func TestResolveModelEndpoint(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	seedProvider(t, sqlDB, "prov-1", "https://api.example.com/v1")
-	seedProviderKey(t, sqlDB, "prov-1", "sk-test")
-	seedProviderModels(t, sqlDB, "prov-1", `[{"id":"glm-4.7","contextWindow":200000}]`)
+	_, api, svc := resolverDB(t, nil)
+	sess := openaiFixture(t)
+	id := saveProvider(t, api, sess, "openai", "sk-test")
+	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":200000}]`)
 
 	got, err := svc.ResolveModel(context.Background(),
-		&apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "prov-1"})
+		&apitypes.ModelEntry{ID: "glm-4.7", ProviderID: id})
 	if err != nil {
 		t.Fatalf("ResolveModel: %v", err)
 	}
 	want := backend.ResolvedModel{
-		ProviderID:          "prov-1",
-		BaseURL:             "https://api.example.com/v1",
+		ProviderID:          id,
+		BaseURL:             sess.URL(),
 		APIKey:              "sk-test",
 		Model:               "glm-4.7",
+		ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
 		ContextWindowTokens: 200000,
 	}
 	if got != want {
@@ -95,42 +146,30 @@ func TestResolveModelEndpoint(t *testing.T) {
 	}
 }
 
-// The declared entry supplies the model's capacity budget, the
-// endpoint-discovered map fills in an undeclared id, and the catalog
-// answers a model neither tier knows — in that order.
+// The declared entry supplies the model's capacity budget; the catalog
+// answers a model the declaration misses. Listing-stated windows are
+// covered by TestResolveModelLearnsWindowFromListing.
 func TestResolveModelContextWindowChain(t *testing.T) {
 	catalog := modelcatalog.NewFromMap(map[string]int{
 		"glm-4.7":      500000,
 		"catalog/only": 32000,
 	})
-	sqlDB, svc := resolverDB(t, catalog)
-	seedProvider(t, sqlDB, "prov-1", "https://api.example.com/v1")
-	seedProviderKey(t, sqlDB, "prov-1", "sk-test")
-	setWindows := func(models, discovered string) {
-		t.Helper()
-		if _, err := sqlDB.ExecContext(context.Background(),
-			`UPDATE providers SET models = ?, discovered_context_windows = ? WHERE id = 'prov-1'`,
-			models, discovered); err != nil {
-			t.Fatalf("set windows %s / %s: %v", models, discovered, err)
-		}
-	}
+	_, api, svc := resolverDB(t, catalog)
+	sess := openaiFixture(t)
+	id := saveProvider(t, api, sess, "openai", "sk-test")
 	resolve := func(model string) int {
 		t.Helper()
 		got, err := svc.ResolveModel(context.Background(),
-			&apitypes.ModelEntry{ID: model, ProviderID: "prov-1"})
+			&apitypes.ModelEntry{ID: model, ProviderID: id})
 		if err != nil {
 			t.Fatalf("ResolveModel %s: %v", model, err)
 		}
 		return got.ContextWindowTokens
 	}
 
-	setWindows(`[{"id":"glm-4.7","contextWindow":200000}]`,
-		`{"other-model":64000}`)
+	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":200000}]`)
 	if got := resolve("glm-4.7"); got != 200000 {
 		t.Errorf("declared window = %d, want 200000 (declared outranks the catalog)", got)
-	}
-	if got := resolve("other-model"); got != 64000 {
-		t.Errorf("discovered window = %d, want 64000", got)
 	}
 	if got := resolve("catalog/only"); got != 32000 {
 		t.Errorf("catalog window = %d, want 32000", got)
@@ -139,22 +178,10 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 		t.Errorf("catalog suffix window = %d, want 32000", got)
 	}
 
-	// A discovered window outranks the catalog for the same id.
-	setWindows(`[{"id":"glm-4.7","contextWindow":200000}]`, `{"catalog/only":7777}`)
-	if got := resolve("catalog/only"); got != 7777 {
-		t.Errorf("discovered-over-catalog window = %d, want 7777", got)
-	}
-
-	// A declaration outranks a discovered window for the same id.
-	setWindows(`[{"id":"glm-4.7","contextWindow":200000}]`, `{"glm-4.7":1000}`)
-	if got := resolve("glm-4.7"); got != 200000 {
-		t.Errorf("declared-over-discovered window = %d, want 200000", got)
-	}
-
-	// A zero declared window is not a declaration.
-	setWindows(`[{"id":"glm-4.7","contextWindow":0}]`, `{"glm-4.7":1000}`)
-	if got := resolve("glm-4.7"); got != 1000 {
-		t.Errorf("zero-declared window = %d, want the discovered 1000", got)
+	// A zero declared window is not a declaration: the catalog answers.
+	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":0}]`)
+	if got := resolve("glm-4.7"); got != 500000 {
+		t.Errorf("zero-declared window = %d, want the catalog 500000", got)
 	}
 }
 
@@ -164,24 +191,19 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 // cannot be reached, or states only an input cap, is simply one more
 // tier that knows nothing.
 func TestResolveModelLearnsWindowFromListing(t *testing.T) {
-	listing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[
-			{"id":"live/model","context_length":96000},
-			{"id":"shared/id","context_length":64000},
-			{"id":"input-only","max_input_tokens":4096}
-		]}`))
-	}))
-	t.Cleanup(listing.Close)
 	catalog := modelcatalog.NewFromMap(map[string]int{"shared/id": 32000})
-	sqlDB, svc := resolverDB(t, catalog)
-	seedProvider(t, sqlDB, "prov-1", listing.URL)
-	seedProviderKey(t, sqlDB, "prov-1", "sk-test")
+	sqlDB, api, svc := resolverDB(t, catalog)
+	sess := openaiFixture(t,
+		testprovider.ModelSpec{ID: "live/model", Context: 96000},
+		testprovider.ModelSpec{ID: "shared/id", Context: 64000},
+		testprovider.ModelSpec{ID: "input-only"},
+	)
+	id := saveProvider(t, api, sess, "openai", "sk-test")
 
 	window := func(model string) int {
 		t.Helper()
 		got, err := svc.ResolveModel(context.Background(),
-			&apitypes.ModelEntry{ID: model, ProviderID: "prov-1"})
+			&apitypes.ModelEntry{ID: model, ProviderID: id})
 		if err != nil {
 			t.Fatalf("ResolveModel %s: %v", model, err)
 		}
@@ -208,108 +230,6 @@ func TestResolveModelLearnsWindowFromListing(t *testing.T) {
 	}
 }
 
-// A window an endpoint states in a rejection is recorded for the next
-// resolution — the reactive tier of discovery.
-func TestRecordDiscoveredWindow(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	seedProvider(t, sqlDB, "prov-1", "https://api.example.com/v1")
-	seedProviderKey(t, sqlDB, "prov-1", "sk-test")
-	ctx := context.Background()
-
-	if err := svc.RecordDiscoveredWindow(ctx, "prov-1", "glm-4.7", 8192); err != nil {
-		t.Fatalf("RecordDiscoveredWindow: %v", err)
-	}
-	got, err := svc.ResolveModel(ctx, &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "prov-1"})
-	if err != nil {
-		t.Fatalf("ResolveModel after record: %v", err)
-	}
-	if got.ContextWindowTokens != 8192 {
-		t.Errorf("resolved window = %d, want the recorded 8192", got.ContextWindowTokens)
-	}
-
-	// A stated window replaces the older one: the endpoint is the most
-	// recent authority on its own capacity.
-	if err := svc.RecordDiscoveredWindow(ctx, "prov-1", "glm-4.7", 16384); err != nil {
-		t.Fatalf("RecordDiscoveredWindow again: %v", err)
-	}
-	got, err = svc.ResolveModel(ctx, &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "prov-1"})
-	if err != nil {
-		t.Fatalf("ResolveModel after second record: %v", err)
-	}
-	if got.ContextWindowTokens != 16384 {
-		t.Errorf("resolved window = %d, want the newer 16384", got.ContextWindowTokens)
-	}
-
-	// A declaration still outranks what the endpoint stated.
-	seedProviderModels(t, sqlDB, "prov-1", `[{"id":"glm-4.7","contextWindow":200000}]`)
-	got, err = svc.ResolveModel(ctx, &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "prov-1"})
-	if err != nil {
-		t.Fatalf("ResolveModel with a declaration: %v", err)
-	}
-	if got.ContextWindowTokens != 200000 {
-		t.Errorf("resolved window = %d, want the declared 200000", got.ContextWindowTokens)
-	}
-
-	// Nothing to record is not a failure.
-	for _, bad := range []struct {
-		providerID, model string
-		window            int
-	}{
-		{"", "glm-4.7", 8192},
-		{"prov-1", "", 8192},
-		{"prov-1", "glm-4.7", 0},
-	} {
-		if err := svc.RecordDiscoveredWindow(ctx, bad.providerID, bad.model, bad.window); err != nil {
-			t.Errorf("RecordDiscoveredWindow(%q, %q, %d) = %v, want nil", bad.providerID, bad.model, bad.window, err)
-		}
-	}
-}
-
-// A recorded window merges into the row one key at a time: concurrent
-// discovery writers cannot drop each other's entries, and an
-// out-of-range figure is never persisted.
-func TestRecordDiscoveredWindowMergesSingleKey(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	seedProvider(t, sqlDB, "prov-1", "https://api.example.com/v1")
-	seedProviderKey(t, sqlDB, "prov-1", "sk-test")
-	ctx := context.Background()
-
-	if _, err := sqlDB.ExecContext(ctx,
-		`UPDATE providers SET discovered_context_windows = '{"older-model":100}' WHERE id = 'prov-1'`); err != nil {
-		t.Fatalf("seed windows: %v", err)
-	}
-	if err := svc.RecordDiscoveredWindow(ctx, "prov-1", "newer-model", 8192); err != nil {
-		t.Fatalf("RecordDiscoveredWindow: %v", err)
-	}
-
-	read := func() map[string]int {
-		t.Helper()
-		var raw string
-		if err := sqlDB.QueryRowContext(ctx,
-			`SELECT discovered_context_windows FROM providers WHERE id = 'prov-1'`).Scan(&raw); err != nil {
-			t.Fatalf("read windows: %v", err)
-		}
-		var got map[string]int
-		if err := json.Unmarshal([]byte(raw), &got); err != nil {
-			t.Fatalf("parse windows %q: %v", raw, err)
-		}
-		return got
-	}
-
-	want := map[string]int{"older-model": 100, "newer-model": 8192}
-	if got := read(); !maps.Equal(got, want) {
-		t.Fatalf("windows = %v, want %v — the single-key write must merge", got, want)
-	}
-
-	// A stated figure past the ceiling is dropped, never persisted.
-	if err := svc.RecordDiscoveredWindow(ctx, "prov-1", "bad-model", 9_999_999_999); err != nil {
-		t.Fatalf("RecordDiscoveredWindow oversized: %v", err)
-	}
-	if got := read(); !maps.Equal(got, want) {
-		t.Fatalf("windows = %v, want %v — an out-of-range figure must not persist", got, want)
-	}
-}
-
 // Nothing knows a model's window: resolution answers zero rather than
 // guessing a capacity — and never fails the run, because prompt runs
 // consume no window; only window-aware paths (the compact lane) name the
@@ -317,17 +237,12 @@ func TestRecordDiscoveredWindowMergesSingleKey(t *testing.T) {
 func TestResolveModelUnknownWindowIsZero(t *testing.T) {
 	// A local listing that states nothing: even the live tier is
 	// exercised and misses without leaving the machine.
-	listing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"other/model"}]}`))
-	}))
-	t.Cleanup(listing.Close)
-	sqlDB, svc := resolverDB(t, nil)
-	seedProvider(t, sqlDB, "prov-1", listing.URL)
-	seedProviderKey(t, sqlDB, "prov-1", "sk-test")
+	sqlDB, api, svc := resolverDB(t, nil)
+	sess := openaiFixture(t, testprovider.ModelSpec{ID: "other/model"})
+	id := saveProvider(t, api, sess, "openai", "sk-test")
 
 	resolved, err := svc.ResolveModel(context.Background(),
-		&apitypes.ModelEntry{ID: "nobody/unknown", ProviderID: "prov-1"})
+		&apitypes.ModelEntry{ID: "nobody/unknown", ProviderID: id})
 	if err != nil {
 		t.Fatalf("ResolveModel unknown window must not fail the run: %v", err)
 	}
@@ -338,7 +253,7 @@ func TestResolveModelUnknownWindowIsZero(t *testing.T) {
 	// The default-model branch answers the same way: a set default
 	// whose model nobody sized resolves to zero, not an error.
 	if _, err := sqlDB.ExecContext(context.Background(),
-		`INSERT INTO default_model (id, model, provider_id) VALUES (1, 'nobody/unknown', 'prov-1')`,
+		`INSERT INTO default_model (id, model, provider_id) VALUES (1, 'nobody/unknown', '`+id+`')`,
 	); err != nil {
 		t.Fatalf("seed default model: %v", err)
 	}
@@ -352,7 +267,7 @@ func TestResolveModelUnknownWindowIsZero(t *testing.T) {
 }
 
 func TestResolveModelNilWithoutDefaultFails(t *testing.T) {
-	_, svc := resolverDB(t, nil)
+	_, _, svc := resolverDB(t, nil)
 	got, err := svc.ResolveModel(context.Background(), nil)
 	if err == nil || got != (backend.ResolvedModel{}) {
 		t.Fatalf("ResolveModel nil entry, no default = (%+v, %v), want zero value and an error", got, err)
@@ -370,12 +285,12 @@ func TestResolveModelNilWithoutDefaultFails(t *testing.T) {
 }
 
 func TestResolveModelNilFollowsDefault(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	seedProvider(t, sqlDB, "prov-1", "https://api.example.com/v1")
-	seedProviderKey(t, sqlDB, "prov-1", "sk-test")
-	seedProviderModels(t, sqlDB, "prov-1", `[{"id":"glm-4.7","contextWindow":131072}]`)
+	sqlDB, api, svc := resolverDB(t, nil)
+	sess := openaiFixture(t)
+	id := saveProvider(t, api, sess, "openai", "sk-test")
+	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":131072}]`)
 	if _, err := sqlDB.ExecContext(context.Background(),
-		`INSERT INTO default_model (id, model, provider_id) VALUES (1, 'glm-4.7', 'prov-1')`,
+		`INSERT INTO default_model (id, model, provider_id) VALUES (1, 'glm-4.7', '`+id+`')`,
 	); err != nil {
 		t.Fatalf("seed default model: %v", err)
 	}
@@ -385,10 +300,11 @@ func TestResolveModelNilFollowsDefault(t *testing.T) {
 		t.Fatalf("ResolveModel nil entry with default: %v", err)
 	}
 	want := backend.ResolvedModel{
-		ProviderID:          "prov-1",
-		BaseURL:             "https://api.example.com/v1",
+		ProviderID:          id,
+		BaseURL:             sess.URL(),
 		APIKey:              "sk-test",
 		Model:               "glm-4.7",
+		ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
 		ContextWindowTokens: 131072,
 	}
 	if got != want {
@@ -397,18 +313,226 @@ func TestResolveModelNilFollowsDefault(t *testing.T) {
 }
 
 func TestResolveModelUnknownProviderFails(t *testing.T) {
-	_, svc := resolverDB(t, nil)
+	_, _, svc := resolverDB(t, nil)
 	entry := &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "missing-prov"}
 	if got, err := svc.ResolveModel(context.Background(), entry); err == nil || got != (backend.ResolvedModel{}) {
 		t.Fatalf("ResolveModel unknown provider = (%+v, %v), want zero value and an error", got, err)
 	}
 }
 
-func TestResolveModelKeylessProviderFails(t *testing.T) {
-	sqlDB, svc := resolverDB(t, nil)
-	seedProvider(t, sqlDB, "prov-2", "https://api.example.com/v1")
+// A vault entry that cannot open stays a failure.
+func TestResolveModelBrokenVaultEntryFails(t *testing.T) {
+	sqlDB, api, svc := resolverDB(t, nil)
+	sess := openaiFixture(t)
+	id := saveProvider(t, api, sess, "openai", "sk-test")
+	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":8192}]`)
+	// A corrupted envelope is not a state the API can produce: direct
+	// SQL write.
+	if _, err := sqlDB.ExecContext(context.Background(),
+		`UPDATE vault_entries SET envelope = 'not-a-sealed-envelope' WHERE name = ?`,
+		providers.ProviderEntryName(id)); err != nil {
+		t.Fatalf("corrupt vault entry: %v", err)
+	}
 	if got, err := svc.ResolveModel(context.Background(),
-		&apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "prov-2"}); err == nil || got != (backend.ResolvedModel{}) {
-		t.Fatalf("ResolveModel keyless provider = (%+v, %v), want zero value and an error", got, err)
+		&apitypes.ModelEntry{ID: "glm-4.7", ProviderID: id}); err == nil || got != (backend.ResolvedModel{}) {
+		t.Fatalf("ResolveModel broken vault = (%+v, %v), want zero value and an error", got, err)
+	}
+}
+
+// A keyless provider resolves: no vault entry means the bridges pass
+// the empty key and the SDK defaults apply.
+func TestResolveModelKeylessProviderResolves(t *testing.T) {
+	_, api, svc := resolverDB(t, nil)
+	sess := openaiFixture(t)
+	id := saveProvider(t, api, sess, "openai", "")
+	// A declared window keeps resolution local: no listing fetch.
+	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":8192}]`)
+	got, err := svc.ResolveModel(context.Background(),
+		&apitypes.ModelEntry{ID: "glm-4.7", ProviderID: id})
+	if err != nil {
+		t.Fatalf("ResolveModel keyless provider: %v", err)
+	}
+	if got.APIKey != "" {
+		t.Errorf("APIKey = %q, want empty", got.APIKey)
+	}
+	if got.ContextWindowTokens != 8192 {
+		t.Errorf("window = %d, want the declared 8192", got.ContextWindowTokens)
+	}
+}
+
+// Anthropic limits: the catalog's context and output answer without a
+// listing fetch, and the protocol rides the result.
+func TestResolveModelAnthropicCatalogLimits(t *testing.T) {
+	snapshot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"p":{"models":{"claude-x":{"limit":{"context":200000,"output":64000}}}}}`))
+	}))
+	t.Cleanup(snapshot.Close)
+	catalog, err := modelcatalog.Load(snapshot.URL, "", zerolog.Nop())
+	if err != nil {
+		t.Fatalf("catalog Load: %v", err)
+	}
+	sqlDB, _, svc := resolverDB(t, catalog)
+	// Unreachable on purpose: the catalog must answer before any fetch.
+	// A dead base URL must be stored without a probe: direct insert.
+	seedProvider(t, sqlDB, "prov-3", "http://127.0.0.1:1/v1")
+	seedProviderProtocol(t, sqlDB, "prov-3", "anthropic")
+
+	got, err := svc.ResolveModel(context.Background(),
+		&apitypes.ModelEntry{ID: "claude-x", ProviderID: "prov-3"})
+	if err != nil {
+		t.Fatalf("ResolveModel: %v", err)
+	}
+	if got.ProviderProtocol != apitypes.ProviderProtocolAnthropic {
+		t.Errorf("protocol = %q, want anthropic", got.ProviderProtocol)
+	}
+	if got.ContextWindowTokens != 200000 || got.MaxOutputTokens != 64000 {
+		t.Errorf("limits = (%d context, %d output), want (200000, 64000) from the catalog",
+			got.ContextWindowTokens, got.MaxOutputTokens)
+	}
+}
+
+// One Anthropic listing page supplies both limits when the catalog
+// knows neither.
+func TestResolveModelAnthropicListingLimits(t *testing.T) {
+	_, api, svc := resolverDB(t, nil)
+	sess := anthropicFixture(t, testprovider.ModelSpec{ID: "claude-y", Context: 200000, Output: 64000})
+	id := saveProvider(t, api, sess, "anthropic", "")
+
+	got, err := svc.ResolveModel(context.Background(),
+		&apitypes.ModelEntry{ID: "claude-y", ProviderID: id})
+	if err != nil {
+		t.Fatalf("ResolveModel: %v", err)
+	}
+	if got.ContextWindowTokens != 200000 || got.MaxOutputTokens != 64000 {
+		t.Errorf("limits = (%d context, %d output), want both from the listing",
+			got.ContextWindowTokens, got.MaxOutputTokens)
+	}
+}
+
+// A listing that names no output cap leaves MaxOutputTokens zero, so
+// construction applies its fallback; the context still resolves.
+func TestResolveModelAnthropicMissingOutput(t *testing.T) {
+	_, api, svc := resolverDB(t, nil)
+	sess := anthropicFixture(t, testprovider.ModelSpec{ID: "claude-z", Context: 200000})
+	id := saveProvider(t, api, sess, "anthropic", "")
+
+	got, err := svc.ResolveModel(context.Background(),
+		&apitypes.ModelEntry{ID: "claude-z", ProviderID: id})
+	if err != nil {
+		t.Fatalf("ResolveModel: %v", err)
+	}
+	if got.ContextWindowTokens != 200000 {
+		t.Errorf("context = %d, want 200000", got.ContextWindowTokens)
+	}
+	if got.MaxOutputTokens != 0 {
+		t.Errorf("output = %d, want 0 (construction applies the fallback)", got.MaxOutputTokens)
+	}
+}
+
+// OpenAI never carries an output cap, even when the catalog states one.
+func TestResolveModelOpenAIOmitsOutput(t *testing.T) {
+	snapshot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"p":{"models":{"openai/gpt-4o":{"limit":{"context":128000,"output":16384}}}}}`))
+	}))
+	t.Cleanup(snapshot.Close)
+	catalog, err := modelcatalog.Load(snapshot.URL, "", zerolog.Nop())
+	if err != nil {
+		t.Fatalf("catalog Load: %v", err)
+	}
+	sqlDB, _, svc := resolverDB(t, catalog)
+	seedProvider(t, sqlDB, "prov-6", "http://127.0.0.1:1/v1")
+
+	got, err := svc.ResolveModel(context.Background(),
+		&apitypes.ModelEntry{ID: "openai/gpt-4o", ProviderID: "prov-6"})
+	if err != nil {
+		t.Fatalf("ResolveModel: %v", err)
+	}
+	if got.ContextWindowTokens != 128000 {
+		t.Errorf("context = %d, want 128000 from the catalog", got.ContextWindowTokens)
+	}
+	if got.MaxOutputTokens != 0 {
+		t.Errorf("output = %d, want 0 (OpenAI leaves max_output_tokens unset)", got.MaxOutputTokens)
+	}
+}
+
+// Anthropic limits: the declared context override never touches the
+// output cap, a missing context stays zero (the 32,000 request fallback
+// belongs to construction), one listing fetch supplies both limits, and
+// the cache is scoped by protocol.
+func TestResolveModelAnthropicLimits(t *testing.T) {
+	// One base URL must answer both /v1/models and /models here: the
+	// cache is pinned as scoped by protocol on a shared URL, and a
+	// fixture session speaks one protocol. This server stays ad-hoc.
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"claude-both","max_input_tokens":200000,"max_tokens":64000},` +
+				`{"id":"claude-out","max_input_tokens":null,"max_tokens":32000}` +
+				`],"has_more":false}`))
+		case "/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-both","context_length":1000}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	sqlDB, _, svc := resolverDB(t, nil)
+	seedProvider(t, sqlDB, "prov-ant", srv.URL)
+	seedProviderProtocol(t, sqlDB, "prov-ant", "anthropic")
+	seedProviderModels(t, sqlDB, "prov-ant", `[{"id":"claude-both","contextWindow":128000}]`)
+	seedProvider(t, sqlDB, "prov-oai", srv.URL)
+
+	resolve := func(providerID, model string) backend.ResolvedModel {
+		t.Helper()
+		got, err := svc.ResolveModel(context.Background(),
+			&apitypes.ModelEntry{ID: model, ProviderID: providerID})
+		if err != nil {
+			t.Fatalf("ResolveModel %s/%s: %v", providerID, model, err)
+		}
+		return got
+	}
+
+	both := resolve("prov-ant", "claude-both")
+	if both.ContextWindowTokens != 128000 {
+		t.Errorf("context = %d, want the declared 128000", both.ContextWindowTokens)
+	}
+	if both.MaxOutputTokens != 64000 {
+		t.Errorf("output = %d, want the listing's 64000 (the override never touches it)", both.MaxOutputTokens)
+	}
+
+	out := resolve("prov-ant", "claude-out")
+	if out.ContextWindowTokens != 0 {
+		t.Errorf("context for an output-only model = %d, want 0 (no guessed window)", out.ContextWindowTokens)
+	}
+	if out.MaxOutputTokens != 32000 {
+		t.Errorf("output = %d, want the listing's 32000", out.MaxOutputTokens)
+	}
+
+	// One fetch served both limits; the cached listing answers again.
+	before := hits.Load()
+	if before != 1 {
+		t.Fatalf("listing hits = %d after the first resolutions, want 1", before)
+	}
+	resolve("prov-ant", "claude-both")
+	if got := hits.Load(); got != before {
+		t.Errorf("listing hits = %d after a cached resolution, want %d", got, before)
+	}
+
+	// The cache key carries the protocol: the OpenAI row fetches its own
+	// route for the same URL and keeps OpenAI's zero output cap.
+	oai := resolve("prov-oai", "claude-both")
+	if oai.ContextWindowTokens != 1000 {
+		t.Errorf("openai context = %d, want the /models listing's 1000", oai.ContextWindowTokens)
+	}
+	if oai.MaxOutputTokens != 0 {
+		t.Errorf("openai output = %d, want 0 (Responses sets no cap)", oai.MaxOutputTokens)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("listing hits = %d, want 2 (one fetch per protocol)", got)
 	}
 }

@@ -2,6 +2,7 @@ package gateway_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -14,7 +15,6 @@ import (
 	"os"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -27,6 +27,8 @@ import (
 	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // Frame plumbing: every read and write runs on its own deadline, so a
@@ -199,10 +201,11 @@ func sendPrompt(t *testing.T, conn *coderws.Conn, agentID, requestID, content st
 	return res.ItemID
 }
 
-// driveRun submits one prompt and waits for its committed answer.
-func driveRun(t *testing.T, conn *coderws.Conn, agentID, requestID, content string) apitypes.LifecycleEvent {
+// driveRun submits one prompt on a synchronized connection — the
+// registered selection carries it — and waits for its committed answer.
+func driveRun(t *testing.T, conn *coderws.Conn, agentID, requestID, content string, model map[string]string) apitypes.LifecycleEvent {
 	t.Helper()
-	itemID := sendPrompt(t, conn, agentID, requestID, content, nil)
+	itemID := sendPrompt(t, conn, agentID, requestID, content, model)
 	terminal := readTerminal(t, conn, itemID)
 	if terminal.Outcome != apitypes.ItemCompleted {
 		t.Fatalf("run %s did not complete: outcome %q, rows %+v", requestID, terminal.Outcome, terminal.Rows)
@@ -256,25 +259,34 @@ func dialServer(t *testing.T, url string) (*coderws.Conn, context.Context) {
 // testMasterKey mirrors the binary's key shape for backend.New.
 var testMasterKey = []byte("0123456789abcdef0123456789abcdef")
 
-// journalBackend opens a migrated in-memory store, builds the real
-// backend over it, and seeds the named agents — the shape of
-// run_context_test.go's contextBackend. The store's foreign keys
-// require the agent and thread rows before anything commits.
-func journalBackend(t *testing.T, agentIDs ...string) (*sql.DB, *backend.RunService) {
+// journalStack is one booted backend for the gateway tests: the store,
+// the control-plane API a provider registration posts to, and the run
+// service the gateway's seams bind.
+type journalStack struct {
+	sqlDB *sql.DB
+	api   http.Handler
+	runs  *backend.RunService
+}
+
+// newJournalStack opens a migrated in-memory store, builds the real
+// backend over it keeping the control-plane handler, and seeds the named
+// agents — the shape of the lane tests' contextStack. The store's foreign
+// keys require the agent and thread rows before anything commits.
+func newJournalStack(t *testing.T, agentIDs ...string) *journalStack {
 	t.Helper()
 	sqlDB, err := sqlstore.OpenSQLite(":memory:")
 	if err != nil {
 		t.Fatalf("opening store failed: %v", err)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	api, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
 	if err != nil {
 		t.Fatalf("building backend failed: %v", err)
 	}
 	for _, agentID := range agentIDs {
 		seedAgent(t, sqlDB, agentID)
 	}
-	return sqlDB, runs
+	return &journalStack{sqlDB: sqlDB, api: api, runs: runs}
 }
 
 // seedAgent inserts one agent with an active thread — the minimum the
@@ -328,17 +340,21 @@ type journalGateway struct {
 	runs  *backend.RunService
 }
 
-// dialJournalGateway builds a gateway over a fresh in-memory backend
-// and serves it. cfg gets Journal injected unless it already carries
-// one (tests may wrap the service); the named agents are seeded.
-func dialJournalGateway(t *testing.T, cfg *gateway.Config, agentIDs ...string) *journalGateway {
+// dialGatewayOver builds and serves one gateway over a pre-booted
+// backend stack: cfg gets Journal and ActiveThreadID injected unless it
+// already carries them (tests may wrap the service); the model and
+// thread seams stay the caller's — a test that wants the missing-seam
+// failure binds neither.
+func dialGatewayOver(t *testing.T, s *journalStack, cfg *gateway.Config) *journalGateway {
 	t.Helper()
-	sqlDB, runs := journalBackend(t, agentIDs...)
 	if cfg == nil {
 		cfg = &gateway.Config{}
 	}
 	if cfg.Journal == nil {
-		cfg.Journal = runs
+		cfg.Journal = s.runs
+	}
+	if cfg.ActiveThreadID == nil {
+		cfg.ActiveThreadID = s.runs.ActiveThreadID
 	}
 	handler, err := gateway.New(cfg, zerolog.Nop())
 	if err != nil {
@@ -346,7 +362,14 @@ func dialJournalGateway(t *testing.T, cfg *gateway.Config, agentIDs ...string) *
 	}
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	return &journalGateway{url: server.URL, sqlDB: sqlDB, runs: runs}
+	return &journalGateway{url: server.URL, sqlDB: s.sqlDB, runs: s.runs}
+}
+
+// dialJournalGateway is dialGatewayOver over a fresh backend stack with
+// the named agents seeded.
+func dialJournalGateway(t *testing.T, cfg *gateway.Config, agentIDs ...string) *journalGateway {
+	t.Helper()
+	return dialGatewayOver(t, newJournalStack(t, agentIDs...), cfg)
 }
 
 // dial opens one more client connection to the gateway.
@@ -408,114 +431,207 @@ func journalEvents(t *testing.T, runs *backend.RunService, agentID string, after
 	return events
 }
 
-// sseFrame renders one chat.completion.chunk SSE payload.
-func sseFrame(delta string) string {
-	payload := map[string]any{
-		"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 0,
-		"model": "test-model",
-		"choices": []any{map[string]any{
-			"index": 0, "finish_reason": nil,
-			"delta": map[string]any{"role": "assistant", "content": delta},
-		}},
-	}
-	raw, _ := json.Marshal(payload)
-	return string(raw)
+// scriptedModel is one fake provider session on the fixture: its base URL,
+// the model calls it recorded, and its gates.
+type scriptedModel struct {
+	*testprovidertest.Provider
 }
 
-// scriptedLLM serves one scripted SSE answer per request, in order,
-// holding the last entry once the script runs out.
-func scriptedLLM(t *testing.T, answers ...string) *httptest.Server {
+// newScriptedModel starts a fixture session and loads its script.
+func newScriptedModel(t *testing.T, replies ...testprovider.Reply) scriptedModel {
 	t.Helper()
-	var mu sync.Mutex
-	next := 0
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		i := next
-		if i >= len(answers) {
-			i = len(answers) - 1
-		} else {
-			next++
-		}
-		mu.Unlock()
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte("data: " + sseFrame(answers[i]) + "\n\n"))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	t.Cleanup(s.Close)
-	return s
+	return scriptedModel{Provider: testprovidertest.Session(t, replies...)}
 }
 
-// fixedResolver resolves every selection to the given endpoint.
-func fixedResolver(url string) func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-	return func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		return backend.ResolvedModel{BaseURL: url, APIKey: "sk-test", Model: "test-model"}, nil
+// bodies returns the recorded model-call bodies.
+func (s scriptedModel) bodies() []string {
+	calls := s.ModelCalls()
+	out := make([]string, 0, len(calls))
+	for _, r := range calls {
+		out = append(out, r.Body)
+	}
+	return out
+}
+
+// scriptedLLM serves one scripted text answer per request, in order, holding
+// the last answer for a few further calls.
+func scriptedLLM(t *testing.T, answers ...string) scriptedModel {
+	t.Helper()
+	replies := make([]testprovider.Reply, 0, len(answers)+3)
+	for _, answer := range answers {
+		replies = append(replies, testprovider.TextStream("resp", "final_answer", answer))
+	}
+	last := answers[len(answers)-1]
+	for range 3 {
+		replies = append(replies, testprovider.TextStream("resp-held", "final_answer", last))
+	}
+	return newScriptedModel(t, replies...)
+}
+
+// registerGatewayProvider adds one fixture through the backend's own
+// control-plane API — the same POST /providers the stack harness uses —
+// and returns the selection a prompt submits.
+func registerGatewayProvider(t *testing.T, api http.Handler, baseURL string) apitypes.ModelEntry {
+	t.Helper()
+	body, err := json.Marshal(apitypes.CreateProviderRequest{
+		Name:     "gateway-stack-openai",
+		BaseURL:  baseURL,
+		Protocol: string(apitypes.ProviderProtocolOpenAI),
+		APIKey:   "sk-test",
+	})
+	if err != nil {
+		t.Fatalf("marshal provider failed: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/providers", bytes.NewReader(body))
+	api.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("provider registration failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created apitypes.CreateProviderResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decoding provider failed: %v", err)
+	}
+	if created.ID == "" {
+		t.Fatal("registration must mint a provider id")
+	}
+	return apitypes.ModelEntry{ProviderID: created.ID, ID: "test-model"}
+}
+
+// readErrorEvent drains frames until the transient error frame and
+// returns its payload — the report shape pre-start failures take.
+func readErrorEvent(t *testing.T, conn *coderws.Conn) wstypes.ErrorEvent {
+	t.Helper()
+	for {
+		ev := readEvent(t, conn)
+		if ev.Type != wstypes.EventTypeError {
+			continue
+		}
+		return payload[wstypes.ErrorEvent](t, ev)
 	}
 }
 
 // With no model resolver bound, the run fails at message level. The
-// failure is durable now: a terminal lifecycle event carries the error
-// row, so every device — live or resynchronizing — sees the same fact.
+// failure precedes the durable start, so no row can carry it: the
+// transient error frame is the report, and the item settles failed — a
+// restart must not resurrect a prompt the lane can never serve.
 func TestPromptWithoutResolverEmitsError(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "_superagent")
+	s := newJournalStack(t, "_superagent")
+	// The real thread seam is bound so the missing resolver is the one
+	// failing seam.
+	g := dialGatewayOver(t, s, &gateway.Config{GetAgentThread: s.runs.GetAgentThread})
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
 	itemID := sendPrompt(t, conn, "_superagent", "r1", "hello", nil)
 
-	terminal := readTerminal(t, conn, itemID)
-	if terminal.Outcome != apitypes.ItemFailed {
-		t.Fatalf("expected a failed outcome, got %q", terminal.Outcome)
+	errEv := readErrorEvent(t, conn)
+	if errEv.RunID != itemID {
+		t.Fatalf("error frame run id = %q, want the submitted item %q", errEv.RunID, itemID)
 	}
-	if len(terminal.Rows) != 1 || terminal.Rows[0].Role != apitypes.ThreadRoleError {
-		t.Fatalf("expected one error row on the terminal event, got %+v", terminal.Rows)
+	if errEv.Message != "no model resolver configured" {
+		t.Fatalf("error frame should name the missing resolver, got %q", errEv.Message)
 	}
-	if terminal.Rows[0].Content != "no model resolver configured" {
-		t.Fatalf("error row should name the missing resolver, got %q", terminal.Rows[0].Content)
+
+	// Nothing was written to the thread; the item is settled failed.
+	var rows int
+	if err := g.sqlDB.QueryRow(
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = '_superagent'`).Scan(&rows); err != nil {
+		t.Fatalf("count thread rows: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("stored rows = %d, want none before the start", rows)
+	}
+	var state string
+	if err := g.sqlDB.QueryRow(
+		`SELECT state FROM queue_items WHERE id = ?`, itemID).Scan(&state); err != nil {
+		t.Fatalf("read item state: %v", err)
+	}
+	if state != "failed" {
+		t.Fatalf("item state = %q, want failed", state)
 	}
 }
 
 // The thread source is required, like the resolver: with no
-// GetAgentThread bound there is no working context to run on, and the
-// run fails at message level with a durable error row.
+// GetAgentThread bound there is no working context to run on, the item
+// settles failed with no row written, and the cause rides the wire.
 func TestPromptWithoutThreadSourceFailsRun(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{}, "_superagent")
+	// The real resolver is bound so the thread source is the one missing
+	// seam; no provider is registered and the run fails before the model.
+	s := newJournalStack(t, "_superagent")
+	g := dialGatewayOver(t, s, &gateway.Config{ResolveModel: s.runs.ResolveModel})
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
 	itemID := sendPrompt(t, conn, "_superagent", "r1", "hello", nil)
 
-	terminal := readTerminal(t, conn, itemID)
-	if terminal.Outcome != apitypes.ItemFailed {
-		t.Fatalf("expected a failed outcome, got %q", terminal.Outcome)
+	errEv := readErrorEvent(t, conn)
+	if errEv.RunID != itemID {
+		t.Fatalf("error frame run id = %q, want the submitted item %q", errEv.RunID, itemID)
 	}
-	if len(terminal.Rows) != 1 || terminal.Rows[0].Content == "" {
-		t.Fatalf("expected one error row on the terminal event, got %+v", terminal.Rows)
+	if !strings.Contains(errEv.Message, "no thread source configured") {
+		t.Fatalf("error frame should name the missing thread source, got %q", errEv.Message)
 	}
-	if !strings.Contains(terminal.Rows[0].Content, "no thread source configured") {
-		t.Fatalf("error row should name the missing thread source, got %q", terminal.Rows[0].Content)
+	var rows int
+	if err := g.sqlDB.QueryRow(
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = '_superagent'`).Scan(&rows); err != nil {
+		t.Fatalf("count thread rows: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("stored rows = %d, want none before the start", rows)
+	}
+	var state string
+	if err := g.sqlDB.QueryRow(
+		`SELECT state FROM queue_items WHERE id = ?`, itemID).Scan(&state); err != nil {
+		t.Fatalf("read item state: %v", err)
+	}
+	if state != "failed" {
+		t.Fatalf("item state = %q, want failed", state)
 	}
 }
 
 func TestPromptResolverErrorReachesWire(t *testing.T) {
-	resolve := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		return backend.ResolvedModel{}, errors.New("read provider p-1: no rows in result set")
-	}
-	g := dialJournalGateway(t, &gateway.Config{ResolveModel: resolve, GetAgentThread: emptyThread}, "_superagent")
+	// The real resolver over a store with no provider row: the
+	// resolution failure itself is the scenario under test.
+	s := newJournalStack(t, "_superagent")
+	g := dialGatewayOver(t, s, &gateway.Config{
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
+	})
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
-	itemID := sendPrompt(t, conn, "_superagent", "r1", "hello", nil)
+	itemID := sendPrompt(t, conn, "_superagent", "r1", "hello",
+		map[string]string{"id": "test-model", "provider_id": "p-1"})
 
 	// A resolver failure — provider missing from the store — reaches
-	// the submitting connection as the failed item's error row.
-	terminal := readTerminal(t, conn, itemID)
-	if terminal.Outcome != apitypes.ItemFailed || len(terminal.Rows) != 1 {
-		t.Fatalf("expected a failed outcome with one error row, got %q %+v", terminal.Outcome, terminal.Rows)
+	// the submitting connection as the run's transient error frame.
+	errEv := readErrorEvent(t, conn)
+	if errEv.RunID != itemID {
+		t.Fatalf("error frame run id = %q, want the submitted item %q", errEv.RunID, itemID)
 	}
-	if !strings.Contains(terminal.Rows[0].Content, "read provider p-1") {
-		t.Fatalf("error row should carry the resolver failure, got %q", terminal.Rows[0].Content)
+	if !strings.Contains(errEv.Message, "read provider p-1") {
+		t.Fatalf("error frame should carry the resolver failure, got %q", errEv.Message)
+	}
+
+	// The failure precedes the durable start: nothing was written to the
+	// thread and the item is settled failed — a restart must not
+	// resurrect a prompt the lane can never serve.
+	var rows int
+	if err := g.sqlDB.QueryRow(
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = '_superagent'`).Scan(&rows); err != nil {
+		t.Fatalf("count thread rows: %v", err)
+	}
+	if rows != 0 {
+		t.Fatalf("stored rows = %d, want none before the start", rows)
+	}
+	var state string
+	if err := g.sqlDB.QueryRow(
+		`SELECT state FROM queue_items WHERE id = ?`, itemID).Scan(&state); err != nil {
+		t.Fatalf("read item state: %v", err)
+	}
+	if state != "failed" {
+		t.Fatalf("item state = %q, want failed", state)
 	}
 }
 
@@ -524,7 +640,7 @@ func TestPromptResolverErrorReachesWire(t *testing.T) {
 // connections registered before this one (the frame is captured before
 // the synchronizing connection itself joins).
 func TestSyncReadyReportsIdleLane(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "_superagent")
+	g := dialJournalGateway(t, nil, "_superagent")
 	conn := g.dial(t)
 	ready := syncConn(t, conn, "_superagent")
 
@@ -546,7 +662,7 @@ func TestSyncReadyReportsIdleLane(t *testing.T) {
 // A sync frame binds the socket to one agent exactly like a prompt: a
 // cross-agent frame afterwards is rejected, not a silent re-bind.
 func TestSyncBindsAgentLikePrompt(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "agent-a", "agent-b")
+	g := dialJournalGateway(t, nil, "agent-a", "agent-b")
 	conn := g.dial(t)
 	if ready := syncConn(t, conn, "agent-a"); ready.Cursor == "" {
 		t.Fatal("sync_ready should carry a cursor")
@@ -588,26 +704,20 @@ func TestSyncBindsAgentLikePrompt(t *testing.T) {
 // The pin holds the model mid-stream, sends the cross-agent interrupt,
 // and requires A's answer to settle normally.
 func TestInterruptBindsAgentLikePrompt(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	finishStream := func() { releaseOnce.Do(func() { close(release) }) }
-	defer finishStream()
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		close(started)
-		<-release
-		_, _ = w.Write([]byte("data: " + sseFrame("unstopped") + "\n\n"))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	defer llm.Close()
+	// The model call is held at the mock until the gate opens: the
+	// cross-agent interrupt travels while the model is in flight.
+	model := newScriptedModel(t,
+		testprovider.Gate("go"),
+		testprovider.TextStream("resp", "final_answer", "unstopped"))
 
-	g := dialJournalGateway(t, &gateway.Config{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-	}, "agent-a", "agent-b")
+	// One registered provider behind the real resolver: the model call
+	// runs the registered endpoint, so the interrupt's timing is real.
+	s := newJournalStack(t, "agent-a", "agent-b")
+	entry := registerGatewayProvider(t, s.api, model.URL())
+	g := dialGatewayOver(t, s, &gateway.Config{
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
+	})
 	// One gateway, two sockets: connA drives agent A's run, connB is
 	// bound to agent B — the cross-agent frame travels one manager.
 	connA := g.dial(t)
@@ -616,17 +726,20 @@ func TestInterruptBindsAgentLikePrompt(t *testing.T) {
 	syncConn(t, connB, "agent-b")
 
 	// Start agent A's run on connA and wait for the model call.
-	itemID := sendPrompt(t, connA, "agent-a", "r1", "hi", nil)
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("model call never started")
+	itemID := sendPrompt(t, connA, "agent-a", "r1", "hi",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
+	deadline := time.Now().Add(5 * time.Second)
+	for model.ModelCallCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("model call never started")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// connB is bound to agent B: its interrupt for agent A is a
 	// cross-agent frame and must be dropped, not forwarded.
 	writeFrame(t, connB, map[string]string{"type": "interrupt", "agent_id": "agent-a"})
-	finishStream()
+	model.OpenGate("go")
 
 	// A's run settles normally: the terminal event is a completion
 	// carrying the reply, not a stop and not a failure.
@@ -643,7 +756,7 @@ func TestInterruptBindsAgentLikePrompt(t *testing.T) {
 // over-length prompts are rejected through queue_result with no queue
 // state change, and admitted content is trimmed.
 func TestPromptContentValidated(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "_superagent")
+	g := dialJournalGateway(t, nil, "_superagent")
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
@@ -706,27 +819,27 @@ func TestPromptContentValidated(t *testing.T) {
 // item and the in-flight prefix, before the chunks still to come. The
 // prefix's sequence is what the next chunk continues.
 func TestSyncHandshakeMidRunJoinsPrefix(t *testing.T) {
-	release := make(chan struct{})
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte("data: " + sseFrame("par ") + "\n\n"))
-		flusher.Flush()
-		<-release
-		_, _ = w.Write([]byte("data: " + sseFrame("tial") + "\n\n"))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-	}))
-	defer llm.Close()
+	// One answer in two deltas; the second waits on a gate, so the
+	// device below joins while "par " is the whole streamed prefix.
+	events := testprovider.MessageItemEvents(0, "msg_1", "final_answer", "par ", "tial")
+	events[3].Hold = "mid" // the second delta
+	model := newScriptedModel(t, testprovider.Stream(
+		append(append([]testprovider.Event{testprovider.CreatedEvent("resp")}, events...),
+			testprovider.CompletedEvent("resp", testprovider.Usage{Input: 12, Output: 3}))...))
 
-	g := dialJournalGateway(t, &gateway.Config{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-	}, "_superagent")
+	// One registered provider behind the real resolver: the run's model
+	// call is the registered endpoint's.
+	s := newJournalStack(t, "_superagent")
+	entry := registerGatewayProvider(t, s.api, model.URL())
+	g := dialGatewayOver(t, s, &gateway.Config{
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
+	})
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
 
-	itemID := sendPrompt(t, conn1, "_superagent", "r1", "hello", nil)
+	itemID := sendPrompt(t, conn1, "_superagent", "r1", "hello",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 
 	// conn1 confirms the first chunk is on the wire; the prefix is now
 	// replayable state.
@@ -797,7 +910,7 @@ func TestSyncHandshakeMidRunJoinsPrefix(t *testing.T) {
 		t.Fatalf("ready lane must report the active run: %+v", ready.Lane)
 	}
 
-	close(release)
+	model.OpenGate("mid")
 
 	// The live remainder follows the prefix: one more chunk continuing
 	// the sequence, then the settled answer.
@@ -827,7 +940,7 @@ func TestSyncHandshakeMidRunJoinsPrefix(t *testing.T) {
 // The request context is cancelled mid-connection, exactly what a
 // draining server does to its long-lived handlers.
 func TestShutdownClosesConnectionsGoingAway(t *testing.T) {
-	gw, err := gateway.New(&gateway.Config{GetAgentThread: emptyThread}, zerolog.Nop())
+	gw, err := gateway.New(&gateway.Config{}, zerolog.Nop())
 	if err != nil {
 		t.Fatalf("New failed: %v", err)
 	}
@@ -857,7 +970,7 @@ func TestShutdownClosesConnectionsGoingAway(t *testing.T) {
 // The live lane reports the submitted model while a run is in progress: the
 // working broadcast carries it.
 func TestLiveLaneReportsModel(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "_superagent")
+	g := dialJournalGateway(t, nil, "_superagent")
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
@@ -888,10 +1001,7 @@ func TestLiveLaneReportsModel(t *testing.T) {
 // it the whole time (the client auto-pongs; a missed pong closes us).
 func TestIdleConnectionSurvivesKeepalive(t *testing.T) {
 	interval := 50 * time.Millisecond
-	g := dialJournalGateway(t, &gateway.Config{
-		PingInterval:   interval,
-		GetAgentThread: emptyThread,
-	}, "_superagent")
+	g := dialJournalGateway(t, &gateway.Config{PingInterval: interval}, "_superagent")
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
@@ -910,7 +1020,7 @@ func TestIdleConnectionSurvivesKeepalive(t *testing.T) {
 // within one ping cycle + pong wait.
 func TestDeadPeerReaped(t *testing.T) {
 	interval := 50 * time.Millisecond
-	cfg := &gateway.Config{PingInterval: interval, GetAgentThread: emptyThread}
+	cfg := &gateway.Config{PingInterval: interval}
 	handler, err := gateway.New(cfg, zerolog.Nop())
 	if err != nil {
 		t.Fatalf("New failed: %v", err)
@@ -983,18 +1093,12 @@ func TestDeadPeerReaped(t *testing.T) {
 	}
 }
 
-// emptyThread is the thread seam for gateway-level tests that drive
-// runs without a store: no history rides the model call.
-func emptyThread(context.Context, string) ([]backend.AgentThreadMessage, error) {
-	return nil, nil
-}
-
 // Submission classification at the wire boundary: a recognized
 // command with arguments is rejected and changes no queue state, an
 // exact command admits as a command, and slash text that names no
 // command is an ordinary prompt.
 func TestCommandAdmission(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "_superagent")
+	g := dialJournalGateway(t, nil, "_superagent")
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
@@ -1113,18 +1217,22 @@ func TestCommandAdmission(t *testing.T) {
 // caught-up request ends in sync_ready at the head.
 func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1", "answer-2", "answer-3")
-	g := dialJournalGateway(t, &gateway.Config{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-	}, "_superagent")
+	s := newJournalStack(t, "_superagent")
+	entry := registerGatewayProvider(t, s.api, llm.URL())
+	g := dialGatewayOver(t, s, &gateway.Config{
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
+	})
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
 
 	// Three committed runs; the checkpoint after the first is the
 	// reconnecting client's stored cursor.
-	driveRun(t, conn1, "_superagent", "t1", "one")
+	driveRun(t, conn1, "_superagent", "t1", "one",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 	midCursor := headCursor(t, g.runs, "_superagent")
-	driveRun(t, conn1, "_superagent", "t2", "two")
+	driveRun(t, conn1, "_superagent", "t2", "two",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 
 	// A fresh device with no cursor: the snapshot names the committed
 	// head and carries the newest display page.
@@ -1174,7 +1282,8 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 
 	// Another run commits while the device is between requests: the
 	// next sync answers another batch, still only what is missing.
-	driveRun(t, conn1, "_superagent", "t3", "three")
+	driveRun(t, conn1, "_superagent", "t3", "three",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 	batchEv2 := syncAnswer(t, conn2, "_superagent", batch.Cursor)
 	if batchEv2.Type != wstypes.EventTypeSyncBatch {
 		t.Fatalf("cursor behind the head must answer sync_batch, got %v", batchEv2.Type)
@@ -1209,13 +1318,16 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 // commit-without-broadcast gap closes on the recovering side.
 func TestSecondConnectionReceivesCommittedEventsFromJournal(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1")
-	g := dialJournalGateway(t, &gateway.Config{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-	}, "_superagent")
+	s := newJournalStack(t, "_superagent")
+	entry := registerGatewayProvider(t, s.api, llm.URL())
+	g := dialGatewayOver(t, s, &gateway.Config{
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
+	})
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
-	terminal := driveRun(t, conn1, "_superagent", "t1", "hello")
+	terminal := driveRun(t, conn1, "_superagent", "t1", "hello",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 	itemID := terminal.ItemID
 
 	// The device's stored cursor predates the run, so recovery replays
@@ -1273,7 +1385,7 @@ func TestSecondConnectionReceivesCommittedEventsFromJournal(t *testing.T) {
 // an interrupt is dropped; after the handshake the same mutations are
 // admitted.
 func TestMutationsBeforeSyncRejected(t *testing.T) {
-	g := dialJournalGateway(t, &gateway.Config{GetAgentThread: emptyThread}, "_superagent")
+	g := dialJournalGateway(t, nil, "_superagent")
 	conn := g.dial(t)
 
 	writeFrame(t, conn, map[string]any{
@@ -1303,12 +1415,15 @@ func TestMutationsBeforeSyncRejected(t *testing.T) {
 	// The connection remains usable: the handshake completes and the
 	// same mutation is admitted afterwards. The run fails for the
 	// missing resolver — a failure, not a stop, proving the dropped
-	// interrupt never armed.
+	// interrupt never armed: the transient error frame names the cause.
 	syncConn(t, conn, "_superagent")
 	itemID := sendPrompt(t, conn, "_superagent", "r3", "hi", nil)
-	terminal := readTerminal(t, conn, itemID)
-	if terminal.Outcome != apitypes.ItemFailed {
-		t.Fatalf("post-sync run outcome = %q, want failed (the pre-sync interrupt must not stop it)", terminal.Outcome)
+	errEv := readErrorEvent(t, conn)
+	if errEv.RunID != itemID {
+		t.Fatalf("post-sync run id = %q, want %q", errEv.RunID, itemID)
+	}
+	if errEv.Message != "no model resolver configured" {
+		t.Fatalf("post-sync failure = %q, want the missing resolver named", errEv.Message)
 	}
 }
 
@@ -1317,13 +1432,16 @@ func TestMutationsBeforeSyncRejected(t *testing.T) {
 // replay, never disclosing this database's positions.
 func TestSyncUnusableCursorAnswersSnapshot(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1")
-	g := dialJournalGateway(t, &gateway.Config{
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
-	}, "_superagent")
+	s := newJournalStack(t, "_superagent")
+	entry := registerGatewayProvider(t, s.api, llm.URL())
+	g := dialGatewayOver(t, s, &gateway.Config{
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
+	})
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
-	driveRun(t, conn1, "_superagent", "t1", "hello")
+	driveRun(t, conn1, "_superagent", "t1", "hello",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 	head := headCursor(t, g.runs, "_superagent")
 
 	conn2 := g.dial(t)
@@ -1385,30 +1503,34 @@ func (j *racingJournal) ReplayAfter(ctx context.Context, agentID, historyID stri
 // inside the replay step the hand-off follows.
 func TestSyncHandOffClosesCommitGap(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1", "answer-2", "answer-3")
-	_, runs := journalBackend(t, "_superagent")
-	race := &racingJournal{RunService: runs, agentID: "_superagent", atPos: -1}
-	g := dialJournalGateway(t, &gateway.Config{
+	s := newJournalStack(t, "_superagent")
+	entry := registerGatewayProvider(t, s.api, llm.URL())
+	race := &racingJournal{RunService: s.runs, agentID: "_superagent", atPos: -1}
+	g := dialGatewayOver(t, s, &gateway.Config{
 		Journal:        race,
-		GetAgentThread: emptyThread,
-		ResolveModel:   fixedResolver(llm.URL),
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
 	})
 
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
-	driveRun(t, conn1, "_superagent", "t1", "one")
-	driveRun(t, conn1, "_superagent", "t2", "two")
-	driveRun(t, conn1, "_superagent", "t3", "three")
+	driveRun(t, conn1, "_superagent", "t1", "one",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
+	driveRun(t, conn1, "_superagent", "t2", "two",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
+	driveRun(t, conn1, "_superagent", "t3", "three",
+		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 
 	// The client reconnects from zero; the next caught-up probe races a
 	// fresh commit.
-	_, head, _, err := runs.JournalStatus(context.Background(), "_superagent")
+	_, head, _, err := s.runs.JournalStatus(context.Background(), "_superagent")
 	if err != nil {
 		t.Fatalf("journal status failed: %v", err)
 	}
 	race.atPos = head
 
 	conn2 := g.dial(t)
-	batchEv := syncAnswer(t, conn2, "_superagent", cursorAt(t, runs, "_superagent", 0))
+	batchEv := syncAnswer(t, conn2, "_superagent", cursorAt(t, s.runs, "_superagent", 0))
 	if batchEv.Type != wstypes.EventTypeSyncBatch {
 		t.Fatalf("cursor behind the head must answer sync_batch, got %v", batchEv.Type)
 	}
@@ -1430,7 +1552,7 @@ func TestSyncHandOffClosesCommitGap(t *testing.T) {
 
 	// Nothing was lost: the concatenated batches are the committed
 	// history in position order.
-	if !reflect.DeepEqual(replayed, journalEvents(t, runs, "_superagent", 0)) {
+	if !reflect.DeepEqual(replayed, journalEvents(t, s.runs, "_superagent", 0)) {
 		t.Fatalf("concatenated replay %+v is not the committed history", replayed)
 	}
 
@@ -1440,8 +1562,8 @@ func TestSyncHandOffClosesCommitGap(t *testing.T) {
 		t.Fatalf("caught-up cursor must answer sync_ready, got %v", readyEv.Type)
 	}
 	ready := payload[wstypes.SyncReadyEvent](t, readyEv)
-	if ready.Cursor != headCursor(t, runs, "_superagent") {
-		t.Fatalf("ready cursor %q is not the committed head %q", ready.Cursor, headCursor(t, runs, "_superagent"))
+	if ready.Cursor != headCursor(t, s.runs, "_superagent") {
+		t.Fatalf("ready cursor %q is not the committed head %q", ready.Cursor, headCursor(t, s.runs, "_superagent"))
 	}
 }
 
@@ -1459,14 +1581,13 @@ func (j *failingReplay) ReplayAfter(context.Context, string, string, int64, int)
 // An unexpected replay failure is answered and the connection closes:
 // never a socket left open in 'syncing', silently stuck.
 func TestSyncReplayFailureAnswersAndCloses(t *testing.T) {
-	_, runs := journalBackend(t, "_superagent")
-	history, _, _, err := runs.JournalStatus(context.Background(), "_superagent")
+	s := newJournalStack(t, "_superagent")
+	history, _, _, err := s.runs.JournalStatus(context.Background(), "_superagent")
 	if err != nil {
 		t.Fatalf("journal status: %v", err)
 	}
-	g := dialJournalGateway(t, &gateway.Config{
-		Journal:        &failingReplay{RunService: runs, err: errors.New("disk on fire")},
-		GetAgentThread: emptyThread,
+	g := dialGatewayOver(t, s, &gateway.Config{
+		Journal: &failingReplay{RunService: s.runs, err: errors.New("disk on fire")},
 	})
 	conn := g.dial(t)
 	writeFrame(t, conn, map[string]any{

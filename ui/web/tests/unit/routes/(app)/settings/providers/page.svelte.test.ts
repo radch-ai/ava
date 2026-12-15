@@ -33,6 +33,7 @@ const openai: Provider = {
 	id: 'provider-1',
 	name: 'OpenAI',
 	baseUrl: 'https://api.openai.com/v1',
+	protocol: 'openai',
 	hasKey: true,
 	models: [{ id: 'openai/gpt-4' }, { id: 'openai/gpt-4o' }]
 }
@@ -41,6 +42,7 @@ const mistral: Provider = {
 	id: 'provider-2',
 	name: 'Mistral',
 	baseUrl: 'https://api.mistral.ai/v1',
+	protocol: 'openai',
 	hasKey: false,
 	models: []
 }
@@ -121,6 +123,83 @@ describe('Providers & Models page', () => {
 		await expect
 			.element(page.getByPlaceholder('OpenRouter'))
 			.not.toBeInTheDocument()
+	})
+
+	it('sends the selected protocol when creating a provider', async () => {
+		vi.mocked(providersService.createProvider).mockResolvedValue({
+			id: 'provider-3'
+		})
+		renderPage([])
+
+		await page.getByRole('button', { name: 'Add provider' }).click()
+		// Defaults to the Responses protocol.
+		const protocol = page.getByLabelText('Protocol')
+		await expect
+			.element(protocol)
+			.toHaveTextContent('OpenAI-compatible (Responses)')
+		await protocol.click()
+		await page
+			.getByRole('option', { name: 'Anthropic-compatible (Messages)' })
+			.click()
+		await page.getByLabelText('Name').fill('Claude')
+		await page.getByLabelText('Base URL').fill('https://api.anthropic.com/v1')
+		await page.getByRole('button', { name: 'Save' }).click()
+
+		await vi.waitFor(() => {
+			expect(providersService.createProvider).toHaveBeenCalledWith({
+				name: 'Claude',
+				baseUrl: 'https://api.anthropic.com/v1',
+				apiKey: '',
+				protocol: 'anthropic'
+			})
+		})
+	})
+
+	it('sends a changed protocol on edit', async () => {
+		vi.mocked(providersService.updateProvider).mockResolvedValue(openai)
+		renderPage([openai])
+
+		await page.getByRole('button', { name: 'Edit' }).click()
+		const protocol = page.getByLabelText('Protocol')
+		await expect
+			.element(protocol)
+			.toHaveTextContent('OpenAI-compatible (Responses)')
+		await protocol.click()
+		await page
+			.getByRole('option', { name: 'Anthropic-compatible (Messages)' })
+			.click()
+		await page.getByRole('button', { name: 'Save' }).click()
+
+		await vi.waitFor(() => {
+			expect(providersService.updateProvider).toHaveBeenCalledWith(
+				'provider-1',
+				expect.objectContaining({ protocol: 'anthropic' })
+			)
+		})
+	})
+
+	it('preselects the saved protocol and keeps it out of an unchanged patch', async () => {
+		const claude: Provider = {
+			...openai,
+			id: 'provider-9',
+			name: 'Claude',
+			baseUrl: 'https://api.anthropic.com/v1',
+			protocol: 'anthropic'
+		}
+		vi.mocked(providersService.updateProvider).mockResolvedValue(claude)
+		renderPage([claude])
+
+		await page.getByRole('button', { name: 'Edit' }).click()
+		await expect
+			.element(page.getByLabelText('Protocol'))
+			.toHaveTextContent('Anthropic-compatible (Messages)')
+		await page.getByRole('button', { name: 'Save' }).click()
+
+		await vi.waitFor(() => {
+			expect(providersService.updateProvider).toHaveBeenCalled()
+		})
+		const patch = vi.mocked(providersService.updateProvider).mock.calls[0][1]
+		expect(patch).not.toHaveProperty('protocol')
 	})
 
 	it('saves an edited provider with declared entries and no key when blank', async () => {

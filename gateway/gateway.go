@@ -60,15 +60,15 @@ type Config struct {
 	// to RunService.AgentTools by the binary at boot. Zero keeps
 	// runs tool-less.
 	Tools agent.AgentToolsFunc
-	// GetAgentThread reads the agent's active thread as the run's
-	// model input — bound to RunService.GetAgentThread by the binary
-	// at boot. Required: the working context is the committed user
-	// row, so an unbound source fails the run.
+	// ActiveThreadID resolves the agent's execution thread — bound to
+	// RunService.ActiveThreadID by the binary at boot. Required, like
+	// GetAgentThread: the run's history read needs the pointer.
+	ActiveThreadID agent.ActiveThreadIDSource
+	// GetAgentThread reads one thread as the run's model input —
+	// bound to RunService.GetAgentThread by the binary at boot.
+	// Required: the working context is the committed user row, so an
+	// unbound source fails the run.
 	GetAgentThread agent.AgentThreadSource
-	// NoteDiscoveredWindow records a context window a provider stated in
-	// its own rejection — bound to RunService.RecordDiscoveredWindow by
-	// the binary at boot. Zero drops the lesson; it never fails a run.
-	NoteDiscoveredWindow agent.WindowNoteFunc
 }
 
 // New builds the gateway. The gateway is a single WebSocket endpoint:
@@ -95,12 +95,12 @@ func New(cfg *Config, logger zerolog.Logger) (*Gateway, error) {
 // identity.
 func managerOptions(cfg *Config) *agent.UserAgentManagerOptions {
 	return &agent.UserAgentManagerOptions{
-		ResolveModel:         cfg.ResolveModel,
-		Journal:              cfg.Journal,
-		GetAgentConfig:       cfg.GetAgentConfig,
-		Tools:                cfg.Tools,
-		GetAgentThread:       cfg.GetAgentThread,
-		NoteDiscoveredWindow: cfg.NoteDiscoveredWindow,
+		ResolveModel:   cfg.ResolveModel,
+		Journal:        cfg.Journal,
+		GetAgentConfig: cfg.GetAgentConfig,
+		Tools:          cfg.Tools,
+		ActiveThreadID: cfg.ActiveThreadID,
+		GetAgentThread: cfg.GetAgentThread,
 	}
 }
 

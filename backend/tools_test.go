@@ -412,7 +412,7 @@ func TestAgentToolsReadToolOutputDeliversBounded(t *testing.T) {
 		t.Fatalf("plain restore = %d bytes, %v; want marker-bounded at the ceiling", len(got), err)
 	}
 	got, err = impl.InvokableRun(ctx, `{"reference":"research-row-4"}`)
-	if err != nil || !strings.Contains(got, `"code":"output_limit_exceeded"`) {
-		t.Fatalf("structured restore = %q, %v; want the overflow denial", got, err)
+	if err != nil || got != backend.CallFactResultUnavailable.Notice("output_limit_exceeded") {
+		t.Fatalf("structured restore = %q, %v; want the result-unavailable notice", got, err)
 	}
 }

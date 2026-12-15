@@ -20,17 +20,20 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// commandManager wires the lane to the real backend, with no switch
+// commandManager wires the lane over the real backend, with no switch
 // override.
-func commandManager(t *testing.T, llm *contextLLM, svc *backend.RunService,
-	hook func(ctx context.Context, agentID, itemID string) (*backend.ActivatedThread, *backend.JournalBatch, error)) *agent.UserAgentManager {
+func commandManager(t *testing.T, svc *backend.RunService,
+	switchHook func(ctx context.Context, agentID, itemID string) (*backend.ActivatedThread, *backend.JournalBatch, error)) *agent.UserAgentManager {
 	t.Helper()
 	return hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   fixedResolver(llm.URL),
+		ResolveModel:   svc.ResolveModel,
 		GetAgentThread: svc.GetAgentThread,
-	}, &journalHook{LifecycleJournal: svc, switchThread: hook})
+		ActiveThreadID: svc.ActiveThreadID,
+	}, &journalHook{LifecycleJournal: svc, switchThread: switchHook})
 }
 
 // activeThreadRow reads the pointer straight from the row.
@@ -80,9 +83,12 @@ func readRunError(t *testing.T, c *websocket.Conn) wstypes.ErrorEvent {
 func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 	for _, text := range []string{"/new", "/reset"} {
 		t.Run(text, func(t *testing.T) {
-			llm := newContextLLM(t)
-			sqlDB, svc := contextBackend(t, "agent-cmd")
-			mgr := commandManager(t, llm, svc, nil)
+			b := contextStack(t, "agent-cmd")
+			sess := testprovidertest.Session(t)
+			llm := stackSessionMock(t, sess)
+			registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+			sqlDB := b.sqlDB
+			mgr := commandManager(t, b.runs, nil)
 
 			c, sc := wsPair(t)
 			itemID, err := admitItem(t, mgr, "agent-cmd", "conn-1", sc, text, nil,
@@ -119,7 +125,7 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 			require.False(t, final.Paused)
 			require.Empty(t, final.Items)
 
-			require.Empty(t, llm.requests(), "a command never calls the model")
+			require.Empty(t, llm.recorded(), "a command never calls the model")
 			require.Empty(t, storedRows(t, sqlDB, "agent-cmd"), "a command stores no message rows")
 			require.Equal(t, payload.ThreadID, activeThreadRow(t, sqlDB, "agent-cmd"))
 
@@ -136,7 +142,8 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 // A command carries a selection like any prompt but never touches the
 // model or the tools: an unusable selection cannot fail the switch.
 func TestCommandBypassesModelResolution(t *testing.T) {
-	sqlDB, svc := contextBackend(t, "agent-cmdx")
+	b := contextStack(t, "agent-cmdx")
+	sqlDB := b.sqlDB
 	opts := &agent.UserAgentManagerOptions{
 		ResolveModel: func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			return backend.ResolvedModel{}, errSink
@@ -144,11 +151,14 @@ func TestCommandBypassesModelResolution(t *testing.T) {
 		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
 			return backend.RunTools{}, errSink
 		},
-		GetAgentThread: func(ctx context.Context, agentID string) ([]backend.AgentThreadMessage, error) {
-			return nil, errSink
+		GetAgentThread: func(context.Context, string, string) (backend.AgentThread, error) {
+			return backend.AgentThread{}, errSink
 		},
 	}
-	mgr := hookedManager(t, opts, &journalHook{LifecycleJournal: svc})
+	// Resolver-side failure injection: the scenario needs an unusable
+	// selection — every seam fails — so the stubs stand in for the real
+	// seams and the switch still commits.
+	mgr := hookedManager(t, opts, &journalHook{LifecycleJournal: b.runs})
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmdx", "conn-1", sc, "/reset",
@@ -165,23 +175,27 @@ func TestCommandBypassesModelResolution(t *testing.T) {
 // finishes in the old thread, the switch commits, and the prompt
 // behind the command sees only the new thread's context.
 func TestCommandQueuedBehindPrompt(t *testing.T) {
-	url, release := gatedStream(t)
-	sqlDB, svc := contextBackend(t, "agent-cmdq")
+	b := contextStack(t, "agent-cmdq")
+	sess := testprovidertest.Session(t, heldText("mid", "par ", "tial"), testprovider.TextStream("resp-2", "final_answer", "par tial"))
+	llm := stackSessionMock(t, sess)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   fixedResolver(url),
-		GetAgentThread: svc.GetAgentThread,
-	}, &journalHook{LifecycleJournal: svc})
+		ResolveModel:   b.runs.ResolveModel,
+		GetAgentThread: b.runs.GetAgentThread,
+		ActiveThreadID: b.runs.ActiveThreadID,
+	}, &journalHook{LifecycleJournal: b.runs})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-cmdq", "conn-1", sc, "prompt A")
+	submitStackEntry(t, mgr, "agent-cmdq", "conn-1", sc, "prompt A", &entry)
 	_, err := admitItem(t, mgr, "agent-cmdq", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
-	_, err = admitItem(t, mgr, "agent-cmdq", "conn-1", sc, "prompt B", nil, "")
+	_, err = admitItem(t, mgr, "agent-cmdq", "conn-1", sc, "prompt B", &entry, "")
 	require.NoError(t, err)
 
 	// Release A: it settles, the command switches threads, B answers
 	// in the new one.
-	close(release)
+	llm.OpenGate("mid")
 	_, first := readUntilMessage(t, c)
 	require.Equal(t, "par tial", first.Content)
 	payload := readUntilCommandCompleted(t, c)
@@ -204,20 +218,28 @@ func TestCommandQueuedBehindPrompt(t *testing.T) {
 // prompt settles as a partial answer, the switch commits, and the
 // prompt behind it runs in the new thread.
 func TestCommandSendNowPromotion(t *testing.T) {
-	url, release := gatedStream(t)
-	sqlDB, svc := contextBackend(t, "agent-cmdsn")
+	stream := testprovider.MessageItemEvents(0, "msg_1", "final_answer", "par ", "tial")
+	stream[3].Hold = "mid" // the second delta waits: only "par " reaches A
+	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, stream...)
+	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
+	b := contextStack(t, "agent-cmdsn")
+	sess := testprovidertest.Session(t, testprovider.Stream(events...), testprovider.TextStream("resp-2", "final_answer", "par tial"))
+	llm := stackSessionMock(t, sess)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   fixedResolver(url),
-		GetAgentThread: svc.GetAgentThread,
-	}, &journalHook{LifecycleJournal: svc})
+		ResolveModel:   b.runs.ResolveModel,
+		GetAgentThread: b.runs.GetAgentThread,
+		ActiveThreadID: b.runs.ActiveThreadID,
+	}, &journalHook{LifecycleJournal: b.runs})
 
 	c, sc := wsPair(t)
-	submit(t, mgr, "agent-cmdsn", "conn-1", sc, "prompt A")
+	submitStackEntry(t, mgr, "agent-cmdsn", "conn-1", sc, "prompt A", &entry)
 	// Promotion only interrupts an active run: wait until A streams.
 	awaitFirstChunk(t, c)
 	cmdID, err := admitItem(t, mgr, "agent-cmdsn", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
-	_, err = admitItem(t, mgr, "agent-cmdsn", "conn-1", sc, "prompt B", nil, "")
+	_, err = admitItem(t, mgr, "agent-cmdsn", "conn-1", sc, "prompt B", &entry, "")
 	require.NoError(t, err)
 
 	_, err = mgr.SendNow("agent-cmdsn", cmdID, nil)
@@ -228,7 +250,7 @@ func TestCommandSendNowPromotion(t *testing.T) {
 	_, first := readUntilSettled(t, c)
 	require.Equal(t, "par ", first.Content, "A settles with what streamed before the promotion")
 	require.Equal(t, apitypes.ItemStopped, first.Event.Outcome)
-	close(release)
+	llm.OpenGate("mid")
 	payload := readUntilCommandCompleted(t, c)
 	_, second := readUntilMessage(t, c)
 	require.NotEmpty(t, second.Content)
@@ -239,17 +261,19 @@ func TestCommandSendNowPromotion(t *testing.T) {
 // unchanged thread, the pause gate holds the work behind it, and
 // send-immediately resumes.
 func TestCommandFailurePausesAndReports(t *testing.T) {
-	llm := newContextLLM(t, sseChunk("answer B"))
-	sqlDB, svc := contextBackend(t, "agent-cmdf")
+	b := contextStack(t, "agent-cmdf")
+	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "answer B"))
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB := b.sqlDB
 	failing := func(context.Context, string, string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 		return nil, nil, errSink
 	}
-	mgr := commandManager(t, llm, svc, failing)
+	mgr := commandManager(t, b.runs, failing)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmdf", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
-	bID, err := admitItem(t, mgr, "agent-cmdf", "conn-1", sc, "prompt B", nil, "")
+	bID, err := admitItem(t, mgr, "agent-cmdf", "conn-1", sc, "prompt B", &entry, "")
 	require.NoError(t, err)
 
 	failure := readRunError(t, c)
@@ -279,12 +303,12 @@ func TestCommandFailurePausesAndReports(t *testing.T) {
 // A command whose backend op fails emits the backend's own wrap
 // once: the lane never prefixes the message a second time.
 func TestCommandFailureShowsBackendWrapOnce(t *testing.T) {
-	llm := newContextLLM(t)
-	sqlDB, svc := contextBackend(t, "agent-cmdw")
+	b := contextStack(t, "agent-cmdw")
+	sqlDB := b.sqlDB
 	wrapped := func(context.Context, string, string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 		return nil, nil, fmt.Errorf("create thread: %w", errSink)
 	}
-	mgr := commandManager(t, llm, svc, wrapped)
+	mgr := commandManager(t, b.runs, wrapped)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmdw", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
@@ -298,15 +322,15 @@ func TestCommandFailureShowsBackendWrapOnce(t *testing.T) {
 // A stop that lands before the commit rolls the transaction back: nothing
 // switches, nothing is reported, and the item still settles — as a stop.
 func TestCommandCancelBeforeCommitIsQuietStop(t *testing.T) {
-	llm := newContextLLM(t)
-	sqlDB, svc := contextBackend(t, "agent-cmdc")
+	b := contextStack(t, "agent-cmdc")
+	sqlDB := b.sqlDB
 	entered := make(chan struct{})
 	blocked := func(ctx context.Context, _, _ string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 		close(entered)
 		<-ctx.Done()
 		return nil, nil, ctx.Err()
 	}
-	mgr := commandManager(t, llm, svc, blocked)
+	mgr := commandManager(t, b.runs, blocked)
 
 	c, sc := wsPair(t)
 	itemID, err := admitItem(t, mgr, "agent-cmdc", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
@@ -327,8 +351,8 @@ func TestCommandCancelBeforeCommitIsQuietStop(t *testing.T) {
 // A stop that lands after the commit still reports it: the switch is
 // durable, so the transcript must show it.
 func TestCommandAfterCommitStopStillReports(t *testing.T) {
-	llm := newContextLLM(t)
-	sqlDB, svc := contextBackend(t, "agent-cmda")
+	b := contextStack(t, "agent-cmda")
+	sqlDB, svc := b.sqlDB, b.runs
 	committed := make(chan struct{})
 	commitThenPark := func(ctx context.Context, agentID, itemID string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 		res, batch, err := svc.ExecuteThreadSwitch(ctx, agentID, itemID)
@@ -339,7 +363,7 @@ func TestCommandAfterCommitStopStillReports(t *testing.T) {
 		<-ctx.Done()
 		return res, batch, nil
 	}
-	mgr := commandManager(t, llm, svc, commitThenPark)
+	mgr := commandManager(t, svc, commitThenPark)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmda", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
@@ -356,9 +380,7 @@ func TestCommandAfterCommitStopStillReports(t *testing.T) {
 // item is invented. (Constructed directly — the absent journal is the
 // condition under test, not incidental wiring.)
 func TestCommandWithoutJournalRejectsAdmission(t *testing.T) {
-	mgr := agent.NewUserAgentManager(zerolog.Nop(), &agent.UserAgentManagerOptions{
-		GetAgentThread: emptyThread,
-	})
+	mgr := agent.NewUserAgentManager(zerolog.Nop(), &agent.UserAgentManagerOptions{})
 
 	itemID, err := mgr.Submit("agent-cmdm", "/new", nil, wstypes.QueueItemKindNewThread)
 	require.Error(t, err)
@@ -368,8 +390,8 @@ func TestCommandWithoutJournalRejectsAdmission(t *testing.T) {
 // Draining admits nothing new, but a command already claimed still
 // completes its switch: shutdown must not strand a committed intent.
 func TestCommandDrainingAdmitsNothing(t *testing.T) {
-	llm := newContextLLM(t)
-	sqlDB, svc := contextBackend(t, "agent-cmdd")
+	b := contextStack(t, "agent-cmdd")
+	sqlDB := b.sqlDB
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	parked := func(_ context.Context, agentID, itemID string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
@@ -377,9 +399,9 @@ func TestCommandDrainingAdmitsNothing(t *testing.T) {
 		<-release
 		// The queued intent still commits: the drain's interrupt ends
 		// the run, not the durability of a claimed switch.
-		return svc.ExecuteThreadSwitch(context.Background(), agentID, itemID)
+		return b.runs.ExecuteThreadSwitch(context.Background(), agentID, itemID)
 	}
-	mgr := commandManager(t, llm, svc, parked)
+	mgr := commandManager(t, b.runs, parked)
 
 	_, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmdd", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)

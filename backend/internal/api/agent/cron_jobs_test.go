@@ -5,6 +5,7 @@ package agent
 // cronJobs key. Route mounting is pinned in backend's tests.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,33 +13,53 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
+
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/api"
+	"github.com/radch-ai/ava/backend/internal/api/providers"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
+	"github.com/radch-ai/ava/backend/internal/vault"
+	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
+// saveFixtureProvider starts a fixture session and saves it through the
+// real POST /providers handler, returning the minted id. Jobs and
+// heartbeats take it as their provider reference.
+func saveFixtureProvider(t *testing.T, sqlDB *sql.DB) string {
+	t.Helper()
+	sess := testprovidertest.Session(t)
+	master, err := vault.NewMasterAEAD(bytes.Repeat([]byte{0x42}, 32))
+	if err != nil {
+		t.Fatalf("master AEAD: %v", err)
+	}
+	store, err := vault.NewStore(sqlDB, master)
+	if err != nil {
+		t.Fatalf("vault store: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("POST /providers", api.Log(zerolog.Nop(), providers.CreateProvider(db.New(sqlDB), sqlDB, store)))
+	return testprovidertest.SaveProvider(t, mux, sess.URL(), "openai", "P1", "")
+}
+
 // cronStore opens a fresh store holding one regular agent and one
-// scratch provider whose custom model ids jobs can reference.
-func cronStore(t *testing.T) *db.Queries {
+// fixture provider jobs can reference.
+func cronStore(t *testing.T) (*db.Queries, string) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	if _, err := sqlDB.Exec(
-		"INSERT INTO providers (id, name, base_url, models) " +
-			"VALUES ('p1', 'P1', 'https://p1.dev/v1', '[\"m1\",\"m2\"]')",
-	); err != nil {
-		t.Fatalf("seed provider: %v", err)
-	}
+	providerID := saveFixtureProvider(t, sqlDB)
 	queries := db.New(sqlDB)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "research", Name: "Research", Icon: "globe",
 		SoulPersonality: "curious", SoulIdentity: "verifies claims",
 		OperatingInstructions: "cite everything", ToolsContext: "",
 	})
-	return queries
+	return queries, providerID
 }
 
 func TestGetCronJobsEmptyList(t *testing.T) {
-	queries := cronStore(t)
+	queries, _ := cronStore(t)
 	rec, err := serve(t, "GET /agent/{id}/cron-jobs", GetCronJobs(queries), http.MethodGet, "/agent/research/cron-jobs", "")
 	if err != nil {
 		t.Fatalf("serve: %v", err)
@@ -52,7 +73,7 @@ func TestGetCronJobsEmptyList(t *testing.T) {
 }
 
 func TestCreateCronJobMintsID(t *testing.T) {
-	queries := cronStore(t)
+	queries, providerID := cronStore(t)
 
 	custom := "*/5 * * * *"
 	body := `{"time":"09:00","frequency":"custom","cronExpression":"*/5 * * * *","model":null,"prompt":"hi"}`
@@ -78,7 +99,7 @@ func TestCreateCronJobMintsID(t *testing.T) {
 	}
 
 	rec, err = serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
-		`{"time":"10:00","frequency":"daily","cronExpression":"ignored","model":{"id":"m1","providerId":"p1"},"prompt":"yo"}`)
+		`{"time":"10:00","frequency":"daily","cronExpression":"ignored","model":{"id":"m1","providerId":"`+providerID+`"},"prompt":"yo"}`)
 	if err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -95,13 +116,13 @@ func TestCreateCronJobMintsID(t *testing.T) {
 	if daily.CronExpression != nil {
 		t.Errorf("daily cronExpression = %v, want none", daily.CronExpression)
 	}
-	if daily.Model == nil || daily.Model.ID != "m1" || daily.Model.ProviderID != "p1" {
-		t.Errorf("model = %v, want m1/p1 (concrete pair)", daily.Model)
+	if daily.Model == nil || daily.Model.ID != "m1" || daily.Model.ProviderID != providerID {
+		t.Errorf("model = %v, want m1/%s (concrete pair)", daily.Model, providerID)
 	}
 }
 
 func TestCreateCronJobGuards(t *testing.T) {
-	queries := cronStore(t)
+	queries, _ := cronStore(t)
 
 	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs", "{bad json")
 	if err != nil {
@@ -122,10 +143,10 @@ func TestCreateCronJobGuards(t *testing.T) {
 }
 
 func TestUpdateCronJobFullRewrite(t *testing.T) {
-	queries := cronStore(t)
+	queries, providerID := cronStore(t)
 
 	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
-		`{"time":"09:00","frequency":"custom","cronExpression":"0 9 * * *","model":{"id":"m1","providerId":"p1"},"prompt":"old"}`)
+		`{"time":"09:00","frequency":"custom","cronExpression":"0 9 * * *","model":{"id":"m1","providerId":"`+providerID+`"},"prompt":"old"}`)
 	if err != nil || rec.Code != http.StatusCreated {
 		t.Fatalf("seed: %d %v", rec.Code, err)
 	}
@@ -159,7 +180,7 @@ func TestUpdateCronJobFullRewrite(t *testing.T) {
 
 	// daily -> custom stores the expression; concrete entry roundtrips.
 	rec, err = serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(queries), http.MethodPatch, "/agent/research/cron-jobs/"+seeded.ID,
-		`{"time":"11:00","frequency":"custom","cronExpression":"15 3 * * *","model":{"id":"m2","providerId":"p1"},"prompt":"new"}`)
+		`{"time":"11:00","frequency":"custom","cronExpression":"15 3 * * *","model":{"id":"m2","providerId":"`+providerID+`"},"prompt":"new"}`)
 	if err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -172,13 +193,13 @@ func TestUpdateCronJobFullRewrite(t *testing.T) {
 	if job.CronExpression == nil || *job.CronExpression != "15 3 * * *" {
 		t.Errorf("cronExpression = %v", job.CronExpression)
 	}
-	if job.Model == nil || job.Model.ID != "m2" || job.Model.ProviderID != "p1" {
-		t.Errorf("model = %v, want m2/p1 (concrete pair)", job.Model)
+	if job.Model == nil || job.Model.ID != "m2" || job.Model.ProviderID != providerID {
+		t.Errorf("model = %v, want m2/%s (concrete pair)", job.Model, providerID)
 	}
 }
 
 func TestUpdateCronJobUnknowns(t *testing.T) {
-	queries := cronStore(t)
+	queries, _ := cronStore(t)
 
 	rec, err := serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(queries), http.MethodPatch, "/agent/ghost/cron-jobs/j1",
 		`{"time":"09:00","frequency":"daily","prompt":"x"}`)
@@ -200,7 +221,7 @@ func TestUpdateCronJobUnknowns(t *testing.T) {
 }
 
 func TestDeleteCronJob(t *testing.T) {
-	queries := cronStore(t)
+	queries, _ := cronStore(t)
 
 	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
 		`{"time":"09:00","frequency":"daily","prompt":"x"}`)
@@ -284,7 +305,7 @@ func TestDeleteCronJobIsAgentScoped(t *testing.T) {
 }
 
 func TestDetailBundleHasNoCronJobs(t *testing.T) {
-	queries := cronStore(t)
+	queries, _ := cronStore(t)
 	rec, err := serve(t, "GET /agent/{id}/config", GetAgentConfig(queries), http.MethodGet, "/agent/research/config", "")
 	if err != nil {
 		t.Fatalf("serve: %v", err)
@@ -408,7 +429,7 @@ func TestUpdateCronJobReadBackFailure(t *testing.T) {
 
 // A write body over the cap is a client error, like the subagent endpoints.
 func TestCreateCronJobBodyTooLarge(t *testing.T) {
-	queries := cronStore(t)
+	queries, _ := cronStore(t)
 
 	big := overCapBody(`{"time":"09:00","frequency":"daily","prompt":"`, "x", `"}`)
 	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs", big)
@@ -416,7 +437,7 @@ func TestCreateCronJobBodyTooLarge(t *testing.T) {
 }
 
 func TestUpdateCronJobBodyTooLarge(t *testing.T) {
-	queries := cronStore(t)
+	queries, _ := cronStore(t)
 	if err := queries.CreateCronJob(t.Context(), db.CreateCronJobParams{
 		ID: "j1", AgentID: "research", Time: "09:00", Frequency: "daily", Prompt: "old",
 	}); err != nil {

@@ -322,7 +322,16 @@ func (s *agentState) activateLocked(item *queuedItem) *runClaim {
 func (s *agentState) peekClaimable() *queuedItem {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.peekClaimableLocked()
+	it := s.peekClaimableLocked()
+	if it == nil {
+		return nil
+	}
+	// A snapshot, not the live item: the checker runs its measurement
+	// while a paused send_now may still rebind the item's selection
+	// under mu. The copy makes the checker's read race-free; the
+	// handoff is discarded when the selection it measured is gone.
+	snapshot := *it
+	return &snapshot
 }
 
 // peekClaimableLocked is peekClaimable with mu held.
@@ -421,6 +430,13 @@ func (s *agentState) sendNow(itemID string, model *apitypes.ModelEntry) (*queued
 	if s.next != nil && s.next.id == itemID {
 		s.rebindPausedLocked(model)
 		item := s.next
+		// A checker measuring this item measured the old selection:
+		// abort it only when the reservation's selection actually
+		// changed, so an idempotent repeat changes nothing.
+		if s.checking != nil && s.checking.id == itemID &&
+			!sameModelEntry(s.checking.model, item.model) && s.checkCancel != nil {
+			s.checkCancel()
+		}
 		snapshot := s.snapshotLocked()
 		s.mu.Unlock()
 		s.publish(snapshot)

@@ -71,11 +71,7 @@ func TestUpdateHeartbeatModelPair(t *testing.T) {
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "research", Name: "Research", Icon: "globe",
 	})
-	if _, err := sqlDB.Exec(
-		`INSERT INTO providers (id, name, base_url) VALUES ('p-1', 'P1', 'https://p1.dev/v1')`,
-	); err != nil {
-		t.Fatalf("seed provider: %v", err)
-	}
+	providerID := saveFixtureProvider(t, sqlDB)
 
 	patchBody := func(t *testing.T, body string) {
 		t.Helper()
@@ -107,9 +103,9 @@ func TestUpdateHeartbeatModelPair(t *testing.T) {
 	if m, p := model(t); m != nil || p != nil {
 		t.Errorf("model = %v, provider = %v, want NULL/NULL (partial entry)", m, p)
 	}
-	patchBody(t, `{"model":{"id":"m1","providerId":"p-1"},"enabled":false,"duration":"1hr","content":""}`)
-	if m, p := model(t); m != "m1" || p != "p-1" {
-		t.Errorf("model = %v, provider = %v, want m1/p-1 (concrete pair)", m, p)
+	patchBody(t, `{"model":{"id":"m1","providerId":"`+providerID+`"},"enabled":false,"duration":"1hr","content":""}`)
+	if m, p := model(t); m != "m1" || p != providerID {
+		t.Errorf("model = %v, provider = %v, want m1/%s (concrete pair)", m, p, providerID)
 	}
 
 	patchBody(t, `{"model":null,"enabled":false,"duration":"1hr","content":""}`)

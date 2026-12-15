@@ -255,8 +255,9 @@ CREATE TABLE providers (
     id                          TEXT NOT NULL PRIMARY KEY,
     name                        TEXT NOT NULL,
     base_url                    TEXT NOT NULL,
+    protocol                    TEXT NOT NULL DEFAULT 'openai'
+        CHECK (protocol IN ('openai', 'anthropic')),
     models                      TEXT NOT NULL DEFAULT '[]',
-    discovered_context_windows  TEXT NOT NULL DEFAULT '{}',
     created_at                  BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
 );
@@ -319,13 +320,15 @@ CREATE INDEX idx_thread_context_refs_message ON thread_context_refs(agent_id, me
 CREATE TABLE thread_messages (
     id         TEXT NOT NULL PRIMARY KEY,
     agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-    role       TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'tool', 'error')),
-    content    TEXT NOT NULL,
     created_at BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     run_id     TEXT NOT NULL,
-    tool_calls TEXT,
     thread_id  TEXT NOT NULL,
+    -- SQL discriminator derived from the message role on write.
+    -- 'error' denotes an existing journal-only failure row.
+    role       TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'error')),
+    -- Complete AgenticMessage JSON; plain journal error text on 'error' rows.
+    payload    TEXT NOT NULL,
     -- /shake's working-context elision flag: 1 means the model replay
     -- projection replaces this row's payload with a placeholder naming
     -- it. The stored content is never rewritten.
@@ -342,6 +345,9 @@ CREATE TABLE thread_messages (
 CREATE UNIQUE INDEX idx_thread_messages_agent_row
     ON thread_messages (agent_id, id);
 
+CREATE INDEX idx_thread_messages_run
+    ON thread_messages (agent_id, run_id, created_at, id);
+
 CREATE INDEX idx_thread_messages_thread
     ON thread_messages (agent_id, thread_id, created_at, id);
 
@@ -351,6 +357,13 @@ CREATE TABLE threads (
     created_at          BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     previous_thread_id  TEXT,
+    -- The provider protocol this thread's history is bound to: the
+    -- first prompt stores the resolved model's protocol here, and
+    -- every later prompt or /compact must resolve to it. NULL means
+    -- unbound — either protocol may start the thread. The protocol, not
+    -- the provider, model, or URL, is the binding.
+    provider_protocol TEXT
+        CHECK (provider_protocol IN ('openai', 'anthropic')),
     -- Which of the two chain-growth ways this boundary is: a plain
     -- /new or a compaction successor, so a divider can label itself
     -- honestly instead of every rotation claiming "New session".
