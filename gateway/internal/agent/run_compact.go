@@ -26,6 +26,7 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/utils"
 )
 
 // compactionFailedMessage is the one user-facing failure text every
@@ -195,7 +196,9 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 	// outright rather than scrub battery-only.
 	var scrub *backend.Scrubber
 	if a.tools != nil {
-		resolved, err := a.tools(claim.ctx, a.state.agentID)
+		// A command never runs the model against memory: the resolution
+		// here only supplies the scrubber.
+		resolved, err := a.tools(claim.ctx, a.state.agentID, triggerUser, false)
 		if err != nil {
 			return fail(fmt.Errorf("resolve scrubber: %w", err))
 		}
@@ -251,10 +254,10 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 	// room the summary answer needs back.
 	window := cfg.ContextWindowTokens
 	reserve := min(summaryReserveTokens, window/4)
-	instructionTokens := estimateTokens(compactSummaryInstruction)
+	instructionTokens := utils.EstimateTokens(compactSummaryInstruction)
 	transcript := renderCompactionTranscript(msgs)
 	fits := func() bool {
-		return instructionTokens+estimateTokens(transcript)+reserve <= window
+		return instructionTokens+utils.EstimateTokens(transcript)+reserve <= window
 	}
 	reduced := false
 	reduce := func() {
@@ -347,7 +350,7 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 	// The reserve is the room the successor's first row must live in:
 	// a summary that overflows it in tokens would seed a context the
 	// declared window cannot hold.
-	if estimateTokens(summary) > reserve {
+	if utils.EstimateTokens(summary) > reserve {
 		return "", errors.New("summarization exceeded the summary token bound")
 	}
 	return summary, nil

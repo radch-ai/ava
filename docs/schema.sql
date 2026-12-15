@@ -266,6 +266,11 @@ BEGIN
     WHERE vault = 'runtime' AND name = 'mcp-oauth/' || OLD.id;
 END;
 
+CREATE TABLE memory_agent_banks (
+    agent_id TEXT NOT NULL PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    bank_id  TEXT NOT NULL UNIQUE
+);
+
 CREATE TABLE memory_config (
     id                 INTEGER PRIMARY KEY CHECK (id = 1),
     mode               TEXT    NOT NULL DEFAULT 'off'
@@ -276,6 +281,46 @@ CREATE TABLE memory_config (
                                CHECK (install_if_missing IN (0, 1)),
     model              TEXT,
     provider_id        TEXT    REFERENCES providers(id) ON DELETE SET NULL
+);
+
+CREATE TABLE memory_deliveries (
+    id              TEXT    NOT NULL PRIMARY KEY,
+    agent_id        TEXT    NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    bank_id         TEXT    NOT NULL,
+    destination     TEXT    NOT NULL,
+    document_id     TEXT    NOT NULL,
+    trigger_kind    TEXT    NOT NULL
+                            CHECK (trigger_kind IN ('user', 'agent', 'run')),
+    source_kind     TEXT    NOT NULL
+                            CHECK (source_kind IN ('conversation', 'save')),
+    item_id         TEXT    NOT NULL,
+    messages        TEXT    NOT NULL,
+    retain_context  TEXT    NOT NULL DEFAULT '',
+    source_timestamp TEXT,
+    operation_id    TEXT    NOT NULL,
+    state           TEXT    NOT NULL
+                            CHECK (state IN ('pending', 'accepted', 'done',
+                                             'failed')),
+    submit_attempts INTEGER NOT NULL DEFAULT 0,
+    poll_attempts   INTEGER NOT NULL DEFAULT 0,
+    retry_attempts  INTEGER NOT NULL DEFAULT 0,
+    next_attempt_ms INTEGER,
+    last_error      TEXT,
+    coalesced_into  TEXT    REFERENCES memory_deliveries(id) ON DELETE SET NULL,
+    created_ms      BIGINT  NOT NULL,
+    updated_ms      BIGINT  NOT NULL,
+    UNIQUE (bank_id, document_id, item_id)
+);
+
+CREATE INDEX memory_deliveries_document
+    ON memory_deliveries (bank_id, document_id, created_ms);
+
+CREATE INDEX memory_deliveries_due
+    ON memory_deliveries (state, next_attempt_ms);
+
+CREATE TABLE memory_owner (
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    namespace TEXT    NOT NULL
 );
 
 CREATE TABLE providers (

@@ -144,7 +144,7 @@ func TestCommandBypassesModelResolution(t *testing.T) {
 		ResolveModel: func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			return backend.ResolvedModel{}, errSink
 		},
-		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
+		Tools: func(ctx context.Context, agentID, _ string, _ bool) (backend.RunTools, error) {
 			return backend.RunTools{}, errSink
 		},
 		GetAgentThread: func(context.Context, string, string) (backend.AgentThread, error) {

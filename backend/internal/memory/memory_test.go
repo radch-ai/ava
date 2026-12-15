@@ -104,29 +104,23 @@ func TestSaveBlankKeyKeepsStored(t *testing.T) {
 		t.Errorf("probe key = %q, want the stored secret", got)
 	}
 
-	// A changed server with a blank field must not receive the key.
-	before := len(probed)
-	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
+	// A changed server with a blank field gets no key: the probe runs
+	// unauthenticated, and the obsolete credential is dropped with the
+	// old endpoint.
+	out, err = m.Save(context.Background(), apitypes.PutMemoryRequest{
 		Mode: apitypes.MemoryModeExternal, BaseURL: "https://two.example",
-	}); err == nil || !strings.Contains(err.Error(), "different server") {
-		t.Fatalf("changed-URL blank-key save = %v, want a refusal", err)
-	}
-	if len(probed) != before {
-		t.Error("refused save probed the new server with the stored key")
-	}
-	snapshot, err := m.Snapshot(context.Background())
+	})
 	if err != nil {
-		t.Fatalf("snapshot: %v", err)
+		t.Fatalf("changed-URL blank-key save: %v", err)
 	}
-	if snapshot.Config.BaseURL != "https://one.example/" {
-		t.Errorf("base URL = %q, want the previous value", snapshot.Config.BaseURL)
+	if got := probed[len(probed)-1]; got != "" {
+		t.Errorf("probe key = %q, want none for the new server", got)
 	}
-	stored, _, err := store.Get(context.Background(), vault.NameRuntime, APIKeyEntry)
-	if err != nil {
-		t.Fatalf("read sealed key: %v", err)
+	if out.Config.BaseURL != "https://two.example" || out.Config.APIKeySet {
+		t.Errorf("config = %+v, want the new endpoint without a key", out.Config)
 	}
-	if string(stored) != "secret" {
-		t.Errorf("stored key = %q, want the previous secret", stored)
+	if has, err := store.Has(context.Background(), vault.NameRuntime, APIKeyEntry); err != nil || has {
+		t.Errorf("obsolete key survived the endpoint switch (has=%v, err=%v)", has, err)
 	}
 }
 
@@ -165,8 +159,8 @@ func TestSaveFailureLeavesPreviousConfiguration(t *testing.T) {
 	}
 }
 
-func TestOffSaveRetainsDormantSettings(t *testing.T) {
-	m, _ := newTestManager(t, t.TempDir())
+func TestOffSaveClearsConnectionSetup(t *testing.T) {
+	m, store := newTestManager(t, t.TempDir())
 	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
 
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
@@ -181,8 +175,11 @@ func TestOffSaveRetainsDormantSettings(t *testing.T) {
 	if out.Config.Mode != apitypes.MemoryModeOff {
 		t.Errorf("mode = %q, want off", out.Config.Mode)
 	}
-	if out.Config.BaseURL != "https://kept.example" || !out.Config.APIKeySet {
-		t.Errorf("dormant settings lost: %+v", out.Config)
+	if out.Config.BaseURL != "" || out.Config.APIKeySet {
+		t.Errorf("connection setup survived the off save: %+v", out.Config)
+	}
+	if has, err := store.Has(context.Background(), vault.NameRuntime, APIKeyEntry); err != nil || has {
+		t.Errorf("vaulted key survived the off save (has=%v, err=%v)", has, err)
 	}
 }
 
@@ -310,27 +307,18 @@ func TestSaveCancellationIsNotARefusal(t *testing.T) {
 	}
 }
 
-func TestStoredKeyRefusalAndPathRefusalAreStateErrors(t *testing.T) {
+// An unrelated runtime directory is a user refusal, not an internal
+// fault. (A changed endpoint with an omitted key is not a refusal: the
+// new setup gets no key and the obsolete credential is dropped.)
+func TestPathRefusalIsAStateError(t *testing.T) {
 	m, _ := newTestManager(t, t.TempDir())
 	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
-
-	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://one.example", APIKey: "secret",
-	}); err != nil {
-		t.Fatalf("first save: %v", err)
-	}
-	_, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://two.example",
-	})
-	if !IsStateError(err) {
-		t.Errorf("stored-key refusal classified as internal: %v", err)
-	}
 
 	unrelated := t.TempDir()
 	if err := os.WriteFile(filepath.Join(unrelated, "keep.txt"), []byte("x"), 0o600); err != nil {
 		t.Fatalf("seed unrelated dir: %v", err)
 	}
-	_, err = m.resolveEntrypoint(context.Background(), unrelated, false)
+	_, err := m.resolveEntrypoint(context.Background(), unrelated, false)
 	if !IsStateError(err) {
 		t.Errorf("unrelated-path refusal classified as internal: %v", err)
 	}
@@ -550,4 +538,67 @@ func TestCloseHonorsShutdownDeadline(t *testing.T) {
 		t.Errorf("Close waited %v for an in-flight transition, want a bounded return", elapsed)
 	}
 	close(release)
+}
+
+// providerRow seeds the provider a local memory model points at.
+func providerRow(t *testing.T, m *Manager) {
+	t.Helper()
+	if _, err := m.sqlDB.Exec(
+		`INSERT INTO providers (id, name, base_url) VALUES ('p1','Provider','https://llm.example')`); err != nil {
+		t.Fatalf("seed provider: %v", err)
+	}
+}
+
+// Mode switches replace the setup instead of keeping the dormant half:
+// leaving External drops its URL and key, leaving Local drops its
+// runtime settings — installed files stay.
+func TestSaveSwitchingModesClearsLeavingSetup(t *testing.T) {
+	m, store := newTestManager(t, t.TempDir())
+	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
+	ctx := context.Background()
+
+	if _, err := m.Save(ctx, apitypes.PutMemoryRequest{
+		Mode: apitypes.MemoryModeExternal, BaseURL: "https://hindsight.example.com", APIKey: "secret",
+	}); err != nil {
+		t.Fatalf("save external: %v", err)
+	}
+	root := t.TempDir()
+	writeOwnedHelperRuntime(t, m, root, PinnedHindsightVersion)
+	providerRow(t, m)
+	if _, err := m.Save(ctx, apitypes.PutMemoryRequest{
+		Mode: apitypes.MemoryModeLocal, RuntimePath: root,
+		Model: &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "p1"},
+	}); err != nil {
+		t.Fatalf("save local: %v", err)
+	}
+	row, err := m.q.GetMemoryConfig(ctx)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if row.Mode != "local" || row.BaseUrl != "" {
+		t.Fatalf("after local save = %+v, want local with no base URL", row)
+	}
+	if has, err := store.Has(ctx, vault.NameRuntime, APIKeyEntry); err != nil || has {
+		t.Fatalf("external key survived the switch (has=%v, err=%v)", has, err)
+	}
+
+	// Local → External: the runtime settings are replaced, and the
+	// installed runtime stays on disk.
+	if _, err := m.Save(ctx, apitypes.PutMemoryRequest{
+		Mode: apitypes.MemoryModeExternal, BaseURL: "https://hindsight.example.com", APIKey: "next",
+	}); err != nil {
+		t.Fatalf("save external again: %v", err)
+	}
+	row, err = m.q.GetMemoryConfig(ctx)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if row.Mode != "external" || row.BaseUrl != "https://hindsight.example.com" ||
+		row.RuntimePath != "" || row.InstallIfMissing != 0 ||
+		row.Model.Valid || row.ProviderID.Valid {
+		t.Fatalf("after external save = %+v, want only the external setup", row)
+	}
+	if _, err := os.Stat(filepath.Join(root, "bin", "hindsight-api")); err != nil {
+		t.Fatalf("installed runtime removed by the switch: %v", err)
+	}
 }

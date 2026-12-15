@@ -116,7 +116,14 @@ func (s *Store) GetThrough(ctx context.Context, queries *db.Queries, vaultName, 
 // Has reports whether an entry exists at the exact (vault, name) —
 // the existence check behind hasKey-style flags; no plaintext.
 func (s *Store) Has(ctx context.Context, vaultName, name string) (bool, error) {
-	_, err := s.q.GetVaultEntry(ctx, db.GetVaultEntryParams{Vault: vaultName, Name: name})
+	return s.HasThrough(ctx, s.q, vaultName, name)
+}
+
+// HasThrough reports whether an entry exists, reading through the
+// caller's transaction so the answer belongs to the same snapshot as
+// whatever else the caller reads there.
+func (s *Store) HasThrough(ctx context.Context, queries *db.Queries, vaultName, name string) (bool, error) {
+	_, err := queries.GetVaultEntry(ctx, db.GetVaultEntryParams{Vault: vaultName, Name: name})
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -161,7 +168,8 @@ func (s *Store) Delete(ctx context.Context, vaultName, name string) error {
 }
 
 // DeleteThrough is Delete through caller-supplied queries — the
-// caller's open transaction, like PutThrough.
+// caller's open transaction, like PutThrough — so a settings row and
+// its credential change commit together.
 func (s *Store) DeleteThrough(ctx context.Context, queries *db.Queries, vaultName, name string) error {
 	n, err := queries.DeleteVaultEntry(ctx, db.DeleteVaultEntryParams{Vault: vaultName, Name: name})
 	if err != nil {

@@ -122,7 +122,7 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 func TestRecoveryPreservesEditedAcceptedItem(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
 	master := bytes.Repeat([]byte{0x42}, 32)
-	_, _, first, err := New(sqlDB, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, first, err := New(sqlDB, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestRecoveryPreservesEditedAcceptedItem(t *testing.T) {
 
 	reopened := testdb.Open(t, false)
 	defer func() { _ = reopened.Close() }()
-	_, _, runs, err := New(reopened, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(reopened, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New after restart: %v", err)
 	}

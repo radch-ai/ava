@@ -20,6 +20,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/utils"
 )
 
 // midLoopCompactThreshold is the whole-context share of the resolved
@@ -235,16 +236,16 @@ func (m *midLoopCompactor) boundary(state *adk.TypedChatModelAgentState[*schema.
 // pre-prompt estimator measures never carry any. Measuring a delta passes
 // an empty instruction and no tools.
 func estimateWireTokens(instruction string, infos []*schema.ToolInfo, msgs []*schema.AgenticMessage) int {
-	total := estimateTokens(instruction)
+	total := utils.EstimateTokens(instruction)
 	for _, info := range infos {
 		raw, _ := json.Marshal(info)
-		total += estimateTokens(string(raw))
+		total += utils.EstimateTokens(string(raw))
 	}
 	for _, msg := range msgs {
 		if msg == nil {
 			continue
 		}
-		total += estimateTokens(wireText(msg)) + perMessageOverheadTokens
+		total += utils.EstimateTokens(wireText(msg)) + perMessageOverheadTokens
 	}
 	return total
 }

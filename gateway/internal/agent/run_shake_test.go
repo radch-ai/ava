@@ -445,8 +445,8 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 		ResolveModel:   svc.ResolveModel,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
-		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
-			resolved, err := svc.AgentTools(ctx, agentID)
+		Tools: func(ctx context.Context, agentID, trigger string, _ bool) (backend.RunTools, error) {
+			resolved, err := svc.AgentTools(ctx, agentID, trigger, false)
 			if err != nil {
 				return backend.RunTools{}, err
 			}

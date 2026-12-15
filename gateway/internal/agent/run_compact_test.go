@@ -889,7 +889,7 @@ func TestCompactLaneScrubsSummaryWithResolvedScrubber(t *testing.T) {
 	}
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel: svc.ResolveModel,
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{Scrubber: new(backend.Scrubber)}, nil
 		},
 		GetAgentThread: svc.GetAgentThread,
@@ -914,7 +914,7 @@ func TestCompactLaneScrubsSummaryWithResolvedScrubber(t *testing.T) {
 	})
 	mgr2 := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel: svc2.ResolveModel,
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, errors.New("seam down")
 		},
 		GetAgentThread: svc2.GetAgentThread,
@@ -1105,7 +1105,7 @@ func TestCompactLaneRedactsProviderKeyFromSummary(t *testing.T) {
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, key)
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel: b.runs.ResolveModel,
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, nil
 		},
 		GetAgentThread: b.runs.GetAgentThread,

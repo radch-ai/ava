@@ -22,7 +22,7 @@ func TestAgentToolsDoesNotMutateRegistryToolInfo(t *testing.T) {
 	srv := mcptest.Start(t)
 	helperID := testdb.SeedMcpServer(t, sqlDB, "Helper", srv.URL)
 	_, _, svc, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32),
-		DefaultToolLimits(), "", nil, OAuthConfig{})
+		DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestAgentToolsDoesNotMutateRegistryToolInfo(t *testing.T) {
 	}
 
 	want := mcp.ToolName(mcp.ServerPrefix("Helper"), "echo")
-	resolved, err := svc.AgentTools(ctx, "research")
+	resolved, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestAgentToolsDoesNotMutateRegistryToolInfo(t *testing.T) {
 		t.Fatalf("wrapper name = %q, Infos name = %q", wrapperInfo.Name, resolved.Infos[idx].Name)
 	}
 
-	if _, err := svc.AgentTools(ctx, "research"); err != nil {
+	if _, err := svc.AgentTools(ctx, "research", "user", false); err != nil {
 		t.Fatalf("second agent tools: %v", err)
 	}
 	if resolved.Infos[idx].Name != want || wrapperInfo.Name != want {

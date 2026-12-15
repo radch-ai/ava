@@ -22,11 +22,14 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 		resolve = func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			return backend.ResolvedModel{}, nil
 		}
-		cfgSrc                          = func(context.Context, string) (*apitypes.AgentConfig, error) { return nil, nil }
-		tools                           = func(context.Context, string) (backend.RunTools, error) { return backend.RunTools{}, nil }
+		cfgSrc = func(context.Context, string) (*apitypes.AgentConfig, error) { return nil, nil }
+		tools  = func(context.Context, string, string, bool) (backend.RunTools, error) {
+			return backend.RunTools{}, nil
+		}
 		threadID                        = func(context.Context, string) (string, error) { return "", nil }
 		thread                          = func(context.Context, string, string) (backend.AgentThread, error) { return backend.AgentThread{}, nil }
 		journal  agent.LifecycleJournal = &backend.RunService{}
+		memory   agent.MemorySeam       = &backend.RunService{}
 	)
 	cfg := &Config{
 		ResolveModel:   resolve,
@@ -35,6 +38,7 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 		Tools:          tools,
 		ActiveThreadID: threadID,
 		GetAgentThread: thread,
+		Memory:         memory,
 	}
 	opts := managerOptions(cfg)
 	funcs := []struct {
@@ -55,6 +59,9 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 	}
 	if opts.Journal != cfg.Journal {
 		t.Error("Journal was not forwarded to the manager options")
+	}
+	if opts.Memory != cfg.Memory {
+		t.Error("Memory was not forwarded to the manager options")
 	}
 
 	// And New consumes the same literal: a gateway built from this

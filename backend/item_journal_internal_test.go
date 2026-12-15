@@ -167,7 +167,7 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 // stored accepted row instead of being reported as a rejection.
 func TestReconcileAcceptedUpdateCommitError(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

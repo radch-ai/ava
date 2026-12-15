@@ -90,7 +90,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("approve mcp gate: %v", err)
 	}
-	gated, err := svc.AgentTools(ctx, "research")
+	gated, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools before global enable: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestMcpBootDiscoveryLiveServer(t *testing.T) {
 			t.Fatalf("enable %q globally: %v", remote, err)
 		}
 	}
-	resolved, err := svc.AgentTools(ctx, "research")
+	resolved, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestRenameChangesTheNextPromptNames(t *testing.T) {
 		t.Fatalf("enable echo: %v", err)
 	}
 
-	resolved, err := svc.AgentTools(ctx, "research")
+	resolved, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestRenameChangesTheNextPromptNames(t *testing.T) {
 		t.Fatalf("rename: %v", err)
 	}
 
-	renamed, err := svc.AgentTools(ctx, "research")
+	renamed, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools after rename: %v", err)
 	}
@@ -267,7 +267,7 @@ func TestSameServerSanitisedNamesBothDispatch(t *testing.T) {
 		t.Fatalf("fixture names do not collide: %q vs %q", want, other)
 	}
 
-	resolved, err := svc.AgentTools(ctx, "research")
+	resolved, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
@@ -321,7 +321,7 @@ func TestBootStoresInstructionsAndAgentToolsCarriesThem(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("enable echo: %v", err)
 	}
-	resolved, err := svc.AgentTools(ctx, "research")
+	resolved, err := svc.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}

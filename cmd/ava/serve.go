@@ -130,6 +130,7 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 		Tools:          runSvc.AgentTools,
 		ActiveThreadID: runSvc.ActiveThreadID,
 		GetAgentThread: runSvc.GetAgentThread,
+		Memory:         runSvc,
 	}, logger)
 	if err != nil {
 		return fmt.Errorf("gateway init: %w", err)
