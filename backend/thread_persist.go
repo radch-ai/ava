@@ -8,9 +8,9 @@ package backend
 // Each row stores one complete schema.AgenticMessage as JSON — the
 // whole message, never a projection: role, ordered blocks, response
 // metadata, and message and block extras ride the payload, and replay
-// unmarshals it back. The SQL role only identifies rows for queries
-// and distinguishes journal error rows, which carry plain failure
-// text instead of a message.
+// unmarshals it back. Journal error rows carry plain failure text in
+// the nullable error column with no payload; function_tool_result_call_id
+// marks tool-outcome rows for /shake selection and page serving.
 
 import (
 	"context"
@@ -115,10 +115,10 @@ func (s *RunService) GetAgentThread(ctx context.Context, agentID, threadID strin
 	}
 	msgs := make([]*schema.AgenticMessage, 0, len(rows))
 	for _, row := range rows {
-		if row.Role == string(apitypes.ThreadRoleError) {
+		if row.Error.Valid {
 			continue // display-only: failures never feed the model
 		}
-		msg, err := decodeMessage(row.ID, row.Payload)
+		msg, err := decodeMessage(row.ID, row.Payload.String)
 		if err != nil {
 			return AgentThread{}, err
 		}

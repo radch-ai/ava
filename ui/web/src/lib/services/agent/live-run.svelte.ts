@@ -4,14 +4,14 @@
  * a snapshot or a settled run hands the rows to the stored thread.
  *
  * Rows carry server identities: the user row a prompt's start committed
- * (user_message_id), the queue item id that streams the answer, and one
- * server-assigned id per tool invocation, so repeated provider call ids
- * cannot collide and a reconnecting device restores pending calls instead of
- * losing them.
+ * (user_message_id), the queue item id that streams the answer, and the
+ * invocation id for a fallback line while no committed call item exists.
+ * Committed tool items are keyed by the assistant row id plus the provider
+ * call id in conversation state; a reconnecting device's prefix invocations
+ * patch those stored items in place instead of losing pending calls.
  */
 
 import type { ThreadItem } from '#lib/types/agent'
-import type { ToolInvocationState } from '#lib/types/gen/wstypes.gen'
 import type { AgentSocketEvent } from './ws'
 
 /** The live tail's rows are display rows: one shape with the stored
@@ -19,24 +19,26 @@ import type { AgentSocketEvent } from './ws'
 type LiveMessage = ThreadItem
 
 /** The runtime state a synchronization hand-off restores: the run in
- * flight, its answer so far, and every invocation it recorded. */
+ * flight and its streamed answer so far. Committed tool items live in the
+ * stored page; the prefix's invocations patch them in conversation state. */
 interface LiveSnapshot {
 	itemId: string
 	/** The started run's persisted user row, when the item is a prompt. */
 	userRow?: { id: string; content: string }
 	text: string
-	invocations: ToolInvocationState[]
 }
 
 /** Creates the live-tail store for one conversation surface. */
 export function createLiveRuns() {
 	let messages = $state<LiveMessage[]>([])
 
-	/** Adds one invocation's row while it runs; the server's invocation
-	 * id is the row key. */
+	/** Adds one fallback invocation row while it runs, used when no
+	 * committed call item exists yet; the server's invocation id is the
+	 * row key. */
 	function beginTool(inv: {
 		invocationId: string
 		runId: string
+		callId: string
 		name: string
 		args: string
 	}) {
@@ -47,25 +49,30 @@ export function createLiveRuns() {
 			id: inv.invocationId,
 			role: 'tool',
 			runId: inv.runId,
-			content: inv.name,
-			name: inv.name,
-			args: inv.args,
-			pending: true
+			content: '',
+			pending: true,
+			tool: {
+				callId: inv.callId,
+				name: inv.name,
+				args: inv.args,
+				result: ''
+			}
 		})
 	}
 
-	/** Completes one invocation's row, keyed by its server identity. */
+	/** Completes one fallback invocation's row, keyed by its server
+	 * identity. */
 	function finishTool(
 		invocationId: string,
 		result: string,
 		error?: string | null
 	) {
 		const existing = messages.find((m) => m.id === invocationId)
-		if (!existing) {
+		if (!existing?.tool) {
 			return
 		}
-		existing.result = result
-		existing.error = error ?? null
+		existing.tool.result = result
+		existing.tool.error = error ?? undefined
 		existing.pending = false
 	}
 
@@ -157,8 +164,7 @@ export function createLiveRuns() {
 
 	/** Replaces the tail with the synchronization hand-off's runtime state:
 	 * an authoritative replacement, not an append. Stale live-only rows —
-	 * a previous process's prefix, spinners, markers — are gone, and the
-	 * restored invocations keep their pending state. */
+	 * a previous process's prefix, spinners, markers — are gone. */
 	function replaceWith(snapshot: LiveSnapshot | undefined) {
 		if (!snapshot) {
 			// No run is in progress: the tail holds nothing authoritative.
@@ -173,20 +179,7 @@ export function createLiveRuns() {
 				content: snapshot.userRow.content
 			})
 		}
-		for (const inv of snapshot.invocations) {
-			restored.push({
-				id: inv.invocation_id,
-				role: 'tool',
-				runId: snapshot.itemId,
-				content: inv.name,
-				name: inv.name,
-				args: inv.args,
-				result: inv.result || undefined,
-				error: inv.error ?? null,
-				pending: inv.pending
-			})
-		}
-		if (snapshot.text || snapshot.invocations.length === 0) {
+		if (snapshot.text) {
 			restored.push({
 				id: snapshot.itemId,
 				role: 'assistant',

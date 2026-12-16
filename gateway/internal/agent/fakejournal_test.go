@@ -38,12 +38,19 @@ type fakeItem struct {
 	userMessageID string
 }
 
+type fakeInvocation struct {
+	callID string
+	name   string
+	args   string
+}
+
 type fakeJournal struct {
 	mu      sync.Mutex
 	history string
 	heads   map[string]int64
 	events  map[string][]apitypes.LifecycleEvent
 	items   map[string]*fakeItem
+	starts  map[string]fakeInvocation
 	writes  []fakeWrite
 
 	// Failure injection, per operation.
@@ -63,6 +70,7 @@ func newFakeJournal() *fakeJournal {
 		heads:   make(map[string]int64),
 		events:  make(map[string][]apitypes.LifecycleEvent),
 		items:   make(map[string]*fakeItem),
+		starts:  make(map[string]fakeInvocation),
 	}
 }
 
@@ -126,6 +134,9 @@ func (f *fakeJournal) RecordToolStarted(_ context.Context, agentID, itemID, invo
 	if f.failTool != nil {
 		return nil, f.failTool
 	}
+	f.starts[fakeKey(agentID, itemID)+"/"+invocationID] = fakeInvocation{
+		callID: callID, name: name, args: args,
+	}
 	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
 		Kind: apitypes.LifecycleToolStarted, ItemID: itemID,
 		InvocationID: invocationID, CallID: callID, ToolName: name, ToolArgs: args,
@@ -138,12 +149,42 @@ func (f *fakeJournal) RecordToolFinished(_ context.Context, agentID, itemID, inv
 	if f.failTool != nil {
 		return nil, f.failTool
 	}
-	row := apitypes.ThreadMessage{ID: "tool-" + invocationID, Role: apitypes.ThreadRoleTool, Content: result}
+	item := f.items[fakeKey(agentID, itemID)]
+	threadID := "thread-" + agentID
+	if item != nil {
+		threadID = item.threadID
+	}
+	startKey := fakeKey(agentID, itemID) + "/" + invocationID
+	start, ok := f.starts[startKey]
+	if !ok {
+		start = fakeInvocation{callID: invocationID, name: invocationID}
+	}
+	delete(f.starts, startKey)
+	args := json.RawMessage(start.args)
+	if !json.Valid(args) {
+		encoded, _ := json.Marshal(start.args)
+		args = encoded
+	}
+	row := apitypes.ThreadMessage{
+		ID:        "assistant-" + itemID + ":" + start.callID,
+		RunID:     itemID,
+		Role:      apitypes.ThreadRoleTool,
+		Content:   "",
+		CreatedAt: "2026-11-21T00:00:00.000Z",
+		Tool: &apitypes.ThreadTool{
+			CallID: start.callID,
+			Name:   start.name,
+			Args:   args,
+			Result: result,
+			Error:  errText,
+		},
+	}
 	f.writes = append(f.writes, fakeWrite{AgentID: agentID, ItemID: itemID, Kind: apitypes.LifecycleToolFinished,
 		Rows: []apitypes.ThreadMessage{row}})
 	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
-		Kind: apitypes.LifecycleToolFinished, ItemID: itemID, InvocationID: invocationID,
-		ToolName: invocationID, ToolResult: result, ToolError: errText,
+		Kind: apitypes.LifecycleToolFinished, ItemID: itemID, ThreadID: threadID,
+		InvocationID: invocationID, CallID: start.callID, ToolName: start.name,
+		ToolResult: result, ToolError: errText,
 		Rows: []apitypes.ThreadMessage{row},
 	}), nil
 }

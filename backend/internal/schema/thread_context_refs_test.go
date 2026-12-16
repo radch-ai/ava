@@ -24,8 +24,8 @@ func seedRefThread(t *testing.T, sqlDB *sql.DB, agent string) {
 		t.Fatalf("begin seed: %v", err)
 	}
 	seed := []string{
-		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id, created_at)
-		 VALUES ('` + agent + `-m1', '` + agent + `', 'user', 'prompt', '', '` + agent + `-t1', 1)`,
+		`INSERT INTO thread_messages (id, agent_id, payload, run_id, thread_id, created_at)
+		 VALUES ('` + agent + `-m1', '` + agent + `', 'prompt', '', '` + agent + `-t1', 1)`,
 		`INSERT INTO threads (id, agent_id, previous_thread_id, kind, created_at)
 		 VALUES ('` + agent + `-succ', '` + agent + `', '` + agent + `-t1', 'compact', 2)`,
 	}
@@ -66,8 +66,8 @@ func TestContextRefMessageUniquePerThread(t *testing.T) {
 	// A second message row: the same source cannot be referenced twice
 	// by one successor, at any position.
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id, created_at)
-		 VALUES ('a-m2', 'a', 'user', '{}', '', 'a-t1', 3)`); err != nil {
+		`INSERT INTO thread_messages (id, agent_id, payload, run_id, thread_id, created_at)
+		 VALUES ('a-m2', 'a', '{}', '', 'a-t1', 3)`); err != nil {
 		t.Fatalf("seed second message: %v", err)
 	}
 	if err := insertRef(t, sqlDB, "a", "a-succ", "a-m1", 0); err != nil {
@@ -120,8 +120,8 @@ func TestThreadMessageSummaryCheck(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedAgentRow(t, sqlDB, "a")
 	_, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id, is_summary)
-		 VALUES ('s', 'a', 'user', 'x', '', 'a-t1', 2)`)
+		`INSERT INTO thread_messages (id, agent_id, payload, run_id, thread_id, is_summary)
+		 VALUES ('s', 'a', 'x', '', 'a-t1', 2)`)
 	if err == nil || !strings.Contains(err.Error(), "CHECK") {
 		t.Fatalf("is_summary=2 err = %v, want CHECK constraint failure", err)
 	}

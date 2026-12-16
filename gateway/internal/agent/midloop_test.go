@@ -165,8 +165,8 @@ func seedSummaryOnlyThread(t *testing.T, sqlDB *sql.DB, agent, summary string) {
 		 VALUES (?, ?, ?, 'compact', ?)`, thread, agent, agent+"-t1", base)
 	require.NoError(t, err)
 	_, err = tx.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id, is_summary)
-		 VALUES (?, ?, 'user', ?, ?, '', ?, 1)`, agent+"-summary", agent, string(payload), base+1, thread)
+		`INSERT INTO thread_messages (id, agent_id, payload, created_at, run_id, thread_id, is_summary)
+		 VALUES (?, ?, ?, ?, '', ?, 1)`, agent+"-summary", agent, string(payload), base+1, thread)
 	require.NoError(t, err)
 	_, err = tx.Exec(`UPDATE agents SET active_thread_id = ? WHERE id = ?`, thread, agent)
 	require.NoError(t, err)
@@ -176,23 +176,19 @@ func seedSummaryOnlyThread(t *testing.T, sqlDB *sql.DB, agent, summary string) {
 func userRowID(t *testing.T, sqlDB *sql.DB, agent, item string) string {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, payload FROM thread_messages WHERE agent_id = ? AND role = 'user' AND run_id = ? ORDER BY created_at ASC, id ASC`,
+		`SELECT id, payload FROM thread_messages WHERE agent_id = ? AND run_id = ?
+		   AND function_tool_result_call_id IS NULL AND error IS NULL
+		 ORDER BY created_at ASC, id ASC`,
 		agent, item)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var id, payload string
+		var id string
+		var payload sql.NullString
 		require.NoError(t, rows.Scan(&id, &payload))
 		var msg schema.AgenticMessage
-		require.NoError(t, json.Unmarshal([]byte(payload), &msg))
-		tool := false
-		for _, b := range msg.ContentBlocks {
-			if b.FunctionToolResult != nil {
-				tool = true
-				break
-			}
-		}
-		if !tool {
+		require.NoError(t, json.Unmarshal([]byte(payload.String), &msg))
+		if msg.Role == schema.AgenticRoleTypeUser {
 			return id
 		}
 	}
@@ -374,26 +370,25 @@ func TestMidLoopEstimatorFallbackRotates(t *testing.T) {
 // 5. A summary-only older prefix takes rolling fallback: only the
 // latest complete batch is referenced; the prompt row stays in its
 // physical thread.
-// storedKind names a stored row the way the pre-whole-message schema
-// did: a row carrying a function tool result is a "tool" row, even
-// though its SQL role is user (a tool outcome is a user message whose
-// block is the result). Display roles are unaffected.
+// storedKind names a stored row for assertions: journal errors are
+// "error", function_tool_result rows are "tool", otherwise the message
+// role.
 func storedKind(t *testing.T, sqlDB *sql.DB, id string) string {
 	t.Helper()
-	var role, payload string
+	var errText, payload sql.NullString
 	require.NoError(t, sqlDB.QueryRow(
-		`SELECT role, payload FROM thread_messages WHERE id = ?`, id).Scan(&role, &payload))
-	if role == string(apitypes.ThreadRoleError) {
-		return role
+		`SELECT error, payload FROM thread_messages WHERE id = ?`, id).Scan(&errText, &payload))
+	if errText.Valid {
+		return string(apitypes.ThreadRoleError)
 	}
 	var msg schema.AgenticMessage
-	require.NoError(t, json.Unmarshal([]byte(payload), &msg))
+	require.NoError(t, json.Unmarshal([]byte(payload.String), &msg))
 	for _, b := range msg.ContentBlocks {
 		if b.FunctionToolResult != nil {
 			return "tool"
 		}
 	}
-	return role
+	return string(msg.Role)
 }
 
 func TestMidLoopRollingRetainsLatestBatch(t *testing.T) {

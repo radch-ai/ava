@@ -1,7 +1,26 @@
-import type { ThreadMessage } from '#lib/types/agent'
+import type { ThreadMessage, ThreadTool } from '#lib/types/agent'
 import { api } from '../api'
 
-export type { ThreadMessage }
+export type { ThreadMessage, ThreadTool }
+
+/** Validates a tool item's nested shape; args is arbitrary JSON. */
+export function isThreadTool(value: unknown): value is ThreadTool {
+	if (typeof value !== 'object' || value === null) {
+		return false
+	}
+	const t = value as Record<string, unknown>
+	if (
+		typeof t.callId !== 'string' ||
+		typeof t.name !== 'string' ||
+		typeof t.result !== 'string'
+	) {
+		return false
+	}
+	if ('error' in t && t.error !== undefined && typeof t.error !== 'string') {
+		return false
+	}
+	return true
+}
 
 /**
  * One page of one thread, oldest→newest. A page is thread-scoped: the
@@ -76,6 +95,12 @@ export function parseAgentThread(thread: unknown): AgentThread {
 			throw new Error('Invalid message: malformed message structure')
 		}
 		if ('isSummary' in msg && typeof msg.isSummary !== 'boolean') {
+			throw new Error('Invalid message: malformed message structure')
+		}
+		if ('runId' in msg && typeof msg.runId !== 'string') {
+			throw new Error('Invalid message: malformed message structure')
+		}
+		if (msg.role === 'tool' && !isThreadTool(msg.tool)) {
 			throw new Error('Invalid message: malformed message structure')
 		}
 	}

@@ -151,6 +151,35 @@ func TestShakeElidesOldLargeToolRows(t *testing.T) {
 	}
 }
 
+// Candidate selection uses the stored tool-result marker: a large plain
+// user prompt and journal error rows are never candidates, only the
+// function tool result rows.
+func TestShakeSkipsLargeUserPromptAndErrorRows(t *testing.T) {
+	runs, sqlDB := journalService(t)
+	const agent = "research"
+	big := strings.Repeat("x", 3000)
+	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
+		userDraft(big, "t1"), // row 0: large plain prompt
+		groupDraft(t, "t1", "", callDecl("c1", "fetch")),
+		toolDraft(t, "t1", "c1", "fetch", `{}`, big, nil), // row 2: elidable
+		{RunID: "t1", ErrorText: "failed run"},            // row 3: error row
+		userDraft("latest", "t2"),                         // newest run: protected
+	})
+
+	if res := runShake(t, runs, agent, "shake-1"); res != 1 {
+		t.Fatalf("elided = %d, want exactly the tool outcome row", res)
+	}
+	if got := rowElided(t, sqlDB, agent, "research-row-0"); got != 0 {
+		t.Errorf("large user prompt elided = %d, want 0 (not a tool result)", got)
+	}
+	if got := rowElided(t, sqlDB, agent, "research-row-2"); got != 1 {
+		t.Errorf("tool outcome elided = %d, want 1", got)
+	}
+	if got := rowElided(t, sqlDB, agent, "research-row-3"); got != 0 {
+		t.Errorf("error row elided = %d, want 0", got)
+	}
+}
+
 // The eligibility floor counts bytes, not characters: multibyte
 // output past the byte floor must elide even when its character count
 // sits below it.

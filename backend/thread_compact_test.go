@@ -9,6 +9,8 @@ package backend_test
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -79,16 +81,23 @@ func TestExecuteCompactionSeedsSummaryAndActivates(t *testing.T) {
 	// The successor carries exactly the seeded summary as its first
 	// user message, keyed to the item that minted it.
 	var (
-		role, payload, runID string
-		rows                 int
+		errText, payload sql.NullString
+		runID            string
+		rows             int
 	)
 	if err := sqlDB.QueryRow(
-		`SELECT role, payload, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
-		agent, activated.ID).Scan(&role, &payload, &runID); err != nil {
+		`SELECT error, payload, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
+		agent, activated.ID).Scan(&errText, &payload, &runID); err != nil {
 		t.Fatal(err)
 	}
-	if role != "user" || payload != string(mustPayload(t, summaryMessage(summary))) || runID != "compact-1" {
-		t.Errorf("seeded row = (%q, %q, %q), want (user, summary, compact-1)", role, payload, runID)
+	var summaryMsg schema.AgenticMessage
+	if err := json.Unmarshal([]byte(payload.String), &summaryMsg); err != nil {
+		t.Fatalf("decode summary row: %v", err)
+	}
+	if errText.Valid || !payload.Valid || summaryMsg.Role != schema.AgenticRoleTypeUser ||
+		payload.String != string(mustPayload(t, summaryMessage(summary))) || runID != "compact-1" {
+		t.Errorf("seeded row = (%+v, %+v, role %q, %q), want (user summary, compact-1)",
+			errText, payload, summaryMsg.Role, runID)
 	}
 	if err := sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
@@ -324,14 +333,21 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 
 	// The summary is the successor's single row, keyed to the tagged
 	// prompt item.
-	var role, payload, runID string
+	var errText, payload sql.NullString
+	var runID string
 	if err := sqlDB.QueryRow(
-		`SELECT role, payload, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
-		agent, activated.ID).Scan(&role, &payload, &runID); err != nil {
+		`SELECT error, payload, run_id FROM thread_messages WHERE agent_id = ? AND thread_id = ?`,
+		agent, activated.ID).Scan(&errText, &payload, &runID); err != nil {
 		t.Fatal(err)
 	}
-	if role != "user" || payload != string(mustPayload(t, summaryMessage(summary))) || runID != "prompt-1" {
-		t.Errorf("seeded row = (%q, %q, %q), want (user, summary, prompt-1)", role, payload, runID)
+	var summaryMsg schema.AgenticMessage
+	if err := json.Unmarshal([]byte(payload.String), &summaryMsg); err != nil {
+		t.Fatalf("decode summary row: %v", err)
+	}
+	if errText.Valid || !payload.Valid || summaryMsg.Role != schema.AgenticRoleTypeUser ||
+		payload.String != string(mustPayload(t, summaryMessage(summary))) || runID != "prompt-1" {
+		t.Errorf("seeded row = (%+v, %+v, role %q, %q), want (user summary, prompt-1)",
+			errText, payload, summaryMsg.Role, runID)
 	}
 
 	// Exactly one journal event: thread_changed carrying the divider

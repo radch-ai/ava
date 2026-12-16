@@ -27,25 +27,33 @@ func seedAgentRow(t *testing.T, sqlDB *sql.DB, id string) {
 	})
 }
 
-func TestThreadMessageRoleCheck(t *testing.T) {
+func TestThreadMessagePayloadXorError(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
+	seedAgentRow(t, sqlDB, "a")
 
-	// The four SQL discriminators store — the replay roles, plus the
-	// journal's plain-text error row; a wire-only role fails the CHECK.
-	for _, role := range []string{"system", "user", "assistant", "error"} {
-		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id)
-			 VALUES (?, '_superagent', ?, 'ok', '', '8198f7a6-6791-4cb4-8a32-f4834a775a05')`,
-			"role-"+role, role,
-		); err != nil {
-			t.Fatalf("insert role %q: %v", role, err)
-		}
+	// Exactly one of payload/error stores: a message row or a journal
+	// failure row.
+	if _, err := sqlDB.Exec(
+		`INSERT INTO thread_messages (id, agent_id, payload, run_id, thread_id)
+		 VALUES ('p', 'a', '{}', '', 'a-t1')`); err != nil {
+		t.Fatalf("payload-only row: %v", err)
 	}
-	_, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id)
-		 VALUES ('bad', '_superagent', 'tool', 'no', '', '8198f7a6-6791-4cb4-8a32-f4834a775a05')`)
-	if err == nil || !strings.Contains(err.Error(), "CHECK") {
-		t.Fatalf("bad role err = %v, want CHECK constraint failure", err)
+	if _, err := sqlDB.Exec(
+		`INSERT INTO thread_messages (id, agent_id, error, run_id, thread_id)
+		 VALUES ('e', 'a', 'boom', '', 'a-t1')`); err != nil {
+		t.Fatalf("error-only row: %v", err)
+	}
+	// Neither set fails the CHECK.
+	if _, err := sqlDB.Exec(
+		`INSERT INTO thread_messages (id, agent_id, run_id, thread_id)
+		 VALUES ('n', 'a', '', 'a-t1')`); err == nil || !strings.Contains(err.Error(), "CHECK") {
+		t.Fatalf("neither payload nor error err = %v, want CHECK constraint failure", err)
+	}
+	// Both set fails the CHECK.
+	if _, err := sqlDB.Exec(
+		`INSERT INTO thread_messages (id, agent_id, payload, error, run_id, thread_id)
+		 VALUES ('b', 'a', '{}', 'boom', '', 'a-t1')`); err == nil || !strings.Contains(err.Error(), "CHECK") {
+		t.Fatalf("both payload and error err = %v, want CHECK constraint failure", err)
 	}
 }
 
@@ -96,8 +104,8 @@ func TestThreadAndActivityCascadeWithAgent(t *testing.T) {
 
 	seedAgentRow(t, sqlDB, "scratch")
 	for _, insert := range []string{
-		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id)
-		 VALUES ('tm1', 'scratch', 'user', 'hello', '', 'scratch-t1')`,
+		`INSERT INTO thread_messages (id, agent_id, payload, run_id, thread_id)
+		 VALUES ('tm1', 'scratch', 'hello', '', 'scratch-t1')`,
 		`INSERT INTO agent_activity (id, agent_id, triggered_by, action, status)
 		 VALUES ('aa1', 'scratch', 'cron', 'cron.run', 'completed')`,
 	} {
@@ -131,8 +139,8 @@ func TestThreadAndActivityCreatedAtDefault(t *testing.T) {
 
 	// Page order depends on every row carrying a DB-stamped created_at.
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, payload, run_id, thread_id)
-		 VALUES ('tm2', '_superagent', 'user', 'hi', '', '8198f7a6-6791-4cb4-8a32-f4834a775a05')`,
+		`INSERT INTO thread_messages (id, agent_id, payload, run_id, thread_id)
+		 VALUES ('tm2', '_superagent', 'hi', '', '8198f7a6-6791-4cb4-8a32-f4834a775a05')`,
 	); err != nil {
 		t.Fatalf("insert thread message: %v", err)
 	}

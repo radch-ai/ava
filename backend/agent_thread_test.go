@@ -151,19 +151,26 @@ func seedRows(t *testing.T, sqlDB *sql.DB, agentID string, drafts []backend.Thre
 		if id == "" {
 			id = fmt.Sprintf("%s-row-%d", agentID, i)
 		}
-		role, payload := string(apitypes.ThreadRoleError), d.ErrorText
+		var payload, errText, marker sql.NullString
 		if d.Message != nil {
-			role = string(d.Message.Role)
 			raw, err := json.Marshal(d.Message)
 			if err != nil {
 				t.Fatalf("marshal row %d: %v", i, err)
 			}
-			payload = string(raw)
+			payload = sql.NullString{String: string(raw), Valid: true}
+			for _, b := range d.Message.ContentBlocks {
+				if b != nil && b.FunctionToolResult != nil {
+					marker = sql.NullString{String: b.FunctionToolResult.CallID, Valid: true}
+					break
+				}
+			}
+		} else {
+			errText = sql.NullString{String: d.ErrorText, Valid: true}
 		}
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload, is_summary)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, agentID, threadID, d.RunID, base+int64(i), role, payload, seedFlag(d.IsSummary),
+			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload, error, function_tool_result_call_id, is_summary)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, agentID, threadID, d.RunID, base+int64(i), payload, errText, marker, seedFlag(d.IsSummary),
 		); err != nil {
 			t.Fatalf("seed row %d: %v", i, err)
 		}
@@ -326,7 +333,7 @@ func TestGetAgentThreadProjectsElidedOutcome(t *testing.T) {
 		toolDraft(t, "t1", "call-a", "web_search", `{"q":"x"}`, "a hits", nil),
 	})
 	if _, err := sqlDB.Exec(
-		`UPDATE thread_messages SET elided = 1 WHERE agent_id = 'r-elide' AND run_id = 't1' AND role = 'user'`); err != nil {
+		`UPDATE thread_messages SET elided = 1 WHERE agent_id = 'r-elide' AND run_id = 't1' AND function_tool_result_call_id IS NOT NULL`); err != nil {
 		t.Fatalf("mark elided: %v", err)
 	}
 	thread, err := svc.GetAgentThread(context.Background(), "r-elide", activeThreadOf(t, sqlDB, "r-elide"))
@@ -436,6 +443,36 @@ func TestInsertRowsRejectCorruptDrafts(t *testing.T) {
 			},
 		},
 		{
+			name: "two result blocks in one message",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				msg := &schema.AgenticMessage{
+					Role: schema.AgenticRoleTypeUser,
+					ContentBlocks: []*schema.ContentBlock{
+						schema.NewContentBlock(&schema.FunctionToolResult{CallID: "c1", Name: "fetch"}),
+						schema.NewContentBlock(&schema.FunctionToolResult{CallID: "c2", Name: "fetch"}),
+					},
+				}
+				return []backend.ThreadMessageDraft{{RunID: "t1", Message: msg}}
+			},
+		},
+		{
+			name: "result block on an assistant row",
+			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
+				return []backend.ThreadMessageDraft{
+					groupDraft(t, "t1", "", callSpec{ID: "c1", Name: "fetch", Args: `{}`}),
+					{
+						RunID: "t1",
+						Message: &schema.AgenticMessage{
+							Role: schema.AgenticRoleTypeAssistant,
+							ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.FunctionToolResult{
+								CallID: "c1", Name: "fetch",
+							})},
+						},
+					},
+				}
+			},
+		},
+		{
 			name: "batch repeating a supplied row id",
 			drafts: func(t *testing.T) []backend.ThreadMessageDraft {
 				one := groupDraft(t, "t1", "one")
@@ -542,7 +579,16 @@ func readThread(t *testing.T, sqlDB *sql.DB, agentID string) []storedRow {
 	}
 	out := make([]storedRow, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, storedRow{ID: r.ID, Role: r.Role, Payload: r.Payload, Elided: r.Elided})
+		role, payload := "", r.Payload.String
+		if r.Error.Valid {
+			role, payload = "error", r.Error.String
+		} else {
+			var msg schema.AgenticMessage
+			if err := json.Unmarshal([]byte(payload), &msg); err == nil {
+				role = string(msg.Role)
+			}
+		}
+		out = append(out, storedRow{ID: r.ID, Role: role, Payload: payload, Elided: r.Elided})
 	}
 	return out
 }
@@ -605,9 +651,9 @@ func TestThreadMessagesRejectCorruptShapes(t *testing.T) {
 	insert := func(id, payload string) {
 		t.Helper()
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload)
+			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload)
 			 VALUES (?, 'corrupt', ?, 'run-corrupt',
-			   (SELECT COALESCE(MAX(created_at), 0) + 1 FROM thread_messages), 'assistant', ?)`,
+			   (SELECT COALESCE(MAX(created_at), 0) + 1 FROM thread_messages), ?)`,
 			id, threadID, payload); err != nil {
 			t.Fatalf("insert %s: %v", id, err)
 		}

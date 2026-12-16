@@ -159,9 +159,11 @@ type RunPrefix struct {
 }
 
 // ToolInvocationState is one tool invocation of the in-flight run, keyed
-// by the server-assigned invocation id.
+// by the server-assigned invocation id. CallID is the provider call id
+// the call-anchored stored tool item keys on.
 type ToolInvocationState struct {
 	InvocationID string `json:"invocation_id"`
+	CallID       string `json:"call_id,omitempty"`
 	Name         string `json:"name"`
 	Args         string `json:"args"`
 	Result       string `json:"result,omitempty"`

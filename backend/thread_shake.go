@@ -155,7 +155,7 @@ func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries
 		if row.RunID == protectRunID {
 			continue
 		}
-		msg, err := decodeMessage(row.ID, row.Payload)
+		msg, err := decodeMessage(row.ID, row.Payload.String)
 		if err != nil {
 			return 0, err
 		}
@@ -205,7 +205,10 @@ func (s *RunService) ReadToolOutput(ctx context.Context, agentID, reference stri
 	} else if err != nil {
 		return "", fmt.Errorf("read tool output: %w", err)
 	}
-	msg, err := decodeMessage(reference, payload)
+	if !payload.Valid {
+		return "", errUnknownReference
+	}
+	msg, err := decodeMessage(reference, payload.String)
 	if err != nil {
 		return "", err
 	}

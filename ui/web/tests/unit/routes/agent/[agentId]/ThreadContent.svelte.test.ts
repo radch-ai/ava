@@ -8,10 +8,14 @@ interface ThreadItem {
 	role: 'user' | 'assistant' | 'tool' | 'error' | 'divider' | 'compacting'
 	content: string
 	pending?: boolean
-	name?: string
-	args?: string
-	result?: string
-	error?: string | null
+	tool?: {
+		callId: string
+		name: string
+		args?: unknown
+		result: string
+		error?: string
+	}
+	runId?: string
 	isSummary?: boolean
 }
 
@@ -377,8 +381,13 @@ describe('ThreadContent', () => {
 					{
 						id: 't1',
 						role: 'tool',
-						content:
-							'{"name":"web_search","args":{"query":"otters"},"result":"\\"2 hits\\""}'
+						content: '',
+						tool: {
+							callId: 'call-1',
+							name: 'web_search',
+							args: { query: 'otters' },
+							result: '2 hits'
+						}
 					}
 				]
 			})
@@ -402,10 +411,14 @@ describe('ThreadContent', () => {
 					{
 						id: 'call-1',
 						role: 'tool',
-						content: 'web_search',
-						name: 'web_search',
-						args: '{"query":"otters"}',
-						pending: true
+						content: '',
+						pending: true,
+						tool: {
+							callId: 'call-1',
+							name: 'web_search',
+							args: '{"query":"otters"}',
+							result: ''
+						}
 					}
 				]
 			})
@@ -421,8 +434,14 @@ describe('ThreadContent', () => {
 					{
 						id: 't2',
 						role: 'tool',
-						content:
-							'{"name":"web_search","args":{},"result":"","error":"search backend down"}'
+						content: '',
+						tool: {
+							callId: 'call-2',
+							name: 'web_search',
+							args: {},
+							result: '',
+							error: 'search backend down'
+						}
 					}
 				]
 			})
@@ -438,8 +457,14 @@ describe('ThreadContent', () => {
 					{
 						id: 't2',
 						role: 'tool',
-						content:
-							'{"name":"web_search","args":{},"result":"","error":"search backend down"}'
+						content: '',
+						tool: {
+							callId: 'call-2',
+							name: 'web_search',
+							args: {},
+							result: '',
+							error: 'search backend down'
+						}
 					}
 				]
 			})
@@ -447,6 +472,33 @@ describe('ThreadContent', () => {
 			await page.getByRole('button').click()
 			const result = await page.getByText('search backend down').element()
 			expect(result.className).toContain('text-destructive')
+		})
+
+		it('shows the no-result convention for a call with no recorded outcome', async () => {
+			render(ThreadContent, {
+				threadItems: [
+					{
+						id: 't3',
+						role: 'tool',
+						content: '',
+						tool: {
+							callId: 'call-3',
+							name: 'web_search',
+							args: '{}',
+							result: ''
+						}
+					}
+				]
+			})
+
+			await page.getByRole('button').click()
+			await expect
+				.element(
+					page.getByText(
+						'Ava has no recorded result for this call. It may or may not have run.'
+					)
+				)
+				.toBeVisible()
 		})
 	})
 

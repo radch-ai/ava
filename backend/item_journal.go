@@ -280,16 +280,29 @@ func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, t
 		if err := threadpage.ValidateMessage(fmt.Sprintf("draft %d", i), m.Message); err != nil {
 			return nil, err
 		}
+		resultBlocks := 0
 		for _, b := range m.Message.ContentBlocks {
-			if b.FunctionToolResult != nil {
-				if _, ok := runs[m.RunID]; !ok {
-					run, err := loadDraftRun(ctx, qtx, agentID, m.RunID)
-					if err != nil {
-						return nil, err
-					}
-					runs[m.RunID] = run
+			if b == nil || b.FunctionToolResult == nil {
+				continue
+			}
+			resultBlocks++
+			if b.FunctionToolResult.CallID == "" {
+				return nil, fmt.Errorf("draft %d: tool outcome without call id", i)
+			}
+		}
+		if resultBlocks > 1 {
+			return nil, fmt.Errorf("draft %d: multiple function_tool_result blocks", i)
+		}
+		if resultBlocks > 0 && m.Message.Role != schema.AgenticRoleTypeUser {
+			return nil, fmt.Errorf("draft %d: role %q cannot carry a function_tool_result block", i, m.Message.Role)
+		}
+		if resultBlocks == 1 {
+			if _, ok := runs[m.RunID]; !ok {
+				run, err := loadDraftRun(ctx, qtx, agentID, m.RunID)
+				if err != nil {
+					return nil, err
 				}
-				break
+				runs[m.RunID] = run
 			}
 		}
 	}
@@ -316,7 +329,7 @@ func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, t
 					run.declared[id] = struct{}{}
 				}
 				run.calls.inBatch = append(run.calls.inBatch, threadpage.CallDecl{
-					CreatedAt: stamps[i], ID: ids[i], Msg: m.Message,
+					RunID: m.RunID, CreatedAt: stamps[i], ID: ids[i], Msg: m.Message,
 				})
 			}
 		case schema.AgenticRoleTypeUser:
@@ -338,26 +351,33 @@ func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, t
 	}
 
 	for i, m := range drafts {
-		role := string(apitypes.ThreadRoleError)
-		payload := m.ErrorText
-		if m.Message != nil {
-			role = string(m.Message.Role)
-			raw, err := json.Marshal(m.Message)
-			if err != nil {
-				return nil, fmt.Errorf("marshal draft %d: %w", i, err)
-			}
-			payload = string(raw)
-		}
-		if err := qtx.InsertThreadMessage(ctx, db.InsertThreadMessageParams{
+		params := db.InsertThreadMessageParams{
 			ID:        ids[i],
 			AgentID:   agentID,
 			ThreadID:  threadID,
 			RunID:     m.RunID,
 			CreatedAt: stamps[i],
-			Role:      role,
-			Payload:   payload,
 			IsSummary: boolInt(m.IsSummary),
-		}); err != nil {
+		}
+		if m.Message != nil {
+			raw, err := json.Marshal(m.Message)
+			if err != nil {
+				return nil, fmt.Errorf("marshal draft %d: %w", i, err)
+			}
+			params.Payload = sql.NullString{String: string(raw), Valid: true}
+			for _, b := range m.Message.ContentBlocks {
+				if b == nil || b.FunctionToolResult == nil {
+					continue
+				}
+				params.FunctionToolResultCallID = sql.NullString{
+					String: b.FunctionToolResult.CallID, Valid: true,
+				}
+				break
+			}
+		} else {
+			params.Error = sql.NullString{String: m.ErrorText, Valid: true}
+		}
+		if err := qtx.InsertThreadMessage(ctx, params); err != nil {
 			return nil, fmt.Errorf("insert row %d: %w", i, err)
 		}
 	}
@@ -378,7 +398,7 @@ type draftRun struct {
 
 // loadDraftRun loads one run's committed assistant messages and the
 // call ids they declare — the pairing a tool outcome validates against
-// and the display envelope's args lookup reads.
+// and the call declarations its live display row resolves from.
 func loadDraftRun(ctx context.Context, qtx *db.Queries, agentID, runID string) (*draftRun, error) {
 	calls, err := loadRunCalls(ctx, qtx, agentID, runID)
 	if err != nil {
@@ -685,8 +705,8 @@ func (s *RunService) RecordToolStarted(ctx context.Context, agentID, itemID, inv
 
 // RecordToolFinished commits one invocation's actual outcome as a tool
 // row in the item's execution thread and journals the result — the
-// gateway hands over the raw strings; the display envelope is derived
-// from the stored message by threadpage.
+// gateway hands over the raw strings; the call-anchored tool item is
+// derived from the stored message by threadpage.
 func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, invocationID, result string, errText *string) (*JournalBatch, error) {
 	batch, err := journalTx(ctx, s, agentID, "record tool finish",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -713,8 +733,8 @@ func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, in
 			// The outcome is one whole user message: the function tool
 			// result block carries the exact result the tool returned,
 			// and a failed invocation stamps its rendered cause as the
-			// Extra marker — replay answers with it, and the display
-			// envelope carries it as the error field. Both strings
+			// Extra marker — replay answers with it, and the call-anchored
+			// tool item carries it as the error field. Both strings
 			// arrive already scrubbed, from the recorder.
 			outcome := &schema.AgenticMessage{
 				Role: schema.AgenticRoleTypeUser,
@@ -760,7 +780,7 @@ func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, in
 			if err != nil {
 				return nil, err
 			}
-			s.lastPersistedMs = stamp + int64(len(rows)) - 1
+			s.lastPersistedMs = stamp
 			return batch, nil
 		})
 	return batch, err
@@ -800,7 +820,7 @@ func (s *RunService) AppendItemMessages(ctx context.Context, agentID, itemID str
 			if err != nil {
 				return nil, err
 			}
-			s.lastPersistedMs = stamp + int64(len(rows)) - 1
+			s.lastPersistedMs = stamp + int64(len(msgs)) - 1
 			return batch, nil
 		})
 	return batch, err
@@ -863,8 +883,8 @@ func (s *RunService) FinishItem(ctx context.Context, agentID, itemID, outcome, r
 			if err != nil {
 				return nil, err
 			}
-			if len(rows) > 0 {
-				s.lastPersistedMs = stamp + int64(len(rows)) - 1
+			if len(msgs) > 0 {
+				s.lastPersistedMs = stamp + int64(len(msgs)) - 1
 			}
 			return batch, nil
 		})
@@ -1289,12 +1309,15 @@ func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, su
 				retainFrom = -1
 				for i := len(runRows) - 1; i >= 0; i-- {
 					row := runRows[i]
-					if row.Role != string(apitypes.ThreadRoleAssistant) {
+					if row.Error.Valid {
 						continue
 					}
-					msg, err := decodeMessage(row.ID, row.Payload)
+					msg, err := decodeMessage(row.ID, row.Payload.String)
 					if err != nil {
 						return nil, err
+					}
+					if msg.Role != schema.AgenticRoleTypeAssistant {
+						continue
 					}
 					calls, err := declaredCallIDs(msg)
 					if err != nil {
@@ -1311,7 +1334,7 @@ func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, su
 				}
 				tools := 0
 				for _, row := range runRows[retainFrom+1:] {
-					if row.Role == string(apitypes.ThreadRoleUser) {
+					if row.FunctionToolResultCallID.Valid {
 						tools++
 					}
 				}
@@ -1692,7 +1715,7 @@ func (s *RunService) recoverUnfinished(ctx context.Context) error {
 						return nil, err
 					}
 					if len(rows) > 0 {
-						s.lastPersistedMs = stamp + int64(len(rows)) - 1
+						s.lastPersistedMs = stamp
 					}
 					return batch, nil
 				})

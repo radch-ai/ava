@@ -486,7 +486,7 @@ func TestPrefixExcludesCommittedTurns(t *testing.T) {
 	var toolCount int
 	require.NoError(t, b.sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-prefix'
-		 AND role = 'user' AND payload LIKE '%"function_tool_result"%'`).
+		 AND function_tool_result_call_id IS NOT NULL`).
 		Scan(&toolCount))
 	require.Equal(t, 1, toolCount)
 

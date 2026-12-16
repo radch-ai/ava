@@ -21,6 +21,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/threadpage"
@@ -47,8 +48,8 @@ func rotateViaRefs(t *testing.T, sqlDB *sql.DB, agent, summary string, refs []st
 	}{
 		{`INSERT INTO threads (id, agent_id, previous_thread_id, kind, created_at)
 		 VALUES (?, ?, ?, 'compact', ?)`, []any{successor, agent, source, base}},
-		{`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload, is_summary)
-		 VALUES (?, ?, ?, '', ?, 'user', ?, 1)`, []any{successor + "-summary", agent, successor, base + 1, string(mustPayload(t, summaryMessage(summary)))}},
+		{`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload, is_summary)
+		 VALUES (?, ?, ?, '', ?, ?, 1)`, []any{successor + "-summary", agent, successor, base + 1, string(mustPayload(t, summaryMessage(summary)))}},
 		{`UPDATE agents SET active_thread_id = ? WHERE id = ?`, []any{successor, agent}},
 	}
 	for i, s := range stmts {
@@ -77,9 +78,9 @@ func seedSuccessorRow(t *testing.T, sqlDB *sql.DB, agent, threadID, id, content 
 	t.Helper()
 	msg := schema.UserAgenticMessage(content)
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload)
-		 VALUES (?, ?, ?, 't2', ?, ?, ?)`,
-		id, agent, threadID, time.Now().Add(2*time.Hour).UnixMilli(), string(msg.Role), string(mustPayload(t, msg))); err != nil {
+		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload)
+		 VALUES (?, ?, ?, 't2', ?, ?)`,
+		id, agent, threadID, time.Now().Add(2*time.Hour).UnixMilli(), string(mustPayload(t, msg))); err != nil {
 		t.Fatalf("seed successor row: %v", err)
 	}
 }
@@ -165,10 +166,48 @@ func TestRefProjectionComposesSummaryRefsNewRows(t *testing.T) {
 	}
 }
 
+// The result lookup is run-scoped, never thread- or reference-scoped: a
+// successor page can join its assistant call item to an outcome row that
+// physically stayed in the source thread and was not retained.
+func TestRefProjectionJoinsResultAcrossRotation(t *testing.T) {
+	_, sqlDB := journalService(t)
+	seedRows(t, sqlDB, "research", []backend.ThreadMessageDraft{
+		userDraft("search", "t1"),
+		groupDraft(t, "t1", "", callDecl("c1", "fetch")),
+		toolDraft(t, "t1", "c1", "fetch", `{}`, "hits", nil),
+	})
+	ids := refsProjectionRows(t, sqlDB, "research")
+	if len(ids) != 3 {
+		t.Fatalf("seeded ids = %v, want prompt, call, outcome", ids)
+	}
+	// Retain only the prompt and the call row; the outcome stays in the
+	// source thread, unreferenced.
+	_, successor := rotateViaRefs(t, sqlDB, "research", "the summary", ids[:2])
+	page, err := threadpage.Read(context.Background(), db.New(sqlDB), "research", successor+":", 20)
+	if err != nil {
+		t.Fatalf("read successor page: %v", err)
+	}
+	var tool *apitypes.ThreadMessage
+	for i := range page.Items {
+		if page.Items[i].Role == apitypes.ThreadRoleTool {
+			tool = &page.Items[i]
+		}
+	}
+	if tool == nil {
+		t.Fatalf("successor page = %+v, want a tool item for the referenced call", page.Items)
+	}
+	if tool.ID != ids[1]+":c1" || tool.Tool == nil || tool.Tool.Result != "hits" {
+		t.Fatalf("tool item = %+v, want result hits from the source thread", tool)
+	}
+	if len(page.Items) == 0 || page.Items[0].Role != apitypes.ThreadRoleDivider {
+		t.Fatalf("successor page head = %+v, want the divider", page.Items)
+	}
+}
+
 // A carried source row has one display location: the successor's page
 // shows it after the divider and summary; the source thread's page
-// suppresses it. A structure-only referenced group row never consumes a
-// display slot, exactly like a stored one.
+// suppresses it. A call-only referenced group row produces its tool
+// item at the call position, with the result joined from the outcome.
 func TestRefProjectionSuppressesCarriedRowsInSource(t *testing.T) {
 	runs, sqlDB := journalService(t)
 	seedRows(t, sqlDB, "research", []backend.ThreadMessageDraft{
@@ -184,23 +223,30 @@ func TestRefProjectionSuppressesCarriedRowsInSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncSnapshot: %v", err)
 	}
-	got := make([]string, 0, len(snap.Page.Items))
-	for _, it := range snap.Page.Items {
-		got = append(got, string(it.Role)+"/"+it.Content)
+	if len(snap.Page.Items) != 4 {
+		t.Fatalf("successor page = %+v, want divider, summary, prompt, tool", snap.Page.Items)
 	}
-	// The structure-only group row (empty content) places no display
-	// slot; the tool row shows its stored envelope.
-	want := []string{"divider/Compacted", "assistant/the summary", "user/search"}
-	if len(got) != len(want)+1 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] ||
-		!strings.HasPrefix(got[3], "tool/") || !strings.Contains(got[3], "fetch") {
-		t.Fatalf("successor page = %v, want %v plus the tool envelope", got, want)
+	if snap.Page.Items[0].Role != apitypes.ThreadRoleDivider || snap.Page.Items[0].Content != "Compacted" {
+		t.Fatalf("page[0] = %+v, want the Compacted divider", snap.Page.Items[0])
+	}
+	if snap.Page.Items[1].Role != apitypes.ThreadRoleAssistant || snap.Page.Items[1].Content != "the summary" {
+		t.Fatalf("page[1] = %+v, want the seeded summary", snap.Page.Items[1])
+	}
+	if snap.Page.Items[2].Role != apitypes.ThreadRoleUser || snap.Page.Items[2].Content != "search" {
+		t.Fatalf("page[2] = %+v, want the referenced prompt", snap.Page.Items[2])
+	}
+	tool := snap.Page.Items[3]
+	if tool.Role != apitypes.ThreadRoleTool || tool.ID != ids[1]+":c1" || tool.Tool == nil ||
+		tool.Tool.Name != "fetch" || tool.Tool.Result != "hits" {
+		t.Fatalf("page[3] = %+v, want the call-anchored tool item with result hits", tool)
 	}
 	if snap.Page.ThreadID != successor {
 		t.Fatalf("page thread = %s, want successor %s", snap.Page.ThreadID, successor)
 	}
 
-	// The source thread no longer displays any carried row: the empty
-	// structure-only group never showed, and both visible rows moved.
+	// The source thread no longer displays any carried row: the
+	// referenced prompt and call group moved, and result rows are never
+	// page rows.
 	srcPage, err := threadpage.Read(context.Background(), q, "research", source+":", 20)
 	if err != nil {
 		t.Fatalf("read source page: %v", err)
@@ -227,17 +273,30 @@ func TestRefProjectionAnchorAndKeysetWalk(t *testing.T) {
 	q := db.New(sqlDB)
 	ctx := context.Background()
 
-	// The tool row is referenced, not stored — its anchor still places.
+	// The outcome row is referenced, not stored — its anchor still
+	// places; rows strictly older include the referenced assistant row
+	// whose tool item resolves the outcome's result.
 	anchored, err := threadpage.Read(ctx, q, "research", successor+":"+ids[2], 20)
 	if err != nil {
 		t.Fatalf("anchored read: %v", err)
 	}
-	var contents []string
+	var anchoredLabels []string
 	for _, it := range anchored.Items {
-		contents = append(contents, it.Content)
+		if it.Role == apitypes.ThreadRoleTool {
+			if it.Tool == nil || it.Tool.Name != "fetch" || it.Tool.Result != "hits" {
+				t.Fatalf("anchored tool item = %+v, want fetch with result hits", it)
+			}
+			anchoredLabels = append(anchoredLabels, "tool/"+it.Tool.Name+"/"+it.Tool.Result)
+			continue
+		}
+		anchoredLabels = append(anchoredLabels, string(it.Role)+"/"+it.Content)
 	}
-	if fmt.Sprint(contents) != "[Compacted the summary search looking]" {
-		t.Fatalf("anchored page = %v, want the boundary plus rows strictly older than the tool outcome", contents)
+	wantAnchored := []string{
+		"divider/Compacted", "assistant/the summary", "user/search",
+		"assistant/looking", "tool/fetch/hits",
+	}
+	if fmt.Sprint(anchoredLabels) != fmt.Sprint(wantAnchored) {
+		t.Fatalf("anchored page = %v, want %v", anchoredLabels, wantAnchored)
 	}
 
 	// A limit-2 walk covers the whole union and ends at the boundary.
@@ -250,6 +309,13 @@ func TestRefProjectionAnchorAndKeysetWalk(t *testing.T) {
 			t.Fatalf("page %d: %v", pages, err)
 		}
 		for _, it := range page.Items {
+			if it.Role == apitypes.ThreadRoleTool {
+				if it.Tool == nil || it.Tool.Name != "fetch" || it.Tool.Result != "hits" {
+					t.Fatalf("page %d tool item = %+v, want fetch with result hits", pages, it)
+				}
+				walk = append(walk, "tool/"+it.Tool.Name+"/"+it.Tool.Result)
+				continue
+			}
 			walk = append(walk, string(it.Role)+"/"+firstWord(it.Content))
 		}
 		pages++
@@ -260,7 +326,7 @@ func TestRefProjectionAnchorAndKeysetWalk(t *testing.T) {
 	}
 	want := []string{
 		"assistant/done", "user/continue",
-		"assistant/looking", "tool/",
+		"assistant/looking", "tool/fetch/hits",
 		"divider/Compacted", "assistant/the summary", "user/search",
 	}
 	if fmt.Sprint(walk) != fmt.Sprint(want) {
@@ -302,8 +368,8 @@ func TestRefProjectionSuppressesIntermediateCarriage(t *testing.T) {
 	}{
 		{`INSERT INTO threads (id, agent_id, previous_thread_id, kind, created_at)
 		 VALUES (?, 'research', ?, 'compact', ?)`, []any{second, first, base}},
-		{`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload, is_summary)
-		 VALUES (?, 'research', ?, '', ?, 'user', ?, 1)`, []any{second + "-summary", second, base + 1, string(mustPayload(t, summaryMessage("second summary")))}},
+		{`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload, is_summary)
+		 VALUES (?, 'research', ?, '', ?, ?, 1)`, []any{second + "-summary", second, base + 1, string(mustPayload(t, summaryMessage("second summary")))}},
 		{`INSERT INTO thread_context_refs (agent_id, thread_id, position, message_id)
 		 VALUES ('research', ?, 0, ?)`, []any{second, ids[0]}},
 		{`INSERT INTO thread_context_refs (agent_id, thread_id, position, message_id)

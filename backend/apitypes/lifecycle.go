@@ -75,7 +75,8 @@ type LifecycleEvent struct {
 	// display order.
 	Rows []ThreadMessage `json:"rows,omitempty"`
 	// InvocationID is the server-assigned identity of one tool
-	// invocation; CallID is the provider's own id, metadata only.
+	// invocation; CallID is the provider's own id, matched to the
+	// committed call-anchored tool item by live tool events.
 	InvocationID string  `json:"invocationId,omitempty"`
 	CallID       string  `json:"callId,omitempty"`
 	ToolName     string  `json:"toolName,omitempty"`

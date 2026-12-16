@@ -3,12 +3,13 @@
 // snapshot serve. A page is thread-scoped — the no-cursor read starts at
 // the agent's active thread, and each page names the next one through an
 // opaque cursor. Rows come from ListThreadPageRows as raw payloads —
-// visibility is a payload fact (an assistant message without visible
-// text is call structure only), so the read filters in Go: it walks
-// keyset batches, drops hidden rows, and continues while the visible
-// page is short. Tool rows derive their display envelope from the
-// stored message and the paired assistant call of the same run. The
-// gateway's replay projection reads the active thread separately
+// result rows are filtered out by the query, and visibility of the rest
+// is decided in Go (an assistant message without text or calls is
+// hidden), so the read walks keyset batches in whole raw-row groups and
+// continues while the visible page is short. Tool rows are call-anchored:
+// each assistant function_tool_call block becomes a tool item at the call
+// position, filled with the result of one batched lookup for the batch.
+// The gateway's replay projection reads the active thread separately
 // (ListActiveThreadRows).
 //
 // Each page is answered oldest-to-newest. The cursor names a position
@@ -26,6 +27,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,8 +65,8 @@ var (
 // projection and the backend's replay rules consume them.
 const (
 	// ExtraToolError rides a tool-outcome message whose invocation
-	// failed; its value is the recorded error text. The display
-	// envelope carries it as the error field.
+	// failed; its value is the recorded error text. The call-anchored
+	// tool item carries it as the error field.
 	ExtraToolError = "ava_tool_error"
 	// ExtraIsSummary rides a compaction successor's seeded summary
 	// message; the row's is_summary flag drives the display banding,
@@ -97,22 +100,8 @@ func Divider(threadID string, createdAt int64, label string) apitypes.ThreadMess
 	}
 }
 
-// toolEnvelope is the display content of one tool-outcome row: one
-// completed invocation, call and result in one record. Its shape is the
-// UI's parse contract — ThreadContent.svelte JSON.parses it into the
-// fields ToolLine wants — and its tags match the envelope the journal
-// has always written, byte for byte.
-type toolEnvelope struct {
-	Name   string          `json:"name"`
-	CallID string          `json:"callId,omitempty"`
-	Args   json.RawMessage `json:"args"`
-	Result string          `json:"result"`
-	Error  *string         `json:"error,omitempty"`
-}
-
 // rawJSONValue keeps JSON verbatim and quotes anything else — a tool's
-// plain-text argument stays a valid envelope member, exactly as the
-// journal's own writer has always produced it.
+// plain-text argument stays a valid JSON value.
 func rawJSONValue(s string) json.RawMessage {
 	if json.Valid([]byte(s)) {
 		return json.RawMessage(s)
@@ -123,139 +112,172 @@ func rawJSONValue(s string) json.RawMessage {
 
 // CallDecl is one stored assistant message and its placement key
 // (created_at, id): a tool outcome pairs with the latest declaration of
-// its call id at or before the outcome's own position.
+// its call id at or before the outcome's own position. RunID scopes the
+// declaration to its run.
 type CallDecl struct {
+	RunID     string
 	CreatedAt int64
 	ID        string
 	Msg       *schema.AgenticMessage
 }
 
-// CallArgs maps the call ids declared at or before the outcome at
-// (at, atID) to the raw JSON arguments those declarations carried — the
-// display envelope's args field, read from the paired call. A call id
-// declared again by a later assistant message belongs to that later
-// message, so an earlier outcome keeps its own declaration's arguments.
-func CallArgs(decls []CallDecl, at int64, atID string) map[string]json.RawMessage {
-	var out map[string]json.RawMessage
+// ResolveCall returns the declaration of callID that owns an outcome at
+// (at, atID) in runID: the latest declaration at or before the outcome's
+// position. ok is false when no declaration qualifies.
+func ResolveCall(decls []CallDecl, runID string, at int64, atID, callID string) (CallDecl, *schema.FunctionToolCall, bool) {
+	var best CallDecl
+	var bestCall *schema.FunctionToolCall
+	found := false
 	for _, d := range decls {
-		if d.Msg == nil || afterPosition(d.CreatedAt, d.ID, at, atID) {
+		if d.Msg == nil || d.RunID != runID || positionAfter(d.CreatedAt, d.ID, at, atID) {
 			continue
 		}
 		for _, b := range d.Msg.ContentBlocks {
-			if b == nil || b.FunctionToolCall == nil {
+			if b == nil || b.FunctionToolCall == nil || b.FunctionToolCall.CallID != callID {
 				continue
 			}
-			if out == nil {
-				out = make(map[string]json.RawMessage)
+			if !found || positionAfter(d.CreatedAt, d.ID, best.CreatedAt, best.ID) {
+				found = true
+				best = d
+				bestCall = b.FunctionToolCall
 			}
-			out[b.FunctionToolCall.CallID] = rawJSONValue(b.FunctionToolCall.Arguments)
 		}
 	}
-	return out
+	return best, bestCall, found
 }
 
-// afterPosition reports whether (createdAt, id) sorts after (at, atID),
+// positionAfter reports whether (createdAt, id) sorts after (at, atID),
 // the placement order a run's rows are written and read in.
-func afterPosition(createdAt int64, id string, at int64, atID string) bool {
+func positionAfter(createdAt int64, id string, at int64, atID string) bool {
 	if createdAt != at {
 		return createdAt > at
 	}
 	return id > atID
 }
 
-// DisplayRow derives one wire display row from a stored message — the
-// one projection both the committed journal events and this package's
-// pages serve, so a live event's rows and a reloaded page never
-// disagree. ok reports whether the row is visible: an assistant message
-// without visible text is call structure only and never consumes a page
-// slot. A user message carrying a function tool result answers as the
-// tool envelope, with args from the run's paired calls; every other
-// user message answers as its own text. Error rows carry their text
-// verbatim (msg nil).
-func DisplayRow(id string, msg *schema.AgenticMessage, errorText string, createdAt int64, isSummary bool, argsByCall map[string]json.RawMessage) (apitypes.ThreadMessage, bool, error) {
-	row := apitypes.ThreadMessage{
-		ID:        id,
-		CreatedAt: ISOTime(createdAt),
-		IsSummary: isSummary,
+// ToolItem builds the call-anchored display row for one declared tool
+// call: the stored assistant row's id plus the call id keys it live and
+// reloaded, RunID scopes live event matching to its run, and result/errText
+// fill it when an outcome is known.
+func ToolItem(assistantRowID, runID string, createdAt int64, call *schema.FunctionToolCall, result, errText string) apitypes.ThreadMessage {
+	var errRef *string
+	if errText != "" {
+		errRef = &errText
 	}
+	return apitypes.ThreadMessage{
+		ID:        assistantRowID + ":" + call.CallID,
+		Role:      apitypes.ThreadRoleTool,
+		Content:   "",
+		CreatedAt: ISOTime(createdAt),
+		RunID:     runID,
+		Tool: &apitypes.ThreadTool{
+			CallID: call.CallID,
+			Name:   call.Name,
+			Args:   rawJSONValue(call.Arguments),
+			Result: result,
+			Error:  errRef,
+		},
+	}
+}
+
+// OutcomeDisplay reads one tool-outcome message's result block: the
+// call id it answers, the concatenated content text, and the recorded
+// failure marker (ExtraToolError) when the invocation failed. ok is
+// false when the message carries no function_tool_result block.
+func OutcomeDisplay(msg *schema.AgenticMessage) (callID, result, errText string, ok bool) {
+	if msg == nil {
+		return "", "", "", false
+	}
+	var block *schema.FunctionToolResult
+	for _, b := range msg.ContentBlocks {
+		if b != nil && b.FunctionToolResult != nil {
+			block = b.FunctionToolResult
+			break
+		}
+	}
+	if block == nil {
+		return "", "", "", false
+	}
+	var sb strings.Builder
+	for _, c := range block.Content {
+		if c != nil && c.Text != nil {
+			sb.WriteString(c.Text.Text)
+		}
+	}
+	errText, _ = msg.Extra[ExtraToolError].(string)
+	return block.CallID, sb.String(), errText, true
+}
+
+// DisplayRow derives the wire display rows one stored message
+// contributes, oldest-first within the message — the one projection
+// both committed journal events and pages serve, so live and reloaded
+// rows never disagree. Error rows carry their text verbatim (msg nil).
+// A user message carrying a function_tool_result block is a result row
+// and never a standalone display row. An assistant message emits its
+// visible text row (when non-empty) then one call-anchored tool item per
+// function_tool_call block in declared order. An assistant message with
+// neither text nor calls produces no row and consumes no page slot.
+func DisplayRow(id, runID string, msg *schema.AgenticMessage, errorText string, createdAt int64, isSummary bool) ([]apitypes.ThreadMessage, error) {
 	if msg == nil {
 		if errorText == "" {
-			return row, false, errors.New("thread row carries neither message nor error text")
+			return nil, errors.New("thread row carries neither message nor error text")
 		}
-		row.Role = apitypes.ThreadRoleError
-		row.Content = errorText
-		return row, true, nil
+		return []apitypes.ThreadMessage{{
+			ID:        id,
+			Role:      apitypes.ThreadRoleError,
+			Content:   errorText,
+			CreatedAt: ISOTime(createdAt),
+			IsSummary: isSummary,
+		}}, nil
 	}
 	switch msg.Role {
 	case schema.AgenticRoleTypeUser:
 		for _, b := range msg.ContentBlocks {
-			if b == nil {
-				continue
+			if b != nil && b.FunctionToolResult != nil {
+				return nil, nil // result rows are joined onto their call, never standalone
 			}
-			if b.FunctionToolResult == nil {
-				continue
-			}
-			tool, err := toolRow(id, msg, b.FunctionToolResult, createdAt, argsByCall)
-			if err != nil {
-				return apitypes.ThreadMessage{}, false, err
-			}
-			return tool, true, nil
+		}
+		row := apitypes.ThreadMessage{
+			ID:        id,
+			CreatedAt: ISOTime(createdAt),
+			IsSummary: isSummary,
 		}
 		// A compaction summary is stored as a user-role continuation
 		// message (a Messages request must start at a user turn), but
-		// the display contract has always carried it as the assistant
-		// summary it replaces: the web client collapses that role.
+		// the display contract carries it as the assistant summary it
+		// replaces: the web client collapses that role.
 		if isSummary {
 			row.Role = apitypes.ThreadRoleAssistant
 			row.Content = userText(msg)
-			return row, row.Content != "", nil
+			if row.Content == "" {
+				return nil, nil
+			}
+			return []apitypes.ThreadMessage{row}, nil
 		}
 		row.Role = apitypes.ThreadRoleUser
 		row.Content = userText(msg)
-		return row, true, nil
+		return []apitypes.ThreadMessage{row}, nil
 	case schema.AgenticRoleTypeAssistant:
-		row.Role = apitypes.ThreadRoleAssistant
-		row.Content = assistantText(msg)
-		return row, row.Content != "", nil
-	default:
-		return apitypes.ThreadMessage{}, false, fmt.Errorf("thread row %s: role %q is not displayable", id, msg.Role)
-	}
-}
-
-// toolRow builds one tool-outcome display row: the envelope JSON with the
-// recorded result, the failure's error text when the invocation failed
-// (the Extra marker's value), and the paired call's arguments.
-func toolRow(id string, msg *schema.AgenticMessage, r *schema.FunctionToolResult, createdAt int64, argsByCall map[string]json.RawMessage) (apitypes.ThreadMessage, error) {
-	var result strings.Builder
-	for _, c := range r.Content {
-		if c != nil && c.Text != nil {
-			result.WriteString(c.Text.Text)
+		rows := make([]apitypes.ThreadMessage, 0, len(msg.ContentBlocks))
+		if text := assistantText(msg); text != "" {
+			rows = append(rows, apitypes.ThreadMessage{
+				ID:        id,
+				Role:      apitypes.ThreadRoleAssistant,
+				Content:   text,
+				CreatedAt: ISOTime(createdAt),
+				IsSummary: isSummary,
+			})
 		}
+		for _, b := range msg.ContentBlocks {
+			if b == nil || b.FunctionToolCall == nil {
+				continue
+			}
+			rows = append(rows, ToolItem(id, runID, createdAt, b.FunctionToolCall, "", ""))
+		}
+		return rows, nil
+	default:
+		return nil, fmt.Errorf("thread row %s: role %q is not displayable", id, msg.Role)
 	}
-	var errRef *string
-	if errText, ok := msg.Extra[ExtraToolError].(string); ok && errText != "" {
-		errRef = &errText
-	}
-	args, ok := argsByCall[r.CallID]
-	if !ok {
-		args = nil // an unpaired outcome has no arguments to show
-	}
-	envelope, err := json.Marshal(toolEnvelope{
-		Name:   r.Name,
-		CallID: r.CallID,
-		Args:   args,
-		Result: result.String(),
-		Error:  errRef,
-	})
-	if err != nil {
-		return apitypes.ThreadMessage{}, fmt.Errorf("render tool row %s: %w", id, err)
-	}
-	return apitypes.ThreadMessage{
-		ID:        id,
-		Role:      apitypes.ThreadRoleTool,
-		Content:   string(envelope),
-		CreatedAt: ISOTime(createdAt),
-	}, nil
 }
 
 // userText is the visible text of a user message's input blocks.
@@ -375,17 +397,15 @@ func Read(ctx context.Context, queries *db.Queries, agentID, rawCursor string, l
 
 	// The batched overscan: raw rows in keyset batches of limit+1, one
 	// beyond the budget so a clean page proves older visible rows exist
-	// in a single read. Visibility is decided here — a hidden assistant
-	// row never consumes a slot — so the walk continues while the
-	// visible page is short, strictly older each batch. The anchors
-	// name raw rows: a hidden row places like any other.
-	type shownRow struct {
-		row apitypes.ThreadMessage
-		id  string // the stored row id — the next cursor's anchor
-	}
-	var shown []shownRow // newest-first
+	// in a single read. Each raw row decodes to a display group (its
+	// text and/or call-anchored tool items) and result rows never enter
+	// the page query. The walk accumulates whole raw-row groups,
+	// newest-first, and keeps fetching while the visible page is short.
+	groups := make([]decodedRow, 0)
 	anchored := beforeMessageID.Valid
 	anchorCreatedAt, anchorBand, anchorSeq := beforeCreatedAt, beforeBand, beforeMessageID.String
+	exhausted := false
+	totalItems := int64(0)
 	for {
 		var batch []db.ListThreadPageRowsRow
 		var err error
@@ -415,47 +435,92 @@ func Read(ctx context.Context, queries *db.Queries, agentID, rawCursor string, l
 		if err != nil {
 			return nil, fmt.Errorf("load thread for %q: %w", agentID, err)
 		}
-		exhausted := int64(len(batch)) <= limit
-		if derr := decodeBatch(ctx, queries, agentID, batch, func(row apitypes.ThreadMessage, id string) {
-			shown = append(shown, shownRow{row: row, id: id})
-		}); derr != nil {
+		exhausted = int64(len(batch)) <= limit
+		decoded, derr := decodeBatch(ctx, queries, agentID, batch)
+		if derr != nil {
 			return nil, derr
+		}
+		groups = append(groups, decoded...)
+		for _, g := range decoded {
+			totalItems += int64(len(g.rows))
 		}
 		if n := len(batch); n > 0 {
 			last := batch[n-1]
 			anchored = true
 			anchorCreatedAt, anchorBand, anchorSeq = last.PlacementMs, last.PlacementBand, last.PlacementSeq
 		}
-		if exhausted || int64(len(shown)) > limit {
+		if exhausted || totalItems > limit {
 			break
 		}
 	}
-	hasOlder := int64(len(shown)) > limit
-	if hasOlder {
-		shown = shown[:limit]
+
+	// Take whole raw-row groups for the page: never split an assistant
+	// message's text and tool items across pages, since the cursor
+	// anchor names its source row. A first visible group larger than
+	// limit is served whole; a later group that would overflow waits for
+	// the next page. Hidden raw groups consume no slot and neither count
+	// toward the limit nor trigger the overflow guard.
+	taken := 0
+	takenItems := int64(0)
+	for taken < len(groups) {
+		n := int64(len(groups[taken].rows))
+		if takenItems+n > limit && takenItems > 0 {
+			break
+		}
+		takenItems += n
+		taken++
+		if takenItems > limit {
+			break
+		}
+	}
+	hasOlder := false
+	for _, g := range groups[taken:] {
+		if len(g.rows) > 0 {
+			hasOlder = true
+			break
+		}
+	}
+	if !hasOlder && !exhausted {
+		// The fetched batch was full, but hidden-only groups beyond the
+		// taken page cannot prove an older visible row exists. Probe
+		// farther back so the cursor never leads to an empty page and a
+		// predecessor divider waits for the visible end of the thread.
+		older, err := probeOlderVisible(ctx, queries, agentID, threadID,
+			anchorCreatedAt, anchorBand, anchorSeq, limit)
+		if err != nil {
+			return nil, fmt.Errorf("probe older rows for %q: %w", agentID, err)
+		}
+		hasOlder = older
 	}
 
 	// The read is newest-first; the page answers oldest-first. The
 	// boundary sits above the thread's oldest rows.
-	items := make([]apitypes.ThreadMessage, 0, len(shown)+1)
+	items := make([]apitypes.ThreadMessage, 0, int(takenItems)+1)
 	if !hasOlder && previous != "" {
 		items = append(items, Divider(threadID, threadCreatedAt, dividerLabel(threadKind)))
 	}
 	oldestShownID := ""
-	if n := len(shown); n > 0 {
-		// The cursor continues strictly older than the oldest row
-		// answered — never the newest, or the walk would repeat.
-		oldestShownID = shown[n-1].id
+	if taken > 0 {
+		// The cursor continues strictly older than the oldest source
+		// row taken — never the newest, or the walk would repeat.
+		oldestShownID = groups[taken-1].sourceID
 	}
-	for i := len(shown) - 1; i >= 0; i-- {
-		items = append(items, shown[i].row)
+	newestFirst := make([]apitypes.ThreadMessage, 0, int(takenItems))
+	for i := range taken {
+		rows := groups[i].rows
+		for j := len(rows) - 1; j >= 0; j-- {
+			newestFirst = append(newestFirst, rows[j])
+		}
+	}
+	for i := len(newestFirst) - 1; i >= 0; i-- {
+		items = append(items, newestFirst[i])
 	}
 
 	var next *string
 	switch {
 	case hasOlder:
 		// Continue inside this thread, strictly older than the oldest
-		// row answered.
+		// source row taken.
 		older := threadID + ":" + oldestShownID
 		next = &older
 	case previous != "":
@@ -473,70 +538,188 @@ func Read(ctx context.Context, queries *db.Queries, agentID, rawCursor string, l
 	}, nil
 }
 
-// decodeBatch turns one raw batch into visible display rows, handing
-// each to emit. Tool rows need their paired call's arguments, so the
-// run's assistant payloads are fetched once per distinct run that
-// carries an outcome.
-func decodeBatch(ctx context.Context, queries *db.Queries, agentID string, batch []db.ListThreadPageRowsRow, emit func(apitypes.ThreadMessage, string)) error {
-	decoded := make([]*schema.AgenticMessage, len(batch))
-	needsArgs := make(map[string]struct{})
-	for i, r := range batch {
-		if r.Role == string(apitypes.ThreadRoleError) {
-			decoded[i] = nil
-			continue
-		}
-		msg, err := decodePayload(r.ID, r.Payload)
-		if err != nil {
-			return err
-		}
-		decoded[i] = msg
-		for _, b := range msg.ContentBlocks {
-			if b == nil {
-				continue
-			}
-			if b.FunctionToolResult != nil {
-				needsArgs[r.RunID] = struct{}{}
-				break
-			}
-		}
-	}
-	argsByRun := make(map[string][]CallDecl, len(needsArgs))
-	for runID := range needsArgs {
-		payloads, err := queries.ListRunAssistantPayloads(ctx, db.ListRunAssistantPayloadsParams{
-			AgentID: agentID,
-			RunID:   runID,
+// probeOlderVisible reports whether any visible raw row exists strictly
+// older than the given placement key. It walks hidden-only groups without
+// returning them to the caller, so Read only emits a cursor when a later
+// page can actually serve a visible row.
+func probeOlderVisible(ctx context.Context, queries *db.Queries, agentID, threadID string, anchorCreatedAt, anchorBand int64, anchorSeq string, limit int64) (bool, error) {
+	for {
+		rows, err := queries.ListThreadPageRowsBefore(ctx, db.ListThreadPageRowsBeforeParams{
+			ID:              agentID,
+			AgentID:         agentID,
+			ThreadID:        threadID,
+			BeforeCreatedAt: anchorCreatedAt,
+			BeforeBand:      anchorBand,
+			BeforeID:        anchorSeq,
+			RowLimit:        limit + 1,
 		})
 		if err != nil {
-			return fmt.Errorf("load run calls for %q: %w", runID, err)
+			return false, err
 		}
-		decls := make([]CallDecl, len(payloads))
-		for i, row := range payloads {
-			msg, err := decodePayload(row.ID, row.Payload)
-			if err != nil {
-				return err
+		if len(rows) == 0 {
+			return false, nil
+		}
+		for _, r := range rows {
+			row := db.ListThreadPageRowsRow(r)
+			if row.Error.Valid {
+				display, err := DisplayRow(row.ID, row.RunID, nil, row.Error.String, row.CreatedAt, row.IsSummary != 0)
+				if err != nil {
+					return false, err
+				}
+				if len(display) > 0 {
+					return true, nil
+				}
+				continue
 			}
-			decls[i] = CallDecl{CreatedAt: row.CreatedAt, ID: row.ID, Msg: msg}
+			msg, err := decodePayload(row.ID, row.Payload.String)
+			if err != nil {
+				return false, err
+			}
+			display, err := DisplayRow(row.ID, row.RunID, msg, "", row.CreatedAt, row.IsSummary != 0)
+			if err != nil {
+				return false, err
+			}
+			if len(display) > 0 {
+				return true, nil
+			}
 		}
-		argsByRun[runID] = decls
+		if int64(len(rows)) <= limit {
+			return false, nil
+		}
+		last := rows[len(rows)-1]
+		anchorCreatedAt, anchorBand, anchorSeq = last.PlacementMs, last.PlacementBand, last.PlacementSeq
 	}
+}
+
+// decodedRow is one stored raw row's display contribution: the source
+// row id (cursor anchor) and its visible display rows, oldest-first
+// within the row. An empty rows slice is a hidden raw row.
+type decodedRow struct {
+	sourceID string
+	rows     []apitypes.ThreadMessage
+}
+
+// decodeBatch decodes one raw batch (newest-first) into per-row display
+// groups and fills tool results with one ListToolResultsForCalls query
+// for the whole batch. Error rows decode from the error column; result
+// rows never enter a page. The returned groups follow batch order.
+func decodeBatch(ctx context.Context, queries *db.Queries, agentID string, batch []db.ListThreadPageRowsRow) ([]decodedRow, error) {
+	groups := make([]decodedRow, len(batch))
+	runSet := make(map[string]struct{})
+	callSet := make(map[string]struct{})
+	toolIndex := make(map[string]*apitypes.ThreadTool) // wire item id -> tool item
 	for i, r := range batch {
-		errorText := ""
-		if decoded[i] == nil {
-			errorText = r.Payload // the journal's plain failure text
+		groups[i].sourceID = r.ID
+		if r.Error.Valid {
+			rows, err := DisplayRow(r.ID, r.RunID, nil, r.Error.String, r.CreatedAt, r.IsSummary != 0)
+			if err != nil {
+				return nil, err
+			}
+			groups[i].rows = rows
+			continue
 		}
-		var argsByCall map[string]json.RawMessage
-		if decls, ok := argsByRun[r.RunID]; ok {
-			argsByCall = CallArgs(decls, r.CreatedAt, r.ID)
-		}
-		row, ok, err := DisplayRow(r.ID, decoded[i], errorText, r.CreatedAt, r.IsSummary != 0, argsByCall)
+		msg, err := decodePayload(r.ID, r.Payload.String)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if ok {
-			emit(row, r.ID)
+		rows, err := DisplayRow(r.ID, r.RunID, msg, "", r.CreatedAt, r.IsSummary != 0)
+		if err != nil {
+			return nil, err
+		}
+		groups[i].rows = rows
+		if msg.Role != schema.AgenticRoleTypeAssistant {
+			continue
+		}
+		for _, b := range msg.ContentBlocks {
+			if b == nil || b.FunctionToolCall == nil {
+				continue
+			}
+			runSet[r.RunID] = struct{}{}
+			callSet[b.FunctionToolCall.CallID] = struct{}{}
+		}
+		for j := range groups[i].rows {
+			if groups[i].rows[j].Role == apitypes.ThreadRoleTool && groups[i].rows[j].Tool != nil {
+				toolIndex[groups[i].rows[j].ID] = groups[i].rows[j].Tool
+			}
 		}
 	}
-	return nil
+	if len(callSet) == 0 {
+		return groups, nil
+	}
+	runJSON, err := json.Marshal(slices.Sorted(maps.Keys(runSet)))
+	if err != nil {
+		return nil, fmt.Errorf("marshal tool lookup runs: %w", err)
+	}
+	callJSON, err := json.Marshal(slices.Sorted(maps.Keys(callSet)))
+	if err != nil {
+		return nil, fmt.Errorf("marshal tool lookup calls: %w", err)
+	}
+	results, err := queries.ListToolResultsForCalls(ctx, db.ListToolResultsForCallsParams{
+		AgentID: agentID,
+		RunIds:  string(runJSON),
+		CallIds: string(callJSON),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load tool results for page: %w", err)
+	}
+	hasResults := false
+	for _, row := range results {
+		if row.FunctionToolResultCallID.Valid {
+			hasResults = true
+			break
+		}
+	}
+	if !hasResults {
+		return groups, nil
+	}
+	// Resolve outcomes against every declaration of the batch's runs, not
+	// just the rows in this batch: a duplicate call id declared again in a
+	// later message must own its own outcome even when that declaration is
+	// on a newer page. The lookup returns declarations and results in row
+	// order, so declarations at or before each outcome are already known.
+	// Only declarations present in this batch have a toolIndex entry, so
+	// results owned outside it are skipped.
+	allDecls := make([]CallDecl, 0)
+	for _, row := range results {
+		if !row.FunctionToolResultCallID.Valid {
+			msg, err := decodePayload(row.ID, row.Payload.String)
+			if err != nil {
+				return nil, err
+			}
+			if msg.Role == schema.AgenticRoleTypeAssistant {
+				allDecls = append(allDecls, CallDecl{
+					RunID: row.RunID, CreatedAt: row.CreatedAt, ID: row.ID, Msg: msg,
+				})
+			}
+			continue
+		}
+		if !row.Payload.Valid {
+			return nil, fmt.Errorf("decode thread row %s: tool result row carries no payload", row.ID)
+		}
+		msg, err := decodePayload(row.ID, row.Payload.String)
+		if err != nil {
+			return nil, err
+		}
+		callID, result, errText, ok := OutcomeDisplay(msg)
+		if !ok {
+			return nil, fmt.Errorf("thread row %s: tool result row carries no function_tool_result block", row.ID)
+		}
+		decl, _, ok := ResolveCall(allDecls, row.RunID, row.CreatedAt, row.ID, callID)
+		if !ok {
+			continue
+		}
+		tool := toolIndex[decl.ID+":"+callID]
+		if tool == nil {
+			continue
+		}
+		tool.Result = result
+		tool.Error = nil
+		if errText != "" {
+			errRef := errText
+			tool.Error = &errRef
+		}
+	}
+	return groups, nil
 }
 
 // decodePayload parses one stored payload into the whole Eino message.

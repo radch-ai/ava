@@ -55,7 +55,14 @@ describe('parseLifecycleEvent', () => {
 				pos: 3,
 				invocationId: 'inv-1',
 				threadId: 't-1',
-				rows: [{ id: 'r-1', role: 'tool', content: '{}' }]
+				rows: [
+					{
+						id: 'r-1',
+						role: 'tool',
+						content: '',
+						tool: { callId: 'c1', name: 'echo', result: 'ok' }
+					}
+				]
 			})
 		).toMatchObject({ kind: 'tool_finished', threadId: 't-1' })
 		expect(
@@ -64,7 +71,14 @@ describe('parseLifecycleEvent', () => {
 				itemId: 'item-1',
 				pos: 3,
 				invocationId: 'inv-1',
-				rows: [{ id: 'r-1', role: 'tool', content: '{}' }]
+				rows: [
+					{
+						id: 'r-1',
+						role: 'tool',
+						content: '',
+						tool: { callId: 'c1', name: 'echo', result: 'ok' }
+					}
+				]
 			})
 		).toBeUndefined()
 		// A rowless tool fact stays live-only: no thread needed.
@@ -229,9 +243,25 @@ describe('parseLifecycleEvent', () => {
 				outcome: 'completed',
 				rows: [
 					{ id: 'row-1', role: 'assistant', content: 'answer' },
-					{ id: 'row-2', role: 'tool', content: 'tool', extra: null }
+					{
+						id: 'row-2',
+						role: 'tool',
+						content: '',
+						extra: null,
+						tool: { callId: 'c1', name: 'echo', result: 'ok' }
+					}
 				]
 			})
 		).toMatchObject({ rows: [{ id: 'row-1' }, { id: 'row-2' }] })
+		expect(
+			parseLifecycleEvent({
+				kind: 'item_finished',
+				itemId: 'i',
+				pos: 1,
+				threadId: 't-1',
+				outcome: 'completed',
+				rows: [{ id: 'row-2', role: 'tool', content: '' }]
+			})
+		).toBeUndefined()
 	})
 })

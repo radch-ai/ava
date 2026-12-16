@@ -109,26 +109,30 @@ type threadRow struct {
 func storedRows(t *testing.T, sqlDB *sql.DB, agentID string) []threadRow {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, role, payload, created_at, run_id, thread_id, elided, is_summary
+		`SELECT id, error, payload, created_at, run_id, thread_id, elided, is_summary
 		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agentID)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	var out []threadRow
 	for rows.Next() {
 		var row threadRow
+		var errText, payload sql.NullString
 		var elided, summary int
-		require.NoError(t, rows.Scan(&row.ID, &row.Role, &row.Payload, &row.CreatedAt,
+		require.NoError(t, rows.Scan(&row.ID, &errText, &payload, &row.CreatedAt,
 			&row.RunID, &row.ThreadID, &elided, &summary))
 		row.Elided, row.IsSummary = elided == 1, summary == 1
-		if row.Role == apitypes.ThreadRoleError {
-			// An error row's payload is the journal's plain failure text.
+		if errText.Valid {
+			row.Role = apitypes.ThreadRoleError
+			row.Payload = errText.String
 			row.Content = row.Payload
 			out = append(out, row)
 			continue
 		}
+		row.Payload = payload.String
 		var msg schema.AgenticMessage
 		require.NoError(t, json.Unmarshal([]byte(row.Payload), &msg))
 		row.Message = &msg
+		row.Role = apitypes.ThreadRole(msg.Role)
 		row.Content = messageText(&msg)
 		out = append(out, row)
 	}
@@ -171,17 +175,6 @@ func toolResultOf(row threadRow) *schema.FunctionToolResult {
 		}
 	}
 	return nil
-}
-
-// wireEnvelope is a tool display row's content contract — the JSON the
-// UI's ThreadContent parses — as the committed events carry it. The
-// journal derives it from the stored payload plus the paired call.
-type wireEnvelope struct {
-	Name   string          `json:"name"`
-	CallID string          `json:"callId,omitempty"`
-	Args   json.RawMessage `json:"args"`
-	Result string          `json:"result"`
-	Error  *string         `json:"error,omitempty"`
 }
 
 // itemStates reads one agent's item bookkeeping by id.

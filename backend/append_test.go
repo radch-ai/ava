@@ -3,7 +3,7 @@ package backend_test
 // The journal's row writer: message drafts land in the item's execution
 // thread with minted ids and strictly rising timestamps — within one
 // batch and across the commits a run makes — and the display rows the
-// events carry match the page projection, tool envelopes included.
+// events carry match the page projection, structured tool items included.
 
 import (
 	"context"
@@ -112,18 +112,28 @@ func stampOf(t *testing.T, sqlDB *sql.DB, id string) int64 {
 
 // A tool outcome commits as its whole user message — the block carrying
 // the result, the invocation's call id pairing it to its assistant row
-// — and the committed event's display row is the tool envelope with the
-// paired call's arguments.
+// — and the committed event's display row is the call-anchored tool
+// item with the paired call's arguments and result.
 func TestToolOutcomeRowRoundTrip(t *testing.T) {
 	sqlDB, _, svc := resolverDB(t, nil)
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "a2", Name: "Thread", Icon: "globe"})
 	ctx := context.Background()
 
 	startedItem(t, svc, "a2", "item-2", "search for ava")
-	if _, err := svc.AppendItemMessages(ctx, "a2", "item-2", []backend.ThreadMessageDraft{
+	callBatch, err := svc.AppendItemMessages(ctx, "a2", "item-2", []backend.ThreadMessageDraft{
 		groupDraft(t, "item-2", "", callSpec{ID: "call-1", Name: "web_search", Args: `{"query":"ava superagent"}`}),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("append call group: %v", err)
+	}
+	if len(callBatch.Events) != 1 || len(callBatch.Events[0].Rows) != 1 {
+		t.Fatalf("call events = %+v, want one tool item row", callBatch.Events)
+	}
+	callItem := callBatch.Events[0].Rows[0]
+	if callItem.Role != apitypes.ThreadRoleTool || callItem.Tool == nil ||
+		callItem.Tool.CallID != "call-1" || callItem.Tool.Name != "web_search" ||
+		callItem.Tool.Result != "" || string(callItem.Tool.Args) != `{"query":"ava superagent"}` {
+		t.Fatalf("call item = %+v, want the call-anchored tool item with empty result", callItem)
 	}
 	if _, err := svc.RecordToolStarted(ctx, "a2", "item-2", "inv-1", "call-1", "web_search",
 		`{"query":"ava superagent"}`); err != nil {
@@ -137,23 +147,15 @@ func TestToolOutcomeRowRoundTrip(t *testing.T) {
 		t.Fatalf("finish events = %+v, want one row-carrying event", finishBatch.Events)
 	}
 	row := finishBatch.Events[0].Rows[0]
-	if row.Role != apitypes.ThreadRoleTool {
-		t.Fatalf("display row role = %s, want tool", row.Role)
+	if row.Role != apitypes.ThreadRoleTool || row.ID != callItem.ID {
+		t.Fatalf("display row = %+v, want the call item %s updated in place", row, callItem.ID)
 	}
-	var env struct {
-		Name   string          `json:"name"`
-		CallID string          `json:"callId"`
-		Args   json.RawMessage `json:"args"`
-		Result string          `json:"result"`
+	if row.Tool == nil || row.Tool.Name != "web_search" || row.Tool.CallID != "call-1" ||
+		row.Tool.Result != `{"hits":2}` || row.Tool.Error != nil {
+		t.Fatalf("tool item = %+v, want the recorded invocation result", row.Tool)
 	}
-	if err := json.Unmarshal([]byte(row.Content), &env); err != nil {
-		t.Fatalf("decode envelope: %v", err)
-	}
-	if env.Name != "web_search" || env.CallID != "call-1" || env.Result != `{"hits":2}` {
-		t.Fatalf("envelope = %+v, want the recorded invocation", env)
-	}
-	if string(env.Args) != `{"query":"ava superagent"}` {
-		t.Fatalf("envelope args = %s, want the paired call's arguments", env.Args)
+	if string(row.Tool.Args) != `{"query":"ava superagent"}` {
+		t.Fatalf("tool args = %s, want the paired call's arguments", row.Tool.Args)
 	}
 	if _, err := svc.FinishItem(ctx, "a2", "item-2", apitypes.ItemCompleted, "",
 		[]backend.ThreadMessageDraft{{RunID: "item-2", Message: payloadMessage(t, "found 2 hits")}}); err != nil {
@@ -237,14 +239,15 @@ func TestFinishItemUsesSuppliedID(t *testing.T) {
 		t.Fatalf("event rows = %+v, want the supplied id's error row", rows)
 	}
 
-	var id, role, payload string
+	var id string
+	var errText, payload sql.NullString
 	if err := sqlDB.QueryRow(
-		`SELECT id, role, payload FROM thread_messages WHERE agent_id = 'a3' AND role = 'error'`).
-		Scan(&id, &role, &payload); err != nil {
+		`SELECT id, error, payload FROM thread_messages WHERE agent_id = 'a3' AND error IS NOT NULL`).
+		Scan(&id, &errText, &payload); err != nil {
 		t.Fatalf("read error row: %v", err)
 	}
-	if id != "err-row-1" || role != "error" || payload != "no default model set" {
-		t.Errorf("row = %s/%s/%q, want err-row-1/error/\"no default model set\"", id, role, payload)
+	if id != "err-row-1" || !errText.Valid || errText.String != "no default model set" || payload.Valid {
+		t.Errorf("row = %s/%q/%+v, want err-row-1/\"no default model set\"/NULL payload", id, errText.String, payload)
 	}
 }
 
@@ -258,8 +261,8 @@ func TestItemMessageBatchIsAtomic(t *testing.T) {
 
 	// A pre-existing id makes the batch's second row fail.
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload)
-		 VALUES ('taken', 'atomic', ?, '', 1, 'error', 'existing')`, testdb.ThreadID("atomic")); err != nil {
+		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, error)
+		 VALUES ('taken', 'atomic', ?, '', 1, 'existing')`, testdb.ThreadID("atomic")); err != nil {
 		t.Fatalf("seed row: %v", err)
 	}
 
@@ -297,8 +300,8 @@ func TestWatermarkSeededFromStore(t *testing.T) {
 	// must never write behind it.
 	ahead := time.Now().Add(time.Hour).UnixMilli()
 	if _, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload)
-		 VALUES ('ahead', 'future', ?, 't0', ?, 'user', ?)`,
+		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload)
+		 VALUES ('ahead', 'future', ?, 't0', ?, ?)`,
 		testdb.ThreadID("future"), ahead, string(mustPayload(t, schema.UserAgenticMessage("from the future")))); err != nil {
 		t.Fatalf("seed future row: %v", err)
 	}
@@ -328,7 +331,7 @@ func TestToolOutcomeArgsPairWithThePrecedingDeclaration(t *testing.T) {
 	ctx := context.Background()
 	startedItem(t, svc, "a3", "item-3", "go")
 
-	record := func(args, result, inv string) string {
+	record := func(args, result, inv string) apitypes.ThreadMessage {
 		t.Helper()
 		if _, err := svc.AppendItemMessages(ctx, "a3", "item-3", []backend.ThreadMessageDraft{
 			groupDraft(t, "item-3", "", callSpec{ID: "call-1", Name: "web_search", Args: args}),
@@ -342,45 +345,42 @@ func TestToolOutcomeArgsPairWithThePrecedingDeclaration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("record tool finish: %v", err)
 		}
-		return batch.Events[0].Rows[0].Content
+		return batch.Events[0].Rows[0]
 	}
 	liveFirst := record(`{"q":"first"}`, "r1", "inv-1")
 	liveSecond := record(`{"q":"second"}`, "r2", "inv-2")
 
-	argsOf := func(content string) string {
-		t.Helper()
-		var env struct {
-			Args json.RawMessage `json:"args"`
-		}
-		if err := json.Unmarshal([]byte(content), &env); err != nil {
-			t.Fatalf("decode envelope %q: %v", content, err)
-		}
-		return string(env.Args)
+	if liveFirst.Tool == nil || string(liveFirst.Tool.Args) != `{"q":"first"}` || liveFirst.Tool.Result != "r1" {
+		t.Fatalf("first live outcome = %+v, want the first declaration's args and r1", liveFirst)
 	}
-	if got := argsOf(liveFirst); got != `{"q":"first"}` {
-		t.Fatalf("first live outcome args = %s, want the first declaration's", got)
+	if liveSecond.Tool == nil || string(liveSecond.Tool.Args) != `{"q":"second"}` || liveSecond.Tool.Result != "r2" {
+		t.Fatalf("second live outcome = %+v, want its own declaration's args and r2", liveSecond)
 	}
-	if got := argsOf(liveSecond); got != `{"q":"second"}` {
-		t.Fatalf("second live outcome args = %s, want its own declaration's", got)
+	if liveFirst.ID == liveSecond.ID {
+		t.Fatalf("live tool ids = %q, want distinct call-anchored ids", liveFirst.ID)
 	}
 
 	page, err := threadpage.Read(ctx, db.New(sqlDB), "a3", "", 20)
 	if err != nil {
 		t.Fatalf("read page: %v", err)
 	}
-	var tools []string
+	var tools []apitypes.ThreadMessage
 	for _, item := range page.Items {
 		if item.Role == apitypes.ThreadRoleTool {
-			tools = append(tools, item.Content)
+			tools = append(tools, item)
 		}
 	}
 	if len(tools) != 2 {
 		t.Fatalf("page tool rows = %d, want 2", len(tools))
 	}
-	if got := argsOf(tools[0]); got != `{"q":"first"}` {
-		t.Fatalf("reloaded first outcome args = %s, want the first declaration's", got)
+	if tools[0].ID != liveFirst.ID || tools[1].ID != liveSecond.ID {
+		t.Fatalf("page tool ids = %s, %s, want live ids %s, %s",
+			tools[0].ID, tools[1].ID, liveFirst.ID, liveSecond.ID)
 	}
-	if got := argsOf(tools[1]); got != `{"q":"second"}` {
-		t.Fatalf("reloaded second outcome args = %s, want its own declaration's", got)
+	if tools[0].Tool == nil || string(tools[0].Tool.Args) != `{"q":"first"}` || tools[0].Tool.Result != "r1" {
+		t.Fatalf("reloaded first outcome = %+v, want the first declaration's args and r1", tools[0])
+	}
+	if tools[1].Tool == nil || string(tools[1].Tool.Args) != `{"q":"second"}` || tools[1].Tool.Result != "r2" {
+		t.Fatalf("reloaded second outcome = %+v, want its own declaration's args and r2", tools[1])
 	}
 }

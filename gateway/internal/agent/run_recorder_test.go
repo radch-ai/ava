@@ -232,6 +232,7 @@ func TestRunRecorderTracksInvocations(t *testing.T) {
 	}
 	pending := rec.snapshotInvocations()
 	if len(pending) != 1 || !pending[0].Pending || pending[0].InvocationID != "inv-1" ||
+		pending[0].CallID != "call-1" ||
 		pending[0].Name != "web_search" || pending[0].Args != `{"q":"a"}` {
 		t.Fatalf("pending invocation = %+v, want the recorded intent", pending)
 	}
@@ -258,7 +259,7 @@ func TestRunRecorderTracksInvocations(t *testing.T) {
 		t.Fatalf("recordStart second turn: %v", err)
 	}
 	got := rec.snapshotInvocations()
-	if len(got) != 1 || got[0].InvocationID != "inv-2" || !got[0].Pending {
+	if len(got) != 1 || got[0].InvocationID != "inv-2" || got[0].CallID != "call-1" || !got[0].Pending {
 		t.Fatalf("invocations = %+v, want only the new pending identity", got)
 	}
 }

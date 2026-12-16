@@ -61,27 +61,27 @@ func windowedSession(t *testing.T, window int, replies ...testprovider.Reply) *t
 	})
 }
 
-// compactRows reads one thread's (role, visible text) pairs in order:
-// the SQL discriminator plus the decoded message's text — the error
-// row's plain failure text on error rows.
+// compactRows reads one thread's (message role, visible text) pairs in
+// order: the decoded message's role plus its text, or the error column
+// on journal failure rows.
 func compactRows(t *testing.T, sqlDB *sql.DB, agentID, threadID string) [][2]string {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT role, payload FROM thread_messages WHERE agent_id = ? AND thread_id = ? ORDER BY created_at ASC, id ASC`,
+		`SELECT error, payload FROM thread_messages WHERE agent_id = ? AND thread_id = ? ORDER BY created_at ASC, id ASC`,
 		agentID, threadID)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	var out [][2]string
 	for rows.Next() {
-		var role, payload string
-		require.NoError(t, rows.Scan(&role, &payload))
-		if role == string(apitypes.ThreadRoleError) {
-			out = append(out, [2]string{role, payload})
+		var errText, payload sql.NullString
+		require.NoError(t, rows.Scan(&errText, &payload))
+		if errText.Valid {
+			out = append(out, [2]string{string(apitypes.ThreadRoleError), errText.String})
 			continue
 		}
 		var msg schema.AgenticMessage
-		require.NoError(t, json.Unmarshal([]byte(payload), &msg))
-		out = append(out, [2]string{role, messageText(&msg)})
+		require.NoError(t, json.Unmarshal([]byte(payload.String), &msg))
+		out = append(out, [2]string{string(msg.Role), messageText(&msg)})
 	}
 	require.NoError(t, rows.Err())
 	return out
@@ -113,8 +113,8 @@ func seedPlainUserRow(t *testing.T, sqlDB *sql.DB, agentID, rowID, runID, conten
 	payload, err := json.Marshal(schema.UserAgenticMessage(content))
 	require.NoError(t, err)
 	_, err = sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
-		 VALUES (?, ?, 'user', ?, ?, ?, ?)`,
+		`INSERT INTO thread_messages (id, agent_id, payload, created_at, run_id, thread_id)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
 		rowID, agentID, string(payload), time.Now().Add(-time.Hour).UnixMilli(), runID, agentID+"-t1")
 	require.NoError(t, err)
 }
@@ -619,8 +619,8 @@ func TestCompactLaneSummaryPlusMaterialStillCompacts(t *testing.T) {
 	fresh, err := json.Marshal(schema.UserAgenticMessage("fresh work after the summary"))
 	require.NoError(t, err)
 	_, err = sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
-		 VALUES (?, ?, 'user', ?, ?, ?, ?)`,
+		`INSERT INTO thread_messages (id, agent_id, payload, created_at, run_id, thread_id)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
 		"agent-compactplus-new", "agent-compactplus", string(fresh),
 		time.Now().UnixMilli(), "run-new", "agent-compactplus-sum")
 	require.NoError(t, err)

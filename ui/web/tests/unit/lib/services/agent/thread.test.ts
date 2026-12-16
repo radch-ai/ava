@@ -173,7 +173,13 @@ describe('agent/thread service', () => {
 					createThreadMessage({
 						id: 'tool-row',
 						role: 'tool',
-						content: '{"name":"echo"}'
+						content: '',
+						tool: {
+							callId: 'call-1',
+							name: 'echo',
+							args: '{}',
+							result: 'ok'
+						}
 					}),
 					createThreadMessage({
 						id: 'answer-row',
@@ -193,6 +199,56 @@ describe('agent/thread service', () => {
 				'tool-row',
 				'answer-row'
 			])
+			expect(result.items[1].tool).toMatchObject({
+				callId: 'call-1',
+				name: 'echo',
+				result: 'ok'
+			})
+		})
+
+		it('rejects a tool row without its nested tool item', async () => {
+			vi.mocked(api.get).mockReturnValue({
+				json: async () => ({
+					items: [
+						createThreadMessage({
+							id: 'tool-row',
+							role: 'tool',
+							content: ''
+						})
+					],
+					nextCursor: null,
+					threadId: 'thread-1'
+				})
+			} as ApiResponsePromise)
+
+			await expect(getAgentThread('_superagent')).rejects.toThrow(
+				'Invalid message: malformed message structure'
+			)
+		})
+
+		it('rejects a tool item with non-string identity fields', async () => {
+			vi.mocked(api.get).mockReturnValue({
+				json: async () => ({
+					items: [
+						createThreadMessage({
+							id: 'tool-row',
+							role: 'tool',
+							content: '',
+							tool: {
+								callId: 'c1',
+								name: 'echo',
+								result: 42
+							} as never
+						})
+					],
+					nextCursor: null,
+					threadId: 'thread-1'
+				})
+			} as ApiResponsePromise)
+
+			await expect(getAgentThread('_superagent')).rejects.toThrow(
+				'Invalid message: malformed message structure'
+			)
 		})
 	})
 

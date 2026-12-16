@@ -7,10 +7,12 @@ package backend_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
@@ -361,7 +363,7 @@ func TestConcurrentSwitchAndAppendStayWhole(t *testing.T) {
 		t.Fatalf("concurrent write: %v", err)
 	}
 
-	rows, err := sqlDB.Query(`SELECT id, thread_id FROM thread_messages WHERE role = 'assistant'`)
+	rows, err := sqlDB.Query(`SELECT id, thread_id, payload FROM thread_messages WHERE error IS NULL`)
 	if err != nil {
 		t.Fatalf("read rows: %v", err)
 	}
@@ -369,8 +371,16 @@ func TestConcurrentSwitchAndAppendStayWhole(t *testing.T) {
 	threadOfRow := make(map[string]string, prompts)
 	for rows.Next() {
 		var id, threadID string
-		if err := rows.Scan(&id, &threadID); err != nil {
+		var payload sql.NullString
+		if err := rows.Scan(&id, &threadID, &payload); err != nil {
 			t.Fatalf("scan row: %v", err)
+		}
+		var msg schema.AgenticMessage
+		if err := json.Unmarshal([]byte(payload.String), &msg); err != nil {
+			t.Fatalf("decode row %s: %v", id, err)
+		}
+		if msg.Role != schema.AgenticRoleTypeAssistant {
+			continue
 		}
 		threadOfRow[id] = threadID
 	}

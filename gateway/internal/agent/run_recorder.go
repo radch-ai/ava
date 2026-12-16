@@ -40,6 +40,7 @@ func (e *requiredWriteError) Unwrap() error { return e.err }
 // reports it: the recorded intent plus, once it finishes, its outcome.
 // The map key is the invocation id, so the state need not repeat it.
 type invState struct {
+	callID    string
 	name      string
 	args      string
 	result    string
@@ -291,6 +292,7 @@ func (r *runRecorder) recordStart(invocationID, callID, name, args string) error
 		// taken after the frame went out always names this call.
 		r.mu.Lock()
 		r.invocations[invocationID] = &invState{
+			callID:  callID,
 			name:    name,
 			args:    args,
 			pending: true,
@@ -377,6 +379,7 @@ func (r *runRecorder) snapshotInvocations() []wstypes.ToolInvocationState {
 		}
 		state := wstypes.ToolInvocationState{
 			InvocationID: id,
+			CallID:       inv.callID,
 			Name:         inv.name,
 			Args:         inv.args,
 			Result:       inv.result,

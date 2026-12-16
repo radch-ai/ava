@@ -388,7 +388,7 @@ type transcriptRow struct {
 func transcriptRows(t *testing.T, p *leakPipeline) []transcriptRow {
 	t.Helper()
 	rows, err := p.sqlDB.Query(`
-SELECT role, payload
+SELECT error, payload
 FROM thread_messages WHERE agent_id = ? ORDER BY created_at, id`, p.agentID)
 	if err != nil {
 		t.Fatalf("select thread rows: %v", err)
@@ -396,9 +396,21 @@ FROM thread_messages WHERE agent_id = ? ORDER BY created_at, id`, p.agentID)
 	defer func() { _ = rows.Close() }()
 	var out []transcriptRow
 	for rows.Next() {
-		var row transcriptRow
-		if err := rows.Scan(&row.role, &row.payload); err != nil {
+		var errText, payload sql.NullString
+		if err := rows.Scan(&errText, &payload); err != nil {
 			t.Fatalf("scan thread row: %v", err)
+		}
+		row := transcriptRow{}
+		if errText.Valid {
+			row.role = "error"
+			row.payload = errText.String
+		} else {
+			row.payload = payload.String
+			var msg schema.AgenticMessage
+			if err := json.Unmarshal([]byte(row.payload), &msg); err != nil {
+				t.Fatalf("decode thread row: %v", err)
+			}
+			row.role = string(msg.Role)
 		}
 		out = append(out, row)
 	}

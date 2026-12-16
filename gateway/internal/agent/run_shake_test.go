@@ -55,8 +55,8 @@ func seedConversation(t *testing.T, sqlDB *sql.DB, agentID string, runs []seedRu
 		userPayload, err := json.Marshal(schema.UserAgenticMessage("prompt " + run.runID))
 		require.NoError(t, err)
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
-			 VALUES (?, ?, 'user', ?, ?, ?, ?)`,
+			`INSERT INTO thread_messages (id, agent_id, payload, created_at, run_id, thread_id)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
 			fmt.Sprintf("%s-user-%d", agentID, i), agentID, string(userPayload), at, run.runID, threadID); err != nil {
 			t.Fatalf("seed user row %d: %v", i, err)
 		}
@@ -73,8 +73,8 @@ func seedConversation(t *testing.T, sqlDB *sql.DB, agentID string, runs []seedRu
 		require.NoError(t, err)
 		at++
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
-			 VALUES (?, ?, 'assistant', ?, ?, ?, ?)`,
+			`INSERT INTO thread_messages (id, agent_id, payload, created_at, run_id, thread_id)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
 			fmt.Sprintf("%s-group-%d", agentID, i), agentID, string(calls), at, run.runID, threadID); err != nil {
 			t.Fatalf("seed group %d: %v", i, err)
 		}
@@ -98,9 +98,9 @@ func seedConversation(t *testing.T, sqlDB *sql.DB, agentID string, runs []seedRu
 		require.NoError(t, err)
 		at++
 		if _, err := sqlDB.Exec(
-			`INSERT INTO thread_messages (id, agent_id, role, payload, created_at, run_id, thread_id)
-			 VALUES (?, ?, 'user', ?, ?, ?, ?)`,
-			run.rowID, agentID, string(outcomePayload), at, run.runID, threadID); err != nil {
+			`INSERT INTO thread_messages (id, agent_id, payload, function_tool_result_call_id, created_at, run_id, thread_id)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			run.rowID, agentID, string(outcomePayload), run.callID, at, run.runID, threadID); err != nil {
 			t.Fatalf("seed tool row %d: %v", i, err)
 		}
 	}
@@ -476,8 +476,8 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 	drainToTerminal(t, c, shakeID)
 	var rowID string
 	require.NoError(t, sqlDB.QueryRow(
-		`SELECT id FROM thread_messages WHERE agent_id = 'agent-shakeredact' AND role = 'user'
-		 AND payload LIKE '%"function_tool_result"%' AND elided = 1`).
+		`SELECT id FROM thread_messages WHERE agent_id = 'agent-shakeredact'
+		 AND function_tool_result_call_id IS NOT NULL AND elided = 1`).
 		Scan(&rowID), "the shake elided the echo outcome")
 
 	llm.Load(

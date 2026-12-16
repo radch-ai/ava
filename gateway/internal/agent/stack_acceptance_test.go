@@ -30,12 +30,12 @@ import (
 
 // insertThreadMessage writes one raw stored row — the corruption and
 // interruption fixtures a normal write path cannot produce.
-func insertThreadMessage(t *testing.T, sqlDB *sql.DB, id, agentID, threadID, runID, role, payload string) {
+func insertThreadMessage(t *testing.T, sqlDB *sql.DB, id, agentID, threadID, runID, payload string) {
 	t.Helper()
 	_, err := sqlDB.Exec(
-		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload)
-		 VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(created_at), 0) + 1 FROM thread_messages), ?, ?)`,
-		id, agentID, threadID, runID, role, payload)
+		`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload)
+		 VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(created_at), 0) + 1 FROM thread_messages), ?)`,
+		id, agentID, threadID, runID, payload)
 	require.NoError(t, err)
 }
 
@@ -54,7 +54,7 @@ func insertOrphanCall(t *testing.T, sqlDB *sql.DB, agentID, threadID, callID str
 	}
 	raw, err := json.Marshal(msg)
 	require.NoError(t, err)
-	insertThreadMessage(t, sqlDB, agentID+"-orphan", agentID, threadID, "run-orphan", "assistant", string(raw))
+	insertThreadMessage(t, sqlDB, agentID+"-orphan", agentID, threadID, "run-orphan", string(raw))
 }
 
 // A provider URL pasted as a full operation URL — behind a proxy
@@ -330,8 +330,8 @@ func seedBoundSummaryThread(t *testing.T, sqlDB *sql.DB, agentID string) {
 			return err
 		}
 		if _, err := tx.Exec(
-			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, role, payload, is_summary)
-			 VALUES (?, ?, ?, '', 1, 'user', ?, 1)`, agentID+"-summary", agentID, threadID, string(raw)); err != nil {
+			`INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload, is_summary)
+			 VALUES (?, ?, ?, '', 1, ?, 1)`, agentID+"-summary", agentID, threadID, string(raw)); err != nil {
 			_ = tx.Rollback()
 			return err
 		}

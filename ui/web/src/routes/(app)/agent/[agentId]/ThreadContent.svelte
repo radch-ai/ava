@@ -13,58 +13,12 @@
 
 	let { threadItems }: Props = $props()
 
-	/** A tool row with the invocation's name resolved: a live row
-	 * carries it already, a persisted one parses it from the
-	 * envelope. */
-	type ToolRow = ThreadItem & { name: string }
-
-	// A persisted tool row carries the envelope as content; the fields
-	// ToolLine wants come out of it. Committed rows are immutable, so
-	// one parse per row serves every rebuild.
-	const parsedTools = new WeakMap<ThreadItem, ToolRow>()
-
-	function toolEntry(message: ThreadItem): ToolRow {
-		if (isNamedToolRow(message)) return message
-		const cached = parsedTools.get(message)
-		if (cached) return cached
-		let entry: ToolRow
-		try {
-			const env = JSON.parse(message.content) as {
-				name?: string
-				args?: unknown
-				result?: unknown
-				error?: string | null
-			}
-			entry = {
-				...message,
-				name: env.name ?? '',
-				args:
-					typeof env.args === 'string'
-						? env.args
-						: (JSON.stringify(env.args) ?? ''),
-				result:
-					typeof env.result === 'string'
-						? env.result
-						: JSON.stringify(env.result),
-				error: env.error ?? null
-			}
-		} catch {
-			entry = {
-				...message,
-				name: message.content,
-				args: '',
-				result: undefined,
-				error: null
-			}
-		}
-		parsedTools.set(message, entry)
-		return entry
-	}
-
-	/** A live tool row carries its invocation name already; persisted
-	 * ones recover theirs from the envelope parse. */
-	function isNamedToolRow(row: ThreadItem): row is ToolRow {
-		return row.name !== undefined
+	/** Tool arguments arrive as JSON: strings stay verbatim, other JSON
+	 * values render as their compact JSON text. */
+	function argsText(args: unknown): string {
+		if (typeof args === 'string') return args
+		if (args === undefined || args === null) return ''
+		return JSON.stringify(args) ?? ''
 	}
 </script>
 
@@ -93,12 +47,12 @@
 				{message.content}
 			</p>
 		{:else if message.role === 'tool'}
-			{@const tool = toolEntry(message)}
+			{@const tool = message.tool}
 			<ToolLine
-				name={tool.name ?? ''}
-				args={tool.args}
-				result={tool.result}
-				error={tool.error ?? null}
+				name={tool?.name ?? ''}
+				args={argsText(tool?.args)}
+				result={tool?.result}
+				error={tool?.error ?? null}
 				pending={message.pending}
 			/>
 		{:else if message.role === 'assistant' && message.isSummary}

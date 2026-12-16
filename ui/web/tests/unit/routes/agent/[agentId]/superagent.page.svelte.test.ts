@@ -104,6 +104,25 @@ function row(
 	return { id, role, content, createdAt: '2026-11-21T00:00:00.000Z' }
 }
 
+/** One committed call-anchored tool row. */
+function toolRow(
+	id: string,
+	runId: string,
+	callId: string,
+	name: string,
+	args: string,
+	result = ''
+) {
+	return {
+		id,
+		runId,
+		role: 'tool' as const,
+		content: '',
+		createdAt: '2026-11-21T00:00:00.000Z',
+		tool: { callId, name, args, result }
+	}
+}
+
 let lifecyclePos = 0
 
 /** Delivers one committed lifecycle batch: the events arrive inside a
@@ -977,29 +996,50 @@ describe('AgentPage (superagent branch)', () => {
 			await textarea.click()
 			await userEvent.type(textarea, 'search otters{Enter}')
 
-			// The run calls a tool before answering: one invocation,
-			// keyed by its server id from start to finish.
+			// The model's call group commits first: its call-anchored
+			// tool item starts with an empty result.
+			sendLifecycle({
+				kind: 'message_committed',
+				itemId: 'q-test',
+				threadId: 'thread-1',
+				rows: [
+					row('stored-a1', 'assistant', ''),
+					toolRow(
+						'stored-t',
+						'q-test',
+						'call-1',
+						'web_search',
+						'{"query":"otters"}'
+					)
+				]
+			})
+			// The invocation marks the committed call item pending.
 			sendLifecycle({
 				kind: 'tool_started',
 				itemId: 'q-test',
+				threadId: 'thread-1',
 				invocationId: 'inv-1',
 				callId: 'call-1',
 				toolName: 'web_search',
 				toolArgs: '{"query":"otters"}'
 			})
-			// The gateway shape: tool_finished carries the committed
-			// tool row itself, and the live invocation line retires.
+			// The gateway shape: tool_finished carries the same call item
+			// with its result filled, updating it in place.
 			sendLifecycle({
 				kind: 'tool_finished',
 				itemId: 'q-test',
 				invocationId: 'inv-1',
+				callId: 'call-1',
 				threadId: 'thread-1',
 				toolResult: '"2 hits"',
 				rows: [
-					row(
+					toolRow(
 						'stored-t',
-						'tool',
-						'{"name":"web_search","args":{"query":"otters"},"result":"\\"2 hits\\""}'
+						'q-test',
+						'call-1',
+						'web_search',
+						'{"query":"otters"}',
+						'"2 hits"'
 					)
 				]
 			})

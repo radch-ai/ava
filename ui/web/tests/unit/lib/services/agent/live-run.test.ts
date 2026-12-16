@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 
 import { createLiveRuns } from '#lib/services/agent/live-run.svelte'
 import type { AgentSocketEvent } from '#lib/services/agent/ws'
-import type { ToolInvocationState } from '#lib/types/gen/wstypes.gen'
 
 let chunkSeq = 0
 
@@ -39,19 +38,6 @@ function errorEvent(
 	return {
 		type: 'error',
 		data: { message, tool, run_id: ids?.runId }
-	}
-}
-
-function invocation(
-	invocationId: string,
-	overrides: Partial<ToolInvocationState> = {}
-): ToolInvocationState {
-	return {
-		invocation_id: invocationId,
-		name: 'web_search',
-		args: '{"query":"otters"}',
-		pending: true,
-		...overrides
 	}
 }
 
@@ -119,6 +105,7 @@ describe('live runs', () => {
 		live.beginTool({
 			invocationId: 'inv-1',
 			runId: 'msg-1',
+			callId: 'call-1',
 			name: 'web_search',
 			args: '{"query":"otters"}'
 		})
@@ -128,18 +115,22 @@ describe('live runs', () => {
 			id: 'inv-1',
 			runId: 'msg-1',
 			role: 'tool',
-			name: 'web_search',
-			args: '{"query":"otters"}',
-			pending: true
+			pending: true,
+			tool: {
+				callId: 'call-1',
+				name: 'web_search',
+				args: '{"query":"otters"}',
+				result: ''
+			}
 		})
 
 		live.finishTool('inv-1', '"2 hits"')
 
 		expect(live.messages[0]).toMatchObject({
 			pending: false,
-			result: '"2 hits"',
-			error: null
+			tool: { result: '"2 hits"' }
 		})
+		expect(live.messages[0].tool?.error).toBeUndefined()
 	})
 
 	it('a repeated tool start for the same invocation never duplicates', () => {
@@ -147,12 +138,14 @@ describe('live runs', () => {
 		live.beginTool({
 			invocationId: 'inv-1',
 			runId: 'msg-1',
+			callId: 'call-1',
 			name: 'web_search',
 			args: '{}'
 		})
 		live.beginTool({
 			invocationId: 'inv-1',
 			runId: 'msg-1',
+			callId: 'call-1',
 			name: 'web_search',
 			args: '{}'
 		})
@@ -167,12 +160,14 @@ describe('live runs', () => {
 		live.beginTool({
 			invocationId: 'inv-1',
 			runId: 'msg-1',
+			callId: 'call-1',
 			name: 'web_search',
 			args: '{}'
 		})
 		live.beginTool({
 			invocationId: 'inv-2',
 			runId: 'msg-2',
+			callId: 'call-1',
 			name: 'web_search',
 			args: '{}'
 		})
@@ -191,6 +186,7 @@ describe('live runs', () => {
 		live.beginTool({
 			invocationId: 'inv-9',
 			runId: 'msg-1',
+			callId: 'call-9',
 			name: 'web_search',
 			args: '{}'
 		})
@@ -198,7 +194,7 @@ describe('live runs', () => {
 
 		expect(live.messages[0]).toMatchObject({
 			pending: false,
-			error: 'search backend down'
+			tool: { error: 'search backend down' }
 		})
 	})
 
@@ -231,8 +227,7 @@ describe('synchronization hand-off', () => {
 		live.replaceWith({
 			itemId: 'run-1',
 			userRow: { id: 'user-row-1', content: 'hello' },
-			text: 'partial answer',
-			invocations: []
+			text: 'partial answer'
 		})
 
 		expect(live.messages).toHaveLength(2)
@@ -248,39 +243,9 @@ describe('synchronization hand-off', () => {
 		})
 	})
 
-	it('restores invocations with their pending state and outcomes', () => {
+	it('adds no answer row when only the restored prefix is empty', () => {
 		const live = createLiveRuns()
-		live.replaceWith({
-			itemId: 'run-1',
-			text: '',
-			invocations: [
-				invocation('inv-1', { result: '"2 hits"', pending: false }),
-				invocation('inv-2')
-			]
-		})
-
-		expect(live.messages).toHaveLength(2)
-		expect(live.messages[0]).toMatchObject({
-			id: 'inv-1',
-			role: 'tool',
-			runId: 'run-1',
-			pending: false,
-			result: '"2 hits"'
-		})
-		expect(live.messages[1]).toMatchObject({
-			id: 'inv-2',
-			role: 'tool',
-			pending: true
-		})
-	})
-
-	it('adds no answer row while only tools have run', () => {
-		const live = createLiveRuns()
-		live.replaceWith({
-			itemId: 'run-1',
-			text: '',
-			invocations: [invocation('inv-1')]
-		})
+		live.replaceWith({ itemId: 'run-1', text: '' })
 
 		expect(live.messages.filter((m) => m.role === 'assistant')).toHaveLength(0)
 	})
@@ -293,8 +258,7 @@ describe('synchronization hand-off', () => {
 		live.replaceWith({
 			itemId: 'run-1',
 			userRow: { id: 'user-row-2', content: 'real prompt' },
-			text: 'restored prefix',
-			invocations: []
+			text: 'restored prefix'
 		})
 
 		expect(live.messages).toHaveLength(2)
@@ -364,8 +328,7 @@ describe('reasoning marker', () => {
 		live.replaceWith({
 			itemId: 'run-1',
 			userRow: { id: 'user-row-1', content: 'prompt' },
-			text: '',
-			invocations: []
+			text: ''
 		})
 		live.applyEvent(laneStatus(true, true))
 
@@ -411,8 +374,7 @@ describe('compacting marker', () => {
 		live.replaceWith({
 			itemId: 'msg-1',
 			userRow: { id: 'user-row-1', content: 'hi' },
-			text: 'ans',
-			invocations: []
+			text: 'ans'
 		})
 		live.applyEvent(laneStatus(true, false, true))
 
@@ -429,8 +391,7 @@ describe('live run settlement', () => {
 		live.replaceWith({
 			itemId: 'msg-1',
 			userRow: { id: 'user-row-1', content: 'hi' },
-			text: 'ans',
-			invocations: []
+			text: 'ans'
 		})
 		live.settleRun('msg-1', ['user-row-1'])
 
@@ -442,12 +403,12 @@ describe('live run settlement', () => {
 		live.replaceWith({
 			itemId: 'msg-1',
 			userRow: { id: 'user-row-1', content: 'settled prompt' },
-			text: 'ans',
-			invocations: []
+			text: 'ans'
 		})
 		live.beginTool({
 			invocationId: 'inv-2',
 			runId: 'msg-2',
+			callId: 'call-2',
 			name: 's',
 			args: '{}'
 		})
@@ -470,12 +431,14 @@ describe('live run settlement', () => {
 		live.beginTool({
 			invocationId: 'inv-1',
 			runId: 'msg-1',
+			callId: 'call-1',
 			name: 's',
 			args: '{}'
 		})
 		live.beginTool({
 			invocationId: 'inv-2',
 			runId: 'msg-2',
+			callId: 'call-2',
 			name: 's',
 			args: '{}'
 		})
@@ -517,8 +480,7 @@ describe('live run settlement', () => {
 		live.replaceWith({
 			itemId: 'msg-2',
 			userRow: { id: 'user-row-2', content: 'next prompt' },
-			text: 'streaming',
-			invocations: []
+			text: 'streaming'
 		})
 		live.applyEvent(errorEvent('no default model set'))
 		const errorId = live.messages[live.messages.length - 1].id
@@ -543,8 +505,7 @@ describe('taking rows at a boundary', () => {
 		live.replaceWith({
 			itemId: 'msg-1',
 			userRow: { id: 'user-row-1', content: 'hi' },
-			text: 'ans',
-			invocations: []
+			text: 'ans'
 		})
 
 		const taken = live.takeRows()
@@ -558,8 +519,7 @@ describe('taking rows at a boundary', () => {
 		live.replaceWith({
 			itemId: 'msg-1',
 			userRow: { id: 'user-row-1', content: 'hi' },
-			text: '',
-			invocations: []
+			text: ''
 		})
 		live.applyEvent(laneStatus(true, true))
 		live.applyEvent(chunk('msg-1', 'ans'))

@@ -8,7 +8,6 @@ package agent_test
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -132,7 +131,7 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 	// settled answer. The outcome is a user-role row whose message
 	// carries the result block; the derived tool display row rides the
 	// tool_finished event, so both halves are pinned here.
-	var outcomeRow apitypes.ThreadMessage
+	var callRow, outcomeRow apitypes.ThreadMessage
 	for {
 		ev := readEvent(t, c)
 		if ev.Type != wstypes.EventTypeLifecycle {
@@ -141,6 +140,12 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 		done := false
 		for _, lc := range lifecycleBatch(t, ev) {
 			switch {
+			case lc.Kind == apitypes.LifecycleMessageCommitted:
+				for _, row := range lc.Rows {
+					if row.Role == apitypes.ThreadRoleTool {
+						callRow = row
+					}
+				}
 			case lc.Kind == apitypes.LifecycleToolFinished:
 				outcomeRow = lc.Rows[0]
 			case lc.Kind == apitypes.LifecycleItemFinished && lc.Outcome == apitypes.ItemCompleted:
@@ -154,8 +159,10 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 		}
 	}
 	require.Equal(t, apitypes.ThreadRoleTool, outcomeRow.Role)
-	var envelope wireEnvelope
-	require.NoError(t, json.Unmarshal([]byte(outcomeRow.Content), &envelope))
+	require.Equal(t, callRow.ID, outcomeRow.ID, "tool_finished updates the committed call item")
+	require.NotNil(t, callRow.Tool)
+	require.Equal(t, "", callRow.Tool.Result, "the call item starts with an empty result")
+	require.NotNil(t, outcomeRow.Tool)
 
 	rows := storedRows(t, sqlDB, "agent-cappersist")
 	require.Len(t, rows, 4)
@@ -169,6 +176,8 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 	require.Equal(t, "echo_tool", group[0].Name)
 	require.Equal(t, `{"query":"plush otters"}`, group[0].Arguments,
 		"arguments ride verbatim as the model-authored string")
+	require.Equal(t, rows[1].ID+":"+group[0].CallID, outcomeRow.ID,
+		"the tool item id is the assistant row id plus the call id")
 
 	require.Equal(t, apitypes.ThreadRoleUser, rows[2].Role, "the outcome is a user-role row")
 	require.Equal(t, itemID, rows[2].RunID)
@@ -180,12 +189,12 @@ func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 		"the result rides as the exact model-facing string")
 	require.Empty(t, rows[2].Message.Extra["ava_tool_error"], "a succeeded invocation records no error")
 
-	require.Equal(t, "echo_tool", envelope.Name)
-	require.Equal(t, group[0].CallID, envelope.CallID)
-	require.JSONEq(t, `{"query":"plush otters"}`, string(envelope.Args),
-		"the display row's args come from the paired assistant call")
-	require.Equal(t, "tool says hi", envelope.Result)
-	require.Nil(t, envelope.Error)
+	require.Equal(t, "echo_tool", outcomeRow.Tool.Name)
+	require.Equal(t, group[0].CallID, outcomeRow.Tool.CallID)
+	require.JSONEq(t, `{"query":"plush otters"}`, string(outcomeRow.Tool.Args),
+		"the display item's args come from the paired assistant call")
+	require.Equal(t, "tool says hi", outcomeRow.Tool.Result)
+	require.Nil(t, outcomeRow.Tool.Error)
 
 	require.Equal(t, apitypes.ThreadRoleAssistant, rows[3].Role)
 	require.Equal(t, "final answer", rows[3].Content,

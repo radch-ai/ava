@@ -1,5 +1,7 @@
 package apitypes
 
+import "encoding/json"
+
 // ThreadRole is the kind of row a thread message is.
 type ThreadRole string
 
@@ -13,6 +15,18 @@ const (
 	ThreadRoleDivider ThreadRole = "divider"
 )
 
+// ThreadTool is one tool invocation on the wire: the call declaration's
+// identity, name and arguments, filled with the recorded result or
+// failure when one exists. Args keeps valid JSON verbatim and quotes
+// anything else.
+type ThreadTool struct {
+	CallID string          `json:"callId"`
+	Name   string          `json:"name"`
+	Args   json.RawMessage `json:"args,omitempty"`
+	Result string          `json:"result"`
+	Error  *string         `json:"error,omitempty"`
+}
+
 // ThreadMessage is one message in the agent's conversation. A
 // divider's ID is its thread id — a different namespace from message
 // ids, so display keys never collide.
@@ -25,6 +39,13 @@ type ThreadMessage struct {
 	// clients collapse it behind its boundary instead of rendering
 	// the summary as prose.
 	IsSummary bool `json:"isSummary,omitempty"`
+	// RunID is the queue item id of the run that wrote a tool row; tool
+	// events and stored pages share it so repeated provider call ids
+	// resolve to the item's owning run.
+	RunID string `json:"runId,omitempty"`
+	// Tool is set when Role == ThreadRoleTool: the call's identity,
+	// name and arguments plus its recorded result or failure.
+	Tool *ThreadTool `json:"tool,omitempty"`
 }
 
 // ThreadPage is one page of one thread, its items ordered

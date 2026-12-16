@@ -121,18 +121,35 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("start event = %+v, want the user row riding item_started on the active thread", ev)
 	}
 	// The user row rides item_started once — no separate row event.
-	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND role = 'user'`, agent); n != 1 {
-		t.Errorf("user rows = %d, want exactly 1", n)
+	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = ?`, agent); n != 1 {
+		t.Errorf("stored rows = %d, want exactly the prompt", n)
 	}
 	if state := itemState(t, sqlDB, agent, item); state != "started" {
 		t.Errorf("item state = %q, want started", state)
 	}
 
-	// A mid-run call group commits as one message_committed event.
-	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{
+	// A mid-run call group commits as one message_committed event, with
+	// its call-anchored tool item carrying an empty result.
+	messageBatch, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{
 		groupDraft(t, item, "checking", callSpec{ID: "call-1", Name: "fetch", Args: `{}`}),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("append item messages: %v", err)
+	}
+	var assistantRowID string
+	var callItem apitypes.ThreadMessage
+	for _, row := range messageBatch.Events[0].Rows {
+		if row.Role == apitypes.ThreadRoleAssistant {
+			assistantRowID = row.ID
+		}
+		if row.Role == apitypes.ThreadRoleTool {
+			callItem = row
+		}
+	}
+	if callItem.ID == "" || callItem.ID != assistantRowID+":call-1" || callItem.Tool == nil ||
+		callItem.Tool.CallID != "call-1" || callItem.Tool.Result != "" {
+		t.Fatalf("message_committed rows = %+v, want the call-anchored tool item with empty result",
+			messageBatch.Events[0].Rows)
 	}
 
 	startedTool, err := runs.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", `{"url":"x"}`)
@@ -149,19 +166,11 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Fatalf("record tool finish: %v", err)
 	}
 	outcomeRow := finishedTool.Events[0].Rows[0]
-	if outcomeRow.Role != apitypes.ThreadRoleTool || outcomeRow.Content == "" {
-		t.Fatalf("tool outcome row = %+v, want the committed envelope", outcomeRow)
+	if outcomeRow.Role != apitypes.ThreadRoleTool || outcomeRow.ID != callItem.ID || outcomeRow.Tool == nil {
+		t.Fatalf("tool outcome row = %+v, want the call item %s updated in place", outcomeRow, callItem.ID)
 	}
-	var envelope struct {
-		Name   string `json:"name"`
-		CallID string `json:"callId"`
-		Result string `json:"result"`
-	}
-	if err := json.Unmarshal([]byte(outcomeRow.Content), &envelope); err != nil {
-		t.Fatalf("decode envelope: %v", err)
-	}
-	if envelope.CallID != "call-1" || envelope.Result != "42" || envelope.Name != "fetch" {
-		t.Errorf("envelope = %+v, want the recorded invocation", envelope)
+	if outcomeRow.Tool.CallID != "call-1" || outcomeRow.Tool.Result != "42" || outcomeRow.Tool.Name != "fetch" {
+		t.Errorf("tool item = %+v, want the recorded invocation", outcomeRow.Tool)
 	}
 	if ev := finishedTool.Events[0]; ev.Kind != apitypes.LifecycleToolFinished || len(ev.Rows) != 1 {
 		t.Errorf("tool finish event = %+v, want the outcome row riding it", ev)
@@ -227,6 +236,68 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 	}
 	if got := journalPosition(t, runs, agent); got != int64(len(wantKinds)) {
 		t.Errorf("head = %d, want %d", got, len(wantKinds))
+	}
+}
+
+// The outcome row stores its call id in function_tool_result_call_id;
+// other message rows keep it NULL, and a journal failure row stores its
+// text in error with NULL payload and marker.
+func TestToolOutcomeStoresResultCallIDAndErrorColumns(t *testing.T) {
+	runs, sqlDB := journalService(t)
+	ctx := context.Background()
+	const agent, item = "research", "item-1"
+	startedItem(t, runs, agent, item, "search")
+	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{
+		groupDraft(t, item, "", callSpec{ID: "call-1", Name: "fetch", Args: `{}`}),
+	}); err != nil {
+		t.Fatalf("append call group: %v", err)
+	}
+	if _, err := runs.RecordToolStarted(ctx, agent, item, "inv-1", "call-1", "fetch", `{}`); err != nil {
+		t.Fatalf("record tool start: %v", err)
+	}
+	if _, err := runs.RecordToolFinished(ctx, agent, item, "inv-1", "42", nil); err != nil {
+		t.Fatalf("record tool finish: %v", err)
+	}
+
+	var marker, errText, payload sql.NullString
+	if err := sqlDB.QueryRow(
+		`SELECT function_tool_result_call_id, error, payload FROM thread_messages
+		 WHERE agent_id = ? AND function_tool_result_call_id IS NOT NULL`, agent).
+		Scan(&marker, &errText, &payload); err != nil {
+		t.Fatalf("read outcome row: %v", err)
+	}
+	if !marker.Valid || marker.String != "call-1" {
+		t.Errorf("outcome marker = %+v, want call-1", marker)
+	}
+	if errText.Valid {
+		t.Errorf("outcome error = %q, want NULL", errText.String)
+	}
+	if !payload.Valid || payload.String == "" {
+		t.Errorf("outcome payload = %+v, want the stored message JSON", payload)
+	}
+
+	var nullMarkers int
+	if err := sqlDB.QueryRow(
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND function_tool_result_call_id IS NULL`, agent).
+		Scan(&nullMarkers); err != nil {
+		t.Fatalf("count null markers: %v", err)
+	}
+	if nullMarkers != 2 {
+		t.Errorf("rows with NULL marker = %d, want the prompt and assistant rows", nullMarkers)
+	}
+
+	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemFailed, "", []backend.ThreadMessageDraft{{
+		ID: "err-row", RunID: item, ErrorText: "boom",
+	}}); err != nil {
+		t.Fatalf("finish failed: %v", err)
+	}
+	if err := sqlDB.QueryRow(
+		`SELECT error, payload, function_tool_result_call_id FROM thread_messages WHERE id = 'err-row'`).
+		Scan(&errText, &payload, &marker); err != nil {
+		t.Fatalf("read error row: %v", err)
+	}
+	if !errText.Valid || errText.String != "boom" || payload.Valid || marker.Valid {
+		t.Errorf("error row = (%+v, %+v, %+v), want error text with NULL payload and marker", errText, payload, marker)
 	}
 }
 
@@ -545,12 +616,12 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	// The interruption is one display notice in the item's own thread;
 	// the queued item's text never became a transcript row.
 	if n := countRows(t, reopened,
-		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'research' AND role = 'error'`); n != 1 {
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'research' AND error IS NOT NULL`); n != 1 {
 		t.Errorf("interruption rows = %d, want 1", n)
 	}
 	var notice, noticeThread string
 	if err := reopened.QueryRow(
-		`SELECT payload, thread_id FROM thread_messages WHERE agent_id = 'research' AND role = 'error'`).
+		`SELECT error, thread_id FROM thread_messages WHERE agent_id = 'research' AND error IS NOT NULL`).
 		Scan(&notice, &noticeThread); err != nil {
 		t.Fatalf("read notice: %v", err)
 	}
@@ -601,7 +672,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 		t.Errorf("head after second recovery = %d, want %d", got, head)
 	}
 	if n := countRows(t, third,
-		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'research' AND role = 'error'`); n != 1 {
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'research' AND error IS NOT NULL`); n != 1 {
 		t.Errorf("interruption rows after second recovery = %d, want 1", n)
 	}
 }

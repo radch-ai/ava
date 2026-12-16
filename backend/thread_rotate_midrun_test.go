@@ -7,7 +7,10 @@ package backend_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"testing"
+
+	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
@@ -51,7 +54,7 @@ type midRunRow struct {
 func storedRows(t *testing.T, sqlDB *sql.DB, agent string) []midRunRow {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT id, role, payload, created_at, run_id, thread_id
+		`SELECT id, error, payload, created_at, run_id, thread_id
 		 FROM thread_messages WHERE agent_id = ? ORDER BY created_at ASC, id ASC`, agent)
 	if err != nil {
 		t.Fatalf("list rows: %v", err)
@@ -60,8 +63,18 @@ func storedRows(t *testing.T, sqlDB *sql.DB, agent string) []midRunRow {
 	var out []midRunRow
 	for rows.Next() {
 		var r midRunRow
-		if err := rows.Scan(&r.ID, &r.Role, &r.Payload, &r.CreatedAt, &r.RunID, &r.ThreadID); err != nil {
+		var errText, payload sql.NullString
+		if err := rows.Scan(&r.ID, &errText, &payload, &r.CreatedAt, &r.RunID, &r.ThreadID); err != nil {
 			t.Fatalf("scan row: %v", err)
+		}
+		if errText.Valid {
+			r.Role, r.Payload = "error", errText.String
+		} else {
+			r.Payload = payload.String
+			var msg schema.AgenticMessage
+			if err := json.Unmarshal([]byte(r.Payload), &msg); err == nil {
+				r.Role = string(msg.Role)
+			}
 		}
 		out = append(out, r)
 	}

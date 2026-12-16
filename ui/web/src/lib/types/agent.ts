@@ -42,7 +42,8 @@ export type {
 	SubagentEditableFields,
 	ThreadMessage,
 	ThreadPage,
-	ThreadRole
+	ThreadRole,
+	ThreadTool
 } from '#lib/types/gen/apitypes.gen'
 
 import type {
@@ -54,7 +55,8 @@ import type {
 	SubagentIdentity as GenSubagentIdentity,
 	SubagentWithMembership as GenSubagentWithMembership,
 	HeartbeatConfig,
-	SoulConfig
+	SoulConfig,
+	ThreadTool
 } from '#lib/types/gen/apitypes.gen'
 
 /**
@@ -66,14 +68,12 @@ export interface ThreadItem {
 	id: string
 	role: 'user' | 'assistant' | 'tool' | 'error' | 'divider' | 'compacting'
 	content: string
-	/** True while chunks are still arriving for an assistant message. */
+	/** True while chunks arrive or a committed tool call is in flight. */
 	pending?: boolean
-	/** Tool rows only: the invocation's run (queue item) id. */
+	/** Tool rows only: the call plus its recorded result or failure. */
+	tool?: ThreadTool
+	/** Tool rows: the run (queue item) id owning the call item. */
 	runId?: string
-	name?: string
-	args?: string
-	result?: string
-	error?: string | null
 	/** Marks a compaction successor's seeded summary row: rendered
 	 * collapsed behind its boundary, never as prose. */
 	isSummary?: boolean

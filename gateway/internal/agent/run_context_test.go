@@ -271,8 +271,11 @@ func TestNextRunReceivesPriorContext(t *testing.T) {
 
 	// One durable row per run message: no duplicated prompt.
 	var users int
-	require.NoError(t, sqlDB.QueryRow(
-		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-ctx' AND role = 'user'`).Scan(&users))
+	for _, row := range threadRows(t, sqlDB, "agent-ctx") {
+		if row.Role == apitypes.ThreadRoleUser {
+			users++
+		}
+	}
 	require.Equal(t, 2, users)
 }
 
@@ -683,7 +686,7 @@ func TestPersistFailureRacingStopIsMessageFailure(t *testing.T) {
 
 	var errorsRows int
 	require.NoError(t, sqlDB.QueryRow(
-		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-race' AND role = 'error'`).
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-race' AND error IS NOT NULL`).
 		Scan(&errorsRows))
 	require.Equal(t, 1, errorsRows, "the failure persists an error row")
 }

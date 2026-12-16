@@ -70,12 +70,16 @@
 		{/if}
 	</Collapsible.Trigger>
 	<Collapsible.Content class="border-t pt-1">
-		{#if result !== undefined || error}
+		{#if result || error}
 			<pre
 				class="max-h-48 overflow-y-auto px-0.75 py-1 font-mono text-xs whitespace-pre-wrap {error
 					? 'text-destructive'
 					: 'text-muted-foreground'}"
 			>{#if result}{result}{/if}{#if error}{error}{/if}</pre>
+		{:else if !pending}
+			<p class="text-muted-foreground px-0.75 py-1 text-xs">
+				Ava has no recorded result for this call. It may or may not have run.
+			</p>
 		{/if}
 	</Collapsible.Content>
 </Collapsible.Root>
