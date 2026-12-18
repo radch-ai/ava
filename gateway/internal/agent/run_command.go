@@ -51,7 +51,7 @@ func (a *UserAgent) executeCommandRun(claim *runClaim, emitCtx context.Context, 
 	// message. setupFailure owns the stop check: cancellation leaves
 	// the item started, so it settles as a stop and never reappears
 	// as an interruption.
-	if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	if _, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		return op(claim.ctx)
 	}); err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, site, err)

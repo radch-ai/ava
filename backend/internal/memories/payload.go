@@ -9,7 +9,6 @@ package memories
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,23 +36,20 @@ type TurnMessage struct {
 var ErrNothingToLearn = errors.New("nothing to learn")
 
 // BuildPayload reads the eligible rows for one finished item, scrubs
-// them, and returns the JSON conversation array plus the document id.
-// The document is the logical conversation root: automatic compactions
-// append compact successors, so the physical thread walks back to its
-// newest new-kind root, and the next delivery appends to the same
-// document.
+// them, and returns the JSON conversation array. The caller supplies
+// the document id for the delivery.
 func BuildPayload(ctx context.Context, q *db.Queries, scrubber *security.Scrubber,
 	agentID, itemID string,
-) (messagesJSON, documentID string, err error) {
+) (string, error) {
 	rows, err := q.ListMemoryPayloadRows(ctx, db.ListMemoryPayloadRowsParams{
 		AgentID: agentID,
 		RunID:   itemID,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("read payload rows: %w", err)
+		return "", fmt.Errorf("read payload rows: %w", err)
 	}
 	if len(rows) == 0 {
-		return "", "", fmt.Errorf("item %s has no eligible conversation rows", itemID)
+		return "", fmt.Errorf("item %s has no eligible conversation rows", itemID)
 	}
 
 	// A finished run retains its original input text and only its
@@ -65,10 +61,10 @@ func BuildPayload(ctx context.Context, q *db.Queries, scrubber *security.Scrubbe
 	for _, row := range rows {
 		var msg schema.AgenticMessage
 		if err := json.Unmarshal([]byte(row.Payload), &msg); err != nil {
-			return "", "", fmt.Errorf("decode payload row %s: %w", row.ID, err)
+			return "", fmt.Errorf("decode payload row %s: %w", row.ID, err)
 		}
 		if err := threadpage.ValidateMessage(row.ID, &msg); err != nil {
-			return "", "", err
+			return "", err
 		}
 		switch msg.Role {
 		case schema.AgenticRoleTypeUser:
@@ -99,7 +95,7 @@ func BuildPayload(ctx context.Context, q *db.Queries, scrubber *security.Scrubbe
 		}
 	}
 	if !hasAnswer {
-		return "", "", ErrNothingToLearn
+		return "", ErrNothingToLearn
 	}
 	answer.Text, _ = scrubber.ScrubString(answer.Text)
 	msgs = append(msgs, TurnMessage{})
@@ -108,13 +104,9 @@ func BuildPayload(ctx context.Context, q *db.Queries, scrubber *security.Scrubbe
 
 	encoded, err := json.Marshal(msgs)
 	if err != nil {
-		return "", "", fmt.Errorf("encode payload: %w", err)
+		return "", fmt.Errorf("encode payload: %w", err)
 	}
-	documentID, err = documentRoot(ctx, q, agentID, rows[0].ThreadID)
-	if err != nil {
-		return "", "", err
-	}
-	return string(encoded), documentID, nil
+	return string(encoded), nil
 }
 
 // userPayloadText projects the visible input text of a user message.
@@ -160,29 +152,4 @@ func assistantPayloadText(msg *schema.AgenticMessage) (string, bool) {
 		return "", false
 	}
 	return out.String(), true
-}
-
-// documentRoot walks the thread chain from the item's source thread to
-// the newest new-kind thread. Automatic compactions append compact
-// successors, so the logical conversation — not the physical thread —
-// is the document identity, and a /new thread starts a fresh one. A
-// chain that is broken or longer than any real history keeps the thread
-// it reached instead of guessing past it.
-func documentRoot(ctx context.Context, q *db.Queries, agentID, threadID string) (string, error) {
-	const maxHops = 64
-	current := threadID
-	for range maxHops {
-		meta, err := q.GetThreadMeta(ctx, db.GetThreadMetaParams{AgentID: agentID, ID: current})
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return current, nil
-			}
-			return "", fmt.Errorf("read thread meta %s: %w", current, err)
-		}
-		if meta.Kind == "new" || !meta.PreviousThreadID.Valid || meta.PreviousThreadID.String == "" {
-			return current, nil
-		}
-		current = meta.PreviousThreadID.String
-	}
-	return current, nil
 }

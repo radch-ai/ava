@@ -1,8 +1,8 @@
 package schema_test
 
-// Memory bank and delivery-queue invariants: one owner namespace row,
-// a bank id that can belong to exactly one agent, delivery rows that go
-// with their agent, and a closed set of delivery states.
+// Memory owner and delivery-queue invariants: one owner namespace row,
+// delivery rows that go with their agent, and a closed set of delivery
+// states.
 
 import (
 	"database/sql"
@@ -14,12 +14,6 @@ import (
 func seedMemoryAgent(t *testing.T, sqlDB *sql.DB, id string) {
 	t.Helper()
 	seedAgentRow(t, sqlDB, id)
-	if _, err := sqlDB.Exec(
-		`INSERT INTO memory_agent_banks (agent_id, bank_id) VALUES (?, ?)`,
-		id, "ns-"+id,
-	); err != nil {
-		t.Fatalf("seed bank for %q: %v", id, err)
-	}
 }
 
 func seedDelivery(t *testing.T, sqlDB *sql.DB, id, agentID, state string) {
@@ -52,23 +46,6 @@ func TestMemoryOwnerIsSingleton(t *testing.T) {
 	}
 }
 
-func TestMemoryBankIDIsUnique(t *testing.T) {
-	sqlDB := testdb.Open(t, true)
-	seedAgentRow(t, sqlDB, "a")
-	seedAgentRow(t, sqlDB, "b")
-
-	if _, err := sqlDB.Exec(
-		`INSERT INTO memory_agent_banks (agent_id, bank_id) VALUES ('a', 'shared')`,
-	); err != nil {
-		t.Fatalf("insert first bank: %v", err)
-	}
-	if _, err := sqlDB.Exec(
-		`INSERT INTO memory_agent_banks (agent_id, bank_id) VALUES ('b', 'shared')`,
-	); err == nil {
-		t.Fatal("duplicate bank id succeeded, want unique rejection")
-	}
-}
-
 func TestMemoryRowsLeaveWithTheirAgent(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedMemoryAgent(t, sqlDB, "a")
@@ -78,14 +55,12 @@ func TestMemoryRowsLeaveWithTheirAgent(t *testing.T) {
 		t.Fatalf("delete agent: %v", err)
 	}
 
-	for _, table := range []string{"memory_agent_banks", "memory_deliveries"} {
-		var n int
-		if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil {
-			t.Fatalf("count %s: %v", table, err)
-		}
-		if n != 0 {
-			t.Errorf("%s kept %d rows after agent deletion, want 0", table, n)
-		}
+	var n int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM memory_deliveries`).Scan(&n); err != nil {
+		t.Fatalf("count memory_deliveries: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("memory_deliveries kept %d rows after agent deletion, want 0", n)
 	}
 }
 

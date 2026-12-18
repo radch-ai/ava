@@ -817,7 +817,7 @@ test('D7: unreachable target fails Save; Save Off needs no connection; no worklo
 
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('off')
-	expect(config.apiKeySet).toBe(true)
+	expect(config.apiKeySet).toBe(false)
 
 	const log = await control<{ violations: string[]; requests: unknown[] }>(
 		'providerLog'

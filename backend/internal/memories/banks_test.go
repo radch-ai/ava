@@ -1,13 +1,14 @@
 package memories
 
-// Bank identity: minted once per agent (and once for the shared user
-// bank), namespaced so two installations on one Hindsight server never
-// collide, and ensured upstream with its mission exactly once per
-// process and destination.
+// Bank identity: <namespace>-<agentID> and <namespace>-user, namespaced
+// so two installations on one Hindsight server never collide, and
+// ensured upstream with its mission before every operation.
 
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -21,131 +22,109 @@ func banksForTest(t *testing.T) (*Banks, *sql.DB) {
 	return NewBanks(sqlDB), sqlDB
 }
 
-func TestEnsureAgentBankMintsOnceAndNamespaces(t *testing.T) {
-	b, sqlDB := banksForTest(t)
-	seedAgentRowFor(t, sqlDB, "writer")
+func TestBankIDsAreNamespacePlusAgentID(t *testing.T) {
+	b, _ := banksForTest(t)
 	ctx := context.Background()
 
-	first, err := b.EnsureAgentBank(ctx, "writer")
+	agentID, err := b.AgentBankID(ctx, "writer")
 	if err != nil {
-		t.Fatalf("ensure: %v", err)
+		t.Fatalf("agent bank id: %v", err)
 	}
-	second, err := b.EnsureAgentBank(ctx, "writer")
+	userID, err := b.UserBankID(ctx)
 	if err != nil {
-		t.Fatalf("ensure again: %v", err)
+		t.Fatalf("user bank id: %v", err)
 	}
-	if first != second {
-		t.Fatalf("bank id changed between calls: %q vs %q", first, second)
+	namespace, err := b.namespace(ctx)
+	if err != nil {
+		t.Fatalf("namespace: %v", err)
 	}
-	if strings.HasPrefix(first, "_") {
-		t.Errorf("bank id %q starts with the reserved underscore", first)
+	if agentID != namespace+"-writer" {
+		t.Fatalf("agent bank id = %q, want %q", agentID, namespace+"-writer")
 	}
-	if strings.ContainsAny(first, "/\n") || len(first) > 192 {
-		t.Errorf("bank id %q is not a valid Hindsight id", first)
+	if userID != namespace+"-user" {
+		t.Fatalf("user bank id = %q, want %q", userID, namespace+"-user")
+	}
+	if again, _ := b.AgentBankID(ctx, "writer"); again != agentID {
+		t.Fatalf("agent bank id changed: %q vs %q", again, agentID)
+	}
+	if other, _ := b.AgentBankID(ctx, "other"); other == agentID {
+		t.Fatalf("distinct agents shared bank %q", agentID)
+	}
+	system, err := b.AgentBankID(ctx, "_superagent")
+	if err != nil {
+		t.Fatalf("system bank id: %v", err)
+	}
+	if system != namespace+"-_superagent" {
+		t.Fatalf("system bank id = %q, want %q", system, namespace+"-_superagent")
+	}
+	if strings.HasPrefix(system, "_") {
+		t.Errorf("bank id %q starts with the reserved underscore", system)
 	}
 }
 
-func TestEnsureUserBankIsSharedAcrossAgents(t *testing.T) {
-	b, sqlDB := banksForTest(t)
-	seedAgentRowFor(t, sqlDB, "a")
-	seedAgentRowFor(t, sqlDB, "b")
+func TestUserBankIsSharedAcrossAgents(t *testing.T) {
+	b, _ := banksForTest(t)
 	ctx := context.Background()
-
-	userBank, err := b.EnsureUserBank(ctx)
+	userBank, err := b.UserBankID(ctx)
 	if err != nil {
 		t.Fatalf("user bank: %v", err)
 	}
-	if again, _ := b.EnsureUserBank(ctx); again != userBank {
+	if again, _ := b.UserBankID(ctx); again != userBank {
 		t.Fatalf("user bank changed: %q vs %q", userBank, again)
 	}
-
-	bankA, _ := b.EnsureAgentBank(ctx, "a")
-	bankB, _ := b.EnsureAgentBank(ctx, "b")
+	bankA, _ := b.AgentBankID(ctx, "a")
+	bankB, _ := b.AgentBankID(ctx, "b")
 	if userBank == bankA || userBank == bankB || bankA == bankB {
 		t.Fatalf("banks collide: user=%q a=%q b=%q", userBank, bankA, bankB)
 	}
 }
 
-func TestAgentBankIsSanitizedAndDistinctAfterRecreate(t *testing.T) {
-	b, sqlDB := banksForTest(t)
-	ctx := context.Background()
-
-	seedAgentRowFor(t, sqlDB, "recreated")
-	first, err := b.EnsureAgentBank(ctx, "recreated")
-	if err != nil {
-		t.Fatalf("ensure: %v", err)
-	}
-	if _, err := sqlDB.Exec(`DELETE FROM agents WHERE id = 'recreated'`); err != nil {
-		t.Fatalf("delete agent: %v", err)
-	}
-	seedAgentRowFor(t, sqlDB, "recreated")
-	second, err := b.EnsureAgentBank(ctx, "recreated")
-	if err != nil {
-		t.Fatalf("ensure after recreate: %v", err)
-	}
-	if first == second {
-		t.Fatalf("recreated agent inherited bank %q", first)
-	}
-}
-
-func TestEnsureRemoteUsesMissionOncePerDestination(t *testing.T) {
+func TestEnsureRemoteCallsCreateOrUpdateBankEveryTime(t *testing.T) {
 	fake := newFakeHindsight(t)
-	b, sqlDB := banksForTest(t)
-	seedAgentRowFor(t, sqlDB, "a")
+	b, _ := banksForTest(t)
 	ctx := context.Background()
-
-	bank, err := b.EnsureAgentBank(ctx, "a")
-	if err != nil {
-		t.Fatalf("ensure bank: %v", err)
-	}
+	bank := "ns-agent-bank"
 	client := memory.NewHindsightClient(fake.url(), "")
-	if err := b.EnsureRemote(ctx, client, fake.url(), bank, SharedUserRetainMission); err != nil {
-		t.Fatalf("ensure remote: %v", err)
-	}
-	if err := b.EnsureRemote(ctx, client, fake.url(), bank, SharedUserRetainMission); err != nil {
-		t.Fatalf("ensure remote again: %v", err)
-	}
 
-	created := fake.createdBanks()
-	if got := created[bank]; got != SharedUserRetainMission {
-		t.Fatalf("mission = %q, want the approved shared mission", got)
+	for i := 0; i < 2; i++ {
+		if err := b.EnsureRemote(ctx, client, bank, PrivateAgentRetainMission); err != nil {
+			t.Fatalf("ensure remote %d: %v", i, err)
+		}
 	}
-	if n := fake.bankCreatesCount()[bank]; n != 1 {
-		t.Fatalf("creates at the first destination = %d, want 1 (a repeat ensure must not call again)", n)
+	if got := fake.createdBanks()[bank]; got != PrivateAgentRetainMission {
+		t.Fatalf("mission = %q, want the private mission", got)
 	}
-
-	other := newFakeHindsight(t)
-	otherClient := memory.NewHindsightClient(other.url(), "")
-	if err := b.EnsureRemote(ctx, otherClient, other.url(), bank, SharedUserRetainMission); err != nil {
-		t.Fatalf("ensure remote at the second destination: %v", err)
+	if n := fake.bankCreatesCount()[bank]; n != 2 {
+		t.Fatalf("bank creates = %d, want 2 (no process cache)", n)
 	}
-	if err := b.EnsureRemote(ctx, otherClient, other.url(), bank, SharedUserRetainMission); err != nil {
-		t.Fatalf("ensure remote at the second destination again: %v", err)
-	}
-	if n := other.bankCreatesCount()[bank]; n != 1 {
-		t.Fatalf("creates at the second destination = %d, want 1", n)
+	for _, r := range fake.requestsLog() {
+		if (r.Method != http.MethodPut && r.Method != http.MethodPost) ||
+			r.Path != "/v1/default/banks/"+bank {
+			continue
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(r.Body), &body); err != nil {
+			t.Fatalf("decode bank request: %v", err)
+		}
+		if _, ok := body["name"]; ok {
+			t.Errorf("bank request carried deprecated name: %s", r.Body)
+		}
+		if body["retain_mission"] != PrivateAgentRetainMission {
+			t.Errorf("retain_mission = %v, want the private mission", body["retain_mission"])
+		}
 	}
 }
 
-// A long agent id must not eat the random suffix: the suffix is the
-// recreate guarantee, and the id must stay within Hindsight's 192-byte
-// limit.
-func TestAgentBankIDKeepsSuffixForLongIDs(t *testing.T) {
-	namespace := "0123456789abcdef"
-	long := strings.Repeat("a", 200)
-	first := NewAgentBankID(namespace, long)
-	second := NewAgentBankID(namespace, long)
-	if len(first) > 192 {
-		t.Fatalf("bank id = %d bytes, want ≤ 192", len(first))
-	}
-	if first == second {
-		t.Fatal("long agent ids lost their random suffix")
-	}
-	if !strings.HasPrefix(first, namespace+"-") {
-		t.Fatalf("bank id %q lost its namespace", first)
-	}
-	other := strings.Repeat("a", 199) + "b"
-	if NewAgentBankID(namespace, other) == first {
-		t.Fatal("long ids sharing a prefix collided")
+func TestEnsureRemoteFailsWhenCreateFails(t *testing.T) {
+	fake := newFakeHindsight(t)
+	b, _ := banksForTest(t)
+	ctx := context.Background()
+	bank := "ns-failing-bank"
+	fake.mu.Lock()
+	fake.bankCreateFail = map[string]int{bank: http.StatusServiceUnavailable}
+	fake.mu.Unlock()
+	client := memory.NewHindsightClient(fake.url(), "")
+	if err := b.EnsureRemote(ctx, client, bank, SharedUserRetainMission); err == nil {
+		t.Fatal("ensure succeeded despite a failing CreateOrUpdateBank, want an error")
 	}
 }

@@ -253,7 +253,7 @@ func (d *Deliverer) statusFor(ctx context.Context, t bankTarget, req EnqueueRequ
 // triggers write the shared user bank; scheduled and delegated runs are
 // not new user statements.
 func (d *Deliverer) destinations(ctx context.Context, agentID, trigger string) ([]bankTarget, error) {
-	agentBank, err := d.banks.EnsureAgentBank(ctx, agentID)
+	agentBank, err := d.banks.AgentBankID(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +261,7 @@ func (d *Deliverer) destinations(ctx context.Context, agentID, trigger string) (
 	if trigger != TriggerUser {
 		return []bankTarget{agent}, nil
 	}
-	userBank, err := d.banks.EnsureUserBank(ctx)
+	userBank, err := d.banks.UserBankID(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -272,8 +272,12 @@ func (d *Deliverer) destinations(ctx context.Context, agentID, trigger string) (
 }
 
 // EnqueueConversation builds the retention payload for one successful
-// item and queues it for its destination banks.
-func (d *Deliverer) EnqueueConversation(ctx context.Context, agentID, trigger, itemID string) error {
+// item and queues it for its destination banks under the supplied final
+// thread document id.
+func (d *Deliverer) EnqueueConversation(ctx context.Context, agentID, trigger, itemID, documentID string) error {
+	if strings.TrimSpace(documentID) == "" {
+		return errors.New("retention needs a document id")
+	}
 	baseURL, apiKey, mode, err := d.conn(ctx)
 	// Local downtime must not lose capture: the row is queued without a
 	// destination and delivered once the runtime returns.
@@ -283,7 +287,7 @@ func (d *Deliverer) EnqueueConversation(ctx context.Context, agentID, trigger, i
 	if memoryOff(baseURL, mode) {
 		return nil
 	}
-	msgs, documentID, err := BuildPayload(ctx, d.q,
+	msgs, err := BuildPayload(ctx, d.q,
 		security.NewScrubber([]string{apiKey}), agentID, itemID)
 	if errors.Is(err, ErrNothingToLearn) {
 		return nil
@@ -490,7 +494,7 @@ func (d *Deliverer) submitDue(ctx context.Context) error {
 		// The destination bank carries its mission before any retain
 		// lands. A failure here is unavailability, not rejection: the
 		// row stays pending for the next cycle.
-		userBank, err := d.banks.EnsureUserBank(ctx)
+		userBank, err := d.banks.UserBankID(ctx)
 		if err != nil {
 			return err
 		}
@@ -498,7 +502,7 @@ func (d *Deliverer) submitDue(ctx context.Context) error {
 		if row.BankID == userBank {
 			mission = SharedUserRetainMission
 		}
-		if err := d.banks.EnsureRemote(ctx, client, baseURL, row.BankID, mission); err != nil {
+		if err := d.banks.EnsureRemote(ctx, client, row.BankID, mission); err != nil {
 			d.log.Debug().Err(err).Str("bank_id", row.BankID).
 				Msg("memory bank unavailable; delivery stays queued")
 			continue

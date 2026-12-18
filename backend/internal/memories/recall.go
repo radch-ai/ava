@@ -56,14 +56,14 @@ func (s *Service) scopeBanks(ctx context.Context, agentID, scope string) ([]bank
 	}
 	var targets []bankTarget
 	if scope == ScopeUser || scope == ScopeBoth {
-		bankID, err := s.banks.EnsureUserBank(ctx)
+		bankID, err := s.banks.UserBankID(ctx)
 		if err != nil {
 			return nil, err
 		}
 		targets = append(targets, bankTarget{scope: ScopeUser, bankID: bankID, mission: SharedUserRetainMission})
 	}
 	if scope == ScopeAgent || scope == ScopeBoth {
-		bankID, err := s.banks.EnsureAgentBank(ctx, agentID)
+		bankID, err := s.banks.AgentBankID(ctx, agentID)
 		if err != nil {
 			return nil, err
 		}
@@ -97,7 +97,7 @@ func (s *Service) recall(ctx context.Context, agentID string, req RecallRequest,
 	if query == "" {
 		return "", nil, 0, nil
 	}
-	client, baseURL, apiKey, err := clientFrom(ctx, s.conn)
+	client, _, apiKey, err := clientFrom(ctx, s.conn)
 	if err != nil {
 		return "", nil, 0, err
 	}
@@ -124,7 +124,7 @@ func (s *Service) recall(ctx context.Context, agentID string, req RecallRequest,
 		wg.Add(1)
 		go func(t bankTarget) {
 			defer wg.Done()
-			if err := s.banks.EnsureRemote(stageCtx, client, baseURL, t.bankID, t.mission); err != nil {
+			if err := s.banks.EnsureRemote(stageCtx, client, t.bankID, t.mission); err != nil {
 				results <- bankResult{target: t, err: err}
 				return
 			}

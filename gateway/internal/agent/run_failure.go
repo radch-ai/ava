@@ -105,7 +105,7 @@ func (a *UserAgent) failRun(ctx context.Context, msgID, message, toolName string
 				ErrorText: message,
 			}}
 		}
-		err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+		_, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 			return a.journal.FinishItem(ctx, a.state.agentID, msgID, apitypes.ItemFailed, "", drafts)
 		})
 		if err == nil {

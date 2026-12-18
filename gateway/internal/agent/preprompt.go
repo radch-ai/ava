@@ -212,7 +212,7 @@ func (a *UserAgent) prePromptCheck(ctx context.Context, item *queuedItem) *prePr
 					Msg("pre-prompt check: summarization failed; prompt proceeds uncompacted")
 				break
 			}
-			if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+			if _, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 				_, batch, err := a.journal.RotateThreadCompacted(ctx, a.state.agentID, item.id, summary)
 				return batch, err
 			}); err != nil {

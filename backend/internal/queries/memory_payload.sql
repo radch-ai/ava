@@ -5,11 +5,10 @@
 -- messages carrying FunctionToolResult blocks, while mixed assistant
 -- call+text preludes and reasoning blocks live inside the AgenticMessage
 -- payload, so the Go projection retains only visible input text and the
--- terminal assistant answer. thread_id is the item's source thread, the
--- starting point for the logical document later deliveries append to.
+-- terminal assistant answer.
 
 -- name: ListMemoryPayloadRows :many
-SELECT id, role, payload, created_at, thread_id
+SELECT id, role, payload, created_at
 FROM thread_messages
 WHERE agent_id = sqlc.arg(agent_id)
   AND run_id = sqlc.arg(run_id)

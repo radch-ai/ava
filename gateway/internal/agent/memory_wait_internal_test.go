@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
@@ -32,8 +33,26 @@ func (w *waitMemory) RecallForTurn(context.Context, string, string, []apitypes.M
 	return apitypes.MemoryBlock{}, nil
 }
 
-func (w *waitMemory) EnqueueRetention(context.Context, string, string, string) error {
+func (w *waitMemory) EnqueueRetention(context.Context, string, string, string, string) error {
 	return nil
+}
+
+func TestFinishedThreadIDRequiresItemFinishedThread(t *testing.T) {
+	if _, ok := finishedThreadID(nil); ok {
+		t.Fatal("nil batch reported a thread id")
+	}
+	if _, ok := finishedThreadID(&backend.JournalBatch{Events: []apitypes.LifecycleEvent{
+		{Kind: apitypes.LifecycleItemStarted, ThreadID: "t1"},
+		{Kind: apitypes.LifecycleItemFinished},
+	}}); ok {
+		t.Fatal("batch without an item_finished thread id reported one")
+	}
+	id, ok := finishedThreadID(&backend.JournalBatch{Events: []apitypes.LifecycleEvent{
+		{Kind: apitypes.LifecycleItemFinished, ThreadID: "t-final"},
+	}})
+	if !ok || id != "t-final" {
+		t.Fatalf("finishedThreadID = (%q, %v), want (t-final, true)", id, ok)
+	}
 }
 
 func waitElapsed(t *testing.T, mem *waitMemory, ctx context.Context) time.Duration {

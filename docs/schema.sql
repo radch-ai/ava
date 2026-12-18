@@ -251,11 +251,6 @@ BEGIN
     WHERE vault = 'runtime' AND name = 'mcp-oauth/' || OLD.id;
 END;
 
-CREATE TABLE memory_agent_banks (
-    agent_id TEXT NOT NULL PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
-    bank_id  TEXT NOT NULL UNIQUE
-);
-
 CREATE TABLE memory_config (
     id                 INTEGER PRIMARY KEY CHECK (id = 1),
     mode               TEXT    NOT NULL DEFAULT 'off'

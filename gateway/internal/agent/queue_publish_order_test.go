@@ -85,7 +85,7 @@ func TestCommitAndPublishKeepsCursorOrder(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs <- s.commitAndPublish(func() (*backend.JournalBatch, error) {
+			_, err := s.commitAndPublish(func() (*backend.JournalBatch, error) {
 				// Uneven commit cost: without the boundary, a later
 				// write would routinely overtake an earlier one.
 				time.Sleep(time.Duration(i%4) * time.Millisecond)
@@ -99,6 +99,7 @@ func TestCommitAndPublishKeepsCursorOrder(t *testing.T) {
 					}},
 				}, nil
 			})
+			errs <- err
 		}(i)
 	}
 	wg.Wait()

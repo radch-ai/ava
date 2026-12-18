@@ -111,7 +111,7 @@ func TestBuildPayloadKeepsOnlyInputAndFinalAnswer(t *testing.T) {
 	insertUserRow(t, sqlDB, "u2", "a", "item-2", "later turn", 6000)
 	insertUserRow(t, sqlDB, "u3", "b", "item-1", "other agent", 5500)
 
-	payload, documentID, err := BuildPayload(ctx, db.New(sqlDB),
+	payload, err := BuildPayload(ctx, db.New(sqlDB),
 		security.NewPatternScrubber(), "a", "item-1")
 	if err != nil {
 		t.Fatalf("build payload: %v", err)
@@ -142,9 +142,6 @@ func TestBuildPayloadKeepsOnlyInputAndFinalAnswer(t *testing.T) {
 			t.Errorf("payload leaks excluded content %q: %s", leaked, payload)
 		}
 	}
-	if documentID != testdb.ThreadID("a") {
-		t.Errorf("document id = %q, want the source thread", documentID)
-	}
 }
 
 func TestBuildPayloadKeepsOnlyTheTerminalAnswer(t *testing.T) {
@@ -156,7 +153,7 @@ func TestBuildPayloadKeepsOnlyTheTerminalAnswer(t *testing.T) {
 	insertAssistantRow(t, sqlDB, "a1", "a", "item-1", "draft answer", 2000)
 	insertAssistantRow(t, sqlDB, "a2", "a", "item-1", "final answer", 3000)
 
-	payload, _, err := BuildPayload(ctx, db.New(sqlDB),
+	payload, err := BuildPayload(ctx, db.New(sqlDB),
 		security.NewPatternScrubber(), "a", "item-1")
 	if err != nil {
 		t.Fatalf("build payload: %v", err)
@@ -185,7 +182,7 @@ func TestBuildPayloadScrubsSecrets(t *testing.T) {
 	insertUserRow(t, sqlDB, "u1", "a", "item-1", "my password is "+secret, 1000)
 	insertAssistantRow(t, sqlDB, "a1", "a", "item-1", "noted "+secret, 2000)
 
-	payload, _, err := BuildPayload(ctx, db.New(sqlDB),
+	payload, err := BuildPayload(ctx, db.New(sqlDB),
 		security.NewScrubber([]string{secret}), "a", "item-1")
 	if err != nil {
 		t.Fatalf("build payload: %v", err)
@@ -209,92 +206,40 @@ func TestBuildPayloadEmptyItemIsAnError(t *testing.T) {
 	seedAgentRowFor(t, sqlDB, "a")
 	ctx := context.Background()
 
-	if _, _, err := BuildPayload(ctx, db.New(sqlDB),
+	if _, err := BuildPayload(ctx, db.New(sqlDB),
 		security.NewPatternScrubber(), "a", "missing-item"); err == nil {
 		t.Fatal("build payload for an empty item succeeded, want an error")
 	}
 
 	insertUserRow(t, sqlDB, "u1", "a", "input-only", "just input", 1000)
-	if _, _, err := BuildPayload(ctx, db.New(sqlDB),
+	if _, err := BuildPayload(ctx, db.New(sqlDB),
 		security.NewPatternScrubber(), "a", "input-only"); !errors.Is(err, ErrNothingToLearn) {
 		t.Fatalf("input-only payload error = %v, want ErrNothingToLearn", err)
 	}
 }
 
-// The document is the logical conversation: automatic compactions
-// append compact successors, so the item's physical thread walks back
-// to the newest new-kind root. A /new thread is a different document.
-func TestBuildPayloadDocumentIsTheConversationRoot(t *testing.T) {
+func TestBuildPayloadIncludesRowsFromCompactionThreads(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedAgentRowFor(t, sqlDB, "a")
 	ctx := context.Background()
-	root := testdb.ThreadID("a")
-
-	for i, id := range []string{"a-compact-1", "a-compact-2"} {
-		prev := root
-		if i == 1 {
-			prev = "a-compact-1"
-		}
-		if _, err := sqlDB.Exec(
-			`INSERT INTO threads (id, agent_id, previous_thread_id, kind, created_at)
-			 VALUES (?, 'a', ?, 'compact', ?)`, id, prev, 2000+i); err != nil {
-			t.Fatalf("seed thread %s: %v", id, err)
-		}
-	}
 	insertUserRow(t, sqlDB, "u1", "a", "item-1", "hello", 1000)
 	insertAssistantRow(t, sqlDB, "a1", "a", "item-1", "answer", 1100)
 	if _, err := sqlDB.Exec(
-		`UPDATE thread_messages SET thread_id = 'a-compact-2' WHERE run_id = 'item-1'`); err != nil {
-		t.Fatalf("move item rows: %v", err)
+		`INSERT INTO threads (id, agent_id, previous_thread_id, kind, created_at)
+		 VALUES ('a-compact-1', 'a', ?, 'compact', 1200)`, testdb.ThreadID("a")); err != nil {
+		t.Fatalf("seed compact thread: %v", err)
+	}
+	if _, err := sqlDB.Exec(`UPDATE thread_messages SET thread_id = 'a-compact-1' WHERE id = 'a1'`); err != nil {
+		t.Fatalf("rebind answer row: %v", err)
 	}
 
-	payload, documentID, err := BuildPayload(ctx, db.New(sqlDB),
-		security.NewPatternScrubber(), "a", "item-1")
+	payload, err := BuildPayload(ctx, db.New(sqlDB), security.NewPatternScrubber(), "a", "item-1")
 	if err != nil {
 		t.Fatalf("build payload: %v", err)
-	}
-	if documentID != root {
-		t.Fatalf("document id = %q, want the conversation root %q", documentID, root)
 	}
 	var msgs []TurnMessage
 	if err := json.Unmarshal([]byte(payload), &msgs); err != nil || len(msgs) != 2 ||
 		msgs[0].ID != "u1" || msgs[1].ID != "a1" {
-		t.Fatalf("payload = %s, want both source rows after compaction", payload)
-	}
-
-	// A plain /new thread starts its own document.
-	if _, err := sqlDB.Exec(
-		`INSERT INTO threads (id, agent_id, kind, created_at) VALUES ('a-new-2', 'a', 'new', 5000)`); err != nil {
-		t.Fatalf("seed new thread: %v", err)
-	}
-	insertUserRow(t, sqlDB, "u2", "a", "item-2", "later", 6000)
-	insertAssistantRow(t, sqlDB, "a2", "a", "item-2", "later answer", 6100)
-	if _, err := sqlDB.Exec(
-		`UPDATE thread_messages SET thread_id = 'a-new-2' WHERE run_id = 'item-2'`); err != nil {
-		t.Fatalf("move second item rows: %v", err)
-	}
-	_, documentID, err = BuildPayload(ctx, db.New(sqlDB),
-		security.NewPatternScrubber(), "a", "item-2")
-	if err != nil {
-		t.Fatalf("build payload: %v", err)
-	}
-	if documentID != "a-new-2" {
-		t.Fatalf("document id = %q, want the new thread", documentID)
-	}
-
-	// A mid-run compaction can place one run's rows across the predecessor
-	// and its compact successor; the document stays the original root.
-	insertUserRow(t, sqlDB, "u3", "a", "item-3", "first", 7000)
-	insertAssistantRow(t, sqlDB, "a3", "a", "item-3", "second", 7100)
-	if _, err := sqlDB.Exec(
-		`UPDATE thread_messages SET thread_id = 'a-compact-2' WHERE id = 'a3'`); err != nil {
-		t.Fatalf("split item rows across compaction: %v", err)
-	}
-	if _, documentID, err = BuildPayload(ctx, db.New(sqlDB),
-		security.NewPatternScrubber(), "a", "item-3"); err != nil {
-		t.Fatalf("build payload: %v", err)
-	}
-	if documentID != root {
-		t.Fatalf("split document id = %q, want the conversation root %q", documentID, root)
+		t.Fatalf("payload = %s, want both rows regardless of thread", payload)
 	}
 }
