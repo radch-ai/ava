@@ -1,11 +1,9 @@
 -- Conversation memory's durable foundation: one owner namespace for
--- bank ids, one stable bank id per agent, and the per-bank delivery
--- queue that carries committed conversation turns to Hindsight.
+-- bank ids and the per-bank delivery queue that carries committed
+-- conversation turns to Hindsight.
 --
 -- The namespace row is minted once and never changes; bank ids are
--- derived from it on first use and persisted, so deleting an agent and
--- recreating it under the same name gets a fresh bank (the rows go
--- with the agent) instead of inheriting stale memory.
+-- derived from it as <namespace>-<agentID> and <namespace>-user.
 --
 -- The queue row owns its immutable payload. operation_id is minted at
 -- insert, before the first submit, so a crash between insert and
@@ -23,11 +21,6 @@
 CREATE TABLE IF NOT EXISTS memory_owner (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     namespace TEXT    NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS memory_agent_banks (
-    agent_id TEXT NOT NULL PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
-    bank_id  TEXT NOT NULL UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS memory_deliveries (

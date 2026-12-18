@@ -169,7 +169,7 @@ func (s *Service) Reflect(ctx context.Context, agentID string, req ReflectReques
 	if strings.TrimSpace(req.Query) == "" {
 		return ReflectResult{}, errors.New("reflect needs a query")
 	}
-	client, baseURL, apiKey, err := clientFrom(ctx, s.conn)
+	client, _, apiKey, err := clientFrom(ctx, s.conn)
 	if err != nil {
 		return ReflectResult{}, err
 	}
@@ -182,7 +182,7 @@ func (s *Service) Reflect(ctx context.Context, agentID string, req ReflectReques
 	if err != nil {
 		return ReflectResult{}, err
 	}
-	if err := s.banks.EnsureRemote(ctx, client, baseURL, target.bankID, target.mission); err != nil {
+	if err := s.banks.EnsureRemote(ctx, client, target.bankID, target.mission); err != nil {
 		return ReflectResult{Unavailable: []string{req.Scope}}, nil
 	}
 

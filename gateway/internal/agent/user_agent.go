@@ -45,7 +45,7 @@ type MemorySeam interface {
 	MemoryStatus(ctx context.Context) (enabled, ready bool)
 	LatestPendingMemoryQueuedAt(ctx context.Context, agentID string) (time.Time, error)
 	RecallForTurn(ctx context.Context, agentID, prompt string, recent []apitypes.MemoryTurn) (apitypes.MemoryBlock, error)
-	EnqueueRetention(ctx context.Context, agentID, trigger, itemID string) error
+	EnqueueRetention(ctx context.Context, agentID, trigger, itemID, documentID string) error
 }
 
 // LifecycleJournal is the durable half of a run: item bookkeeping, the
@@ -717,7 +717,7 @@ func (a *UserAgent) finishInterrupted(emitCtx context.Context, msgID string, ans
 			Message: avaAssistantText(a.scrubCopy(answer.String())),
 		}}
 	}
-	err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	_, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		return a.journal.FinishItem(emitCtx, a.state.agentID, msgID, apitypes.ItemStopped, "", drafts)
 	})
 	if err != nil {
@@ -739,7 +739,7 @@ func (a *UserAgent) settleRun(emitCtx context.Context, msgID string, draft backe
 	// sink never scrubs a second time. Only the run identity lands
 	// here; settlement owns the row's role by construction.
 	draft.RunID = msgID
-	err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	batch, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		return a.journal.FinishItem(emitCtx, a.state.agentID, msgID, apitypes.ItemCompleted, "",
 			[]backend.ThreadMessageDraft{draft})
 	})
@@ -751,18 +751,37 @@ func (a *UserAgent) settleRun(emitCtx context.Context, msgID string, draft backe
 		return outcomeTerminalUnrecorded
 	}
 	// Learning starts only after the durable commit: a failed or stopped
-	// run never reaches this point, so nothing is retained for it. A
-	// failed enqueue is logged and never surfaces — the reply already
-	// stands, and the queue is the only thing lost.
+	// run never reaches this point, so nothing is retained for it. The
+	// committed item_finished thread id is the document. A failed enqueue
+	// is logged and never surfaces — the reply already stands, and the
+	// queue is the only thing lost.
 	if a.memory != nil {
-		if err := a.memory.EnqueueRetention(context.WithoutCancel(emitCtx),
-			a.state.agentID, triggerUser, msgID); err != nil {
+		documentID, ok := finishedThreadID(batch)
+		if !ok {
+			a.logger.Warn().Str("agent_id", a.state.agentID).
+				Msg("memory retention skipped: finish batch has no thread id")
+		} else if err := a.memory.EnqueueRetention(context.WithoutCancel(emitCtx),
+			a.state.agentID, triggerUser, msgID, documentID); err != nil {
 			a.logger.Warn().Str("error", a.scrubCopy(err.Error())).
 				Str("agent_id", a.state.agentID).Msg("memory retention enqueue failed")
 		}
 	}
 	a.clearRunPrefix()
 	return outcomeSucceeded
+}
+
+// finishedThreadID returns the thread id from the batch's item_finished
+// event, if any.
+func finishedThreadID(batch *backend.JournalBatch) (string, bool) {
+	if batch == nil {
+		return "", false
+	}
+	for _, ev := range batch.Events {
+		if ev.Kind == apitypes.LifecycleItemFinished && ev.ThreadID != "" {
+			return ev.ThreadID, true
+		}
+	}
+	return "", false
 }
 
 // beginRun resets the replay state for a new run; a synchronizing

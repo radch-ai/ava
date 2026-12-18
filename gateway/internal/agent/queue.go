@@ -282,16 +282,17 @@ func (s *agentState) publishLifecycleLocked(batch *backend.JournalBatch) {
 // boundary so enqueue order can never diverge from commit order: the
 // journal write and the lifecycle frame carrying it share one pubMu
 // section. The mutation itself is the caller's — its guard queries and
-// error classification stay where they run.
-func (s *agentState) commitAndPublish(mutate func() (*backend.JournalBatch, error)) error {
+// error classification stay where they run. It returns the committed
+// batch so settlement can read the item_finished thread identity.
+func (s *agentState) commitAndPublish(mutate func() (*backend.JournalBatch, error)) (*backend.JournalBatch, error) {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 	batch, err := mutate()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s.publishLifecycleLocked(batch)
-	return nil
+	return batch, nil
 }
 
 // startItem is the save point for an active entry: the committed

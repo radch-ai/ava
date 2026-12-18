@@ -140,7 +140,7 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 	// no-op, and no model resolution can fail it — there is no history
 	// to carry to one.
 	if len(thread.Messages) == 0 {
-		if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+		if _, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 			return a.journal.FinishItem(claim.ctx, a.state.agentID, msgID, apitypes.ItemCompleted, "", nil)
 		}); err != nil {
 			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
@@ -169,7 +169,7 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 	// it completes as a no-op, without rotating — a fresh chain link
 	// would carry nothing.
 	if !compactionEligible(replayed) {
-		if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+		if _, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 			return a.journal.FinishItem(claim.ctx, a.state.agentID, msgID, apitypes.ItemCompleted, "", nil)
 		}); err != nil {
 			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
@@ -212,7 +212,7 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 		return fail(err)
 	}
 
-	if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	if _, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		_, batch, err := a.journal.ExecuteCompaction(claim.ctx, a.state.agentID, msgID, summary)
 		return batch, err
 	}); err != nil {

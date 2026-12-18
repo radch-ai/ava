@@ -30,10 +30,11 @@ type fakeMemory struct {
 	err      error
 	observe  func(context.Context, string, string, []apitypes.MemoryTurn)
 
-	mu       sync.Mutex
-	statuses int
-	recalls  int
-	enqueues []string
+	mu        sync.Mutex
+	statuses  int
+	recalls   int
+	enqueues  []string
+	documents []string
 }
 
 func (f *fakeMemory) MemoryStatus(context.Context) (bool, bool) {
@@ -61,9 +62,10 @@ func (f *fakeMemory) RecallForTurn(ctx context.Context, agentID, prompt string, 
 	return block, err
 }
 
-func (f *fakeMemory) EnqueueRetention(_ context.Context, _ string, trigger, itemID string) error {
+func (f *fakeMemory) EnqueueRetention(_ context.Context, _ string, trigger, itemID, documentID string) error {
 	f.mu.Lock()
 	f.enqueues = append(f.enqueues, trigger+"/"+itemID)
+	f.documents = append(f.documents, documentID)
 	f.mu.Unlock()
 	return nil
 }
@@ -600,11 +602,106 @@ func TestQueueWriteFailureLeavesReplySaved(t *testing.T) {
 	require.Equal(t, 1, replies, "the reply stays in history despite the queue failure")
 }
 
+func TestMemoryRetentionUsesFinalThreadAsDocument(t *testing.T) {
+	mem := &fakeMemory{ready: true}
+	mgr, _, entry, b := memoryLane(t, mem, nil)
+	c, sc := wsPair(t)
+	id, err := admitItem(t, mgr, "agent-memdoc", "conn-1", sc, "prompt", &entry, "")
+	require.NoError(t, err)
+	terminal, _ := drainToTerminal(t, c, id)
+	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
+
+	mem.mu.Lock()
+	docs := append([]string(nil), mem.documents...)
+	mem.mu.Unlock()
+	require.Equal(t, []string{terminal.ThreadID}, docs)
+	require.Equal(t, itemThreadOfLane(t, b.sqlDB, "agent-memdoc", id), terminal.ThreadID)
+}
+
+func TestMemoryRetentionFollowsMidRunCompaction(t *testing.T) {
+	big := strings.Repeat("measurement observation record ", 40)
+	echo := &fakeTool{name: "echo_tool", result: big}
+	b := contextStack(t, "agent-mldoc")
+	sess := windowedSession(t, 2000,
+		mlToolTurn("echo_tool", []string{"call-1"}, 1000),
+		mlToolTurn("echo_tool", []string{"call-2"}, 1700),
+		mlSummary("rolling summary"),
+		mlFinal("the answer", 0))
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	seedSummaryOnlyThread(t, b.sqlDB, "agent-mldoc", "prior summary")
+	mem := &fakeMemory{ready: true}
+	mgr := memoryMidLoopManager(t, b.runs, echo, mem)
+	source := activeThreadID(t, b.sqlDB, "agent-mldoc")
+
+	c, sc := wsPair(t)
+	prompt, err := admitItem(t, mgr, "agent-mldoc", "conn-1", sc, "continue", &entry, "")
+	require.NoError(t, err)
+	refresh := readLifecycle(t, c, func(ev apitypes.LifecycleEvent) bool {
+		return ev.Kind == apitypes.LifecycleConversationRefresh && ev.ItemID == prompt
+	})
+	require.NotEqual(t, source, refresh.ThreadID)
+	terminal, _ := drainToTerminal(t, c, prompt)
+	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
+	require.Equal(t, refresh.ThreadID, terminal.ThreadID)
+
+	mem.mu.Lock()
+	docs := append([]string(nil), mem.documents...)
+	mem.mu.Unlock()
+	require.Equal(t, []string{terminal.ThreadID}, docs)
+}
+
+func TestMemoryRetentionFollowsNewThread(t *testing.T) {
+	mem := &fakeMemory{ready: true}
+	mgr, _, entry, _ := memoryLane(t, mem, nil,
+		testprovider.TextStream("resp-mem", "final_answer", "one"),
+		testprovider.TextStream("resp-mem", "final_answer", "two"))
+	c, sc := wsPair(t)
+	first, err := admitItem(t, mgr, "agent-memnew", "conn-1", sc, "one", &entry, "")
+	require.NoError(t, err)
+	firstDone, _ := drainToTerminal(t, c, first)
+	require.Equal(t, apitypes.ItemCompleted, firstDone.Outcome)
+
+	_, err = admitItem(t, mgr, "agent-memnew", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
+	require.NoError(t, err)
+	readUntilCommandCompleted(t, c)
+
+	second, err := admitItem(t, mgr, "agent-memnew", "conn-1", sc, "two", &entry, "")
+	require.NoError(t, err)
+	secondDone, _ := drainToTerminal(t, c, second)
+	require.Equal(t, apitypes.ItemCompleted, secondDone.Outcome)
+	require.NotEqual(t, firstDone.ThreadID, secondDone.ThreadID)
+
+	mem.mu.Lock()
+	docs := append([]string(nil), mem.documents...)
+	mem.mu.Unlock()
+	require.Equal(t, []string{firstDone.ThreadID, secondDone.ThreadID}, docs)
+}
+
+func TestMemoryStoppedTurnRetainsNothing(t *testing.T) {
+	sess := testprovidertest.Session(t,
+		testprovider.Gate("first"),
+		testprovider.TextStream("resp-2", "final_answer", "after interrupt"))
+	b := newStackBackend(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mem := &fakeMemory{ready: true}
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Memory: mem})
+	c, sc := wsPair(t)
+	submitStackEntry(t, mgr, "agent-memstop", "conn-1", sc, "hi", &entry)
+	waitForStackPosts(t, sess, 1)
+	mgr.Interrupt("agent-memstop")
+	_, stopped := readUntilSettled(t, c)
+	require.Equal(t, apitypes.ItemStopped, stopped.Event.Outcome)
+	mem.mu.Lock()
+	enqueues := append([]string(nil), mem.enqueues...)
+	mem.mu.Unlock()
+	require.Empty(t, enqueues, "a stopped turn retains nothing")
+}
+
 type queueFailingMemory struct {
 	*fakeMemory
 }
 
-func (f *queueFailingMemory) EnqueueRetention(context.Context, string, string, string) error {
+func (f *queueFailingMemory) EnqueueRetention(context.Context, string, string, string, string) error {
 	return errors.New("queue unavailable")
 }
 
@@ -623,14 +720,14 @@ func (f *pointOfUseMemory) RecallForTurn(ctx context.Context, agentID, prompt st
 	return block, err
 }
 
-func (f *pointOfUseMemory) EnqueueRetention(ctx context.Context, agentID, trigger, itemID string) error {
+func (f *pointOfUseMemory) EnqueueRetention(ctx context.Context, agentID, trigger, itemID, documentID string) error {
 	f.mu.Lock()
 	ready := f.ready
 	f.mu.Unlock()
 	if !ready {
 		return nil
 	}
-	return f.fakeMemory.EnqueueRetention(ctx, agentID, trigger, itemID)
+	return f.fakeMemory.EnqueueRetention(ctx, agentID, trigger, itemID, documentID)
 }
 
 func TestMidRunSwitchUsesPointOfUseState(t *testing.T) {

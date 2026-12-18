@@ -48,10 +48,11 @@ func (s *RunService) RecallForTurn(ctx context.Context, agentID, prompt string, 
 }
 
 // EnqueueRetention queues one successful invocation's conversation for
-// its destination banks. It is a no-op when memory is off.
-func (s *RunService) EnqueueRetention(ctx context.Context, agentID, trigger, itemID string) error {
+// its destination banks under the supplied final thread document id. It
+// is a no-op when memory is off.
+func (s *RunService) EnqueueRetention(ctx context.Context, agentID, trigger, itemID, documentID string) error {
 	if s.memDeliver == nil {
 		return nil
 	}
-	return s.memDeliver.EnqueueConversation(ctx, agentID, trigger, itemID)
+	return s.memDeliver.EnqueueConversation(ctx, agentID, trigger, itemID, documentID)
 }

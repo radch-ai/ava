@@ -37,12 +37,13 @@ type fakeHindsight struct {
 	requests []fakeRequest
 	nextOp   int
 
-	recallByBank map[string][]map[string]any
-	recallFail   map[string]int
-	recallHang   bool
-	bankHang     map[string]bool
-	recallSeen   chan string
-	bankCreates  map[string]int
+	recallByBank   map[string][]map[string]any
+	recallFail     map[string]int
+	recallHang     bool
+	bankHang       map[string]bool
+	recallSeen     chan string
+	bankCreates    map[string]int
+	bankCreateFail map[string]int
 
 	reflectText  string
 	reflectFacts []map[string]any
@@ -65,13 +66,14 @@ type fakeHindsight struct {
 func newFakeHindsight(t *testing.T) *fakeHindsight {
 	t.Helper()
 	f := &fakeHindsight{
-		banks:        map[string]string{},
-		ops:          map[string]*fakeOp{},
-		opOwner:      map[string]string{},
-		recallByBank: map[string][]map[string]any{},
-		recallFail:   map[string]int{},
-		recallSeen:   make(chan string, 16),
-		bankCreates:  map[string]int{},
+		banks:          map[string]string{},
+		ops:            map[string]*fakeOp{},
+		opOwner:        map[string]string{},
+		recallByBank:   map[string][]map[string]any{},
+		recallFail:     map[string]int{},
+		recallSeen:     make(chan string, 16),
+		bankCreates:    map[string]int{},
+		bankCreateFail: map[string]int{},
 	}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -181,6 +183,11 @@ func (f *fakeHindsight) createBank(w http.ResponseWriter, r *http.Request, bank 
 	}
 	_ = json.Unmarshal(body, &req)
 	f.mu.Lock()
+	if status := f.bankCreateFail[bank]; status != 0 {
+		f.mu.Unlock()
+		http.Error(w, "injected bank create failure", status)
+		return
+	}
 	f.bankCreates[bank]++
 	hang := f.bankHang[bank]
 	if !hang {
@@ -249,6 +256,9 @@ func (f *fakeHindsight) retain(w http.ResponseWriter, bank string, body []byte) 
 			"async": true, "operation_id": opID,
 		})
 		return
+	}
+	if _, ok := f.banks[bank]; !ok {
+		f.banks[bank] = ""
 	}
 	f.ops[opID] = &fakeOp{Bank: bank, Status: "pending"}
 	f.opOwner[opID] = bank

@@ -161,7 +161,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 	// The rotation commits under the publication boundary, on the
 	// emit context: a stop racing the transaction lands as
 	// stop-after-commit, never a half-state.
-	if err := m.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	if _, err := m.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		_, batch, err := m.lane.journal.RotateThreadMidRun(
 			m.emitCtx, m.lane.state.agentID, m.itemID, summary, retain)
 		if err != nil {

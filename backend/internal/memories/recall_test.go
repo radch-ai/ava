@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,7 +36,6 @@ func recallCount(f *fakeHindsight) int {
 func TestServiceUsesTheSetupAtItsOwnCall(t *testing.T) {
 	before, after := newFakeHindsight(t), newFakeHindsight(t)
 	sqlDB := testdb.Open(t, true)
-	seedAgentRowFor(t, sqlDB, "a")
 	var current atomic.Value
 	conn := func(context.Context) (string, string, apitypes.MemoryMode, error) {
 		base := current.Load().(string)
@@ -46,7 +46,7 @@ func TestServiceUsesTheSetupAtItsOwnCall(t *testing.T) {
 	}
 	s := NewService(sqlDB, conn, zerolog.Nop())
 	ctx := context.Background()
-	if _, err := s.banks.EnsureAgentBank(ctx, "a"); err != nil {
+	if _, err := s.banks.AgentBankID(ctx, "a"); err != nil {
 		t.Fatalf("agent bank: %v", err)
 	}
 
@@ -78,7 +78,6 @@ func TestServiceUsesTheSetupAtItsOwnCall(t *testing.T) {
 func serviceForTest(t *testing.T, baseURL string) (*Service, *Banks) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
-	seedAgentRowFor(t, sqlDB, "a")
 	conn := func(context.Context) (string, string, apitypes.MemoryMode, error) {
 		return baseURL, "", apitypes.MemoryModeExternal, nil
 	}
@@ -105,11 +104,11 @@ func TestRecallBothBanksWithApprovedOptions(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, err := banks.EnsureUserBank(ctx)
+	userBank, err := banks.UserBankID(ctx)
 	if err != nil {
 		t.Fatalf("user bank: %v", err)
 	}
-	agentBank, err := banks.EnsureAgentBank(ctx, "a")
+	agentBank, err := banks.AgentBankID(ctx, "a")
 	if err != nil {
 		t.Fatalf("agent bank: %v", err)
 	}
@@ -157,12 +156,86 @@ func TestRecallBothBanksWithApprovedOptions(t *testing.T) {
 	}
 }
 
+func TestEveryRecallEnsuresBankMission(t *testing.T) {
+	fake := newFakeHindsight(t)
+	s, banks := serviceForTest(t, fake.url())
+	ctx := context.Background()
+	userBank, _ := banks.UserBankID(ctx)
+	agentBank, _ := banks.AgentBankID(ctx, "a")
+	for i := 0; i < 2; i++ {
+		if _, err := s.Recall(ctx, "a", RecallRequest{Query: "q", Scope: ScopeBoth}); err != nil {
+			t.Fatalf("recall %d: %v", i, err)
+		}
+	}
+	counts := fake.bankCreatesCount()
+	if counts[userBank] != 2 || counts[agentBank] != 2 {
+		t.Fatalf("bank creates = %v, want user and agent each ensured twice", counts)
+	}
+}
+
+func TestRecallEnsureFailureSkipsRecallCall(t *testing.T) {
+	fake := newFakeHindsight(t)
+	s, banks := serviceForTest(t, fake.url())
+	ctx := context.Background()
+	userBank, _ := banks.UserBankID(ctx)
+	agentBank, _ := banks.AgentBankID(ctx, "a")
+	fake.mu.Lock()
+	fake.bankCreateFail = map[string]int{userBank: http.StatusServiceUnavailable}
+	fake.recallByBank[agentBank] = []map[string]any{{"id": "a1", "text": "agent fact", "type": "observation"}}
+	fake.mu.Unlock()
+
+	out, err := s.Recall(ctx, "a", RecallRequest{Query: "q", Scope: ScopeBoth})
+	if err != nil {
+		t.Fatalf("recall: %v", err)
+	}
+	if !strings.Contains(out.Block, "agent fact") {
+		t.Fatalf("block = %q, want the healthy bank's fact", out.Block)
+	}
+	if len(out.Unavailable) != 1 || out.Unavailable[0] != ScopeUser {
+		t.Fatalf("unavailable = %v, want the user bank alone", out.Unavailable)
+	}
+	for _, r := range fake.requestsLog() {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/banks/"+userBank+"/memories/recall") {
+			t.Fatalf("recall was called after ensure failed: %s", r.Path)
+		}
+	}
+	fake.mu.Lock()
+	_, created := fake.banks[userBank]
+	fake.mu.Unlock()
+	if created {
+		t.Fatal("failed ensure allowed a blank bank to be created")
+	}
+}
+
+func TestReflectEnsureFailureSkipsReflectCall(t *testing.T) {
+	fake := newFakeHindsight(t)
+	s, banks := serviceForTest(t, fake.url())
+	ctx := context.Background()
+	agentBank, _ := banks.AgentBankID(ctx, "a")
+	fake.mu.Lock()
+	fake.bankCreateFail = map[string]int{agentBank: http.StatusServiceUnavailable}
+	fake.mu.Unlock()
+
+	out, err := s.Reflect(ctx, "a", ReflectRequest{Query: "q", Scope: ScopeAgent})
+	if err != nil {
+		t.Fatalf("reflect: %v", err)
+	}
+	if len(out.Unavailable) != 1 || out.Unavailable[0] != ScopeAgent || out.Text != "" {
+		t.Fatalf("result = %+v, want only the agent bank unavailable", out)
+	}
+	for _, r := range fake.requestsLog() {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.Path, "/reflect") {
+			t.Fatalf("reflect was called after ensure failed: %s", r.Path)
+		}
+	}
+}
+
 func TestRecallOneBankFailingStillReturnsTheOther(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, _ := banks.EnsureUserBank(ctx)
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	userBank, _ := banks.UserBankID(ctx)
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 
 	fake.mu.Lock()
 	fake.recallFail[userBank] = 500
@@ -187,8 +260,8 @@ func TestRecallBothFailingIsEmptyNotAnError(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, _ := banks.EnsureUserBank(ctx)
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	userBank, _ := banks.UserBankID(ctx)
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 
 	fake.mu.Lock()
 	fake.recallFail[userBank] = 500
@@ -230,7 +303,7 @@ func TestAutomaticBudgetCountsTokens(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 
 	fake.mu.Lock()
 	for i := range 8 {
@@ -259,7 +332,7 @@ func TestRecallTruncationReportsOmitted(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 
 	fake.mu.Lock()
 	for i := range 3 {
@@ -285,7 +358,7 @@ func TestReflectSendsApprovedShapeAndAnswersFirst(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	_, _ = banks.EnsureAgentBank(ctx, "a")
+	_, _ = banks.AgentBankID(ctx, "a")
 
 	fake.mu.Lock()
 	fake.reflectText = "You switched to Redis in December."
@@ -345,7 +418,7 @@ func TestReflectCountsItsWrapperWithinTheCap(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	_, _ = banks.EnsureAgentBank(ctx, "a")
+	_, _ = banks.AgentBankID(ctx, "a")
 
 	answer := ""
 	for utils.EstimateTokens(answer) < 285 {
@@ -390,7 +463,7 @@ func TestReflectDropsFactsFromTheEnd(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	_, _ = banks.EnsureAgentBank(ctx, "a")
+	_, _ = banks.AgentBankID(ctx, "a")
 
 	fake.mu.Lock()
 	fake.reflectText = "short answer"
@@ -418,7 +491,7 @@ func TestReflectNeverCutsTheAnswer(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	_, _ = banks.EnsureAgentBank(ctx, "a")
+	_, _ = banks.AgentBankID(ctx, "a")
 
 	answer := ""
 	for utils.EstimateTokens(answer) < 800 {
@@ -475,7 +548,7 @@ func TestRecallDropsDatesBeforeFacts(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 
 	first := strings.TrimSpace(strings.Repeat("measurement observation record ", 40))
 	second := strings.TrimSpace(strings.Repeat("alpha beta gamma delta ", 60))
@@ -511,8 +584,8 @@ func TestRecallToolBothBudgetsSplitByBank(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, _ := banks.EnsureUserBank(ctx)
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	userBank, _ := banks.UserBankID(ctx)
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 	_, _ = userBank, agentBank
 
 	if _, err := s.Recall(ctx, "a", RecallRequest{
@@ -557,8 +630,8 @@ func TestMaxTokensFloorScalesUserShare(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, _ := banks.EnsureUserBank(ctx)
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	userBank, _ := banks.UserBankID(ctx)
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 
 	var userText string
 	for n := 1; n <= 500 && userText == ""; n++ {
@@ -594,8 +667,8 @@ func TestInterleaveByRank(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, _ := banks.EnsureUserBank(ctx)
-	agentBank, _ := banks.EnsureAgentBank(ctx, "a")
+	userBank, _ := banks.UserBankID(ctx)
+	agentBank, _ := banks.AgentBankID(ctx, "a")
 
 	fake.mu.Lock()
 	fake.recallByBank[userBank] = []map[string]any{
@@ -632,7 +705,7 @@ func TestMaxTokensClampsUserScope(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, _ := banks.EnsureUserBank(ctx)
+	userBank, _ := banks.UserBankID(ctx)
 
 	var text string
 	for n := 1; n <= 800 && text == ""; n++ {
@@ -666,7 +739,6 @@ func TestMaxTokensClampsUserScope(t *testing.T) {
 func TestRecallAndReflectQueriesAreScrubbed(t *testing.T) {
 	fake := newFakeHindsight(t)
 	sqlDB := testdb.Open(t, true)
-	seedAgentRowFor(t, sqlDB, "a")
 	s := NewService(sqlDB, func(context.Context) (string, string, apitypes.MemoryMode, error) {
 		return fake.url(), "tenant-key", apitypes.MemoryModeExternal, nil
 	}, zerolog.Nop())
@@ -731,11 +803,11 @@ func TestRecallHungBankCreateLeavesOtherBankUsable(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	userBank, err := banks.EnsureUserBank(ctx)
+	userBank, err := banks.UserBankID(ctx)
 	if err != nil {
 		t.Fatalf("user bank: %v", err)
 	}
-	agentBank, err := banks.EnsureAgentBank(ctx, "a")
+	agentBank, err := banks.AgentBankID(ctx, "a")
 	if err != nil {
 		t.Fatalf("agent bank: %v", err)
 	}
@@ -785,7 +857,7 @@ func TestReflectMaxTokensCapsRenderedTotal(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	_, _ = banks.EnsureAgentBank(ctx, "a")
+	_, _ = banks.AgentBankID(ctx, "a")
 
 	answer := strings.Repeat("answer detail ", 40)
 	var fact string
@@ -821,7 +893,7 @@ func TestReflectMaxTokensOverflowCannotBypassCap(t *testing.T) {
 	fake := newFakeHindsight(t)
 	s, banks := serviceForTest(t, fake.url())
 	ctx := context.Background()
-	_, _ = banks.EnsureAgentBank(ctx, "a")
+	_, _ = banks.AgentBankID(ctx, "a")
 
 	if _, err := s.Reflect(ctx, "a", ReflectRequest{Query: "q", Scope: ScopeAgent, MaxTokens: 1 << 31}); err != nil {
 		t.Fatalf("reflect: %v", err)

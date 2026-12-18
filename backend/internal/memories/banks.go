@@ -2,10 +2,10 @@ package memories
 
 // Bank identity and upstream provisioning. Hindsight banks are the
 // unit of memory isolation: one shared user bank per installation and
-// one private bank per agent. Their ids derive from an installation
-// namespace persisted once, so two installations pointed at the same
-// Hindsight server never collide, and a recreated agent with a reused
-// name cannot inherit stale memory.
+// one private bank per agent. Their ids are <namespace>-user and
+// <namespace>-<agentID>, using ava's agent ID verbatim, derived from an
+// installation namespace persisted once; invalid agent IDs fail at
+// Hindsight.
 //
 // The retain missions define the classification policy: Hindsight
 // extracts under them, and ava deliberately keeps no classifier of its
@@ -18,8 +18,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
-	"sync"
 
 	hindsight "github.com/vectorize-io/hindsight/hindsight-clients/go"
 
@@ -47,74 +45,44 @@ type ConnFunc func(ctx context.Context) (baseURL, apiKey string, mode apitypes.M
 // mission" guarantee. It is safe to call on every turn.
 type Banks struct {
 	q *db.Queries
-
-	mu      sync.Mutex
-	ensured map[string]bool // destination|bank|mission
 }
 
 func NewBanks(sqlDB *sql.DB) *Banks {
-	return &Banks{q: db.New(sqlDB), ensured: map[string]bool{}}
+	return &Banks{q: db.New(sqlDB)}
 }
 
-// EnsureAgentBank returns the agent's stable bank id, minting it on the
-// first call. Concurrent calls converge on one row. The id carries a
-// random suffix minted with the row, so an agent deleted and recreated
-// under the same name gets a fresh bank instead of inheriting the old
-// one's remote memory.
-func (b *Banks) EnsureAgentBank(ctx context.Context, agentID string) (string, error) {
+// AgentBankID returns the agent's Hindsight bank id, using ava's agent
+// ID verbatim: <namespace>-<agentID>.
+func (b *Banks) AgentBankID(ctx context.Context, agentID string) (string, error) {
 	namespace, err := b.namespace(ctx)
 	if err != nil {
 		return "", err
 	}
-	if err := b.q.InsertAgentBank(ctx, db.InsertAgentBankParams{
-		AgentID: agentID,
-		BankID:  NewAgentBankID(namespace, agentID),
-	}); err != nil {
-		return "", fmt.Errorf("persist agent bank: %w", err)
-	}
-	stored, err := b.q.GetAgentBank(ctx, agentID)
-	if err != nil {
-		return "", fmt.Errorf("read agent bank: %w", err)
-	}
-	return stored, nil
+	return namespace + "-" + agentID, nil
 }
 
-// EnsureUserBank returns the installation's shared user bank id.
-func (b *Banks) EnsureUserBank(ctx context.Context) (string, error) {
+// UserBankID returns the installation's shared user bank id:
+// <namespace>-user.
+func (b *Banks) UserBankID(ctx context.Context) (string, error) {
 	namespace, err := b.namespace(ctx)
 	if err != nil {
 		return "", err
 	}
-	return UserBankID(namespace), nil
+	return namespace + "-user", nil
 }
 
 // EnsureRemote creates or updates the bank with its mission at the
-// destination of the caller's resolved client, so the bank and any
-// payload for this pass travel to the same server. A repeat for the
-// same destination and mission is a no-op for the process's lifetime;
-// a destination change produces a new key and re-ensures.
-func (b *Banks) EnsureRemote(ctx context.Context, client *hindsight.APIClient, baseURL, bankID, mission string) error {
-	key := baseURL + "|" + bankID + "|" + mission
-	if b.isEnsured(key) {
-		return nil
-	}
+// destination of the caller's resolved client. It is called before
+// every Hindsight memory operation, so the bank and any payload for
+// this pass travel to the same server.
+func (b *Banks) EnsureRemote(ctx context.Context, client *hindsight.APIClient, bankID, mission string) error {
 	req := hindsight.CreateBankRequest{
-		Name:          *hindsight.NewNullableString(&bankID),
 		RetainMission: *hindsight.NewNullableString(&mission),
 	}
 	if _, _, err := client.BanksAPI.CreateOrUpdateBank(ctx, bankID).CreateBankRequest(req).Execute(); err != nil {
 		return fmt.Errorf("ensure Hindsight bank %q: %w", bankID, err)
 	}
-	b.mu.Lock()
-	b.ensured[key] = true
-	b.mu.Unlock()
 	return nil
-}
-
-func (b *Banks) isEnsured(key string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.ensured[key]
 }
 
 func (b *Banks) namespace(ctx context.Context) (string, error) {
@@ -143,53 +111,4 @@ func newNamespace() string {
 		return "ns" + hex.EncodeToString(raw[:])
 	}
 	return hex.EncodeToString(raw[:])
-}
-
-// NewAgentBankID mints an agent's Hindsight bank id: the installation
-// namespace, a slug of the agent id, and a random suffix. The suffix is
-// what keeps a recreated agent's bank distinct; the persisted row is
-// the identity after the first call. Hindsight accepts at most 192
-// bytes, forbids "/" and control characters, and reserves a leading
-// "_".
-func NewAgentBankID(namespace, agentID string) string {
-	suffix := newSuffix()
-	slug := sanitizeBankToken(agentID)
-	// Reserve the namespace and the random suffix so the suffix — the
-	// recreate guarantee — always survives the 192-byte limit.
-	budget := 192 - len(namespace) - len(suffix) - 2
-	if budget < 0 {
-		budget = 0
-	}
-	if len(slug) > budget {
-		slug = slug[:budget]
-	}
-	return namespace + "-" + slug + "-" + suffix
-}
-
-// UserBankID is the installation's shared user bank id.
-func UserBankID(namespace string) string { return namespace + "-user" }
-
-func newSuffix() string {
-	var raw [4]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "b0000"
-	}
-	return hex.EncodeToString(raw[:])
-}
-
-func sanitizeBankToken(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '.', r == '_':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('-')
-		}
-	}
-	out := strings.Trim(b.String(), "-.")
-	if out == "" {
-		return "agent"
-	}
-	return out
 }

@@ -254,7 +254,7 @@ func (r *runRecorder) persist(msgs []backend.ThreadMessageDraft) error {
 	if r.isClosed() {
 		return nil
 	}
-	err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	_, err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		batch, err := r.lane.journal.AppendItemMessages(r.emitCtx, r.lane.state.agentID, r.runID, msgs)
 		if err != nil {
 			return nil, err
@@ -282,7 +282,7 @@ func (r *runRecorder) recordStart(invocationID, callID, name, args string) error
 	if r.isClosed() {
 		return nil
 	}
-	err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	_, err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		batch, err := r.lane.journal.RecordToolStarted(r.emitCtx, r.lane.state.agentID, r.runID,
 			invocationID, callID, name, args)
 		if err != nil {
@@ -340,7 +340,7 @@ func (r *runRecorder) recordOutcome(invocationID, result string, invocationErr e
 	if errText != "" {
 		errRef = &errText
 	}
-	err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+	_, err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 		batch, err := r.lane.journal.RecordToolFinished(r.emitCtx, r.lane.state.agentID, r.runID,
 			invocationID, result, errRef)
 		if err != nil {

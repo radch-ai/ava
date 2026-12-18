@@ -147,7 +147,7 @@ func TestEnqueueReadsTheSetupOnce(t *testing.T) {
 	insertUserRow(t, sqlDB, "u1", "a", "item-1", "just input", 1000)
 	insertAssistantRow(t, sqlDB, "a1", "a", "item-1", "final answer", 1100)
 
-	if err := d.EnqueueConversation(context.Background(), "a", TriggerAgent, "item-1"); err != nil {
+	if err := d.EnqueueConversation(context.Background(), "a", TriggerAgent, "item-1", "doc-1"); err != nil {
 		t.Fatalf("enqueue conversation: %v", err)
 	}
 	if got := reads.Load(); got != 1 {
@@ -773,7 +773,7 @@ func TestLostAckReplaysThenResumesOrderedDelivery(t *testing.T) {
 func TestUnknownOutcomeDoesNotBlockOtherDocuments(t *testing.T) {
 	fake := newFakeHindsight(t)
 	_, sqlDB, banks := delivererForTest(t, fake.url(), apitypes.MemoryModeExternal)
-	agentBank, err := banks.EnsureAgentBank(context.Background(), "a")
+	agentBank, err := banks.AgentBankID(context.Background(), "a")
 	if err != nil {
 		t.Fatalf("agent bank: %v", err)
 	}
@@ -1077,6 +1077,91 @@ func TestModeOrURLSwitchMovesOpenRows(t *testing.T) {
 	})
 }
 
+func TestEnqueueConversationStoresTheGivenDocument(t *testing.T) {
+	fake := newFakeHindsight(t)
+	d, sqlDB, _ := delivererForTest(t, fake.url(), apitypes.MemoryModeExternal)
+	insertUserRow(t, sqlDB, "u1", "a", "item-1", "hello", 1000)
+	insertAssistantRow(t, sqlDB, "a1", "a", "item-1", "answer", 1100)
+
+	if err := d.EnqueueConversation(context.Background(), "a", TriggerAgent, "item-1", "thread-final"); err != nil {
+		t.Fatalf("enqueue conversation: %v", err)
+	}
+	if n := countRows(t, sqlDB, "item_id = 'item-1' AND document_id = 'thread-final'"); n != 1 {
+		t.Fatalf("rows with the supplied document = %d, want 1", n)
+	}
+	if err := d.runCycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	items, _ := fake.retainBodies(t)[0]["items"].([]any)
+	item, _ := items[0].(map[string]any)
+	if item["document_id"] != "thread-final" {
+		t.Fatalf("document_id = %v, want thread-final", item["document_id"])
+	}
+}
+
+func TestEnqueueConversationRejectsEmptyDocument(t *testing.T) {
+	d, sqlDB, _ := delivererForTest(t, "http://unused", apitypes.MemoryModeExternal)
+	if err := d.EnqueueConversation(context.Background(), "a", TriggerAgent, "item-1", ""); err == nil {
+		t.Fatal("enqueue conversation with no document succeeded, want an error")
+	}
+	if n := countRows(t, sqlDB, "1 = 1"); n != 0 {
+		t.Fatalf("rows = %d, want none", n)
+	}
+}
+
+func TestEachSubmissionEnsuresMission(t *testing.T) {
+	fake := newFakeHindsight(t)
+	d, _, banks := delivererForTest(t, fake.url(), apitypes.MemoryModeExternal)
+	enqueue(t, d, "item-1", TriggerAgent, "doc-1", "u1")
+	enqueue(t, d, "item-2", TriggerAgent, "doc-2", "u2")
+	if err := d.runCycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	agentBank, _ := banks.AgentBankID(context.Background(), "a")
+	if n := fake.bankCreatesCount()[agentBank]; n != 2 {
+		t.Fatalf("bank creates = %d, want 2 (one before each submission)", n)
+	}
+}
+
+func TestEnsureFailureLeavesDeliveryQueued(t *testing.T) {
+	fake := newFakeHindsight(t)
+	d, sqlDB, banks := delivererForTest(t, fake.url(), apitypes.MemoryModeExternal)
+	agentBank, _ := banks.AgentBankID(context.Background(), "a")
+	fake.mu.Lock()
+	fake.bankCreateFail = map[string]int{agentBank: http.StatusServiceUnavailable}
+	fake.mu.Unlock()
+	enqueue(t, d, "item-1", TriggerAgent, "doc-1", "u1")
+
+	if err := d.runCycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	if n := countRows(t, sqlDB, "item_id = 'item-1' AND state = 'pending' AND submit_attempts = 0"); n != 1 {
+		t.Fatalf("pending rows = %d, want the row queued and unattempted", n)
+	}
+	if bodies := fake.retainBodies(t); len(bodies) != 0 {
+		t.Fatalf("retains = %d, want none while ensure fails", len(bodies))
+	}
+	fake.mu.Lock()
+	_, created := fake.banks[agentBank]
+	fake.mu.Unlock()
+	if created {
+		t.Fatal("failed ensure allowed a blank bank to be created by retain")
+	}
+
+	fake.mu.Lock()
+	delete(fake.bankCreateFail, agentBank)
+	fake.mu.Unlock()
+	if err := d.runCycle(context.Background()); err != nil {
+		t.Fatalf("cycle after recovery: %v", err)
+	}
+	if n := countRows(t, sqlDB, "item_id = 'item-1' AND state = 'accepted'"); n != 1 {
+		t.Fatalf("accepted rows = %d, want delivery after ensure succeeds", n)
+	}
+	if got := fake.createdBanks()[agentBank]; got != PrivateAgentRetainMission {
+		t.Fatalf("agent bank mission = %q, want the private mission", got)
+	}
+}
+
 // A first retain ensures the destination bank's mission before the
 // append lands, so a bank first touched by retention is configured too.
 func TestFirstRetainEnsuresMission(t *testing.T) {
@@ -1088,7 +1173,7 @@ func TestFirstRetainEnsuresMission(t *testing.T) {
 		t.Fatalf("cycle: %v", err)
 	}
 
-	agentBank, err := banks.EnsureAgentBank(context.Background(), "a")
+	agentBank, err := banks.AgentBankID(context.Background(), "a")
 	if err != nil {
 		t.Fatalf("agent bank: %v", err)
 	}
@@ -1367,7 +1452,7 @@ func TestEmptyAnswerRetainsNothing(t *testing.T) {
 	insertUserRow(t, sqlDB, "u1", "a", "item-1", "just input", 1000)
 	insertAssistantRow(t, sqlDB, "a1", "a", "item-1", "   ", 1100)
 
-	if err := d.EnqueueConversation(context.Background(), "a", TriggerAgent, "item-1"); err != nil {
+	if err := d.EnqueueConversation(context.Background(), "a", TriggerAgent, "item-1", "doc-1"); err != nil {
 		t.Fatalf("enqueue conversation: %v", err)
 	}
 	if n := countRows(t, sqlDB, "1 = 1"); n != 0 {
