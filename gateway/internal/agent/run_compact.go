@@ -12,8 +12,8 @@ package agent
 // so a compact that fails leaves the thread byte-identical. Every
 // failure mode answers the user with the same "Compaction failed"
 // message — the cause is a log line, not a bubble — through the
-// message-level failure path, so the pause gate holds the items queued
-// behind it.
+// message-level failure path, which pauses queued entries sharing its
+// model.
 
 import (
 	"context"
@@ -101,11 +101,14 @@ func omittedToolNote(size int) string {
 // memory first), then commit the seeded rotation.
 func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msgID string) runOutcome {
 	if a.journal == nil {
-		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no lifecycle journal")
-		a.failRun(emitCtx, msgID, "no lifecycle journal configured", "")
-		return outcomeMessageFailed
+		return a.prepareFailure(emitCtx, claim, msgID, "compact thread", errors.New("no lifecycle journal configured"))
 	}
 	fail := func(cause error) runOutcome {
+		if runStopped(claim.ctx) {
+			// Stop/Send now after start cancels the run: settle stopped
+			// quietly instead of failing the item or stamping pauses.
+			return a.setupFailure(emitCtx, claim, msgID, "compact thread", cause)
+		}
 		a.logger.Error().Str("error", a.scrubCopy(cause.Error())).Str("agent_id", a.state.agentID).Msg("compact thread")
 		if a.failRun(emitCtx, msgID, compactionFailedMessage, "") {
 			return outcomeMessageFailed
@@ -115,7 +118,7 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
 		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil)
 	}); err != nil {
-		return fail(err)
+		return a.prepareFailureWithMessage(emitCtx, claim, msgID, "compact thread", compactionFailedMessage, err)
 	}
 	// The compact reads the active thread itself: the summarizer's
 	// material and the binding the check decides against. The thread
@@ -203,10 +206,6 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 	}
 	summary, err := a.summarizeForCompaction(claim.ctx, cfg, replayed, scrub)
 	if err != nil {
-		// A stop mid-summarization settles quietly, like every run.
-		if errors.Is(err, errSummaryStopped) {
-			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
-		}
 		return fail(err)
 	}
 
@@ -214,9 +213,6 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 		_, batch, err := a.journal.ExecuteCompaction(claim.ctx, a.state.agentID, msgID, summary)
 		return batch, err
 	}); err != nil {
-		if runStopped(claim.ctx) {
-			return a.setupFailure(emitCtx, claim, msgID, "compact thread", err)
-		}
 		return fail(err)
 	}
 	a.clearRunPrefix()
@@ -231,8 +227,8 @@ var errSummaryStopped = errors.New("summarization stopped")
 // summarizeForCompaction is the shared summarization core: fit check,
 // in-memory reduction, one-shot Generate with stop-race, one reduced
 // overflow retry sized by the resolved window, scrub, and bounds. All
-// three callers — the manual /compact lane, the pre-prompt checker and
-// the mid-loop checkpoint — run this; only their durable framing
+// three callers — the manual /compact lane, the claim's prep and the
+// mid-loop checkpoint — run this; only their durable framing
 // differs. The provider key is added to the scrubber here, so every
 // caller gets it; scrub may be nil, and the pattern battery is the
 // fallback.

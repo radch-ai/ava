@@ -30,6 +30,24 @@ UPDATE agent_sync_state SET floor_pos = ? WHERE agent_id = ?;
 INSERT INTO queue_items (id, agent_id, kind, content, model, state, accepted_ms)
 VALUES (?, ?, ?, ?, ?, 'accepted', ?);
 
+-- name: ItemIDInThreadUse :one
+-- Whether a new item id would reuse a retained run identity or a
+-- stored message row id in thread history. Reusing a run id mixes old
+-- and new rows under agent+run scoped reads; colliding with a stored
+-- row id hides that row behind the live stream key.
+SELECT EXISTS (
+    SELECT 1 FROM thread_messages
+    WHERE agent_id = ? AND (run_id = ? OR id = ?)
+) AS in_use;
+
+-- name: UpdateAcceptedQueueItem :execrows
+-- accepted -> accepted: replaces the queued prompt's edited content,
+-- kind, and model before its start. Zero rows means the item is not
+-- accepted.
+UPDATE queue_items
+SET content = ?, kind = ?, model = ?
+WHERE agent_id = ? AND id = ? AND state = 'accepted';
+
 -- name: GetQueueItem :one
 -- One item's bookkeeping row; sql.ErrNoRows means the agent never
 -- admitted it.
@@ -49,15 +67,6 @@ WHERE agent_id = ? AND id = ? AND state = 'accepted';
 -- with it.
 UPDATE queue_items
 SET state = 'cancelled', finished_ms = ?, reason = ?
-WHERE agent_id = ? AND id = ? AND state = 'accepted';
-
--- name: FailAcceptedQueueItem :execrows
--- accepted -> failed: a submission the lane cannot start (unresolvable
--- model, mismatched thread protocol) settles terminally instead of
--- staying accepted until restart recovery cancels it. The predicate
--- keeps a raced start or settlement authoritative.
-UPDATE queue_items
-SET state = 'failed', finished_ms = ?, reason = ?
 WHERE agent_id = ? AND id = ? AND state = 'accepted';
 
 -- name: SetQueueItemTerminal :execrows

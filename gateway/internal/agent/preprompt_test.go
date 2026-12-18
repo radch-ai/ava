@@ -3,15 +3,16 @@ package agent_test
 // The pre-prompt automation end to end, through the real lane: the
 // trigger matrix (compact unconditionally at the whole-context
 // threshold, tool-mass shake below it, silent zero-elided exit), the
-// single-commit prompt, restart replay, the degrades, the stop
-// skip-once, the lane-status lifecycle, command exemption, and the
-// send-now overtake.
+// single-commit prompt, restart replay, degraded paths, Stop/Send now
+// during prep marking the entry queued again, the lane-status
+// lifecycle, and command exemption.
 
 import (
 	"context"
 	"database/sql"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ import (
 )
 
 // countingThreadSource wraps the backend's thread read, counting every
-// call — the one-fetch pin and the checker-counting tests' meter.
+// call — the one-fetch pin and the prep-read meter.
 func countingThreadSource(svc *backend.RunService, reads *atomic.Int32) agent.AgentThreadSource {
 	return func(ctx context.Context, agentID, threadID string) (backend.AgentThread, error) {
 		reads.Add(1)
@@ -56,13 +57,13 @@ func laneStatusUntil(t *testing.T, c *websocket.Conn, pred func(wstypes.LaneStat
 	}
 }
 
-// parkedSummaryStack scripts the checker on one registered fixture: the
-// pre-prompt summarization call (the first request) parks on a gate, so
-// it is genuinely in flight while the test acts. A non-empty summary
+// parkedSummaryStack scripts the claim's prep on one registered fixture:
+// the pre-prompt summarization call (the first request) parks on a gate,
+// so it is genuinely in flight while the test acts. A non-empty summary
 // answers once released; an empty one waits only for the client to go
-// away, so a stop during the checker serves no answer at all. The
-// prompt run's streamed answer follows, and the returned entry is what
-// the caller submits.
+// away, so a stop during prep serves no answer at all. The prompt run's
+// streamed answer follows, and the returned entry is what the caller
+// submits.
 func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summary string) (apitypes.ModelEntry, chan struct{}, func()) {
 	t.Helper()
 	replies := []testprovider.Reply{testprovider.Gate("parked")}
@@ -73,7 +74,7 @@ func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summa
 	sess := windowedSession(t, window, replies...)
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
-	// parked closes once the checker's request has reached the mock and is
+	// parked closes once the prep request has reached the mock and is
 	// waiting on its gate.
 	parked := make(chan struct{})
 	done := make(chan struct{})
@@ -85,7 +86,7 @@ func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summa
 			case <-time.After(10 * time.Millisecond):
 			}
 			// The registration's listing probe is recorded too: wait for
-			// the checker's model call, not any request.
+			// the prep model call, not any request.
 			if sess.ModelCallCount() > 0 {
 				close(parked)
 				return
@@ -93,7 +94,7 @@ func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summa
 		}
 	}()
 	// An empty summary never answers: the gate stays shut for the test's
-	// whole body, so the checker's call ends only when the stop takes its
+	// whole body, so the prep call ends only when the stop takes its
 	// request away. Cleanup opens it so a parked handler can exit.
 	release := func() {
 		if summary != "" {
@@ -487,46 +488,8 @@ func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, "agent-pponce")[prompt])
 }
 
-// A stop during the checker skips the automation once: the queue never
-// pauses, the prompt claims and runs uncompacted, nothing rotates.
-func TestPrePromptStopSkipsAutomationOnce(t *testing.T) {
-	bulk := strings.Repeat("measurement observation record ", 140)
-	b := contextStack(t, "agent-ppstop")
-	entry, parked, release := parkedSummaryStack(t, b, 1500, "the answer", "")
-	sqlDB, svc := b.sqlDB, b.runs
-	seedConversation(t, sqlDB, "agent-ppstop", []seedRun{
-		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
-		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
-	})
-	mgr := laneCompactManager(t, svc, nil)
-	before := activeThreadID(t, sqlDB, "agent-ppstop")
-
-	c, sc := wsPair(t)
-	prompt, err := admitItem(t, mgr, "agent-ppstop", "conn-1", sc, "continue", &entry, "")
-	require.NoError(t, err)
-	<-parked
-	mgr.Interrupt("agent-ppstop")
-	release()
-
-	// The answer's terminal event precedes the drained snapshot on
-	// the wire; read the message first so it is not swallowed.
-	_, settled := readUntilMessage(t, c)
-	require.Equal(t, "the answer", settled.Content)
-	final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Active == nil && len(p.Items) == 0
-	})
-	require.False(t, final.Paused, "a stop during the checker never pauses the queue")
-
-	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-ppstop"), "no rotation after the skip")
-	require.Nil(t, threadChangedDivider(t, svc, "agent-ppstop", before))
-	require.Equal(t, map[string]int{"row-old": 0, "row-new": 0}, toolStates(t, sqlDB, "agent-ppstop"))
-	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, "agent-ppstop")[prompt],
-		"the stopped-checker prompt still ran")
-}
-
-// The Compacting flag rides lane_status through the checker: true
-// while the summarization runs, false after — and Working stays false
-// throughout, the checker is not a run.
+// The Compacting flag rides lane_status during prep's summarization:
+// Working is true throughout because prep runs under the claim.
 func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppstatus")
@@ -543,13 +506,13 @@ func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	<-parked
 
-	// Collect every status while the summarization is parked: the
-	// checker's whole lifetime.
+	// Collect every status while the summarization is parked: prep
+	// runs under the claim, so Working is true throughout.
 	var during []wstypes.LaneStatus
 	compacting := laneStatusUntil(t, c, func(s wstypes.LaneStatus) bool { return s.Compacting }, &during)
-	require.False(t, compacting.Working, "the checker is not a run")
+	require.True(t, compacting.Working, "prep runs under the claim")
 	for _, s := range during {
-		require.False(t, s.Working, "Working stays false throughout the checker")
+		require.True(t, s.Working, "Working stays true throughout prep's summarization")
 	}
 	release()
 
@@ -561,9 +524,9 @@ func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 	require.Equal(t, "compact", threadKind(t, sqlDB, "agent-ppstatus", activeThreadID(t, sqlDB, "agent-ppstatus")))
 }
 
-// Command items never trigger the checker: a queued /shake and /compact
-// run with no checker passes — the thread-read count equals the
-// lanes' own single read.
+// Command items never run prompt prep: a queued /shake and /compact run
+// with no prompt prep pass — the thread-read count equals the lanes' own
+// single read.
 func TestPrePromptCommandItemsExempt(t *testing.T) {
 	b := contextStack(t, "agent-ppcmd")
 	var reads atomic.Int32
@@ -592,25 +555,36 @@ func TestPrePromptCommandItemsExempt(t *testing.T) {
 	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
 
 	require.Equal(t, int32(1), reads.Load(),
-		"only the compact lane's own read; the checker never ran")
-	require.Len(t, llm.received(), 1, "one summarization, no checker passes")
+		"only the compact lane's own read; no prompt prep ran")
+	require.Len(t, llm.received(), 1, "one summarization, no prompt prep")
 }
 
-// A send-now reservation overtaking the checked item claims first and
-// runs unchecked; both prompts settle completed in claim order.
-func TestPrePromptSendNowOvertake(t *testing.T) {
-	b := contextStack(t, "agent-ppovertake")
-	release := make(chan struct{})
-	var reads atomic.Int32
-	sess := windowedSession(t, 128<<10, testprovider.TextStream("resp-1", "final_answer", "from-p2"), testprovider.TextStream("resp-2", "final_answer", "from-p1"))
+// A stop that lands after prep committed a rotation keeps that commit:
+// the entry is marked queued again (not paused), Stop sets the hold, and
+// the next claim re-preps on the successor without rotating twice.
+func TestPrePromptStopReturnsQueuedAfterRotation(t *testing.T) {
+	const agentID = "agent-ppstopq"
+	bulk := strings.Repeat("measurement observation record ", 140)
+	b := contextStack(t, agentID)
+	sess := windowedSession(t, 1500,
+		testprovider.CompletedResponse("resp-sum", "auto summary"),
+		testprovider.TextStream("resp-run", "final_answer", "the answer"))
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
-	seedConversation(t, sqlDB, "agent-ppovertake", []seedRun{
-		{runID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
+	seedConversation(t, sqlDB, agentID, []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	gated := func(ctx context.Context, agentID, threadID string) (backend.AgentThread, error) {
-		if reads.Add(1) == 1 {
-			<-release // park p1's checker only
+	before := activeThreadID(t, sqlDB, agentID)
+
+	var loads atomic.Int32
+	reloadParked := make(chan struct{})
+	var once sync.Once
+	loader := func(ctx context.Context, agentID, threadID string) (backend.AgentThread, error) {
+		if loads.Add(1) == 2 {
+			once.Do(func() { close(reloadParked) })
+			<-ctx.Done()
+			return backend.AgentThread{}, ctx.Err()
 		}
 		return svc.GetAgentThread(ctx, agentID, threadID)
 	}
@@ -618,30 +592,99 @@ func TestPrePromptSendNowOvertake(t *testing.T) {
 		ResolveModel:   svc.ResolveModel,
 		Tools:          svc.AgentTools,
 		ActiveThreadID: svc.ActiveThreadID,
-		GetAgentThread: gated,
+		GetAgentThread: loader,
 	}, &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
-	p1, err := admitItem(t, mgr, "agent-ppovertake", "conn-1", sc, "first prompt", &entry, "")
+	prompt, err := admitItem(t, mgr, agentID, "conn-1", sc, "continue", &entry, "")
 	require.NoError(t, err)
+	select {
+	case <-reloadParked:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("prep never reached the post-rotation reload (loads: %d)", loads.Load())
+	}
+	successor := activeThreadID(t, sqlDB, agentID)
+	require.NotEqual(t, before, successor, "the rotation committed before the stop")
 
-	// The checker holds p1; the send-now reserves p2 past it.
-	require.Eventually(t, func() bool { return reads.Load() >= 1 },
-		2*time.Second, 5*time.Millisecond, "p1's checker never started")
-	p2, err := admitItem(t, mgr, "agent-ppovertake", "conn-2", nil, "second prompt", &entry, "")
+	mgr.Interrupt(agentID)
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return p.Held && len(p.Items) == 1 && p.Items[0].ID == prompt && p.Items[0].Status == "queued"
+	})
+	require.Empty(t, snapshot.Items[0].PauseReason, "an interrupt returns the entry queued, never paused")
+	require.Equal(t, "accepted", itemStates(t, sqlDB, agentID)[prompt], "an interrupted preparation writes nothing")
+
+	// Send now clears the hold and the next claim preps on the committed
+	// successor; the summary-only history does not rotate again.
+	require.NoError(t, mgr.SendNow(agentID, prompt))
+	_, settled := readUntilMessage(t, c)
+	require.Equal(t, "the answer", settled.Content)
+	require.Equal(t, successor, activeThreadID(t, sqlDB, agentID), "no second rotation on re-prep")
+	var compacts int
+	require.NoError(t, sqlDB.QueryRow(
+		`SELECT COUNT(*) FROM threads WHERE agent_id = ? AND kind = 'compact'`, agentID).Scan(&compacts))
+	require.Equal(t, 1, compacts, "the committed rotation was kept, not repeated")
+	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, agentID)[prompt])
+}
+
+// Send now during a preparing entry cancels its prep, moves the chosen
+// queued entry ahead of it, and the interrupted entry re-preps and runs
+// after the chosen one — two runs, neither prompt lost, no pause.
+func TestPrePromptSendNowDuringPrep(t *testing.T) {
+	const agentID = "agent-ppsendnowprep"
+	b := contextStack(t, agentID)
+	sess := windowedSession(t, 128<<10,
+		testprovider.TextStream("resp-b", "final_answer", "B answer"),
+		testprovider.TextStream("resp-a", "final_answer", "A answer"))
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB, svc := b.sqlDB, b.runs
+
+	var loads atomic.Int32
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	loader := func(ctx context.Context, agentID, threadID string) (backend.AgentThread, error) {
+		if loads.Add(1) == 1 {
+			close(parked)
+			select {
+			case <-ctx.Done():
+				return backend.AgentThread{}, ctx.Err()
+			case <-release:
+			}
+		}
+		return svc.GetAgentThread(ctx, agentID, threadID)
+	}
+	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+		ResolveModel:   svc.ResolveModel,
+		ActiveThreadID: svc.ActiveThreadID,
+		GetAgentThread: loader,
+	}, &journalHook{LifecycleJournal: svc})
+
+	c, sc := wsPair(t)
+	first, err := admitItem(t, mgr, agentID, "conn-1", sc, "first prompt", &entry, "")
 	require.NoError(t, err)
-	_, err = mgr.SendNow("agent-ppovertake", p2, nil)
+	select {
+	case <-parked:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the first item's prep never parked (loads: %d)", loads.Load())
+	}
+	second, err := admitItem(t, mgr, agentID, "conn-1", sc, "second prompt", &entry, "")
 	require.NoError(t, err)
-	close(release)
+	require.NoError(t, mgr.SendNow(agentID, second))
 
-	_, first := readUntilMessage(t, c)
-	require.Equal(t, "from-p2", first.Content, "the overtaker claims first")
-	_, second := readUntilMessage(t, c)
-	require.Equal(t, "from-p1", second.Content)
+	_, chosen := readUntilMessage(t, c)
+	require.Equal(t, "B answer", chosen.Content, "the moved entry runs first")
+	_, resumed := readUntilMessage(t, c)
+	require.Equal(t, "A answer", resumed.Content, "the interrupted preparing entry runs after it")
+	require.Equal(t, second, chosen.ID)
+	require.Equal(t, first, resumed.ID)
 
-	states := itemStates(t, sqlDB, "agent-ppovertake")
-	require.Equal(t, apitypes.ItemCompleted, states[p1])
-	require.Equal(t, apitypes.ItemCompleted, states[p2])
+	states := itemStates(t, sqlDB, agentID)
+	require.Equal(t, apitypes.ItemCompleted, states[first])
+	require.Equal(t, apitypes.ItemCompleted, states[second])
+	final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return !p.Held && len(p.Items) == 0
+	})
+	require.Empty(t, final.Items)
 }
 
 // threadKind reads one thread's kind column.
@@ -654,9 +697,9 @@ func threadKind(t *testing.T, sqlDB *sql.DB, agentID, threadID string) string {
 	return kind
 }
 
-// The checker's summary is rendered text, and a call with no text of
-// its own renders nothing: Ava's record is what tells the summary the
-// call was made.
+// A prep summary is rendered text, and a call with no text of its own
+// renders nothing: Ava's record is what tells the summary the call was
+// made.
 func TestPrePromptSummaryCarriesUnansweredCallWithNotice(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppnotice")

@@ -4,9 +4,10 @@ package agent
 // No model, no tools, no persona, and no user row — the work is the
 // backend's selection transaction, its one lifecycle event, and its
 // completion. The thread does not rotate, so no divider is emitted. A
-// failure is a message-level failure like any other, so the pause gate
-// holds the items queued behind it. The run skeleton is executeCommandRun
-// in run_command.go; only the backend operation differs.
+// failure is a message-level failure like any other, so finish pauses the
+// failing entry (if still listed) and queued entries sharing its model.
+// The run skeleton is executeCommandRun in run_command.go; only the
+// backend operation differs.
 
 import (
 	"context"

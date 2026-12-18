@@ -21,6 +21,13 @@
 
 	let activeTab = $state<'conversation' | 'activity'>('conversation')
 
+	// The composer draft stays on the page so an edit can load a queue
+	// entry's content into the bindable textarea, and resets when the
+	// editing session or agent is lost.
+	let composerDraft = $state('')
+	let trackedEditingItemId: string | null = null
+	let seenEditLostVersion = 0
+
 	let activityFeed = $state<ActivityFeed | null>(null)
 	let activityError = $state<string | null>(null)
 	let isLoadingActivity = $state(false)
@@ -63,6 +70,9 @@
 			activityError = null
 			isLoadingActivity = false
 			selectedModel = untrack(() => readStoredModel())
+			composerDraft = ''
+			trackedEditingItemId = null
+			seenEditLostVersion = 0
 		}
 		return () => {
 			conversation.dispose()
@@ -84,6 +94,23 @@
 		}
 	}
 
+	/** Drops an unknown selection from the live selector without erasing a
+	 * different model the browser still has saved. */
+	function discardStaleModel(selection: NonNullable<ModelSelection>) {
+		selectedModel = null
+		try {
+			const stored = readStoredModel()
+			if (
+				stored?.id === selection.id &&
+				stored.providerId === selection.providerId
+			) {
+				localStorage.removeItem(modelStorageKey)
+			}
+		} catch {
+			// Storage unavailable: only the live selector clears.
+		}
+	}
+
 	function handleModelChange(selection: ModelSelection) {
 		selectedModel = selection
 		try {
@@ -97,12 +124,42 @@
 		}
 	}
 
+	async function handleQueueEdit(itemId: string) {
+		if (conversation.editingItemId === itemId) return
+		const item = await conversation.beginEdit(itemId)
+		if (!item || conversation.editingItemId !== item.id) return
+		trackedEditingItemId = item.id
+		composerDraft = item.content
+		// Loading an entry sets this edit's selector choice without
+		// replacing the browser's saved default model.
+		selectedModel = item.model
+			? { id: item.model.id, providerId: item.model.provider_id }
+			: null
+	}
+
+	// A lost edit session drops its loaded draft instead of letting the
+	// next Enter submit it as a new prompt; validation rejections keep the
+	// session and its draft, and accepted/unconfirmed submit completion
+	// leaves the draft to TextArea’s clear-only-if-unchanged contract.
+	$effect(() => {
+		const editingId = conversation.editingItemId
+		const lost = conversation.editLostVersion
+		if (lost !== seenEditLostVersion) {
+			seenEditLostVersion = lost
+			if (trackedEditingItemId !== null) {
+				composerDraft = ''
+			}
+		}
+		trackedEditingItemId = editingId
+	})
+
 	$effect(() => {
 		// A selection must name a catalog entry: providers change, and
 		// a stored pair the selector cannot display would still ride
 		// every prompt frame as a phantom. Once the catalog has
-		// loaded, an unknown selection reverts to default routing and
-		// is forgotten; a failed catalog load clears nothing.
+		// loaded, an unknown selection reverts to default routing and is
+		// forgotten only when it is also the stored choice; a failed
+		// catalog load clears nothing.
 		if (!modelsStore.loaded) return
 		const selection = selectedModel
 		if (selection === null) return
@@ -111,7 +168,7 @@
 				(m) => m.id === selection.id && m.providerId === selection.providerId
 			)
 		)
-		if (!known) handleModelChange(null)
+		if (!known) discardStaleModel(selection)
 	})
 
 	// The shell's forced scroll: a submit always drops the view to
@@ -119,21 +176,13 @@
 	// the reader may have gone up to check something.
 	let shell = $state<AgentShell>()
 
-	// Busy is gateway truth — a run in flight, or a claimed item — and
-	// only while the lane is live: during recovery the strip's state is
-	// stale, so the stop control stays hidden rather than acting on it.
+	// Busy is gateway truth — a run in flight from claim through finish
+	// — and only while the lane is live: during recovery the strip's
+	// state is stale, so the stop control stays hidden rather than
+	// acting on it.
 	const composerWorking = $derived(
 		conversation.socketState === 'live' &&
-			((conversation.laneStatus?.working ?? false) ||
-				conversation.queueActiveItem !== null)
-	)
-
-	// Auto-compaction in flight — the pre-prompt checker's or a
-	// mid-loop rotation's summarization: the stream's pulse marker
-	// shows it and send-now steps aside.
-	const compacting = $derived(
-		conversation.socketState === 'live' &&
-			(conversation.laneStatus?.compacting ?? false)
+			(conversation.laneStatus?.working ?? false)
 	)
 
 	async function loadActivity() {
@@ -172,7 +221,9 @@
 		// A submit always drops the view to the newest content —
 		// before any ack or claim, wherever the reader was.
 		shell?.scrollToBottom()
-		const op = await conversation.sendPrompt(text, selectedModel)
+		const op = conversation.editingItemId
+			? await conversation.submitEdit(text, selectedModel)
+			: await conversation.sendPrompt(text, selectedModel)
 		// Unconfirmed is not rejected: the ack never arrived, so the queue
 		// snapshot decides. Only a real rejection keeps the draft.
 		if (op.unconfirmed) {
@@ -181,8 +232,6 @@
 		if (!op.accepted) {
 			throw new Error(op.error || 'the gateway rejected the prompt')
 		}
-		// The user row appears when the queue snapshot shows the item
-		// running — never at submit time.
 	}
 
 	function handleActivityLoadMore(feed: ActivityFeed) {
@@ -245,16 +294,14 @@
 	<div class="mx-auto w-full md:max-w-[calc(var(--content-max-width)+2rem)]">
 		<!-- The queue renders only with waiting work: an empty queue
 		hides the whole block, giving the thread its space back. -->
-		{#if conversation.queueItems.length > 0 || conversation.queueNextItem}
+		{#if conversation.queueItems.length > 0}
 			<div class="mb-2">
 				<QueueList
 					items={conversation.queueItems}
-					next={conversation.queueNextItem}
-					paused={conversation.queuePaused}
-					pendingId={conversation.pendingSendNowId}
-					{compacting}
-					onsendnow={(itemId) =>
-						void conversation.sendNow(itemId, selectedModel)}
+					held={conversation.queueHeld}
+					pendingIds={conversation.pendingItemIds}
+					onedit={(itemId) => void handleQueueEdit(itemId)}
+					onsendnow={(itemId) => void conversation.sendNow(itemId)}
 				/>
 			</div>
 		{/if}
@@ -267,8 +314,10 @@
 			/>
 		</div>
 		<TextArea
+			bind:value={composerDraft}
 			onsubmit={handleComposerSubmit}
 			working={composerWorking}
+			editing={conversation.editingItemId !== null}
 			oninterrupt={() => conversation.interrupt()}
 			blocked={conversation.socketState !== 'live'}
 		/>

@@ -1,8 +1,8 @@
 package agent
 
 // The one thread-protocol check, shared by every path that is about to
-// send a thread's history to a model: the plain prompt (handoff or not)
-// and the manual /compact. An unbound thread permits either protocol;
+// send a thread's history to a model: the plain prompt and the manual
+// /compact. An unbound thread permits either protocol;
 // a bound thread permits different providers or models of the same
 // protocol, and nothing else — no silent model switch, no rebind.
 

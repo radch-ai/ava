@@ -289,6 +289,16 @@ describe('TextArea', () => {
 			expect(mockSubmit).toHaveBeenCalledWith('/n')
 		})
 
+		it('updates the bound value when the draft changes externally', async () => {
+			const { rerender } = render(TextArea, { value: 'first draft' })
+
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('first draft')
+
+			await rerender({ value: 'loaded from a queue edit' })
+			await expect.element(textarea).toHaveValue('loaded from a queue edit')
+		})
+
 		it('does not submit while an IME composes the Enter', async () => {
 			const mockSubmit = vi.fn()
 			render(TextArea, { onsubmit: mockSubmit })

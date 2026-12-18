@@ -15,6 +15,8 @@ vi.mock('#lib/services/agent/ws', () => ({
 	createAgentSocket: vi.fn(() => ({
 		sendPrompt: vi.fn(),
 		sendNow: vi.fn(),
+		editBegin: vi.fn(),
+		editUpdate: vi.fn(),
 		sendInterrupt: vi.fn(),
 		close: vi.fn()
 	}))

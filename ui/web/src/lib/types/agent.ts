@@ -72,7 +72,8 @@ export interface ThreadItem {
 	pending?: boolean
 	/** Tool rows only: the call plus its recorded result or failure. */
 	tool?: ThreadTool
-	/** Tool rows: the run (queue item) id owning the call item. */
+	/** Tool rows: the run (queue item) id owning the call item.
+	 * Transient error rows: the run that emitted the error. */
 	runId?: string
 	/** Marks a compaction successor's seeded summary row: rendered
 	 * collapsed behind its boundary, never as prose. */

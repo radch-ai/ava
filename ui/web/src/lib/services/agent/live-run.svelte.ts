@@ -110,10 +110,13 @@ export function createLiveRuns() {
 				// terminal event replaces it with the row the backend
 				// committed, so there is nothing to unpin here.
 				if (!event.data.tool) {
+					const runId = event.data.run_id ?? ''
+					if (runId) clearErrors(runId)
 					messages.push({
 						id: `local-${crypto.randomUUID()}`,
 						role: 'error',
-						content: event.data.message
+						content: event.data.message,
+						...(runId ? { runId } : {})
 					})
 				}
 				break
@@ -143,7 +146,7 @@ export function createLiveRuns() {
 				}
 				// The compacting signal carries the same in-stream
 				// indicator the thinking pulse renders: while the lane
-				// summarizes — the pre-prompt checker or a mid-loop
+				// summarizes — the claim's prep or a mid-loop
 				// rotation — the marker row stands in, and the lane
 				// lowering the signal removes it.
 				if (event.data.compacting) {
@@ -205,17 +208,27 @@ export function createLiveRuns() {
 				m.id !== id &&
 				!(m.role === 'tool' && (m.runId ?? '') === id) &&
 				!(m.role === 'user' && users.has(m.id)) &&
-				!(m.role === 'error' && errors.has(m.id))
+				!(m.role === 'error' && ((m.runId ?? '') === id || errors.has(m.id)))
+		)
+	}
+
+	/** Drops a run's transient error rows when it reports again or starts. */
+	function clearErrors(runId: string) {
+		messages = messages.filter(
+			(m) => !(m.role === 'error' && m.runId === runId)
 		)
 	}
 
 	/** Takes the tail's rows for freezing at a thread boundary: returns
 	 * them and clears the tail, dropping transient markers (empty
-	 * assistant rows and the compacting pulse — pure UI that must not be
-	 * pinned into stored display). */
+	 * assistant rows, the compacting pulse, and transient error bubbles
+	 * — pure UI that must not be pinned into stored display). */
 	function takeRows(): LiveMessage[] {
 		const taken = messages.filter(
-			(m) => !(m.role === 'assistant' && !m.content) && m.role !== 'compacting'
+			(m) =>
+				!(m.role === 'assistant' && !m.content) &&
+				m.role !== 'compacting' &&
+				m.role !== 'error'
 		)
 		messages = []
 		return taken
@@ -231,6 +244,7 @@ export function createLiveRuns() {
 		applyEvent,
 		replaceWith,
 		settleRun,
+		clearErrors,
 		takeRows
 	}
 }

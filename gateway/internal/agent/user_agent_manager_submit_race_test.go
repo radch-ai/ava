@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
@@ -95,11 +96,11 @@ func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range racers {
 		wg.Add(1)
-		go func() {
+		go func(i int) {
 			defer wg.Done()
-			_, err := m.Submit("agent-race", fmt.Sprintf("hi-%d", i), &entry, "")
+			err := m.Submit("agent-race", uuid.NewString(), fmt.Sprintf("hi-%d", i), &entry, "")
 			accepted[i] = err == nil
-		}()
+		}(i)
 	}
 	wg.Wait()
 

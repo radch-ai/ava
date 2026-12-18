@@ -4,6 +4,7 @@ package wsconn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -163,6 +164,31 @@ func (b *Broadcaster) WriteJSON(_ context.Context, v any) error {
 		}
 	}
 	return nil
+}
+
+// WriteJSONTo marshals v once and enqueues it only on connID's
+// connection, preserving FIFO ordering with broadcasts already queued
+// there. A missing connection or a full queue fails instead of
+// silently dropping the reply; a full queue evicts the connection.
+func (b *Broadcaster) WriteJSONTo(connID string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	o, ok := b.conns[connID]
+	if !ok {
+		return errors.New("connection not registered")
+	}
+	select {
+	case o.out <- data:
+		return nil
+	default:
+		b.evictLocked(connID, o)
+		return errors.New("outbound queue full")
+	}
 }
 
 // evictLocked unregisters a connection, stops its writer, and closes

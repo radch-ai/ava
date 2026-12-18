@@ -4,14 +4,17 @@ package agent
 // switch. No model, no tools, no persona, and no user row — the work is
 // the backend's switch transaction, its two lifecycle events
 // (thread_changed then item_finished), and their display record. A
-// failure is a message-level failure like any other, so the pause gate
-// holds the items queued behind it. The shared command-run skeleton
-// (executeCommandRun below) carries /shake; /compact runs its own skeleton
-// in run_compact.go because its summarization model call sits between
-// the durable start and the committed rotation.
+// failure is a message-level failure like any other, so finish pauses the
+// failing entry (if still listed) and queued entries sharing its model.
+// The shared command-run skeleton (executeCommandRun below) carries
+// /shake; /compact runs its own skeleton in run_compact.go because its
+// summarization model call sits between the durable start and the
+// committed rotation.
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/radch-ai/ava/backend"
 )
@@ -34,18 +37,15 @@ func (a *UserAgent) processCommand(claim *runClaim, emitCtx context.Context, msg
 func (a *UserAgent) executeCommandRun(claim *runClaim, emitCtx context.Context, msgID, name, site string,
 	op func(ctx context.Context) (*backend.JournalBatch, error)) runOutcome {
 	if a.journal == nil {
-		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no lifecycle journal")
-		a.failRun(emitCtx, msgID, "no lifecycle journal configured", "")
-		return outcomeMessageFailed
+		return a.prepareFailure(emitCtx, claim, msgID, "command", errors.New("no lifecycle journal configured"))
 	}
-	// The started batch and the running projection land in one
-	// publication section, exactly like a prompt's start.
+	// The started batch publishes under the state's publication
+	// boundary, exactly like a prompt's start.
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
 		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil)
 	}); err != nil {
-		a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("start " + name)
-		a.failRun(emitCtx, msgID, "persist "+name+" start: "+err.Error(), "")
-		return outcomeMessageFailed
+		return a.prepareFailure(emitCtx, claim, msgID, "start "+name,
+			fmt.Errorf("persist %s start: %w", name, err))
 	}
 	// The backend wraps the cause, so the raw error is the whole
 	// message. setupFailure owns the stop check: cancellation leaves

@@ -4,7 +4,7 @@ package agent_test
 // receives the accepted item's durable event before the runtime queue
 // names it — keeping live cursors contiguous with replay — and a lane
 // whose run ends without a recorded terminal outcome dispatches
-// nothing, not even a reserved-next selection.
+// nothing, not even a queued entry waiting in the list.
 
 import (
 	"context"
@@ -50,37 +50,32 @@ func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 	require.Len(t, state.Items, 1)
 	require.Equal(t, itemID, state.Items[0].ID)
 
-	// The running projection carries the started identity — never a
-	// blank user row — and the started event that precedes it names the
-	// execution thread, so neither half is ever observed alone.
-	var startedThread string
+	// The preparing snapshot omits the claimed entry, and the durable
+	// started event follows it — no active queue projection exists.
+	sawPreparing := false
 	for {
 		ev := readEvent(t, c)
 		switch ev.Type {
 		case wstypes.EventTypeLifecycle:
 			for _, lifecycle := range lifecycleBatch(t, ev) {
 				if lifecycle.Kind == apitypes.LifecycleItemStarted {
-					startedThread = lifecycle.ThreadID
+					require.Equal(t, itemID, lifecycle.ItemID)
+					require.NotEmpty(t, lifecycle.ThreadID)
+					require.True(t, sawPreparing, "the preparing snapshot must precede started")
+					return
 				}
 			}
 		case wstypes.EventTypeQueueState:
 			running := eventPayload[wstypes.QueueStateEvent](t, ev)
-			if running.Active == nil || running.Active.ID != itemID {
-				continue
+			if len(running.Items) == 0 {
+				sawPreparing = true
 			}
-			require.NotEmpty(t, running.Active.UserMessageID)
-			require.NotEmpty(t, startedThread, "the started event must publish before the running projection")
-			// Live cursor stays contiguous: the accepted event the
-			// subscriber applied is the whole journal — replay answers
-			// nothing new.
-			return
 		}
 	}
 }
 
-// A run whose terminal outcome cannot be recorded halts the lane: the
-// reserved-next selection — the one path that otherwise bypasses the
-// pause gate — must not run ahead of an outcome nobody recorded.
+// A run whose terminal outcome cannot be recorded halts the lane: no
+// later item may run ahead of an outcome nobody recorded.
 func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	b := newStackBackend(t)
 	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "done"))
@@ -105,30 +100,27 @@ func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	// The run ends without a terminal record: the transient error is
 	// the only report, and the lane must halt behind it.
 	readUntilError(t, c)
+	require.Eventually(t, func() bool {
+		return agent.Worker(mgr, "agent-halt") == nil
+	}, 2*time.Second, 10*time.Millisecond, "a halted lane releases its worker")
+	err = mgr.Submit("agent-halt", newItemID(), "two", &entry, wstypes.QueueItemKindPrompt)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "queue is halted")
 
-	second, err := mgr.Submit("agent-halt", "two", &entry, wstypes.QueueItemKindPrompt)
-	require.NoError(t, err)
-	_, err = mgr.SendNow("agent-halt", second, nil)
-	require.NoError(t, err)
-
-	// Nothing may start: no user row for the reserved item, and no
-	// running snapshot ever names it. Service recovery — not dispatch —
+	// Nothing may start: no user row for a second item, and no worker
+	// respawns against the halted lane. Service recovery — not dispatch —
 	// settles the stuck item.
 	require.Never(t, func() bool {
 		for _, row := range storedRows(t, sqlDB, "agent-halt") {
-			if row.RunID == second && row.Role == apitypes.ThreadRoleUser {
+			if row.RunID != first && row.Role == apitypes.ThreadRoleUser {
 				return true
 			}
 		}
 		return false
-	}, 750*time.Millisecond, 25*time.Millisecond, "a halted lane must not start the reserved item")
-
-	// The reserved item keeps the queue runnable-looking, but a halted
-	// lane must not respawn workers against it: a respawn loop here
-	// burns a core and floods subscribers with lane-status frames.
+	}, 750*time.Millisecond, 25*time.Millisecond, "a halted lane must not start a later item")
 	require.Never(t, func() bool {
 		return agent.Worker(mgr, "agent-halt") != nil
-	}, 750*time.Millisecond, 25*time.Millisecond, "a halted lane must not respawn workers against a reserved item")
+	}, 750*time.Millisecond, 25*time.Millisecond, "a halted lane must not respawn workers")
 
 	// The first item's start did land before the halt; its terminal
 	// state stays unrecorded for service recovery to settle.

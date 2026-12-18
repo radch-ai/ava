@@ -40,7 +40,7 @@ function lastSocket(): FakeWebSocket {
 interface SentFrame {
 	type: string
 	agent_id?: string
-	data?: { request_id?: string; [key: string]: unknown }
+	data?: { item_id?: string; [key: string]: unknown }
 }
 
 function sentFrames(): SentFrame[] {
@@ -71,13 +71,19 @@ const idleLane = {
 
 function syncReady(
 	cursor = 'v1:h1:9',
-	prefix?: { item_id: string; text: string; last_seq: number }
+	prefix?: {
+		item_id: string
+		user_message_id?: string
+		content?: string
+		text: string
+		last_seq: number
+	}
 ) {
 	receive({
 		type: 'sync_ready',
 		data: {
 			cursor,
-			queue: { items: [], paused: false },
+			queue: { items: [], held: false },
 			lane: idleLane,
 			prefix
 		}
@@ -137,8 +143,16 @@ describe('agent socket', () => {
 		receive({
 			type: 'queue_state',
 			data: {
-				items: [{ id: 'q-1', content: 'waiting' }],
-				paused: true
+				items: [
+					{
+						id: 'q-1',
+						content: 'waiting',
+						kind: 'prompt',
+						status: 'queued',
+						model: null
+					}
+				],
+				held: true
 			}
 		})
 
@@ -146,8 +160,16 @@ describe('agent socket', () => {
 			{
 				type: 'queue_state',
 				data: {
-					items: [{ id: 'q-1', content: 'waiting' }],
-					paused: true
+					items: [
+						{
+							id: 'q-1',
+							content: 'waiting',
+							kind: 'prompt',
+							status: 'queued',
+							model: null
+						}
+					],
+					held: true
 				}
 			}
 		])
@@ -288,58 +310,155 @@ describe('agent socket', () => {
 			agent_id: '_superagent',
 			data: { content: 'hi' }
 		})
+		expect(typeof frame.data?.item_id).toBe('string')
+		expect(frame.data?.item_id).toMatch(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+		)
 
 		receive({
 			type: 'queue_result',
 			data: {
-				request_id: frame.data?.request_id,
-				accepted: true,
-				item_id: 'q-9'
+				item_id: frame.data?.item_id,
+				accepted: true
 			}
 		})
 
 		await expect(pending).resolves.toEqual({
 			accepted: true,
-			itemId: 'q-9',
+			itemId: frame.data?.item_id,
 			error: undefined
 		})
 	})
 
-	it('resolves a send_now through its queue_result and frames item id and selection', async () => {
+	it('resolves a send_now through its queue_result with the item id only', async () => {
 		const socket = createAgentSocket('_superagent', () => {})
 		goLive()
 
-		const pending = socket.sendNow('q-1', {
-			id: 'm-fix',
-			providerId: 'prov'
-		})
+		const pending = socket.sendNow('q-1')
 		const frame = sentFrames()[1]
-		expect(frame).toMatchObject({
+		expect(frame).toEqual({
 			type: 'send_now',
 			agent_id: '_superagent',
-			data: {
-				item_id: 'q-1',
-				model: { id: 'm-fix', provider_id: 'prov' }
-			}
+			data: { item_id: 'q-1' }
 		})
 
 		receive({
 			type: 'queue_result',
 			data: {
-				request_id: frame.data?.request_id,
+				item_id: frame.data?.item_id,
 				accepted: false,
-				error: 'item is not pending in this queue'
+				error: 'item is not queued'
 			}
 		})
 
 		await expect(pending).resolves.toEqual({
 			accepted: false,
-			itemId: undefined,
-			error: 'item is not pending in this queue'
+			itemId: 'q-1',
+			error: 'item is not queued'
 		})
 	})
 
-	it('ignores queue_results for other request ids', async () => {
+	it('frames edit_begin and resolves on its item id', async () => {
+		const socket = createAgentSocket('_superagent', () => {})
+		goLive()
+
+		const pending = socket.editBegin('q-1')
+		const frame = sentFrames()[1]
+		expect(frame).toEqual({
+			type: 'edit_begin',
+			agent_id: '_superagent',
+			data: { item_id: 'q-1' }
+		})
+
+		receive({
+			type: 'queue_result',
+			data: { item_id: 'q-1', accepted: true }
+		})
+
+		await expect(pending).resolves.toEqual({
+			accepted: true,
+			itemId: 'q-1',
+			error: undefined
+		})
+	})
+
+	it('frames edit_update with content and model and resolves rejections', async () => {
+		const socket = createAgentSocket('_superagent', () => {})
+		goLive()
+
+		const pending = socket.editUpdate('q-1', 'edited', {
+			id: 'm1',
+			providerId: 'p1'
+		})
+		const frame = sentFrames()[1]
+		expect(frame).toEqual({
+			type: 'edit_update',
+			agent_id: '_superagent',
+			data: {
+				item_id: 'q-1',
+				content: 'edited',
+				model: { id: 'm1', provider_id: 'p1' }
+			}
+		})
+
+		receive({
+			type: 'queue_result',
+			data: { item_id: 'q-1', accepted: false, error: 'prompt is empty' }
+		})
+
+		await expect(pending).resolves.toEqual({
+			accepted: false,
+			itemId: 'q-1',
+			error: 'prompt is empty'
+		})
+	})
+
+	it('frames default routing as an explicit null model', async () => {
+		const socket = createAgentSocket('_superagent', () => {})
+		goLive()
+
+		const prompt = socket.sendPrompt('hi', null)
+		const promptFrame = sentFrames()[1]
+		expect(promptFrame.data?.model).toBeNull()
+		receive({
+			type: 'queue_result',
+			data: { item_id: promptFrame.data?.item_id, accepted: true }
+		})
+		await prompt
+
+		const edit = socket.editUpdate('q-1', 'edited', null)
+		const editFrame = sentFrames()[2]
+		expect(editFrame.data?.model).toBeNull()
+		receive({
+			type: 'queue_result',
+			data: { item_id: 'q-1', accepted: true }
+		})
+		await edit
+	})
+
+	it('rejects overlapping mutations for the same item id', async () => {
+		const socket = createAgentSocket('_superagent', () => {})
+		goLive()
+
+		const first = socket.sendNow('q-1')
+		await expect(socket.editBegin('q-1')).rejects.toThrow('already in flight')
+		expect(sentFrames()).toEqual([
+			{ type: 'sync', agent_id: '_superagent', data: {} },
+			{ type: 'send_now', agent_id: '_superagent', data: { item_id: 'q-1' } }
+		])
+
+		receive({
+			type: 'queue_result',
+			data: { item_id: 'q-1', accepted: true }
+		})
+		await expect(first).resolves.toEqual({
+			accepted: true,
+			itemId: 'q-1',
+			error: undefined
+		})
+	})
+
+	it('ignores queue_results for other item ids', async () => {
 		const socket = createAgentSocket('_superagent', () => {})
 		goLive()
 
@@ -347,13 +466,13 @@ describe('agent socket', () => {
 		const frame = sentFrames()[1]
 		receive({
 			type: 'queue_result',
-			data: { request_id: 'not-mine', accepted: true, item_id: 'q-x' }
+			data: { item_id: 'not-mine', accepted: true }
 		})
 		// A foreign result cannot settle it; only the matching id can.
 		receive({
 			type: 'queue_result',
 			data: {
-				request_id: frame.data?.request_id,
+				item_id: frame.data?.item_id,
 				accepted: false,
 				error: 'queue is full'
 			}
@@ -361,7 +480,7 @@ describe('agent socket', () => {
 
 		await expect(pending).resolves.toEqual({
 			accepted: false,
-			itemId: undefined,
+			itemId: frame.data?.item_id,
 			error: 'queue is full'
 		})
 	})
@@ -394,7 +513,9 @@ describe('agent socket', () => {
 		await expect(socket.sendPrompt('too early', null)).rejects.toThrow(
 			'not synchronized'
 		)
-		await expect(socket.sendNow('q-1', null)).rejects.toThrow(
+		await expect(socket.sendNow('q-1')).rejects.toThrow('not synchronized')
+		await expect(socket.editBegin('q-1')).rejects.toThrow('not synchronized')
+		await expect(socket.editUpdate('q-1', 'edited', null)).rejects.toThrow(
 			'not synchronized'
 		)
 		expect(sentFrames()).toEqual([
@@ -443,7 +564,10 @@ describe('agent socket', () => {
 
 		socket.sendPrompt('hi', { id: 'openai/gpt-4o', providerId: 'p-1' })
 
-		expect(sentFrames()[1]).toMatchObject({
+		const frame = sentFrames()[1]
+		expect(typeof frame.data?.item_id).toBe('string')
+		expect(frame).not.toHaveProperty('request_id')
+		expect(frame).toMatchObject({
 			type: 'prompt',
 			agent_id: '_superagent',
 			data: {
@@ -451,6 +575,7 @@ describe('agent socket', () => {
 				model: { id: 'openai/gpt-4o', provider_id: 'p-1' }
 			}
 		})
+		expect(frame.data).not.toHaveProperty('request_id')
 	})
 
 	it('sendInterrupt rides the wire as an interrupt envelope when live', () => {

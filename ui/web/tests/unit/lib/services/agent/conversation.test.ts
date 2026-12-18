@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { AgentSocketEvent, AgentSocketState } from '#lib/services/agent/ws'
+import type {
+	AgentSocketEvent,
+	AgentSocketState,
+	QueueOperation
+} from '#lib/services/agent/ws'
 import type { ThreadMessage } from '#lib/types/agent'
+import type { QueueItem } from '#lib/types/gen/wstypes.gen'
 
 // The store's socket is a recording fake; the thread fetch is gated so a
 // loadMore can straddle a newer snapshot — the race the epoch guard
@@ -8,7 +13,13 @@ import type { ThreadMessage } from '#lib/types/agent'
 
 const captured = vi.hoisted(() => ({
 	onEvent: [] as ((event: AgentSocketEvent) => void)[],
-	get: vi.fn()
+	get: vi.fn(),
+	sendPrompt: vi.fn(),
+	sendNow: vi.fn(),
+	editBegin: vi.fn(),
+	editUpdate: vi.fn(),
+	sendInterrupt: vi.fn(),
+	close: vi.fn()
 }))
 
 vi.mock('#lib/services/agent/ws', () => ({
@@ -20,10 +31,12 @@ vi.mock('#lib/services/agent/ws', () => ({
 		) => {
 			captured.onEvent.push(onEvent)
 			return {
-				sendPrompt: vi.fn(),
-				sendNow: vi.fn(),
-				sendInterrupt: vi.fn(),
-				close: vi.fn()
+				sendPrompt: captured.sendPrompt,
+				sendNow: captured.sendNow,
+				editBegin: captured.editBegin,
+				editUpdate: captured.editUpdate,
+				sendInterrupt: captured.sendInterrupt,
+				close: captured.close
 			}
 		}
 	)
@@ -328,7 +341,7 @@ describe('createConversation committed-row visibility', () => {
 			type: 'sync_ready',
 			data: {
 				cursor: 'v1:h:13',
-				queue: { items: [], paused: false },
+				queue: { items: [], held: false },
 				lane: {
 					active: true,
 					working: true,
@@ -540,7 +553,7 @@ describe('createConversation committed-row visibility', () => {
 			type: 'sync_ready',
 			data: {
 				cursor: 'v1:h:10',
-				queue: { items: [], paused: false },
+				queue: { items: [], held: false },
 				lane: {
 					active: true,
 					working: true,
@@ -735,5 +748,622 @@ describe('createConversation conversation_refresh', () => {
 		})
 		expect(store.threadItems.map((m) => m.id)).toEqual(['m-1'])
 		expect(store.historyCursor).toBe('c-1')
+	})
+})
+
+describe('createConversation queue and edit state', () => {
+	const idleLane = {
+		active: false,
+		working: false,
+		compacting: false,
+		reasoning: false,
+		model: ''
+	}
+	const queued: QueueItem = {
+		id: 'q-1',
+		content: 'fix parser',
+		kind: 'prompt',
+		status: 'queued'
+	}
+	const paused: QueueItem = {
+		id: 'q-2',
+		content: '/compact',
+		kind: 'compact',
+		status: 'paused',
+		pause_reason: 'model failed',
+		model: { id: 'm1', provider_id: 'p1' }
+	}
+
+	it('projects queue items and held and restores the prefix user row', () => {
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		captured.onEvent.at(-1)?.({
+			type: 'sync_ready',
+			data: {
+				cursor: 'v1:h:9',
+				queue: { items: [queued, paused], held: true },
+				lane: idleLane,
+				prefix: {
+					item_id: 'q-1',
+					user_message_id: 'u-1',
+					content: 'fix parser',
+					text: 'par',
+					last_seq: 1
+				}
+			}
+		})
+
+		expect(store.queueItems).toEqual([queued, paused])
+		expect(store.queueHeld).toBe(true)
+		expect(store.queueLen()).toBe(2)
+		expect(store.liveItems.find((m) => m.id === 'u-1')).toMatchObject({
+			role: 'user',
+			content: 'fix parser'
+		})
+		expect(store.liveItems.find((m) => m.id === 'q-1')).toMatchObject({
+			role: 'assistant',
+			content: 'par'
+		})
+	})
+
+	it('restores no user row when the prefix omits its prompt fields', () => {
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		captured.onEvent.at(-1)?.({
+			type: 'sync_ready',
+			data: {
+				cursor: 'v1:h:10',
+				queue: { items: [], held: false },
+				lane: idleLane,
+				prefix: { item_id: 'run-2', text: '', last_seq: 0 }
+			}
+		})
+
+		expect(store.queueItems).toEqual([])
+		expect(store.queueHeld).toBe(false)
+		expect(store.queueLen()).toBe(0)
+		expect(store.liveItems).toEqual([])
+	})
+
+	it('projects queue_state item status, pause reason, and model', () => {
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [paused, queued], held: true }
+		})
+
+		expect(store.queueItems).toEqual([paused, queued])
+		expect(store.queueHeld).toBe(true)
+		expect(store.queueLen()).toBe(2)
+		expect(store.queueItems[0]).toMatchObject({
+			status: 'paused',
+			pause_reason: 'model failed',
+			model: { id: 'm1', provider_id: 'p1' }
+		})
+		expect(store.queueItems[1].model).toBeUndefined()
+	})
+
+	it('beginEdit sends editBegin and returns the snapshot item as editing', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValue({ accepted: true, itemId: 'q-1' })
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+
+		const result = await store.beginEdit('q-1')
+
+		expect(captured.editBegin).toHaveBeenCalledWith('q-1')
+		expect(result).toEqual(editing)
+		expect(store.editingItemId).toBe('q-1')
+		expect(store.pendingItemIds).toEqual([])
+	})
+
+	it('submitEdit sends editUpdate and clears editing on accepted', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValue({ accepted: true, itemId: 'q-1' })
+		captured.editUpdate.mockReset()
+		captured.editUpdate.mockResolvedValue({ accepted: true, itemId: 'q-1' })
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+
+		const op = await store.submitEdit('edited text', {
+			id: 'm1',
+			providerId: 'p1'
+		})
+
+		expect(captured.editUpdate).toHaveBeenCalledWith('q-1', 'edited text', {
+			id: 'm1',
+			providerId: 'p1'
+		})
+		expect(op).toEqual({ accepted: true, itemId: 'q-1' })
+		expect(store.editingItemId).toBeNull()
+		expect(store.pendingItemIds).toEqual([])
+	})
+
+	it('begins editing only from a paused snapshot and clears when requeued or removed', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValue({ accepted: true, itemId: 'q-1' })
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		expect(await store.beginEdit('q-1')).toEqual(editing)
+		expect(store.editingItemId).toBe('q-1')
+
+		// A snapshot showing the entry queued again ends editing.
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [queued], held: false }
+		})
+		expect(store.editingItemId).toBeNull()
+
+		// A queued local snapshot is not an edit session; an accepted ack
+		// alone cannot latch editing onto a non-paused item.
+		expect(await store.beginEdit('q-1')).toBeNull()
+		expect(store.editingItemId).toBeNull()
+
+		// A paused snapshot plus accepted ack starts editing; removal clears it.
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+		expect(store.editingItemId).toBe('q-1')
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [], held: false }
+		})
+		expect(store.editingItemId).toBeNull()
+
+		// An authoritative sync snapshot that is queued clears the session too.
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+		captured.onEvent.at(-1)?.({
+			type: 'sync_ready',
+			data: {
+				cursor: 'v1:h:2',
+				queue: { items: [queued], held: false },
+				lane: idleLane
+			}
+		})
+		expect(store.editingItemId).toBeNull()
+	})
+
+	it('beginEdit reads the paused snapshot content and model after a superseding snapshot', async () => {
+		captured.editBegin.mockReset()
+		const ack = Promise.withResolvers<QueueOperation>()
+		captured.editBegin.mockImplementationOnce(() => ack.promise)
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [queued], held: false }
+		})
+		const pending = store.beginEdit('q-1')
+		const updated: QueueItem = {
+			...queued,
+			content: 'new content',
+			status: 'paused',
+			pause_reason: 'editing',
+			model: { id: 'm2', provider_id: 'p2' }
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [updated], held: false }
+		})
+		ack.resolve({ accepted: true, itemId: 'q-1' })
+
+		expect(await pending).toEqual(updated)
+		expect(store.editingItemId).toBe('q-1')
+	})
+
+	it('beginEdit leaves editing unset when a requeue snapshot supersedes its pause', async () => {
+		captured.editBegin.mockReset()
+		const ack = Promise.withResolvers<QueueOperation>()
+		captured.editBegin.mockImplementationOnce(() => ack.promise)
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		const pending = store.beginEdit('q-1')
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [queued], held: false }
+		})
+		ack.resolve({ accepted: true, itemId: 'q-1' })
+
+		expect(await pending).toBeNull()
+		expect(store.editingItemId).toBeNull()
+	})
+
+	it('beginEdit clears an existing session when a requeue snapshot supersedes its retry', async () => {
+		captured.editBegin.mockReset()
+		const ack = Promise.withResolvers<QueueOperation>()
+		captured.editBegin
+			.mockResolvedValueOnce({ accepted: true, itemId: 'q-1' })
+			.mockImplementationOnce(() => ack.promise)
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+		expect(store.editingItemId).toBe('q-1')
+
+		const pending = store.beginEdit('q-1')
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [queued], held: false }
+		})
+		ack.resolve({ accepted: true, itemId: 'q-1' })
+
+		expect(await pending).toBeNull()
+		expect(store.editingItemId).toBeNull()
+	})
+
+	it('submitEdit keeps editing when the gateway reports the target is gone or not paused', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValue({ accepted: true, itemId: 'q-1' })
+		captured.editUpdate.mockReset()
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+
+		for (const error of ['item is not paused', 'item is not in this queue']) {
+			captured.editUpdate.mockResolvedValueOnce({
+				accepted: false,
+				error
+			})
+			const op = await store.submitEdit('edited', null)
+			expect(op).toEqual({ accepted: false, error })
+			expect(store.editingItemId).toBe('q-1')
+			expect(store.pendingItemIds).toEqual([])
+		}
+	})
+
+	it('submitEdit keeps a newer edit session when an older update settles', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValueOnce({ accepted: true, itemId: 'q-1' })
+		captured.editBegin.mockResolvedValueOnce({ accepted: true, itemId: 'q-2' })
+		const editUpdateGate = Promise.withResolvers<QueueOperation>()
+		captured.editUpdate.mockReset()
+		captured.editUpdate.mockImplementationOnce(() => editUpdateGate.promise)
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editingA: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		const editingB: QueueItem = {
+			...paused,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editingA, editingB], held: false }
+		})
+		await store.beginEdit('q-1')
+
+		const pending = store.submitEdit('edited q-1', null)
+		const result = await store.beginEdit('q-2')
+		expect(result).toEqual(editingB)
+		expect(store.editingItemId).toBe('q-2')
+
+		editUpdateGate.resolve({ accepted: true, itemId: 'q-1' })
+		await pending
+		expect(store.editingItemId).toBe('q-2')
+		expect(store.pendingItemIds).toEqual([])
+	})
+
+	it('submitEdit tracks the pending item and clears editing when unconfirmed', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValue({ accepted: true, itemId: 'q-1' })
+		let settle!: (op: QueueOperation) => void
+		captured.editUpdate.mockReset()
+		captured.editUpdate.mockImplementationOnce(
+			() =>
+				new Promise<QueueOperation>((resolve) => {
+					settle = resolve
+				})
+		)
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+
+		const pending = store.submitEdit('edited text', null)
+		expect(store.pendingItemIds).toContain('q-1')
+		settle({
+			accepted: false,
+			error: 'unconfirmed: the gateway did not answer in time',
+			unconfirmed: true
+		})
+		await expect(pending).resolves.toMatchObject({ unconfirmed: true })
+		expect(store.editingItemId).toBeNull()
+		expect(store.pendingItemIds).toEqual([])
+	})
+
+	it('submitEdit keeps editing on a rejected update', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValue({ accepted: true, itemId: 'q-1' })
+		captured.editUpdate.mockReset()
+		captured.editUpdate.mockResolvedValue({
+			accepted: false,
+			error: 'prompt is empty'
+		})
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+
+		const op = await store.submitEdit('', null)
+
+		expect(op).toEqual({ accepted: false, error: 'prompt is empty' })
+		expect(store.editingItemId).toBe('q-1')
+		expect(store.pendingItemIds).toEqual([])
+	})
+
+	it('rejects overlapping same-item mutations without clearing pending state', async () => {
+		captured.editBegin.mockReset()
+		captured.editBegin.mockResolvedValueOnce({ accepted: true, itemId: 'q-1' })
+		const editBeginGate = Promise.withResolvers<QueueOperation>()
+		captured.editBegin.mockImplementationOnce(() => editBeginGate.promise)
+		captured.editUpdate.mockReset()
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		const editing: QueueItem = {
+			...queued,
+			status: 'paused',
+			pause_reason: 'editing'
+		}
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: { items: [editing], held: false }
+		})
+		await store.beginEdit('q-1')
+
+		const reopening = store.beginEdit('q-1')
+		expect(store.pendingItemIds).toContain('q-1')
+		const overlapping = await store.submitEdit('edited', null)
+		expect(overlapping).toEqual({
+			accepted: false,
+			error: 'a mutation for this item is already in flight'
+		})
+		expect(captured.editUpdate).not.toHaveBeenCalled()
+		expect(store.pendingItemIds).toContain('q-1')
+
+		editBeginGate.resolve({ accepted: true, itemId: 'q-1' })
+		await reopening
+		expect(store.pendingItemIds).toEqual([])
+	})
+
+	it('sendNow passes only the item id and tracks the pending item', async () => {
+		let settle!: (op: QueueOperation) => void
+		captured.sendNow.mockReset()
+		captured.sendNow.mockImplementationOnce(
+			() =>
+				new Promise<QueueOperation>((resolve) => {
+					settle = resolve
+				})
+		)
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+
+		const pending = store.sendNow('q-2')
+		expect(captured.sendNow.mock.calls[0]).toEqual(['q-2'])
+		expect(store.pendingItemIds).toContain('q-2')
+		settle({ accepted: true, itemId: 'q-2' })
+		await pending
+		expect(store.pendingItemIds).toEqual([])
+	})
+
+	it('tracks a minted prompt item pending until its queue_result settles', async () => {
+		const promptGate = Promise.withResolvers<QueueOperation>()
+		captured.sendPrompt.mockReset()
+		captured.sendPrompt.mockImplementationOnce(() => promptGate.promise)
+		const store = createConversation('a', {
+			thread: page('t-1', [], null)
+		})
+
+		const pending = store.sendPrompt('hello', null)
+		expect(captured.sendPrompt).toHaveBeenCalledTimes(1)
+		const [content, selection, itemId] = captured.sendPrompt.mock.calls[0]
+		expect(content).toBe('hello')
+		expect(selection).toBeNull()
+		expect(itemId).toEqual(expect.any(String))
+		expect(store.pendingItemIds).toEqual([itemId])
+
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: {
+				items: [{ ...queued, id: itemId as string, content: 'hello' }],
+				held: false
+			}
+		})
+		expect(store.pendingItemIds).toContain(itemId)
+
+		promptGate.resolve({ accepted: true, itemId: itemId as string })
+		await expect(pending).resolves.toMatchObject({
+			accepted: true,
+			itemId
+		})
+		expect(store.pendingItemIds).toEqual([])
+	})
+})
+
+describe('transient failure retry', () => {
+	it('clears a paused item’s transient error bubble when it restarts', () => {
+		const store = createConversation('a', {
+			thread: page('t-1', [], null)
+		})
+		captured.onEvent.at(-1)?.({
+			type: 'error',
+			data: {
+				message: 'model unavailable',
+				run_id: 'q-1'
+			}
+		})
+		expect(store.liveItems).toHaveLength(1)
+
+		captured.onEvent.at(-1)?.({
+			type: 'lifecycle',
+			data: {
+				cursor: 'v1:h:1',
+				events: [
+					{
+						kind: 'item_started',
+						itemId: 'q-1',
+						threadId: 't-1',
+						rows: [item('u-1', 'edited prompt')],
+						pos: 1,
+						batchEnd: true
+					}
+				]
+			}
+		})
+
+		expect(store.liveItems).toEqual([])
+		expect(store.threadItems.map((m) => m.id)).toEqual(['u-1'])
+	})
+
+	it('does not freeze a transient error across a thread switch before retry', () => {
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'before')], null)
+		})
+		captured.onEvent.at(-1)?.({
+			type: 'error',
+			data: {
+				message: 'model unavailable',
+				run_id: 'q-1'
+			}
+		})
+		expect(store.liveItems).toHaveLength(1)
+
+		captured.onEvent.at(-1)?.({
+			type: 'lifecycle',
+			data: {
+				cursor: 'v1:h:1',
+				events: [
+					{
+						kind: 'thread_changed',
+						itemId: 'q-1',
+						threadId: 't-2',
+						pos: 1,
+						batchEnd: true,
+						divider: {
+							id: 'd-1',
+							role: 'divider',
+							content: 'Compacted'
+						}
+					}
+				]
+			}
+		})
+		expect(store.liveItems).toEqual([])
+		expect(store.threadItems.some((m) => m.role === 'error')).toBe(false)
+
+		captured.onEvent.at(-1)?.({
+			type: 'lifecycle',
+			data: {
+				cursor: 'v1:h:2',
+				events: [
+					{
+						kind: 'item_started',
+						itemId: 'q-1',
+						threadId: 't-2',
+						rows: [item('u-1', 'retried prompt')],
+						pos: 2,
+						batchEnd: true
+					}
+				]
+			}
+		})
+
+		expect(store.threadItems.some((m) => m.role === 'error')).toBe(false)
+		expect(store.threadItems.map((m) => m.id)).toEqual(['m-1', 'd-1', 'u-1'])
 	})
 })

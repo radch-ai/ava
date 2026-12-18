@@ -39,9 +39,11 @@ const (
 type EnvelopeType string
 
 const (
-	EnvelopeTypePrompt    EnvelopeType = "prompt"
-	EnvelopeTypeSendNow   EnvelopeType = "send_now"
-	EnvelopeTypeInterrupt EnvelopeType = "interrupt"
+	EnvelopeTypePrompt     EnvelopeType = "prompt"
+	EnvelopeTypeSendNow    EnvelopeType = "send_now"
+	EnvelopeTypeEditBegin  EnvelopeType = "edit_begin"
+	EnvelopeTypeEditUpdate EnvelopeType = "edit_update"
+	EnvelopeTypeInterrupt  EnvelopeType = "interrupt"
 	// EnvelopeTypeSync starts (or continues) conversation
 	// synchronization for the frame's agent.
 	EnvelopeTypeSync EnvelopeType = "sync"

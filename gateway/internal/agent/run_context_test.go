@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,20 +81,6 @@ func contentText(t *testing.T, raw json.RawMessage) string {
 	return out
 }
 
-// failFirstStackResolver answers the pre-prompt checker's measurement
-// with an error — degrading it to a nil handoff — and serves every later
-// resolution from the real backend: the run's own seams then keep the
-// production path, and the registered provider answers the model call.
-func failFirstStackResolver(runs *backend.RunService) agent.ModelResolver {
-	var calls atomic.Int32
-	return func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		if calls.Add(1) == 1 {
-			return backend.ResolvedModel{}, errors.New("resolve unavailable")
-		}
-		return runs.ResolveModel(ctx, entry)
-	}
-}
-
 // contextMock is one scripted provider session on the shared mock:
 // the session a test registers through the real API, and its recording
 // for the request assertions.
@@ -159,8 +144,8 @@ func stackSessionMock(t *testing.T, sess *testprovidertest.Provider) *mockLLM {
 func submitStackEntry(t *testing.T, mgr *agent.UserAgentManager, agentID, connID string, conn *websocket.Conn, content string, model *apitypes.ModelEntry) string {
 	t.Helper()
 	subscribe(mgr, agentID, connID, conn)
-	id, err := mgr.Submit(agentID, content, model, "")
-	require.NoError(t, err)
+	id := newItemID()
+	require.NoError(t, mgr.Submit(agentID, id, content, model, ""))
 	return id
 }
 
@@ -448,28 +433,29 @@ func TestStopDuringReplayLoadIsQuietStop(t *testing.T) {
 		<-release
 		return backend.AgentThread{}, ctx.Err()
 	}
-	// The pre-prompt checker resolves before it reads the thread, so
-	// a first-call resolver error degrades it to a nil handoff: the
-	// parked replay load below is then the run's own, exactly the
-	// stop-during-load scenario under test.
+	// The first prep resolves the model and then parks on the replay
+	// load; no separate pre-prompt pass runs ahead of it.
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   failFirstStackResolver(b.runs),
+		ResolveModel:   b.runs.ResolveModel,
 		ActiveThreadID: b.runs.ActiveThreadID,
 		GetAgentThread: replay,
 	}, &journalHook{LifecycleJournal: b.runs})
 
 	c, sc := wsPair(t)
-	runID := submitStackEntry(t, mgr, "agent-stopload", "conn-1", sc, "hi", &entry)
+	runID, err := admitItem(t, mgr, "agent-stopload", "conn-1", sc, "hi", &entry, "")
+	require.NoError(t, err)
 	<-started
 	mgr.Interrupt("agent-stopload")
 	close(release)
 
-	// The queue state after the run is the deterministic signal: a
-	// quiet stop does not arm the pause gate.
+	// The interrupted preparing entry is marked queued again, Stop sets
+	// the hold (it counts as waiting), and nothing is paused.
 	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Active == nil && len(p.Items) == 0
+		return p.Held && len(p.Items) == 1
 	})
-	require.False(t, snapshot.Paused, "a stop during load must not pause the queue")
+	require.Equal(t, runID, snapshot.Items[0].ID)
+	require.Equal(t, "queued", snapshot.Items[0].Status)
+	require.Empty(t, snapshot.Items[0].PauseReason, "a stop never stamps a pause")
 
 	// Nothing was persisted: the stop preceded the durable start, so
 	// no row stands — not the user's, not an error's.
@@ -512,9 +498,10 @@ func TestToolRowPersistFailureFailsRun(t *testing.T) {
 	mu.Unlock()
 
 	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Active == nil && p.Paused
+		return len(p.Items) == 1 && p.Items[0].Status == "paused"
 	})
-	require.Len(t, snapshot.Items, 1)
+	require.False(t, snapshot.Held)
+	require.Equal(t, "model failed", snapshot.Items[0].PauseReason)
 
 	// The follow-up never reaches the model; the durable rows hold
 	// the user, the recorded group, and the error row — no outcome.
@@ -534,81 +521,78 @@ func TestToolRowPersistFailureFailsRun(t *testing.T) {
 	}, roles)
 }
 
-// One run executes per agent at a time, so a switch happens only
-// between settled runs. B enters the queue while A still executes
-// under T1; a stop settles A quietly and holds B behind the pause
-// gate; the switch lands at that settled boundary; send-now releases
-// B, whose rows and model input resolve to the new thread — thread
-// selection is execution-time, never admission-time.
+// One run executes per agent at a time: A runs in T1, B and /new wait
+// behind it; Stop settles A stopped and holds them; Send now promotes
+// /new to the front, it commits the new thread, and B runs in the new
+// thread — thread selection is execution-time, never admission-time.
 func TestThreadSwitchIsolatesModelContext(t *testing.T) {
-	llm := newContextMock(t, testprovider.TextStream("resp-1", "final_answer", "answer B"))
+	llm := newContextMock(t,
+		testprovider.Gate("first"),
+		testprovider.TextStream("resp-b", "final_answer", "answer B"))
 	b := contextStack(t, "agent-switch")
 	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
-
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	threads := func(ctx context.Context, agentID, threadID string) (backend.AgentThread, error) {
-		blocked := false
-		once.Do(func() { close(started); blocked = true })
-		if blocked {
-			<-release
-			return backend.AgentThread{}, ctx.Err()
-		}
-		return svc.GetAgentThread(ctx, agentID, threadID)
-	}
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   failFirstStackResolver(b.runs),
-		GetAgentThread: threads,
+		ResolveModel:   svc.ResolveModel,
+		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
 	}, &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
-	submitStackEntry(t, mgr, "agent-switch", "conn-1", sc, "prompt A", &entry)
-	<-started
+	first, err := admitItem(t, mgr, "agent-switch", "conn-1", sc, "prompt A", &entry, "")
+	require.NoError(t, err)
+	// Wait until A is durably started and model-bound in T1.
+	startedEv := readLifecycle(t, c, func(ev apitypes.LifecycleEvent) bool {
+		return ev.Kind == apitypes.LifecycleItemStarted && ev.ItemID == first
+	})
+	require.Equal(t, "agent-switch-t1", startedEv.ThreadID)
+	// A has reached the gated model request before B and /new queue: the
+	// gate is never opened, so cancellation alone must release A without
+	// consuming B's scripted reply.
+	waitForStackPosts(t, llm.sess, 1)
 	bID, err := admitItem(t, mgr, "agent-switch", "conn-1", sc, "prompt B", &entry, "")
 	require.NoError(t, err)
-	mgr.Interrupt("agent-switch")
-	close(release)
-
-	// A settles as a quiet stop; the stop arms the hold gate with B
-	// waiting — the settled boundary the switch needs.
-	queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Active == nil && p.Paused && len(p.Items) == 1
-	})
-
-	// The switch is a command item: promoted through the paused gate, it
-	// commits the new thread, and the waiting prompt follows it.
 	cmdID, err := admitItem(t, mgr, "agent-switch", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
-	_, err = mgr.SendNow("agent-switch", cmdID, &entry)
-	require.NoError(t, err)
+
+	mgr.Interrupt("agent-switch")
+	_, stopped := readUntilSettled(t, c)
+	require.Equal(t, apitypes.ItemStopped, stopped.Event.Outcome)
+	held := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return p.Held && len(p.Items) == 2
+	})
+	require.Equal(t, bID, held.Items[0].ID)
+	require.Equal(t, cmdID, held.Items[1].ID)
+
+	// Send now promotes the command through the hold; it commits the
+	// new thread and B follows in that thread.
+	require.NoError(t, mgr.SendNow("agent-switch", cmdID))
 	switched := readUntilCommandCompleted(t, c)
 	fresh := switched.ThreadID
 	require.NotEmpty(t, fresh)
+	require.Equal(t, "agent-switch-t1", switched.PreviousThreadID)
 
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "answer B", p.Content)
-	_ = bID
+	require.Equal(t, bID, p.ID)
 
 	// The new thread's first model request carries its own prompt
-	// alone — A's T1 rows never reach it, and the model was never
-	// called for the stopped run at all.
+	// alone — A's T1 rows never reach it.
 	reqs := llm.recordedRequests(t)
-	require.Len(t, reqs, 1)
-	require.Len(t, reqs[0].Input, 1)
-	require.Equal(t, "user", reqs[0].Input[0].Role)
-	require.Equal(t, "prompt B", contentText(t, reqs[0].Input[0].Content))
+	require.NotEmpty(t, reqs)
+	last := reqs[len(reqs)-1]
+	require.Len(t, last.Input, 1)
+	require.Equal(t, "user", last.Input[0].Role)
+	require.Equal(t, "prompt B", contentText(t, last.Input[0].Content))
 
-	// A stopped before its start wrote nothing: the checker's stop is
-	// a quiet stop, so only the successor's prompt and answer stand.
 	rows := threadRows(t, sqlDB, "agent-switch")
-	require.Len(t, rows, 2)
-	require.Equal(t, "prompt B", rows[0].Content)
-	require.Equal(t, fresh, rows[0].ThreadID)
-	require.Equal(t, "answer B", rows[1].Content)
+	require.Len(t, rows, 3, describe(rows))
+	require.Equal(t, "prompt A", rows[0].Content)
+	require.Equal(t, "agent-switch-t1", rows[0].ThreadID)
+	require.Equal(t, "prompt B", rows[1].Content)
 	require.Equal(t, fresh, rows[1].ThreadID)
+	require.Equal(t, "answer B", rows[2].Content)
+	require.Equal(t, fresh, rows[2].ThreadID)
 }
 
 func TestAssistantSettleFailureFailsRun(t *testing.T) {

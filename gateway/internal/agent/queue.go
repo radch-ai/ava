@@ -1,9 +1,9 @@
 package agent
 
-// The authoritative per-agent queue: pending prompts, the reserved
-// next item, the active run, and the pause gate. Manager-owned, so
-// the queue and its subscriptions outlive the disposable runtime
-// worker.
+// The authoritative per-agent queue: one pending list holding every
+// admitted entry until its start is saved, entry pauses, the lane hold,
+// and the active run. Manager-owned, so the queue and its subscriptions
+// outlive the disposable runtime worker.
 
 import (
 	"context"
@@ -20,28 +20,52 @@ import (
 	"github.com/radch-ai/ava/gateway/wstypes"
 )
 
-// queueCapacity bounds an agent's waiting work: pending FIFO plus
-// the reserved-next item; the active item does not count.
+// queueCapacity bounds an agent's waiting work: queued and paused
+// entries count; the preparing entry does not.
 const queueCapacity = 20
+
+// Internal entry statuses. Only queued and paused are ever projected;
+// preparing is omitted from the queue list while its run is active.
+const (
+	statusQueued    = "queued"
+	statusPaused    = "paused"
+	statusPreparing = "preparing"
+)
+
+// Pause reasons are display text only, never state.
+const (
+	pauseReasonModelFailed = "model failed"
+	pauseReasonEditing     = "editing"
+)
 
 // Queue admission and control rejections; user-facing text rides
 // queue_result, so no queue state changes on rejection.
 var (
-	errQueueDraining   = errors.New("shutting down; try again once the service restarts")
-	errQueueFull       = errors.New("queue is full; wait for pending work to finish")
-	errReservationHeld = errors.New("another item is already selected to run next")
-	errItemNotPending  = errors.New("item is not pending in this queue")
+	errQueueDraining = errors.New("shutting down; try again once the service restarts")
+	errQueueFull     = errors.New("queue is full; wait for pending work to finish")
+	errQueueHalted   = errors.New("queue is halted until the service restarts")
+	errDuplicateItem = errors.New("item id is already in use")
+	errItemNotFound  = errors.New("item is not in this queue")
+	errItemNotQueued = errors.New("item is not queued")
+	errItemNotPaused = errors.New("item is not paused")
+	errItemPreparing = errors.New("item is preparing to run")
 )
 
-// queuedItem is one admitted prompt. Content is immutable after
-// admission; the model selection rides the item from submission and
-// moves only through a paused send_now's recovery rebind. kind is the
-// admission classification: a command executes without a model.
+// queuedItem is one admitted prompt or command. Content, kind, and
+// model are replaced only by edit_update while the entry is paused;
+// status is queued, paused, or preparing; pauseReason is display text
+// for a paused entry.
 type queuedItem struct {
-	id      string
-	content string
-	kind    string
-	model   *apitypes.ModelEntry
+	id          string
+	content     string
+	kind        string
+	model       *apitypes.ModelEntry
+	status      string
+	pauseReason string
+	// seq is when the entry was last queued — its admission or its
+	// edit_update — used to bound a failure stamp to work already queued
+	// when the failure was recorded.
+	seq uint64
 }
 
 // runClaim is an item moving to execution, with the context the run
@@ -67,28 +91,25 @@ type agentState struct {
 	mu     sync.Mutex
 
 	pending []*queuedItem
-	next    *queuedItem // reserved by send_now; runs before the FIFO
+	// admissionSeq orders queued-work transitions; failureCutoff is the
+	// last sequence covered by the active failure's pause stamp.
+	admissionSeq  uint64
+	failureCutoff uint64
 
 	active *queuedItem
-	// userMsgID names the started item's persisted user row, assigned by
-	// the backend's durable start. Empty until it commits, and for
-	// commands that never own a row.
+	// userMsgID names the started active item's persisted user row,
+	// assigned by the backend's durable start. Empty until it commits,
+	// and for commands that never own a row.
 	userMsgID string
-	paused    bool
-	// pauseModel is the selection whose failure armed the pause —
-	// nil both for default routing and while unpaused. A paused
-	// send_now rebinds the pending entries captured on it.
-	pauseModel *apitypes.ModelEntry
-	cancel     context.CancelFunc // cancels the active item's run ctx
-	// checking is the queued item the pre-prompt checker holds, with
-	// its own cancellable context; the loop goroutine is the only
-	// registrar. Both mu-guarded.
-	checking    *queuedItem
-	checkCancel context.CancelFunc // cancels the checker's ctx
+	// held is the lane-level stop hold: Stop sets it when waiting work
+	// remains, and an accepted prompt, send-now, or edit_update clears
+	// it.
+	held bool
 	// halted stops all dispatch after a run whose terminal outcome
 	// could not be recorded; only service recovery — which settles the
 	// stuck item before the next process serves the lane — clears it.
 	halted bool
+	cancel context.CancelFunc // cancels the active item's run ctx
 
 	// rootCtx parents every run's context; the manager's root, set
 	// once when the state is created.
@@ -136,40 +157,68 @@ func newAgentState(agentID string, rootCtx context.Context, runWG *sync.WaitGrou
 // drainingNow reports whether shutdown has gated the queue.
 func (s *agentState) drainingNow() bool { return s.draining.Load() }
 
-// beginDrain gates the queue against new admissions and further
-// claims; the active run, if any, keeps settling.
-func (s *agentState) beginDrain() { s.draining.Store(true) }
+// gateDrain flips the drain gate immediately so new claims and
+// admissions reject without waiting on an in-flight publication.
+func (s *agentState) gateDrain() { s.draining.Store(true) }
 
-// admit records one submission and queues it. The capacity and drain
-// checks run first, under the publication boundary, and the durable
+// beginDrain closes the drain gate under the publication boundary so
+// an admission already inside that boundary finishes before drain
+// proceeds, and every later admission observes the gate.
+func (s *agentState) beginDrain() {
+	s.pubMu.Lock()
+	s.draining.Store(true)
+	s.pubMu.Unlock()
+}
+
+// admit records one submission and queues it. The early drain check
+// rejects at once; the halt, capacity, and duplicate checks run under
+// the publication boundary, and drain is rechecked there before durable
+// acceptance so no admission can pass a concurrent drain. The durable
 // acceptance commits before the item exists in the runtime queue: a
 // rejected admission writes nothing, and an accepted one is never
-// acknowledged before it is durable. A paused queue stays paused —
-// admission is not a resume. accept is the durable half, called with the
-// boundary held but no queue mutex.
+// acknowledged before it is durable. An accepted admission clears the
+// stop hold (validation already passed).
 func (s *agentState) admit(itemID, content string, model *apitypes.ModelEntry, kind string, accept func(context.Context) (*backend.JournalBatch, error)) (*queuedItem, error) {
-	// The drain gate is checked before the publication boundary is
-	// taken: a drain must reject at once, even while a journal write
-	// holds the boundary. The flag only ever flips on, so an admission
-	// let through here is at worst settled by recovery next boot.
 	if s.drainingNow() {
 		return nil, errQueueDraining
 	}
 
 	s.pubMu.Lock()
+	if s.drainingNow() {
+		s.pubMu.Unlock()
+		return nil, errQueueDraining
+	}
 
 	s.mu.Lock()
-	if len(s.pending)+s.nextSlotCount() >= queueCapacity {
+	if s.halted {
+		s.mu.Unlock()
+		s.pubMu.Unlock()
+		return nil, errQueueHalted
+	}
+	waiting := 0
+	for _, it := range s.pending {
+		if it.id == itemID {
+			s.mu.Unlock()
+			s.pubMu.Unlock()
+			return nil, errDuplicateItem
+		}
+		if it.status != statusPreparing {
+			waiting++
+		}
+	}
+	if waiting >= queueCapacity {
 		s.mu.Unlock()
 		s.pubMu.Unlock()
 		return nil, errQueueFull
 	}
 	s.mu.Unlock()
 
-	if batch, err := accept(context.Background()); err != nil {
+	batch, err := accept(s.rootCtx)
+	if err != nil {
 		s.pubMu.Unlock()
 		return nil, err
-	} else if batch != nil {
+	}
+	if batch != nil {
 		// The committed acceptance is published before the runtime
 		// queue names the item: a live client's cursor stays
 		// contiguous with replay, never skipping the positions the
@@ -178,19 +227,24 @@ func (s *agentState) admit(itemID, content string, model *apitypes.ModelEntry, k
 	}
 
 	s.mu.Lock()
-	item := &queuedItem{id: itemID, content: content, kind: kind, model: model}
+	s.admissionSeq++
+	item := &queuedItem{
+		id:      itemID,
+		content: content,
+		kind:    kind,
+		model:   model,
+		status:  statusQueued,
+		seq:     s.admissionSeq,
+	}
 	s.pending = append(s.pending, item)
-	paused := s.paused
+	s.held = false
 	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
 
 	s.publish(snapshot)
 	s.pubMu.Unlock()
 
-	// Spawning the worker sits outside pubMu: the lock serializes
-	// mutate-then-publish, nothing else. Concurrent ensureWorker
-	// calls dedup under workerMu.
-	if !paused && s.ensureWorker != nil {
+	if s.ensureWorker != nil {
 		s.ensureWorker()
 	}
 	return item, nil
@@ -240,10 +294,11 @@ func (s *agentState) commitAndPublish(mutate func() (*backend.JournalBatch, erro
 	return nil
 }
 
-// startItem is commitAndPublish for an item's start: the committed
-// batch, the running identity, and the queue snapshot land in one
-// publication section, so a synchronizing device can never observe an
-// active item whose identity was not published with its durable start.
+// startItem is the save point for an active entry: the committed
+// start's user row identity lands on the active run and the entry
+// leaves the pending list. No queue snapshot is published here — the
+// claim already hid the preparing entry and the lifecycle batch carries
+// the durable started fact.
 func (s *agentState) startItem(mutate func() (*backend.ItemStart, *backend.JournalBatch, error)) error {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
@@ -251,32 +306,34 @@ func (s *agentState) startItem(mutate func() (*backend.ItemStart, *backend.Journ
 	if err != nil {
 		return err
 	}
-	s.publishLifecycleLocked(batch)
 	s.mu.Lock()
+	if s.active != nil {
+		itemID := s.active.id
+		for i, it := range s.pending {
+			if it.id == itemID {
+				s.pending = append(s.pending[:i], s.pending[i+1:]...)
+				break
+			}
+		}
+	}
 	s.userMsgID = start.UserMessageID
-	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
-	s.publish(snapshot)
+	s.publishLifecycleLocked(batch)
 	return nil
 }
 
-// nextSlotCount reports the reserved slot as 0/1; caller holds mu.
-func (s *agentState) nextSlotCount() int {
-	if s.next != nil {
-		return 1
-	}
-	return 0
+// claim takes the first queued entry to execute. It becomes preparing
+// in memory (the item stays accepted in the journal), is omitted from
+// the snapshot, and runs with a fresh context so an interrupt can land
+// before streaming starts. onClaim, when present, runs under pubMu
+// after the state transition and before the snapshot publishes so a
+// worker's working transition is visible to HandOff atomically with
+// the claim. Returns nil when nothing may run now.
+func (s *agentState) claim() *runClaim {
+	return s.claimWith(nil)
 }
 
-// claim takes the next item to execute: the reserved item first — an
-// explicit selection, which also clears the pause gate — then the FIFO
-// head when not paused. The claim publishes nothing: the
-// waiting→executing projection lands after the backend commits the
-// item's start (startItem), so no subscriber ever sees a running item
-// whose user row does not exist. The run context is installed with the
-// claim so an interrupt can land before streaming starts. Returns nil
-// when nothing may run now.
-func (s *agentState) claim() *runClaim {
+func (s *agentState) claimWith(onClaim func()) *runClaim {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 
@@ -286,20 +343,27 @@ func (s *agentState) claim() *runClaim {
 		return nil
 	}
 	var item *queuedItem
-	if s.next != nil {
-		item = s.next
-		s.next = nil
-		s.paused = false
-		s.pauseModel = nil
-	} else {
-		item = s.pending[0]
-		s.pending = s.pending[1:]
+	for _, it := range s.pending {
+		if it.status == statusQueued {
+			item = it
+			break
+		}
 	}
+	if item == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	item.status = statusPreparing
+	item.pauseReason = ""
 	claim := s.activateLocked(item)
-	// Every claim is settled by exactly one finish: Drain waits on this
-	// count instead of sampling the lane flags.
 	s.runWG.Add(1)
+	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
+
+	if onClaim != nil {
+		onClaim()
+	}
+	s.publish(snapshot)
 	return claim
 }
 
@@ -315,90 +379,96 @@ func (s *agentState) activateLocked(item *queuedItem) *runClaim {
 	return &runClaim{item: item, ctx: ctx}
 }
 
-// peekClaimable reports the item claim() would hand out next, without
-// removing anything: the reserved item first, then the FIFO head past
-// the pause gate. Mirrors claim's selection so the pre-prompt checker
-// measures exactly the item the lane is about to run.
-func (s *agentState) peekClaimable() *queuedItem {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	it := s.peekClaimableLocked()
-	if it == nil {
-		return nil
+// pendingByIDLocked finds one entry in the pending list; caller holds mu.
+func (s *agentState) pendingByIDLocked(itemID string) *queuedItem {
+	for _, it := range s.pending {
+		if it.id == itemID {
+			return it
+		}
 	}
-	// A snapshot, not the live item: the checker runs its measurement
-	// while a paused send_now may still rebind the item's selection
-	// under mu. The copy makes the checker's read race-free; the
-	// handoff is discarded when the selection it measured is gone.
-	snapshot := *it
-	return &snapshot
+	return nil
 }
 
-// peekClaimableLocked is peekClaimable with mu held.
-func (s *agentState) peekClaimableLocked() *queuedItem {
-	if !s.runnableLocked() {
-		return nil
+// markPausedLocked pauses one entry with a display reason; an
+// already-paused entry is unchanged. Caller holds mu.
+func (s *agentState) markPausedLocked(it *queuedItem, reason string) {
+	if it == nil || it.status == statusPaused {
+		return
 	}
-	if s.next != nil {
-		return s.next
-	}
-	return s.pending[0]
+	it.status = statusPaused
+	it.pauseReason = reason
 }
 
-// setChecking registers the checker's item and context; the loop
-// goroutine — the only registrar — calls it before the checker runs.
-func (s *agentState) setChecking(item *queuedItem, cancel context.CancelFunc) {
+// markFailureBoundaryLocked records the admitted-work cutoff for the
+// active run's failure stamp. Caller holds pubMu so an admission cannot
+// cross between the failure evidence and this boundary.
+func (s *agentState) markFailureBoundaryLocked() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.checking = item
-	s.checkCancel = cancel
+	s.failureCutoff = s.admissionSeq
+	s.mu.Unlock()
 }
 
-// clearChecking retires the checker registration; the loop goroutine
-// calls it on every checker exit.
-func (s *agentState) clearChecking() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.checking = nil
-	s.checkCancel = nil
+// markFailureBoundary records the failure stamp cutoff for a pre-start
+// failure that publishes no journal mutation boundary.
+func (s *agentState) markFailureBoundary() {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	s.markFailureBoundaryLocked()
 }
 
 // finish records the active run's end and reports whether another
-// item may run now. outcomeTerminalUnrecorded stops the lane for good:
-// a terminal outcome nobody recorded must not be overtaken by any later
-// item, so only service recovery clears it. outcomeMessageFailed arms
-// the pause gate, and only while waiting work remains: the gate exists
-// to hold items queued before the failure, so an empty queue never
-// pauses — the next prompt runs normally. The failed run's selection
-// rides the gate so a paused send_now can rebind the entries sharing
-// it. Every other outcome leaves dispatch alone.
-//
-// The run's context is cancelled here: it exists for exactly one run,
-// and nothing outside it may keep work alive after settlement.
+// entry may run now. A terminal outcome nobody recorded halts the lane
+// for good. A message failure pauses the failing entry if it is still
+// in the list and every queued entry sharing its model that was admitted
+// before the failure boundary; other outcomes mark a still-pending
+// interrupted entry queued again. The run's context is cancelled here.
 func (s *agentState) finish(outcome runOutcome) bool {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
 
 	s.mu.Lock()
-	pauseModel := s.active.model
+	active := s.active
 	cancel := s.cancel
+	cutoff := s.failureCutoff
+	if cutoff == 0 {
+		// A failure without a recorded boundary stamps all currently listed
+		// work.
+		cutoff = s.admissionSeq
+	}
+	s.failureCutoff = 0
 	s.active = nil
 	s.cancel = nil
 	s.userMsgID = ""
-	switch {
-	case outcome == outcomeTerminalUnrecorded:
+	switch outcome {
+	case outcomeTerminalUnrecorded:
 		s.halted = true
-	case outcome == outcomeMessageFailed && len(s.pending) > 0:
-		s.paused = true
-		s.pauseModel = pauseModel
+	case outcomeMessageFailed:
+		if active != nil {
+			if it := s.pendingByIDLocked(active.id); it != nil {
+				s.markPausedLocked(it, pauseReasonModelFailed)
+			}
+			for _, it := range s.pending {
+				if it.id == active.id {
+					continue
+				}
+				if it.status == statusQueued && it.seq <= cutoff && sameModelEntry(it.model, active.model) {
+					s.markPausedLocked(it, pauseReasonModelFailed)
+				}
+			}
+		}
+	default:
+		if active != nil {
+			if it := s.pendingByIDLocked(active.id); it != nil {
+				it.status = statusQueued
+				it.pauseReason = ""
+			}
+		}
 	}
 	canRun := s.runnableLocked()
 	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
 
 	s.publish(snapshot)
-	// Cancel is idempotent and takes no other lock, so finishing the
-	// run under pubMu is safe.
 	if cancel != nil {
 		defer cancel()
 	}
@@ -406,42 +476,28 @@ func (s *agentState) finish(outcome runOutcome) bool {
 	return canRun
 }
 
-// sendNow promotes one pending item to run next. The first
-// reservation wins; a repeat for the already-reserved item is an
-// idempotent ack. The active run, if any, is interrupted through
-// the cancel captured with the reservation — never a later run's.
-//
-// Model is the caller's current selection and applies only while
-// paused — the recovery path: every waiting entry captured on the
-// selection that armed the pause is rebound to it, so the items
-// behind the reservation do not re-fail on the same model. A
-// healthy queue ignores Model entirely; each item keeps the
-// selection it was admitted with.
-func (s *agentState) sendNow(itemID string, model *apitypes.ModelEntry) (*queuedItem, error) {
-	// Like admission, the drain gate answers before the boundary: a
-	// journal write in flight must not delay the rejection.
+// sendNow moves one queued entry to the front of the list, clears the
+// stop hold, interrupts the active run, and wakes the worker. It is
+// rejected for unknown, paused, preparing, draining, or halted lanes
+// without changing state. Validation and the move happen under the
+// state lock, and the active run is cancelled before waiting on pubMu:
+// a durable mutation holding pubMu may be waiting on that run's context,
+// so the interrupt must never queue behind the boundary it must release.
+// The snapshot is captured fresh under the publication boundary, so a
+// claim that slips in while this call waits still publishes the truth.
+func (s *agentState) sendNow(itemID string) error {
 	if s.drainingNow() {
-		return nil, errQueueDraining
+		return errQueueDraining
 	}
 
-	s.pubMu.Lock()
-
 	s.mu.Lock()
-	if s.next != nil && s.next.id == itemID {
-		s.rebindPausedLocked(model)
-		item := s.next
-		// A checker measuring this item measured the old selection:
-		// abort it only when the reservation's selection actually
-		// changed, so an idempotent repeat changes nothing.
-		if s.checking != nil && s.checking.id == itemID &&
-			!sameModelEntry(s.checking.model, item.model) && s.checkCancel != nil {
-			s.checkCancel()
-		}
-		snapshot := s.snapshotLocked()
+	if s.drainingNow() {
 		s.mu.Unlock()
-		s.publish(snapshot)
-		s.pubMu.Unlock()
-		return item, nil
+		return errQueueDraining
+	}
+	if s.halted {
+		s.mu.Unlock()
+		return errQueueHalted
 	}
 	idx := -1
 	for i, it := range s.pending {
@@ -452,56 +508,142 @@ func (s *agentState) sendNow(itemID string, model *apitypes.ModelEntry) (*queued
 	}
 	if idx < 0 {
 		s.mu.Unlock()
-		s.pubMu.Unlock()
-		return nil, errItemNotPending
-	}
-	if s.next != nil {
-		s.mu.Unlock()
-		s.pubMu.Unlock()
-		return nil, errReservationHeld
+		return errItemNotFound
 	}
 	item := s.pending[idx]
+	if item.status != statusQueued {
+		s.mu.Unlock()
+		return errItemNotQueued
+	}
 	s.pending = append(s.pending[:idx], s.pending[idx+1:]...)
-	s.next = item
-	s.rebindPausedLocked(model)
+	s.pending = append([]*queuedItem{item}, s.pending...)
+	s.held = false
 	cancel := s.cancel
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	if s.drainingNow() {
+		// Drain won after the early checks: skip publishing and waking
+		// behind its back; the lane is closing.
+		return nil
+	}
+	s.mu.Lock()
+	snapshot := s.snapshotLocked()
+	s.mu.Unlock()
+	s.publish(snapshot)
+	if s.ensureWorker != nil && !s.drainingNow() {
+		// Wake under the publication boundary so a concurrent Drain
+		// cannot return before the worker is spawned.
+		s.ensureWorker()
+	}
+	return nil
+}
+
+// editBegin pauses a queued or paused entry for editing; a preparing
+// entry is refused. Setting editing on an already-paused entry changes
+// nothing (the failure reason stays). The stop hold is untouched.
+func (s *agentState) editBegin(itemID string) error {
+	if s.drainingNow() {
+		return errQueueDraining
+	}
+
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	s.mu.Lock()
+	if s.drainingNow() {
+		s.mu.Unlock()
+		return errQueueDraining
+	}
+	if s.halted {
+		s.mu.Unlock()
+		return errQueueHalted
+	}
+	item := s.pendingByIDLocked(itemID)
+	if item == nil {
+		s.mu.Unlock()
+		return errItemNotFound
+	}
+	if item.status == statusPreparing {
+		s.mu.Unlock()
+		return errItemPreparing
+	}
+	if item.status != statusPaused {
+		item.status = statusPaused
+		item.pauseReason = pauseReasonEditing
+	}
 	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
 
 	s.publish(snapshot)
-	s.pubMu.Unlock()
-
-	// The interrupt and the spawn sit outside pubMu: the reservation
-	// is already published, and the cancel was captured with it — it
-	// can only ever name the interrupted run, never a later one.
-	if cancel != nil {
-		cancel()
-	}
-	if s.ensureWorker != nil {
-		s.ensureWorker()
-	}
-	return item, nil
+	return nil
 }
 
-// rebindPausedLocked rebinds every waiting entry captured on the
-// pause-arming selection to the caller's current one. Non-matching
-// entries — deliberately queued on another selection — keep theirs;
-// an unpaused queue is a no-op. Caller holds mu.
-func (s *agentState) rebindPausedLocked(model *apitypes.ModelEntry) {
-	if !s.paused {
-		return
+// editUpdate replaces a paused entry's durable and runtime content,
+// kind, and model, then marks it queued and clears the stop hold.
+// The durable update commits before the runtime fields change; a
+// failed update leaves the entry paused and the hold unchanged.
+func (s *agentState) editUpdate(itemID, content, kind string, model *apitypes.ModelEntry, update func(context.Context) error) error {
+	if s.drainingNow() {
+		return errQueueDraining
 	}
-	rebind := func(it *queuedItem) {
-		if sameModelEntry(it.model, s.pauseModel) {
-			it.model = model
+
+	s.pubMu.Lock()
+	wake := false
+	defer func() {
+		s.pubMu.Unlock()
+		if wake && s.ensureWorker != nil {
+			s.ensureWorker()
+		}
+	}()
+
+	s.mu.Lock()
+	if s.drainingNow() {
+		s.mu.Unlock()
+		return errQueueDraining
+	}
+	if s.halted {
+		s.mu.Unlock()
+		return errQueueHalted
+	}
+	item := s.pendingByIDLocked(itemID)
+	if item == nil {
+		s.mu.Unlock()
+		return errItemNotFound
+	}
+	if item.status != statusPaused {
+		s.mu.Unlock()
+		return errItemNotPaused
+	}
+	s.mu.Unlock()
+
+	if update != nil {
+		if err := update(s.rootCtx); err != nil {
+			return err
 		}
 	}
-	for _, it := range s.pending {
-		rebind(it)
-	}
-	if s.next != nil {
-		rebind(s.next)
-	}
+
+	s.mu.Lock()
+	// pubMu has been held since the paused check: no other path can
+	// remove, edit, or pause the entry while the durable update runs.
+	item.content = content
+	item.kind = kind
+	item.model = model
+	item.status = statusQueued
+	item.pauseReason = ""
+	s.admissionSeq++
+	item.seq = s.admissionSeq
+	s.held = false
+	snapshot := s.snapshotLocked()
+	s.mu.Unlock()
+
+	s.publish(snapshot)
+	wake = true
+	return nil
 }
 
 // sameModelEntry compares two selections; nil is default routing and
@@ -513,95 +655,103 @@ func sameModelEntry(a, b *apitypes.ModelEntry) bool {
 	return *a == *b
 }
 
-// interruptActive cancels the active run's context and any running
-// pre-prompt checker's, if either exists. Manual stops and send-now
-// share this; neither pauses the queue.
+// interruptActive cancels the active run's context, if one exists.
 func (s *agentState) interruptActive() {
 	s.mu.Lock()
 	cancel := s.cancel
-	checkCancel := s.checkCancel
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if checkCancel != nil {
-		checkCancel()
-	}
 }
 
-// stopNow is the Stop button: interrupt the active run and, while
-// waiting work remains, arm the pause gate so the queue does not
-// continue on its own — the stopper decides what runs next, and
-// Send immediately is the resume. The stopped run's selection rides
-// the gate like a failure's. An already-armed gate is never
-// rewritten: its recorded selection names what failed, and a stop
-// with no run to interrupt has nothing to attribute. An existing
-// reservation wins: it was an explicit send-now and claims
-// momentarily; an empty queue only interrupts, per the arming
-// invariant. A stop during the pre-prompt checker aborts it and
-// returns without arming the gate: the queued prompt claims and runs
-// immediately, its automation skipped once.
+// stopNow is the Stop button: interrupt the active run and, while any
+// queued or preparing entry remains, set the lane hold so nothing is
+// claimed until an accepted prompt, send-now, or edit_update clears it.
 func (s *agentState) stopNow() {
 	// The interrupt lands before the publication boundary is taken: a
 	// durable mutation in flight runs under pubMu and may itself be
 	// waiting on this run's context, so the cancel must never queue
-	// behind the boundary it is meant to release. The selection the
-	// gate attributes is read after, off the settled (or settling)
-	// run — a stop is a stop whether or not the run got there first.
-	s.interruptActive()
+	// behind the boundary it is meant to release.
+	s.mu.Lock()
+	cancel := s.cancel
+	armed := false
+	if !s.drainingNow() {
+		for _, it := range s.pending {
+			if it.status == statusQueued || it.status == statusPreparing {
+				if !s.held {
+					s.held = true
+					armed = true
+				}
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
-
 	if s.drainingNow() {
+		// Drain gates every claim itself; undo only the provisional hold
+		// this Stop armed, preserving any hold that predated it. If a
+		// publication captured the provisional hold while Stop waited,
+		// republish so the last delivered snapshot matches the state.
+		if armed {
+			s.mu.Lock()
+			s.held = false
+			snapshot := s.snapshotLocked()
+			s.mu.Unlock()
+			s.publish(snapshot)
+		}
 		return
 	}
 
 	s.mu.Lock()
-	// A stop during the pre-prompt checker aborts it — the queued
-	// prompt claims and runs immediately with no automation. Nothing
-	// is active, so there is no selection to attribute and no gate to
-	// arm: skip-once.
-	if s.checking != nil {
-		snapshot := s.snapshotLocked()
-		s.mu.Unlock()
-		s.publish(snapshot)
-		return
+	// Re-evaluate under the publication boundary: waiting work still
+	// requires the hold, while the provisional arm above is undone if a
+	// mutation or finish removed the waiting work first. A hold that
+	// predates this Stop is preserved.
+	waiting := false
+	if !s.drainingNow() {
+		for _, it := range s.pending {
+			if it.status == statusQueued || it.status == statusPreparing {
+				waiting = true
+				break
+			}
+		}
 	}
-	var stoppedModel *apitypes.ModelEntry
-	if s.active != nil {
-		stoppedModel = s.active.model
+	switch {
+	case waiting:
+		s.held = true
+	case armed:
+		s.held = false
 	}
-	if !s.paused && len(s.pending) > 0 && s.next == nil {
-		s.paused = true
-		s.pauseModel = stoppedModel
-	}
+	// A run claimed between the early interrupt and this section has a
+	// fresh cancel; Stop still owns the lane until the hold publishes.
+	latestCancel := s.cancel
 	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
 
+	if latestCancel != nil {
+		latestCancel()
+	}
 	s.publish(snapshot)
 }
 
 // snapshotLocked renders the wire snapshot; caller holds mu.
 func (s *agentState) snapshotLocked() wstypes.QueueStateEvent {
 	ev := wstypes.QueueStateEvent{
-		Items:  make([]wstypes.QueueItem, 0, len(s.pending)),
-		Paused: s.paused,
+		Items: make([]wstypes.QueueItem, 0, len(s.pending)),
+		Held:  s.held,
 	}
 	for _, it := range s.pending {
-		ev.Items = append(ev.Items, queueItemWire(it))
-	}
-	if s.next != nil {
-		n := queueItemWire(s.next)
-		ev.Next = &n
-	}
-	if s.active != nil {
-		ev.Active = &wstypes.QueueActiveItem{
-			ID:            s.active.id,
-			Content:       s.active.content,
-			Kind:          s.active.kind,
-			UserMessageID: s.userMsgID,
+		if it.status == statusPreparing {
+			continue
 		}
+		ev.Items = append(ev.Items, queueItemWire(it))
 	}
 	return ev
 }
@@ -615,23 +765,38 @@ func (s *agentState) stateSnapshot() wstypes.QueueStateEvent {
 }
 
 // runnableLocked reports whether claim() would hand out an item right
-// now: not draining, not halted, no active run, and either a reserved
-// send-now or a FIFO head past the pause gate. claim and the respawn
-// path share this one predicate by construction — two hand-kept
-// copies of "may run" drift (a copy missing the halt gate
-// respawn-loops a halted lane against its reserved item, burning a
-// core and flooding subscribers with lane-status frames). Caller
-// holds s.mu.
+// now: not draining, not halted, no active run, not held, and at least
+// one queued entry. Caller holds s.mu.
 func (s *agentState) runnableLocked() bool {
-	if s.drainingNow() || s.halted || s.active != nil {
+	if s.drainingNow() || s.halted || s.active != nil || s.held {
 		return false
 	}
-	return s.next != nil || (!s.paused && len(s.pending) > 0)
+	for _, it := range s.pending {
+		if it.status == statusQueued {
+			return true
+		}
+	}
+	return false
 }
 
-// queueItemWire renders one waiting item for a snapshot.
+// queueItemWire renders one waiting entry for a snapshot.
 func queueItemWire(it *queuedItem) wstypes.QueueItem {
-	return wstypes.QueueItem{ID: it.id, Content: it.content, Kind: it.kind}
+	var model *wstypes.ModelRef
+	if it.model != nil {
+		model = &wstypes.ModelRef{ID: it.model.ID, ProviderID: it.model.ProviderID}
+	}
+	reason := ""
+	if it.status == statusPaused {
+		reason = it.pauseReason
+	}
+	return wstypes.QueueItem{
+		ID:          it.id,
+		Content:     it.content,
+		Kind:        it.kind,
+		Status:      it.status,
+		PauseReason: reason,
+		Model:       model,
+	}
 }
 
 // activeModelID reports the active item's model id for lane_status;

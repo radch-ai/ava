@@ -120,20 +120,26 @@ func TestCommitAndPublishKeepsCursorOrder(t *testing.T) {
 	}
 }
 
-// Starting an item publishes its committed batch first and the running
-// snapshot second: a client never observes an active item whose durable
-// start it has not applied.
-func TestStartItemPublishesBatchBeforeSnapshot(t *testing.T) {
+// Starting an item publishes its committed lifecycle batch; the claim
+// already published the preparing-hidden snapshot, and startItem adds
+// no queue snapshot of its own.
+func TestStartItemPublishesBatch(t *testing.T) {
 	s := newAgentState("agent-start-order", context.Background(), &sync.WaitGroup{}, zerolog.Nop())
 	client, server := testWSPair(t)
 	s.conns.Add("conn-1", server)
 
 	item, err := testAdmit(s, "A", nil, wstypes.QueueItemKindPrompt)
 	require.NoError(t, err)
-	// The admission snapshot is already out; the claim publishes nothing.
-	require.Equal(t, wstypes.EventTypeQueueState, readPublishedFrame(t, client).Type)
+	admitted := readPublishedFrame(t, client)
+	require.Equal(t, wstypes.EventTypeQueueState, admitted.Type)
+	require.Len(t, eventPayloadLocal[wstypes.QueueStateEvent](t, admitted).Items, 1)
+
 	claim := s.claim()
 	require.NotNil(t, claim)
+	prepared := readPublishedFrame(t, client)
+	require.Equal(t, wstypes.EventTypeQueueState, prepared.Type)
+	require.Empty(t, eventPayloadLocal[wstypes.QueueStateEvent](t, prepared).Items,
+		"the claim hides the preparing entry")
 
 	err = s.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
 		return &backend.ItemStart{UserMessageID: "user-row-1"},
@@ -144,16 +150,11 @@ func TestStartItemPublishesBatchBeforeSnapshot(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	first := readPublishedFrame(t, client)
-	require.Equal(t, wstypes.EventTypeLifecycle, first.Type,
-		"the committed start must precede the running projection, got %v", first.Type)
-
-	second := readPublishedFrame(t, client)
-	require.Equal(t, wstypes.EventTypeQueueState, second.Type)
-	running := eventPayloadLocal[wstypes.QueueStateEvent](t, second)
-	require.NotNil(t, running.Active)
-	require.Equal(t, item.id, running.Active.ID)
-	require.Equal(t, "user-row-1", running.Active.UserMessageID)
+	started := readPublishedFrame(t, client)
+	require.Equal(t, wstypes.EventTypeLifecycle, started.Type,
+		"the committed start must be published after the claim snapshot")
+	batch := eventPayloadLocal[wstypes.LifecycleBatchEvent](t, started)
+	require.Len(t, batch.Events, 1)
 }
 
 // eventPayloadLocal decodes an event's Data into the payload type.

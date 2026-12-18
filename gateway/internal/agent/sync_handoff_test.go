@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,16 +78,20 @@ func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
 	ready := readSyncReady(t, mgr, "agent-join", "conn-2", sc2, c2)
 	llm.OpenGate("mid")
 
-	// The ready frame carries the running item, its current text, and the
-	// sequence that text ends at.
-	require.NotNil(t, ready.Queue.Active)
-	require.Equal(t, itemID, ready.Queue.Active.ID)
-	require.NotEmpty(t, ready.Queue.Active.UserMessageID,
-		"the joiner can render the active run's user row")
+	// The ready frame carries the running item's prefix, with the
+	// persisted user row identity and prompt content, plus the sequence
+	// that text ends at.
 	require.Empty(t, ready.Queue.Items)
-	require.False(t, ready.Queue.Paused)
+	require.False(t, ready.Queue.Held)
+	var userMsgID string
+	require.NoError(t, b.sqlDB.QueryRow(
+		`SELECT user_message_id FROM queue_items WHERE agent_id = 'agent-join' AND id = ?`, itemID).Scan(&userMsgID))
+	require.NotEmpty(t, userMsgID)
 	require.NotNil(t, ready.Prefix)
 	require.Equal(t, itemID, ready.Prefix.ItemID)
+	require.Equal(t, userMsgID, ready.Prefix.UserMessageID,
+		"the joiner can render the running prompt's user row")
+	require.Equal(t, "hi", ready.Prefix.Content)
 	require.Equal(t, "par ", ready.Prefix.Text)
 	require.Equal(t, int64(1), ready.Prefix.LastSeq)
 
@@ -113,8 +116,7 @@ func TestHandOffRefusesStalePosition(t *testing.T) {
 	mgr := stackManager(t, b, nil)
 	_, sc := wsPair(t)
 	// An admission advances the committed head.
-	_, err := mgr.Submit("agent-stale", "hello", nil, "")
-	require.NoError(t, err)
+	require.NoError(t, mgr.Submit("agent-stale", newItemID(), "hello", nil, ""))
 
 	journal := mgr.Journal()
 	_, head, _, err := journal.JournalStatus(context.Background(), "agent-stale")
@@ -142,7 +144,7 @@ func TestHandOffWithoutWorkerSubscribes(t *testing.T) {
 
 	require.Nil(t, agent.Worker(mgr, "agent-nolane"), "the hand-off must not spawn a worker")
 	require.Empty(t, ready.Queue.Items)
-	require.False(t, ready.Queue.Paused)
+	require.False(t, ready.Queue.Held)
 	require.Nil(t, ready.Prefix, "no run is in progress, so there is no prefix")
 	require.Equal(t, 1, agent.ConnCount(mgr, "agent-nolane"))
 }
@@ -231,66 +233,53 @@ func TestHandOffChunkContiguity(t *testing.T) {
 	require.Equal(t, strings.Repeat("x", contiguityChunks), msg.Content)
 }
 
-// A send-now that interrupts a run during its pre-start thread load
-// settles it as a quiet stop with no row written; the worker moves on to
-// the next item's pre-prompt check. A device that synchronizes in that
-// window must not be handed a prefix naming the stopped item.
+// A stop that interrupts a run during its pre-start thread load leaves
+// the entry queued under the hold with no row written; once the worker
+// exits, a joining connection must not be handed a prefix naming the
+// stopped preparation.
 func TestHandOffAfterPreStartStopCarriesNoPrefix(t *testing.T) {
-	llm := newContextMock(t,
-		testprovider.TextStream("resp-1", "final_answer", "never reached"),
-		testprovider.TextStream("resp-2", "final_answer", "second"))
 	b := contextStack(t, "agent-prestop")
-	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sess := testprovidertest.Session(t)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	started := make(chan struct{})
-	entered2 := make(chan struct{})
-	release := make(chan struct{})
-	var loads atomic.Int32
 	replay := func(ctx context.Context, _ string, _ string) (backend.AgentThread, error) {
-		switch loads.Add(1) {
-		case 1:
-			close(started)
-		case 2:
-			close(entered2)
-		}
-		select {
-		case <-release:
-		case <-ctx.Done():
-		}
-		if ctx.Err() != nil {
-			return backend.AgentThread{}, ctx.Err()
-		}
-		return backend.AgentThread{}, nil
+		close(started)
+		<-ctx.Done()
+		return backend.AgentThread{}, ctx.Err()
 	}
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   failFirstStackResolver(b.runs),
+		ResolveModel:   b.runs.ResolveModel,
+		Tools:          b.runs.AgentTools,
 		ActiveThreadID: b.runs.ActiveThreadID,
 		GetAgentThread: replay,
 	}, &journalHook{LifecycleJournal: b.runs})
-	defer close(release)
 
 	c, sc := wsPair(t)
-	_ = c
-	submitStackEntry(t, mgr, "agent-prestop", "conn-1", sc, "hi", &entry)
+	promptID, err := admitItem(t, mgr, "agent-prestop", "conn-1", sc, "hi", &entry, "")
+	require.NoError(t, err)
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
-		t.Fatalf("the run never reached the parked thread load (loads: %d)", loads.Load())
+		t.Fatal("the run never reached the parked thread load")
 	}
-	second := submitStackEntry(t, mgr, "agent-prestop", "conn-1", sc, "second", &entry)
 
-	// Send-now interrupts the first run while it is still loading its
-	// thread, before its durable start.
-	_, err := mgr.SendNow("agent-prestop", second, &entry)
-	require.NoError(t, err)
-	select {
-	case <-entered2:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("the next item's pre-prompt check never ran (loads: %d, states: %v)",
-			loads.Load(), itemStates(t, b.sqlDB, "agent-prestop"))
-	}
+	mgr.Interrupt("agent-prestop")
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return p.Held && len(p.Items) == 1 && p.Items[0].ID == promptID && p.Items[0].Status == "queued"
+	})
+	require.Empty(t, snapshot.Items[0].PauseReason)
+	require.Eventually(t, func() bool {
+		return agent.Worker(mgr, "agent-prestop") == nil
+	}, 2*time.Second, 10*time.Millisecond, "the held queue releases its worker")
+	require.Equal(t, "accepted", itemStates(t, b.sqlDB, "agent-prestop")[promptID])
+	require.Empty(t, storedRows(t, b.sqlDB, "agent-prestop"))
 
 	c2, sc2 := wsPair(t)
 	ready := readSyncReady(t, mgr, "agent-prestop", "conn-2", sc2, c2)
 	require.Nil(t, ready.Prefix, "a stopped pre-start run must not leave a prefix")
+	require.True(t, ready.Queue.Held)
+	require.Len(t, ready.Queue.Items, 1)
+	require.Equal(t, promptID, ready.Queue.Items[0].ID)
+	require.Equal(t, "queued", ready.Queue.Items[0].Status)
 }

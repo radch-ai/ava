@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
@@ -51,6 +50,10 @@ type UserAgentManagerOptions struct {
 type UserAgentManager struct {
 	statesMu sync.RWMutex
 	states   map[string]*agentState
+	// draining is set under statesMu when Drain starts. A state created
+	// after the snapshot is gated before it is returned, so no admission
+	// or claim can escape the manager-level drain.
+	draining bool
 
 	logger         zerolog.Logger
 	resolveModel   ModelResolver
@@ -102,6 +105,9 @@ func (m *UserAgentManager) state(agentID string) *agentState {
 		return s
 	}
 	s = newAgentState(agentID, m.rootCtx, &m.runs, m.logger)
+	if m.draining {
+		s.gateDrain()
+	}
 	s.ensureWorker = func() { m.ensureWorker(s) }
 	m.states[agentID] = s
 	return s
@@ -163,41 +169,84 @@ func (m *UserAgentManager) workerExited(s *agentState, w *UserAgent) {
 // commit through, nil when the binary bound none.
 func (m *UserAgentManager) Journal() LifecycleJournal { return m.journal }
 
-// Submit admits one prompt or command. The durable acceptance commits
-// before the item enters the runtime queue, so a rejected submission
-// writes nothing and an accepted one can never be lost from the journal;
-// the caller answers the requesting connection with queue_result, and
-// subscribers learn of it through the lifecycle feed.
-func (m *UserAgentManager) Submit(agentID, content string, model *apitypes.ModelEntry, kind string) (string, error) {
+// Submit admits one prompt or command under the caller's client-minted
+// item id. The durable acceptance commits before the item enters the
+// runtime queue, so a rejected submission writes nothing and an
+// accepted one can never be lost from the journal; the caller answers
+// the requesting connection with queue_result, and subscribers learn of
+// it through the lifecycle feed.
+func (m *UserAgentManager) Submit(agentID, itemID, content string, model *apitypes.ModelEntry, kind string) error {
 	if kind == "" {
 		kind = wstypes.QueueItemKindPrompt
 	}
 	if m.journal == nil {
-		return "", errors.New("no lifecycle journal configured")
+		return errors.New("no lifecycle journal configured")
 	}
 	s := m.state(agentID)
-	itemID := uuid.NewString()
-	item, err := s.admit(itemID, content, model, kind, func(ctx context.Context) (*backend.JournalBatch, error) {
+	_, err := s.admit(itemID, content, model, kind, func(ctx context.Context) (*backend.JournalBatch, error) {
 		return m.journal.AcceptItem(ctx, agentID, itemID, content, kind, model)
 	})
-	if err != nil {
-		return "", err
-	}
-	return item.id, nil
+	return err
 }
 
-// SendNow promotes one pending item to run next, carrying the
-// caller's current model selection: a paused queue rebinds its
-// failed-model entries to it, a healthy queue ignores it. The
-// gateway maps the error to a rejected queue_result; the queue
-// mutates only on success.
-func (m *UserAgentManager) SendNow(agentID, itemID string, model *apitypes.ModelEntry) (string, error) {
-	s := m.state(agentID)
-	item, err := s.sendNow(itemID, model)
-	if err != nil {
-		return "", err
+// SendNow moves one queued entry to the front, clears the stop hold,
+// interrupts the active run, and wakes the worker. The gateway maps
+// the error to a rejected queue_result; the queue mutates only on
+// success.
+func (m *UserAgentManager) SendNow(agentID, itemID string) error {
+	return m.state(agentID).sendNow(itemID)
+}
+
+// EditBegin pauses one queued or paused entry for editing; a preparing
+// entry is rejected.
+func (m *UserAgentManager) EditBegin(agentID, itemID string) error {
+	return m.state(agentID).editBegin(itemID)
+}
+
+// errEditUpdateFailed is the stable user-facing rejection for an edit
+// whose durable update failed; the detailed cause is logged separately.
+var errEditUpdateFailed = errors.New("could not save the edit; try again")
+
+// EditUpdate replaces one paused entry's durable and runtime content,
+// kind, and model, then marks it queued and wakes the worker.
+func (m *UserAgentManager) EditUpdate(agentID, itemID, content, kind string, model *apitypes.ModelEntry) error {
+	if kind == "" {
+		kind = wstypes.QueueItemKindPrompt
 	}
-	return item.id, nil
+	if m.journal == nil {
+		m.logger.Error().Str("agent_id", agentID).Str("item_id", itemID).Msg("edit_update: no lifecycle journal configured")
+		return errEditUpdateFailed
+	}
+	s := m.state(agentID)
+	return s.editUpdate(itemID, content, kind, model, func(ctx context.Context) error {
+		if err := m.journal.UpdateAcceptedItem(ctx, agentID, itemID, content, kind, model); err != nil {
+			m.logger.Error().Err(err).Str("agent_id", agentID).Str("item_id", itemID).Msg("save accepted edit")
+			return errEditUpdateFailed
+		}
+		return nil
+	})
+}
+
+// ReplyQueueResult answers one mutating frame on its requesting
+// connection. It rides that connection's outbound queue after any
+// queue_state or lifecycle frames the mutation enqueued, so the client
+// applies the mutation's snapshot before its acknowledgement.
+func (m *UserAgentManager) ReplyQueueResult(agentID, connID, itemID string, queueErr error) error {
+	result := wstypes.QueueResultEvent{ItemID: itemID}
+	if queueErr != nil {
+		result.Error = queueErr.Error()
+	} else {
+		result.Accepted = true
+	}
+	s, ok := m.peek(agentID)
+	if !ok {
+		return errors.New("agent state not found")
+	}
+	return s.conns.WriteJSONTo(connID, wstypes.Event{
+		Type:    wstypes.EventTypeQueueResult,
+		AgentID: agentID,
+		Data:    result,
+	})
 }
 
 // HandOff finishes one connection's synchronization: under the agent's
@@ -263,9 +312,10 @@ func (m *UserAgentManager) peek(agentID string) (*agentState, bool) {
 	return s, ok
 }
 
-// Interrupt is the Stop button: cancel the active item, if any, and
-// hold the queue behind it — waiting work pauses instead of running
-// on. Send-now's own interrupt never arms the gate.
+// Interrupt is the Stop button: cancel the active item, if any, and,
+// while waiting work remains, set the lane hold so nothing is claimed
+// until an accepted prompt, send-now, or edit_update clears it. Send-now's
+// own interrupt never sets the hold.
 func (m *UserAgentManager) Interrupt(agentID string) {
 	if s, ok := m.peek(agentID); ok {
 		s.stopNow()
@@ -291,27 +341,45 @@ func (m *UserAgentManager) RemoveConn(agentID, connID string) {
 // process; transcript retention belongs to the backend and durable
 // storage rebuilds it.
 func (m *UserAgentManager) Drain(timeout time.Duration) {
-	m.statesMu.RLock()
+	m.statesMu.Lock()
+	m.draining = true
 	states := make([]*agentState, 0, len(m.states))
 	for _, s := range m.states {
+		s.gateDrain()
 		states = append(states, s)
 	}
-	m.statesMu.RUnlock()
+	m.statesMu.Unlock()
 
 	for _, s := range states {
-		s.beginDrain()
 		s.interruptActive()
 	}
-	// Every claim settles exactly one finish, so the wait ends as soon
-	// as the last interrupted run has persisted — no polling.
-	done := make(chan struct{})
+	// Wait for any admission already inside the publication boundary so
+	// it cannot commit after Drain returns, and for every interrupted
+	// run to settle, under the same bounded timeout.
+	beginDrained := make(chan struct{})
+	go func() {
+		for _, s := range states {
+			s.beginDrain()
+		}
+		close(beginDrained)
+	}()
+	settled := make(chan struct{})
 	go func() {
 		m.runs.Wait()
-		close(done)
+		close(settled)
 	}()
-	select {
-	case <-done:
-	case <-time.After(timeout):
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for beginDrained != nil || settled != nil {
+		select {
+		case <-beginDrained:
+			beginDrained = nil
+		case <-settled:
+			settled = nil
+		case <-timer.C:
+			m.rootCancel()
+			return
+		}
 	}
 	m.rootCancel()
 }

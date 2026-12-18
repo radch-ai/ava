@@ -1,3 +1,4 @@
+import { tick } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
@@ -5,12 +6,14 @@ import type {
 	AgentSocketEvent,
 	AgentSocketState,
 	AgentThread,
-	LifecycleEvent
+	LifecycleEvent,
+	QueueOperation
 } from '#lib/services/agent'
 import {
 	type AgentConfigWithIdentity,
 	SUPERAGENT_AGENT
 } from '#lib/types/agent'
+import type { QueueItem } from '#lib/types/gen/wstypes.gen'
 import AgentPageTestWrapper from './AgentPageTestWrapper.svelte'
 
 vi.mock('#lib/services/api', () => ({
@@ -27,6 +30,10 @@ vi.mock('#lib/services/api', () => ({
 									{ id: 'gpt-4o', providerId: 'p-1' },
 									{ id: 'gpt-4o-mini', providerId: 'p-1' }
 								]
+							},
+							{
+								providerName: 'Queue',
+								models: [{ id: 'm1', providerId: 'p1' }]
 							}
 						]
 					}
@@ -39,22 +46,12 @@ vi.mock('#lib/services/api', () => ({
 const acceptedOp = { accepted: true, itemId: 'q-test' }
 const socketMock = {
 	sendPrompt: vi.fn((content: string) => {
-		// The gateway's claim snapshot after admission shows the item
-		// running, and the start commits the user row into the thread:
-		// the page's echo hangs off those, exactly as the server
-		// orders them.
+		// The claim hides the item from the queue and the start commits
+		// the user row into the thread: the page's echo hangs off that
+		// lifecycle event, exactly as the server orders them.
 		capturedOnEvent?.({
 			type: 'queue_state',
-			data: {
-				items: [],
-				paused: false,
-				active: {
-					id: 'q-test',
-					content,
-					kind: 'prompt',
-					user_message_id: 'stored-u'
-				}
-			}
+			data: { items: [], held: false }
 		})
 		sendLifecycle({
 			kind: 'item_started',
@@ -65,11 +62,31 @@ const socketMock = {
 		})
 		return Promise.resolve(acceptedOp)
 	}),
-	sendNow: vi.fn((_itemId: string, _selection: unknown) =>
-		Promise.resolve(acceptedOp)
+	sendNow: vi.fn((_itemId: string) => Promise.resolve(acceptedOp)),
+	editBegin: vi.fn((_itemId: string) => Promise.resolve(acceptedOp)),
+	editUpdate: vi.fn(
+		(
+			_itemId: string,
+			_content: string,
+			_selection: unknown
+		): Promise<QueueOperation> => Promise.resolve(acceptedOp)
 	),
 	sendInterrupt: vi.fn(),
 	close: vi.fn()
+}
+/** Makes the next edit_begin acknowledgement follow its paused snapshot,
+ * as the gateway orders them on the connection. */
+function respondWithPaused(item: QueueItem) {
+	socketMock.editBegin.mockImplementationOnce(() => {
+		capturedOnEvent?.({
+			type: 'queue_state',
+			data: {
+				items: [{ ...item, status: 'paused', pause_reason: 'editing' }],
+				held: false
+			}
+		})
+		return Promise.resolve(acceptedOp)
+	})
 }
 let capturedOnEvent: ((event: AgentSocketEvent) => void) | undefined
 let capturedOnState: ((state: AgentSocketState) => void) | undefined
@@ -186,18 +203,14 @@ function sendChunk(id: string, delta: string, seq: number) {
 /** Ends the handshake: the runtime hand-off replaces the queue
  * projection and the live tail, and the socket goes live. */
 function sendSyncReady(
-	queue: {
-		items?: Array<{ id: string; content: string; kind: string }>
-		active?: {
-			id: string
-			content: string
-			kind: string
-			user_message_id?: string
-		} | null
-		next?: { id: string; content: string; kind: string }
-		paused?: boolean
-	} = {},
-	prefix?: { item_id: string; text: string; last_seq: number },
+	queue: { items?: QueueItem[]; held?: boolean } = {},
+	prefix?: {
+		item_id: string
+		user_message_id?: string
+		content?: string
+		text: string
+		last_seq: number
+	},
 	lane?: {
 		active: boolean
 		working: boolean
@@ -213,9 +226,7 @@ function sendSyncReady(
 			cursor: `v1:test:${lifecyclePos}`,
 			queue: {
 				items: queue.items ?? [],
-				paused: queue.paused ?? false,
-				active: queue.active ?? undefined,
-				next: queue.next
+				held: queue.held ?? false
 			},
 			lane: lane ?? {
 				active: false,
@@ -761,7 +772,8 @@ describe('AgentPage (superagent branch)', () => {
 			await vi.waitFor(() => {
 				expect(socketMock.sendPrompt).toHaveBeenCalledWith(
 					'hello over ws',
-					null
+					null,
+					expect.any(String)
 				)
 			})
 			// The lane needs no resync request anymore: readiness is the
@@ -832,7 +844,7 @@ describe('AgentPage (superagent branch)', () => {
 				.toBeVisible()
 		})
 
-		it('counts the send-now reservation in the lane strip', async () => {
+		it('counts waiting queue entries in the lane strip', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			const textarea = page.getByPlaceholder('Enter your query!')
 			await textarea.click()
@@ -850,13 +862,25 @@ describe('AgentPage (superagent branch)', () => {
 				}
 			})
 
-			// Waiting rows are pending plus the pinned reservation.
+			// Waiting rows are every queued or paused entry in the snapshot.
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
-					items: [{ id: 'q-1', content: 'first waiting', kind: 'prompt' }],
-					next: { id: 'q-2', content: 'second waiting', kind: 'prompt' },
-					paused: false
+					items: [
+						{
+							id: 'q-1',
+							content: 'first waiting',
+							kind: 'prompt',
+							status: 'queued'
+						},
+						{
+							id: 'q-2',
+							content: 'second waiting',
+							kind: 'prompt',
+							status: 'queued'
+						}
+					],
+					held: false
 				}
 			})
 			await expect.element(page.getByText(/queue 2/)).toBeVisible()
@@ -879,13 +903,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					active: {
-						id: 'q-2',
-						content: 'second waiting',
-						kind: 'prompt',
-						user_message_id: 'u-2'
-					},
-					paused: false
+					held: false
 				}
 			})
 			await expect.element(page.getByText(/queue 0/)).toBeVisible()
@@ -1214,7 +1232,7 @@ describe('AgentPage (superagent branch)', () => {
 			})
 		})
 
-		it('returns the send button when working clears', async () => {
+		it('hides Stop and returns Send when lane_status.working clears alone', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			const textarea = page.getByPlaceholder('Enter your query!')
 			await textarea.click()
@@ -1244,12 +1262,6 @@ describe('AgentPage (superagent branch)', () => {
 					model: ''
 				}
 			})
-			// The settle snapshot clears the claim, as the gateway
-			// publishes it when the run finishes.
-			capturedOnEvent?.({
-				type: 'queue_state',
-				data: { items: [], paused: false }
-			})
 			await expect
 				.element(page.getByRole('button', { name: 'Stop' }))
 				.not.toBeInTheDocument()
@@ -1267,10 +1279,20 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [
-						{ id: 'q-1', content: 'first waiting', kind: 'prompt' },
-						{ id: 'q-2', content: 'second waiting', kind: 'prompt' }
+						{
+							id: 'q-1',
+							content: 'first waiting',
+							kind: 'prompt',
+							status: 'queued'
+						},
+						{
+							id: 'q-2',
+							content: 'second waiting',
+							kind: 'prompt',
+							status: 'queued'
+						}
 					],
-					paused: false
+					held: false
 				}
 			})
 
@@ -1299,63 +1321,447 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [
-						{ id: 'q-1', content: 'first waiting', kind: 'prompt' },
-						{ id: 'q-2', content: 'second waiting', kind: 'prompt' }
+						{
+							id: 'q-1',
+							content: 'first waiting',
+							kind: 'prompt',
+							status: 'queued'
+						},
+						{
+							id: 'q-2',
+							content: 'second waiting',
+							kind: 'prompt',
+							status: 'queued'
+						}
 					],
-					paused: false
+					held: false
 				}
 			})
 
 			await page
-				.getByRole('button', { name: /send immediately/i })
+				.getByRole('button', { name: /send now/i })
 				.nth(1)
 				.click()
 
 			await vi.waitFor(() => {
-				expect(socketMock.sendNow).toHaveBeenCalledWith('q-2', null)
+				expect(socketMock.sendNow).toHaveBeenCalledWith('q-2')
 			})
 		})
 
-		it('shows the paused label with waiting work and hides the block without it', async () => {
+		it('replaces a repeated pre-start failure bubble after editing the paused entry', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
+			const paused: QueueItem = {
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'paused',
+				pause_reason: 'model failed',
+				model: null
+			}
 			capturedOnEvent?.({
 				type: 'queue_state',
-				data: {
-					items: [{ id: 'q-1', content: 'waiting', kind: 'prompt' }],
-					paused: true
-				}
+				data: { items: [paused], held: false }
 			})
-
-			await expect
-				.element(
-					page.getByText(/^Paused — choose Send immediately to continue\.$/)
-				)
-				.toBeVisible()
-
-			// The queue block exists only with waiting work — an empty,
-			// unpaused snapshot removes it whole, label included.
 			capturedOnEvent?.({
-				type: 'queue_state',
-				data: { items: [], paused: false }
+				type: 'error',
+				data: { run_id: 'q-1', message: 'model unavailable' }
 			})
+			await expect.element(page.getByText('model unavailable')).toBeVisible()
+
+			respondWithPaused(paused)
+			await page.getByRole('button', { name: 'Edit and resend' }).click()
 			await vi.waitFor(() => {
-				expect(
-					page
-						.getByText(/^Paused — choose Send immediately to continue\.$/)
-						.elements()
-				).toHaveLength(0)
+				expect(socketMock.editBegin).toHaveBeenCalledWith('q-1')
 			})
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+			await textarea.fill('edited text')
+			await userEvent.type(textarea, '{Enter}')
+			await vi.waitFor(() => {
+				expect(socketMock.editUpdate).toHaveBeenCalledWith(
+					'q-1',
+					'edited text',
+					null
+				)
+			})
+
+			// The retried entry fails before StartItem again: its old
+			// transient bubble is replaced, not stacked.
+			capturedOnEvent?.({
+				type: 'error',
+				data: { run_id: 'q-1', message: 'model unavailable' }
+			})
+			await tick()
+			expect(page.getByText('model unavailable').elements()).toHaveLength(1)
 		})
 
-		it('shows the in-stream compacting marker and disables send-now while compacting', async () => {
+		it('loads a queue entry into the composer and submits edit_update instead of a prompt', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
 					items: [
-						{ id: 'q-1', content: 'waiting behind compaction', kind: 'prompt' }
+						{
+							id: 'q-1',
+							content: 'original text',
+							kind: 'prompt',
+							status: 'queued',
+							model: { id: 'm1', provider_id: 'p1' }
+						}
 					],
-					paused: false
+					held: false
+				}
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused({
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: { id: 'm1', provider_id: 'p1' }
+			})
+
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			await vi.waitFor(() => {
+				expect(socketMock.editBegin).toHaveBeenCalledWith('q-1')
+			})
+
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+			await textarea.fill('edited text')
+			await userEvent.type(textarea, '{Enter}')
+
+			await vi.waitFor(() => {
+				expect(socketMock.editUpdate).toHaveBeenCalledWith(
+					'q-1',
+					'edited text',
+					{ id: 'm1', providerId: 'p1' }
+				)
+			})
+			expect(socketMock.sendPrompt).not.toHaveBeenCalled()
+		})
+
+		it('submits an edit with the Send button while the lane is working', async () => {
+			render(AgentPageTestWrapper, { data: createMockData() })
+			capturedOnEvent?.({
+				type: 'lane_status',
+				data: {
+					active: true,
+					working: true,
+					compacting: false,
+					reasoning: false,
+					model: ''
+				}
+			})
+			const item: QueueItem = {
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: { id: 'm1', provider_id: 'p1' }
+			}
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: { items: [item], held: false }
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused(item)
+
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			await expect
+				.element(page.getByRole('button', { name: /^Send$/ }))
+				.toBeVisible()
+			const stop = page.getByRole('button', { name: 'Stop' })
+			await expect.element(stop).toBeVisible()
+			await stop.click()
+			await vi.waitFor(() => {
+				expect(socketMock.sendInterrupt).toHaveBeenCalledTimes(1)
+			})
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+			await textarea.fill('edited while busy')
+			await page.getByRole('button', { name: /^Send$/ }).click()
+
+			await vi.waitFor(() => {
+				expect(socketMock.editUpdate).toHaveBeenCalledWith(
+					'q-1',
+					'edited while busy',
+					{ id: 'm1', providerId: 'p1' }
+				)
+			})
+			expect(socketMock.sendPrompt).not.toHaveBeenCalled()
+		})
+
+		it('keeps the draft when clicking edit on the entry already being edited', async () => {
+			render(AgentPageTestWrapper, { data: createMockData() })
+			socketMock.editBegin.mockClear()
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'original text',
+							kind: 'prompt',
+							status: 'queued',
+							model: null
+						}
+					],
+					held: false
+				}
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused({
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: null
+			})
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+			await textarea.fill('edited text')
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+
+			expect(socketMock.editBegin).toHaveBeenCalledTimes(1)
+			await expect.element(textarea).toHaveValue('edited text')
+		})
+
+		it('keeps an edit-loaded draft when edit_update is rejected', async () => {
+			render(AgentPageTestWrapper, { data: createMockData() })
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'original text',
+							kind: 'prompt',
+							status: 'queued',
+							model: null
+						}
+					],
+					held: false
+				}
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused({
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: null
+			})
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+
+			socketMock.editUpdate.mockResolvedValueOnce({
+				accepted: false,
+				error: 'item is not paused'
+			})
+			await textarea.fill('edited text')
+			await userEvent.type(textarea, '{Enter}')
+
+			await vi.waitFor(() => {
+				expect(socketMock.editUpdate).toHaveBeenCalledWith(
+					'q-1',
+					'edited text',
+					null
+				)
+			})
+			await expect.element(textarea).toHaveValue('edited text')
+			expect(socketMock.sendPrompt).not.toHaveBeenCalled()
+		})
+
+		it('keeps text typed while an edit_update is in flight', async () => {
+			render(AgentPageTestWrapper, { data: createMockData() })
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'original text',
+							kind: 'prompt',
+							status: 'queued',
+							model: null
+						}
+					],
+					held: false
+				}
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused({
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: null
+			})
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+
+			const updateGate = Promise.withResolvers<QueueOperation>()
+			socketMock.editUpdate.mockImplementationOnce(() => updateGate.promise)
+			await textarea.fill('edited text')
+			await userEvent.type(textarea, '{Enter}')
+			await vi.waitFor(() => {
+				expect(socketMock.editUpdate).toHaveBeenCalledWith(
+					'q-1',
+					'edited text',
+					null
+				)
+			})
+
+			await userEvent.type(textarea, ' plus')
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'edited text',
+							kind: 'prompt',
+							status: 'queued',
+							model: null
+						}
+					],
+					held: false
+				}
+			})
+			updateGate.resolve({ accepted: true, itemId: 'q-1' })
+
+			await expect.element(textarea).toHaveValue('edited text plus')
+			expect(socketMock.sendPrompt).not.toHaveBeenCalled()
+		})
+
+		it('clears an edit-loaded draft when the edit session is lost', async () => {
+			render(AgentPageTestWrapper, { data: createMockData() })
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'original text',
+							kind: 'prompt',
+							status: 'queued'
+						}
+					],
+					held: false
+				}
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused({
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued'
+			})
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+
+			// The edited entry vanishes: the store clears editingItemId,
+			// and the page must drop the loaded draft with it.
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: { items: [], held: false }
+			})
+			await expect.element(textarea).toHaveValue('')
+			await userEvent.type(textarea, '{Enter}')
+			expect(socketMock.sendPrompt).not.toHaveBeenCalled()
+			expect(socketMock.editUpdate).not.toHaveBeenCalled()
+		})
+
+		it('clears an edit-loaded draft on an in-place agent switch', async () => {
+			const first = render(AgentPageTestWrapper, { data: createMockData() })
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'original text',
+							kind: 'prompt',
+							status: 'queued'
+						}
+					],
+					held: false
+				}
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused({
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued'
+			})
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			const textarea = page.getByPlaceholder('Enter your query!')
+			await expect.element(textarea).toHaveValue('original text')
+
+			await first.rerender({
+				data: createMockData({
+					agent: { id: 'other-agent', name: 'Other', icon: 'bot' }
+				})
+			})
+			await expect.element(textarea).toHaveValue('')
+			await userEvent.type(textarea, '{Enter}')
+			expect(socketMock.sendPrompt).not.toHaveBeenCalled()
+			expect(socketMock.editUpdate).not.toHaveBeenCalled()
+		})
+
+		it('shows the held line with waiting work and hides the block without it', async () => {
+			render(AgentPageTestWrapper, { data: createMockData() })
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'waiting',
+							kind: 'prompt',
+							status: 'paused',
+							pause_reason: 'model failed'
+						}
+					],
+					held: true
+				}
+			})
+
+			const hold =
+				'Held — send a prompt or use send on a queued entry to continue.'
+			await expect.element(page.getByText(hold)).toBeVisible()
+
+			// The queue block exists only with waiting work — an empty
+			// snapshot removes it whole, hold line included.
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: { items: [], held: false }
+			})
+			await vi.waitFor(() => {
+				expect(page.getByText(hold).elements()).toHaveLength(0)
+			})
+		})
+
+		it('shows the in-stream compacting marker while send-now stays enabled', async () => {
+			render(AgentPageTestWrapper, { data: createMockData() })
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: {
+					items: [
+						{
+							id: 'q-1',
+							content: 'waiting behind compaction',
+							kind: 'prompt',
+							status: 'queued'
+						}
+					],
+					held: false
 				}
 			})
 			capturedOnState?.('live')
@@ -1372,11 +1778,11 @@ describe('AgentPage (superagent branch)', () => {
 
 			await expect.element(page.getByText('Compacting')).toBeVisible()
 			await expect
-				.element(page.getByRole('button', { name: /send immediately/i }))
-				.toBeDisabled()
+				.element(page.getByRole('button', { name: /send now/i }))
+				.toBeEnabled()
 
-			// The marker and the disable ride the flag: clearing it
-			// restores the actions and drops the marker.
+			// Clearing the flag drops the marker and leaves the action
+			// enabled.
 			capturedOnEvent?.({
 				type: 'lane_status',
 				data: {
@@ -1391,7 +1797,7 @@ describe('AgentPage (superagent branch)', () => {
 				expect(page.getByText('Compacting').elements()).toHaveLength(0)
 			})
 			await expect
-				.element(page.getByRole('button', { name: /send immediately/i }))
+				.element(page.getByRole('button', { name: /send now/i }))
 				.toBeEnabled()
 		})
 
@@ -1400,8 +1806,15 @@ describe('AgentPage (superagent branch)', () => {
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
-					items: [{ id: 'q-1', content: 'about to run', kind: 'prompt' }],
-					paused: false
+					items: [
+						{
+							id: 'q-1',
+							content: 'about to run',
+							kind: 'prompt',
+							status: 'queued'
+						}
+					],
+					held: false
 				}
 			})
 			await expect.element(page.getByText('about to run')).toBeVisible()
@@ -1410,45 +1823,40 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'q-1',
-						content: 'about to run',
-						kind: 'prompt',
-						user_message_id: 'u-1'
-					}
+					held: false
 				}
 			})
 			await vi.waitFor(() => {
-				expect(page.getByText('about to run').elements()).toHaveLength(1)
+				expect(page.getByText('about to run').elements()).toHaveLength(0)
 			})
 		})
 
-		it('retires the waiting row when the claim snapshot arrives', async () => {
+		it('hides the preparing entry until item_started commits the user row', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
-					items: [{ id: 'q-1', content: 'claimed already', kind: 'prompt' }],
-					paused: false
+					items: [
+						{
+							id: 'q-1',
+							content: 'claimed already',
+							kind: 'prompt',
+							status: 'queued'
+						}
+					],
+					held: false
 				}
 			})
 			await expect.element(page.getByText('claimed already')).toBeVisible()
 
-			// The claim snapshot is the queue's whole truth: the item
-			// leaves the waiting list for the running projection, and the
-			// start commits its user row into the transcript.
+			// The claim snapshot hides the preparing entry from the queue,
+			// and the start lifecycle event commits its user row into the
+			// transcript.
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'q-1',
-						content: 'claimed already',
-						kind: 'prompt',
-						user_message_id: 'u-1'
-					}
+					held: false
 				}
 			})
 			sendLifecycle({
@@ -1475,9 +1883,14 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [
-						{ id: 'q-1', content: 'belongs to the old lane', kind: 'prompt' }
+						{
+							id: 'q-1',
+							content: 'belongs to the old lane',
+							kind: 'prompt',
+							status: 'queued'
+						}
 					],
-					paused: false
+					held: false
 				}
 			})
 			capturedOnEvent?.({
@@ -1510,72 +1923,35 @@ describe('AgentPage (superagent branch)', () => {
 			expect(page.getByText('old lane text').elements()).toHaveLength(0)
 		})
 
-		it('renders the reserved item as a pinned action-less next row', async () => {
-			render(AgentPageTestWrapper, { data: createMockData() })
-			capturedOnEvent?.({
-				type: 'queue_state',
-				data: {
-					items: [{ id: 'q-1', content: 'still waiting', kind: 'prompt' }],
-					next: { id: 'n-1', content: 'chosen next', kind: 'prompt' },
-					paused: false
-				}
-			})
-
-			// The reservation stays visible, pinned above the waiting
-			// items, with no send-now control of its own.
-			await expect.element(page.getByText('chosen next')).toBeVisible()
-			const reserved = await page.getByText('chosen next').element()
-			const reservedRow = reserved.closest('li')
-			expect(reservedRow?.querySelector('button')).toBeNull()
-
-			// The claim snapshot retires the pinned row: the item
-			// leaves the queue surface for its transcript user row.
-			capturedOnEvent?.({
-				type: 'queue_state',
-				data: {
-					items: [{ id: 'q-1', content: 'still waiting', kind: 'prompt' }],
-					active: {
-						id: 'n-1',
-						content: 'chosen next',
-						kind: 'prompt',
-						user_message_id: 'u-next'
-					},
-					paused: false
-				}
-			})
-			const queueList = await page
-				.getByRole('list', { name: 'Pending prompts' })
-				.element()
-			await vi.waitFor(() => {
-				expect(queueList.textContent ?? '').not.toContain('chosen next')
-			})
-		})
-
-		it('shows the user row the moment the claim snapshot arrives', async () => {
+		it('shows the user row when item_started commits it', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			const textarea = page.getByPlaceholder('Enter your query!')
 			await textarea.click()
 			await userEvent.type(textarea, 'queue me then run{Enter}')
 
-			// The mock replays the claim-shaped snapshot the gateway
-			// now publishes at claim time; the row exists before any
-			// message chunk is fed.
+			// The mock follows the gateway order: the claim hides the
+			// preparing entry with an empty queue snapshot, then item_started
+			// commits the user row before any message chunk is fed.
 			await expect.element(page.getByText('queue me then run')).toBeVisible()
 		})
 
-		it('swaps Send for Stop while a queue item executes, without lane_status', async () => {
+		it('shows Stop from lane_status.working alone while no queue item is projected', async () => {
 			render(AgentPageTestWrapper, { data: createMockData() })
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'q-1',
-						content: 'running',
-						kind: 'prompt',
-						user_message_id: 'u-1'
-					}
+					held: false
+				}
+			})
+			capturedOnEvent?.({
+				type: 'lane_status',
+				data: {
+					active: true,
+					working: true,
+					compacting: false,
+					reasoning: false,
+					model: ''
 				}
 			})
 
@@ -1592,8 +1968,16 @@ describe('AgentPage (superagent branch)', () => {
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
-					items: [{ id: 'q-1', content: 'held by pause', kind: 'prompt' }],
-					paused: true
+					items: [
+						{
+							id: 'q-1',
+							content: 'held by pause',
+							kind: 'prompt',
+							status: 'paused',
+							pause_reason: 'model failed'
+						}
+					],
+					held: false
 				}
 			})
 
@@ -1704,22 +2088,35 @@ describe('AgentPage (superagent branch)', () => {
 			capturedOnEvent?.({
 				type: 'queue_state',
 				data: {
-					items: [{ id: 'q-stale', content: 'stale waiting', kind: 'prompt' }],
-					paused: false
+					items: [
+						{
+							id: 'q-stale',
+							content: 'stale waiting',
+							kind: 'prompt',
+							status: 'queued'
+						}
+					],
+					held: false
 				}
 			})
 			await expect.element(page.getByText('stale waiting')).toBeVisible()
 
 			sendSyncReady(
+				{},
 				{
-					active: {
-						id: 'q-live',
-						content: 'running prompt',
-						kind: 'prompt',
-						user_message_id: 'u-live'
-					}
+					item_id: 'q-live',
+					user_message_id: 'u-live',
+					content: 'running prompt',
+					text: 'partial ',
+					last_seq: 2
 				},
-				{ item_id: 'q-live', text: 'partial ', last_seq: 2 }
+				{
+					active: true,
+					working: true,
+					compacting: false,
+					reasoning: false,
+					model: ''
+				}
 			)
 
 			// The hand-off replaces the queue wholesale — the stale
@@ -1742,6 +2139,54 @@ describe('AgentPage (superagent branch)', () => {
 			await expect
 				.element(page.getByRole('button', { name: 'Stop' }))
 				.toBeVisible()
+		})
+
+		it('keeps a stored prefix user row above committed rows after reconnect', async () => {
+			const { container } = render(AgentPageTestWrapper, {
+				data: createMockData({
+					thread: {
+						threadId: 'thread-1',
+						items: [
+							row('u-live', 'user', 'running prompt'),
+							toolRow('tool-1', 'q-live', 'call-1', 'web_search', '{}', 'done')
+						],
+						nextCursor: null
+					}
+				})
+			})
+			sendSyncReady(
+				{},
+				{
+					item_id: 'q-live',
+					user_message_id: 'u-live',
+					content: 'running prompt',
+					text: 'partial answer',
+					last_seq: 2
+				},
+				{
+					active: true,
+					working: true,
+					compacting: false,
+					reasoning: false,
+					model: ''
+				}
+			)
+
+			await expect
+				.element(page.getByText('partial answer', { exact: true }))
+				.toBeVisible()
+			await vi.waitFor(() => {
+				const texts = rowTexts(container)
+				const userIdx = texts.findIndex((t) => t.includes('running prompt'))
+				const toolIdx = texts.findIndex((t) => t.includes('web_search'))
+				const answerIdx = texts.findIndex((t) => t.includes('partial'))
+				expect(userIdx).toBeGreaterThanOrEqual(0)
+				expect(toolIdx).toBeGreaterThan(userIdx)
+				expect(answerIdx).toBeGreaterThan(toolIdx)
+			})
+			expect(
+				page.getByText('running prompt', { exact: true }).elements()
+			).toHaveLength(1)
 		})
 
 		it('rehydrates the compacting pulse after a mid-compaction reconnect', async () => {
@@ -1839,13 +2284,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'run-1',
-						content: 'old prompt',
-						kind: 'prompt',
-						user_message_id: 'm-1'
-					}
+					held: false
 				}
 			})
 			sendLifecycle({
@@ -1877,16 +2316,27 @@ describe('AgentPage (superagent branch)', () => {
 
 			capturedOnEvent?.({
 				type: 'queue_state',
+				data: { items: [], held: false }
+			})
+			capturedOnEvent?.({
+				type: 'lane_status',
 				data: {
-					items: [],
-					paused: false,
-					active: { id: 'cmd-1', content: '/new', kind: 'new_thread' }
+					active: true,
+					working: true,
+					compacting: false,
+					reasoning: false,
+					model: ''
 				}
+			})
+			sendLifecycle({
+				kind: 'item_started',
+				itemId: 'cmd-1',
+				itemKind: 'new_thread',
+				threadId: 'thread-1'
 			})
 
 			await vi.waitFor(() => {
-				// The command renders as a queue row, never as a prompt
-				// in the transcript.
+				// The command's start renders no prompt row in the transcript.
 				expect(page.getByText('/new').elements()).toHaveLength(0)
 			})
 			await expect
@@ -1939,13 +2389,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'run-1',
-						content: 'one prompt',
-						kind: 'prompt',
-						user_message_id: 'u-1'
-					}
+					held: false
 				}
 			})
 			sendLifecycle(
@@ -1963,7 +2407,7 @@ describe('AgentPage (superagent branch)', () => {
 			)
 			capturedOnEvent?.({
 				type: 'queue_state',
-				data: { items: [], paused: false }
+				data: { items: [], held: false }
 			})
 
 			await vi.waitFor(() => {
@@ -2120,14 +2564,13 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: { id: 'cmd-1', content: '/new', kind: 'new_thread' }
+					held: false
 				}
 			})
 			sendLifecycle(threadChanged('thread-2', 'thread-1'))
 			capturedOnEvent?.({
 				type: 'queue_state',
-				data: { items: [], paused: false }
+				data: { items: [], held: false }
 			})
 
 			// The command's artifact is the divider event; only the
@@ -2155,13 +2598,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'run-1',
-						content: 'old prompt',
-						kind: 'prompt',
-						user_message_id: 'm-1'
-					}
+					held: false
 				}
 			})
 			sendLifecycle({
@@ -2196,13 +2633,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'run-2',
-						content: 'next prompt',
-						kind: 'prompt',
-						user_message_id: 'u-9'
-					}
+					held: false
 				}
 			})
 			sendLifecycle(
@@ -2252,13 +2683,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'run-1',
-						content: 'ask T2',
-						kind: 'prompt',
-						user_message_id: 'm-2'
-					}
+					held: false
 				}
 			})
 			sendLifecycle({
@@ -2301,13 +2726,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'run-2',
-						content: 'next prompt',
-						kind: 'prompt',
-						user_message_id: 'u-9'
-					}
+					held: false
 				}
 			})
 			sendLifecycle(
@@ -2388,13 +2807,7 @@ describe('AgentPage (superagent branch)', () => {
 				type: 'queue_state',
 				data: {
 					items: [],
-					paused: false,
-					active: {
-						id: 'run-1',
-						content: 'old prompt',
-						kind: 'prompt',
-						user_message_id: 'm-1'
-					}
+					held: false
 				}
 			})
 			sendLifecycle({
@@ -2565,11 +2978,95 @@ describe('AgentPage (superagent branch)', () => {
 			await userEvent.type(textarea, 'hello{Enter}')
 
 			await vi.waitFor(() => {
-				expect(socketMock.sendPrompt).toHaveBeenCalledWith('hello', {
-					id: 'gpt-4o-mini',
-					providerId: 'p-1'
-				})
+				expect(socketMock.sendPrompt).toHaveBeenCalledWith(
+					'hello',
+					{
+						id: 'gpt-4o-mini',
+						providerId: 'p-1'
+					},
+					expect.any(String)
+				)
 			})
+		})
+
+		it('does not overwrite the saved model when loading a queue entry for edit', async () => {
+			const saved = JSON.stringify({ id: 'gpt-4o', providerId: 'p-1' })
+			localStorage.setItem(storageKey, saved)
+			render(AgentPageTestWrapper, { data: createMockData() })
+			const item: QueueItem = {
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: { id: 'gpt-4o-mini', provider_id: 'p-1' }
+			}
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: { items: [item], held: false }
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused(item)
+
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			await vi.waitFor(() => {
+				expect(socketMock.editBegin).toHaveBeenCalledWith('q-1')
+			})
+			await expect
+				.element(page.getByRole('combobox'))
+				.toHaveTextContent('gpt-4o-mini')
+			expect(localStorage.getItem(storageKey)).toBe(saved)
+		})
+
+		it('does not clear the saved model when loading a default-routed entry for edit', async () => {
+			const saved = JSON.stringify({ id: 'gpt-4o', providerId: 'p-1' })
+			localStorage.setItem(storageKey, saved)
+			render(AgentPageTestWrapper, { data: createMockData() })
+			const item: QueueItem = {
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: null
+			}
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: { items: [item], held: false }
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused(item)
+
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			await vi.waitFor(() => {
+				expect(socketMock.editBegin).toHaveBeenCalledWith('q-1')
+			})
+			await expect
+				.element(page.getByRole('combobox'))
+				.toHaveTextContent('Default')
+			expect(localStorage.getItem(storageKey)).toBe(saved)
+		})
+		it('preserves the saved default when edit loads a model the catalog no longer carries', async () => {
+			const saved = JSON.stringify({ id: 'gpt-4o', providerId: 'p-1' })
+			localStorage.setItem(storageKey, saved)
+			render(AgentPageTestWrapper, { data: createMockData() })
+			const item: QueueItem = {
+				id: 'q-1',
+				content: 'original text',
+				kind: 'prompt',
+				status: 'queued',
+				model: { id: 'gone-model', provider_id: 'p-x' }
+			}
+			capturedOnEvent?.({
+				type: 'queue_state',
+				data: { items: [item], held: false }
+			})
+			await expect.element(page.getByText('original text')).toBeVisible()
+			respondWithPaused(item)
+
+			await page.getByRole('button', { name: 'Edit queued entry' }).click()
+			await expect
+				.element(page.getByRole('combobox'))
+				.toHaveTextContent('Default')
+			expect(localStorage.getItem(storageKey)).toBe(saved)
 		})
 	})
 })

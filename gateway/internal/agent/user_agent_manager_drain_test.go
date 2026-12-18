@@ -73,21 +73,26 @@ func TestDrainStopsWorkersWithoutRespawn(t *testing.T) {
 
 	c, sc := wsPair(t)
 
-	// The first run fails instantly, pausing with the second item
-	// waiting: a live worker with work it can never claim.
+	// The first run fails with the second item waiting; both are
+	// stamped paused (same default model), so the queue releases its
+	// worker without a respawn loop.
 	submit(t, mgr, "agent-drainstop", "conn-1", sc, "hi")
 	submit(t, mgr, "agent-drainstop", "conn-1", sc, "again")
 
-	for settled := false; !settled; {
-		ev := readEvent(t, c)
-		if ev.Type != wstypes.EventTypeQueueState {
-			continue
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		if len(p.Items) != 2 {
+			return false
 		}
-		settled = eventPayload[wstypes.QueueStateEvent](t, ev).Paused
-	}
-	// The paused queue has already released its worker — nothing
-	// may run — and its state waits for Drain without a respawn
-	// loop.
+		for _, it := range p.Items {
+			if it.Status != "paused" {
+				return false
+			}
+		}
+		return true
+	})
+	require.False(t, snapshot.Held)
+	// The paused queue has already released its worker — nothing may
+	// run — and its state waits for Drain without a respawn loop.
 	require.Nil(t, agent.Worker(mgr, "agent-drainstop"),
 		"a paused queue with waiting work holds no worker")
 

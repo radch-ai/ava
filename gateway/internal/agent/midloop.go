@@ -67,8 +67,8 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 		return ctx, state, nil
 	}
 	// Unknown capacity skips the percentage policy — no invented
-	// window. No completed turn yet means the pre-prompt check
-	// owns this boundary (or there is nothing to measure). The
+	// window. No completed turn yet means prep under the claim owns
+	// this boundary (or there is nothing to measure). The
 	// boundary is expressed in state.Messages indexes: the saved
 	// count is a replay-message count, and the checkpoint list
 	// carries the persona frames ahead of that view.
@@ -141,7 +141,7 @@ func (m *midLoopCompactor) BeforeModelRewriteState(
 
 	// The summarization runs outside the storage transaction and the
 	// publication lock, under the compacting flag the lane already
-	// broadcasts. The defer mirrors the pre-prompt checker's bracket:
+	// broadcasts. The defer mirrors pre-prompt prep's bracket:
 	// any exit — degrade, stop, or success — clears the flag.
 	m.lane.setCompacting(true)
 	defer m.lane.setCompacting(false)

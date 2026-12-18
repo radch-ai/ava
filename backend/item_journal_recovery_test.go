@@ -8,6 +8,7 @@ package backend
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -113,6 +114,87 @@ func TestRecoveryPrunesAtBoot(t *testing.T) {
 	}
 	if floor <= 1 {
 		t.Errorf("floor after boot recovery = %d, want retention to have pruned at boot", floor)
+	}
+}
+
+// Restart recovery cancels an edited accepted item with its edited
+// content, kind, and model in the terminal event and sync notice.
+func TestRecoveryPreservesEditedAcceptedItem(t *testing.T) {
+	sqlDB := testdb.Open(t, false)
+	master := bytes.Repeat([]byte{0x42}, 32)
+	_, _, first, err := New(sqlDB, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+		SoulPersonality: "curious", SoulIdentity: "verifies claims",
+		OperatingInstructions: "cite everything", ToolsContext: "",
+	})
+	ctx := context.Background()
+	if _, err := first.AcceptItem(ctx, "research", "edited", "before", "prompt", nil); err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	model := &apitypes.ModelEntry{ID: "m2", ProviderID: "p2"}
+	if err := first.UpdateAcceptedItem(ctx, "research", "edited", "after edit", "new_thread", model); err != nil {
+		t.Fatalf("update accepted: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	reopened := testdb.Open(t, false)
+	defer func() { _ = reopened.Close() }()
+	_, _, runs, err := New(reopened, zerolog.Nop(), master, DefaultToolLimits(), "", nil, OAuthConfig{})
+	if err != nil {
+		t.Fatalf("New after restart: %v", err)
+	}
+	var content, kind, state string
+	if err := reopened.QueryRow(
+		`SELECT content, kind, state FROM queue_items WHERE agent_id = 'research' AND id = 'edited'`,
+	).Scan(&content, &kind, &state); err != nil {
+		t.Fatalf("read recovered item: %v", err)
+	}
+	if content != "after edit" || kind != "new_thread" || state != apitypes.ItemCancelled {
+		t.Fatalf("recovered item = content %q kind %q state %q, want edited cancelled row", content, kind, state)
+	}
+
+	history, _, _, err := runs.JournalStatus(ctx, "research")
+	if err != nil {
+		t.Fatalf("journal status: %v", err)
+	}
+	page, err := runs.ReplayAfter(ctx, "research", history, 0, 200)
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	var finished *apitypes.LifecycleEvent
+	for _, raw := range page.Events {
+		var ev apitypes.LifecycleEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("decode event: %v", err)
+		}
+		if ev.Kind == apitypes.LifecycleItemFinished && ev.ItemID == "edited" {
+			finished = &ev
+		}
+	}
+	if finished == nil || finished.Outcome != apitypes.ItemCancelled ||
+		finished.Content != "after edit" || finished.ItemKind != "new_thread" ||
+		finished.Model == nil || finished.Model.ID != "m2" || finished.Model.ProviderID != "p2" {
+		t.Fatalf("recovered terminal event = %+v, want edited content/kind/model", finished)
+	}
+
+	snapshot, err := runs.SyncSnapshot(ctx, "research", 20)
+	if err != nil {
+		t.Fatalf("sync snapshot: %v", err)
+	}
+	var notice *apitypes.ThreadMessage
+	for i := range snapshot.Page.Items {
+		if snapshot.Page.Items[i].ID == "cancelled-edited" {
+			notice = &snapshot.Page.Items[i]
+		}
+	}
+	if notice == nil || notice.Content != "cancelled (service_restart): after edit" {
+		t.Fatalf("cancelled notice = %+v, want edited submission", notice)
 	}
 }
 

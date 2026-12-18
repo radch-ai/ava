@@ -358,11 +358,9 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	entered := make(chan struct{})
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		// The first resolution fails, so the checker degrades to a nil
-		// handoff and the parked tools fetch below is the run's own —
-		// the stop-during-tool-setup scenario under test. Later
-		// resolutions run the registered provider.
-		ResolveModel: failFirstStackResolver(b.runs),
+		// Prep resolves the registered model, then parks in the tools
+		// fetch before the durable start.
+		ResolveModel: b.runs.ResolveModel,
 		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
 			close(entered)
 			<-ctx.Done()
@@ -372,7 +370,7 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 
 	c, sc := wsPair(t)
 
-	submitStackEntry(t, mgr, "agent-toolstop", "conn-1", sc, "hi", &entry)
+	itemID := submitStackEntry(t, mgr, "agent-toolstop", "conn-1", sc, "hi", &entry)
 
 	select {
 	case <-entered:
@@ -399,10 +397,11 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 		}
 	}
 
-	// The user row stands alone: a stop writes no error row.
+	// The stop preceded the durable start: no user row, no error row,
+	// and the entry stays accepted and queued in the list.
 	rows := storedRows(t, b.sqlDB, "agent-toolstop")
-	require.Len(t, rows, 1, describe(rows))
-	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
+	require.Empty(t, rows, "a stop during prep writes nothing")
+	require.Equal(t, "accepted", itemStates(t, b.sqlDB, "agent-toolstop")[itemID])
 	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
 }
 
