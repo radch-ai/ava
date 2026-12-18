@@ -172,8 +172,8 @@ func TestStdioAckAuditTrail(t *testing.T) {
 }
 
 // TestStdioCreatePublishesListing covers the happy path end to end: the
-// process answers, its tools are published (the over-long name included
-// under a provider-safe model alias), and the sealed env value never
+// process answers, its tools are published (the long name included under a
+// model-facing name that stays provider-safe), and the sealed env value never
 // reaches the wire.
 func TestStdioCreatePublishesListing(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
@@ -211,8 +211,8 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 			t.Fatalf("published tools = %v, want %q among them", names, want)
 		}
 	}
-	// The over-long name persists globally on, its row keyed by the
-	// exact remote name while the model alias stays provider-safe.
+	// The long name persists globally on, its row keyed by the exact
+	// remote name while the model-facing name stays provider-safe.
 	toolRow, err := queries.GetTool(t.Context(), mcp.CatalogID(id, long))
 	if err != nil {
 		t.Fatalf("over-long tool missing from the catalog: %v", err)
@@ -220,8 +220,8 @@ func TestStdioCreatePublishesListing(t *testing.T) {
 	if toolRow.Enabled != 1 {
 		t.Fatalf("over-long tool enabled = %d, want 1", toolRow.Enabled)
 	}
-	if alias := mcp.ToolName(mcp.ServerPrefix(out.Server.Name), long); !safeModelName.MatchString(alias) {
-		t.Fatalf("model name %q is not provider-safe", alias)
+	if modelName := mcp.ToolName(mcp.ServerPrefix(out.Server.Name), long); !safeToolName.MatchString(modelName) {
+		t.Fatalf("model-facing name %q is not provider-safe", modelName)
 	}
 
 	row, err := queries.GetMcpServer(t.Context(), id)

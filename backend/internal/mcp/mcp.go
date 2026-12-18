@@ -3,8 +3,9 @@
 //
 // Two transports: streamable HTTP, and stdio — a local process ava spawns
 // and owns (minimal environment by default, process group killed on
-// teardown). The model sees provider-safe aliases; the catalog id
-// {id}:{remoteName} retains the remote identity; secrets arrive already
+// teardown). The model sees per-turn `<prefix>__<tool>` names built
+// from the server's stored prefix; the catalog id {id}:{remoteName}
+// retains the remote identity; secrets arrive already
 // unsealed and are handed only to the transport. A server that is down is
 // an error the caller records — never a boot failure and never a retry
 // loop owned by this package.

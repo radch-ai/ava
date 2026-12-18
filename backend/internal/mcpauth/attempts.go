@@ -59,8 +59,8 @@ const (
 
 // Target is what a sign-in installs or reauthorizes.
 type Target struct {
-	Kind string `json:"kind"` // TargetCatalog | TargetServer
-	Ref  string `json:"ref"`  // catalog name or installed server id
+	Kind string `json:"kind"` // TargetCatalog | TargetServer | TargetDraft
+	Ref  string `json:"ref"`  // catalog name, installed server id, or draft UUID
 	// Endpoint is the MCP endpoint the grant must bind to.
 	Endpoint string `json:"endpoint"`
 	// A new install: its display name, the tool prefix generated from

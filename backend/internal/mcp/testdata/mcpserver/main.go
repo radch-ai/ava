@@ -28,8 +28,8 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// longToolName exceeds the provider's name cap, so the adapter must use
-// an alias while dispatching the exact remote name.
+// longToolName is a long remote name: dispatch keeps the exact remote
+// name while the per-turn model-facing name fits the provider limit.
 var longToolName = strings.Repeat("x", 70)
 
 func main() {
@@ -95,7 +95,7 @@ func main() {
 	})
 
 	s.AddTool(mcp.NewTool(longToolName,
-		mcp.WithDescription("Name overflows the model tool-name cap."),
+		mcp.WithDescription("A long remote tool name."),
 	), func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return mcp.NewToolResultText("long"), nil
 	})

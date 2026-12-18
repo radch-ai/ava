@@ -622,6 +622,158 @@ describe('catalog sign-in actions', () => {
 			.toBeVisible()
 	})
 
+	it('keeps the conflict dialog open on a failed sign-in without refetching', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				}
+			],
+			nextCursor: ''
+		})
+		vi.mocked(getCatalogInstall).mockClear()
+		vi.mocked(getCatalogInstall).mockResolvedValue(httpTemplate)
+		const conflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		conflict.message =
+			'Another server already uses the tool prefix "Alpha". Change the name.'
+		const signIn = vi
+			.fn()
+			.mockRejectedValue(new Error('The sign-in provider refused the request'))
+		render(GridHost, {
+			connect: vi.fn().mockRejectedValue(conflict),
+			signIn
+		})
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.toBeVisible()
+		await page.getByLabelText('Name').fill('Alpha Renamed')
+		await page.getByRole('button', { name: 'Sign in and connect' }).click()
+
+		await expect
+			.element(page.getByText('The sign-in provider refused the request'))
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.toBeVisible()
+		await expect
+			.element(page.getByLabelText('Name'))
+			.toHaveValue('Alpha Renamed')
+		expect(signIn).toHaveBeenCalledTimes(1)
+		expect(getCatalogInstall).toHaveBeenCalledExactlyOnceWith('io.demo/alpha')
+	})
+
+	it('keeps a second prefix conflict in the dialog banner without refetching', async () => {
+		vi.mocked(getCatalogServers).mockResolvedValue({
+			servers: [
+				{
+					name: 'io.demo/alpha',
+					title: 'Alpha',
+					description: 'A.',
+					oauthSupported: true
+				}
+			],
+			nextCursor: ''
+		})
+		vi.mocked(getCatalogInstall).mockClear()
+		vi.mocked(getCatalogInstall).mockResolvedValue(httpTemplate)
+		const firstConflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		firstConflict.message =
+			'Another server already uses the tool prefix "Alpha". Change the name.'
+		const secondConflict = new HTTPError(
+			new Response(null, { status: 409 }),
+			new Request('https://x.example/api/mcp/oauth/prepare'),
+			{} as never
+		)
+		secondConflict.message =
+			'Another server already uses the tool prefix "Alpha2". Change the name.'
+		render(GridHost, {
+			connect: vi.fn().mockRejectedValue(firstConflict),
+			signIn: vi.fn().mockRejectedValue(secondConflict)
+		})
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.toBeVisible()
+		await page.getByLabelText('Name').fill('Alpha2')
+		await page.getByRole('button', { name: 'Sign in and connect' }).click()
+
+		await expect
+			.element(
+				page.getByText(
+					'Another server already uses the tool prefix "Alpha2". Change the name.'
+				)
+			)
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.toBeVisible()
+		await expect.element(page.getByLabelText('Name')).toHaveValue('Alpha2')
+		expect(getCatalogInstall).toHaveBeenCalledExactlyOnceWith('io.demo/alpha')
+	})
+
+	it('ignores a late prefix conflict after the grid view changed', async () => {
+		mockPage([
+			{
+				name: 'io.demo/alpha',
+				title: 'Alpha',
+				description: 'A.',
+				oauthSupported: true
+			}
+		])
+		vi.mocked(getCatalogInstall).mockClear()
+		vi.mocked(getCatalogInstall).mockResolvedValue(httpTemplate)
+		const pending = Promise.withResolvers<void>()
+		const connect = vi.fn(async () => {
+			await pending.promise
+			const conflict = new HTTPError(
+				new Response(null, { status: 409 }),
+				new Request('https://x.example/api/mcp/oauth/prepare'),
+				{} as never
+			)
+			conflict.message =
+				'Another server already uses the tool prefix "Alpha". Change the name.'
+			throw conflict
+		})
+		render(GridHost, { connect })
+
+		await page.getByRole('button', { name: 'Connect Alpha' }).click()
+		await expect
+			.element(page.getByRole('button', { name: 'Connect Alpha' }))
+			.toBeDisabled()
+		await page.getByRole('button', { name: 'MCP Registry' }).click()
+		await expect
+			.element(page.getByRole('heading', { name: 'MCP Registry' }))
+			.toBeVisible()
+		await page.getByRole('button', { name: 'Featured', exact: true }).click()
+		await expect.element(page.getByText('Alpha', { exact: true })).toBeVisible()
+		await expect
+			.element(page.getByRole('button', { name: 'Connect Alpha' }))
+			.toBeDisabled()
+
+		pending.resolve()
+		await expect
+			.element(page.getByRole('button', { name: 'Connect Alpha' }))
+			.toBeEnabled()
+		expect(getCatalogInstall).not.toHaveBeenCalled()
+		await expect
+			.element(page.getByRole('heading', { name: 'Connect MCP server' }))
+			.not.toBeInTheDocument()
+	})
+
 	it('reports a failed template lookup from a conflicted Connect above the grid', async () => {
 		vi.mocked(getCatalogServers).mockResolvedValue({
 			servers: [

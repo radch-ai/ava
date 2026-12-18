@@ -472,11 +472,11 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				description: tool.description
 			}))
 
-	// The one URL predicate: an absolute http(s) URL, answering with
-	// the backend's own message. It deliberately stops at the scheme —
-	// the mock admits userinfo so render-side masking has rows to mask
-	// (the backend rejects credentials at validation) — and create and
-	// patch are its only callers.
+	// The one URL predicate: an absolute http(s) URL. It deliberately
+	// stops at the scheme — the mock admits userinfo so render-side
+	// masking has rows to mask (the backend rejects credentials at
+	// validation) — and create, patch and draft prepare reach it through
+	// transportProblem.
 	const validateServerUrl = (url: string): string | null =>
 		/^https?:\/\/.+/.test(url)
 			? null
@@ -1543,26 +1543,98 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					authorizeUrl: 'https://provider.example/authorize?state=mock'
 				})
 			}
-			// A draft signs the dialog's own fields in: the transport and
-			// Authorization rules first, then the name and prefix checks.
+			// A draft signs the dialog's own fields in: create's timeout,
+			// transport and acknowledgment rules first, then the HTTP-only,
+			// Authorization, catalog name, name, prefix and catalog entry
+			// checks.
 			const draft = body.request
 			if (draft) {
-				if ((draft.transport ?? 'http') !== 'http') {
+				const timeoutMs = draft.timeoutMs ?? undefined
+				if (
+					timeoutMs !== undefined &&
+					(timeoutMs <= 0 || timeoutMs > 600_000)
+				) {
+					return HttpResponse.json(
+						{ message: 'timeoutMs must be between 1 and 600000' },
+						{ status: 400 }
+					)
+				}
+				const rawTransport: unknown = draft.transport
+				if (rawTransport != null && typeof rawTransport !== 'string') {
+					return HttpResponse.json(
+						{ message: 'Invalid request body' },
+						{ status: 400 }
+					)
+				}
+				const requestedTransport =
+					typeof rawTransport === 'string' ? rawTransport : ''
+				if (
+					requestedTransport !== '' &&
+					requestedTransport !== 'http' &&
+					requestedTransport !== 'stdio'
+				) {
+					return HttpResponse.json(
+						{ message: `unsupported transport "${requestedTransport}"` },
+						{ status: 400 }
+					)
+				}
+				const transport = requestedTransport === 'stdio' ? 'stdio' : 'http'
+				const shapeProblem = transportProblem({
+					transport,
+					url: draft.url,
+					command: draft.command,
+					args: draft.args,
+					env: draft.env,
+					inheritEnv: draft.inheritEnv,
+					headers: draft.headers,
+					allowPrivateNetwork: draft.allowPrivateNetwork,
+					allowPlaintext: draft.allowPlaintext
+				})
+				if (shapeProblem) {
+					return HttpResponse.json({ message: shapeProblem }, { status: 400 })
+				}
+				if (transport === 'stdio' && !draft.acknowledgeProcessExecution) {
+					return HttpResponse.json(
+						{ message: ackRequiredMessage },
+						{ status: 400 }
+					)
+				}
+				if (transport === 'http' && draft.acknowledgeProcessExecution) {
+					return HttpResponse.json(
+						{ message: ackNotApplicableMessage },
+						{ status: 400 }
+					)
+				}
+				if (transport !== 'http') {
 					return HttpResponse.json(
 						{ message: 'Only HTTP servers support sign-in' },
 						{ status: 400 }
 					)
 				}
-				const headers = draft.headers ?? {}
-				const authKey = Object.keys(headers).find(
-					(key) => key.toLowerCase() === 'authorization'
-				)
-				if (authKey && headers[authKey].trim() !== '') {
+				const headers: Record<string, unknown> = draft.headers ?? {}
+				for (const value of Object.values(headers)) {
+					if (value !== null && typeof value !== 'string') {
+						return HttpResponse.json(
+							{ message: 'Invalid request body' },
+							{ status: 400 }
+						)
+					}
+				}
+				for (const [key, value] of Object.entries(headers)) {
+					if (key.toLowerCase() !== 'authorization') continue
+					if (typeof value !== 'string' || value.trim() === '') continue
 					return HttpResponse.json(
 						{
 							message:
 								'The sign-in manages the Authorization header; remove it from the request.'
 						},
+						{ status: 400 }
+					)
+				}
+				const catalogName = trimSpace(draft.catalogName ?? '')
+				if (catalogName.length > 256) {
+					return HttpResponse.json(
+						{ message: 'Catalog name too long' },
 						{ status: 400 }
 					)
 				}
@@ -1580,6 +1652,12 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 							message: `Another server already uses the tool prefix "${prefix}". Change the name.`
 						},
 						{ status: 409 }
+					)
+				}
+				if (catalogName && !detailFor(catalogName)) {
+					return HttpResponse.json(
+						{ message: 'That plugin is no longer available in the catalog' },
+						{ status: 400 }
 					)
 				}
 				return HttpResponse.json<PrepareOAuthResponse>({

@@ -322,5 +322,5 @@ func rollbackInstall(ctx context.Context, queries *db.Queries, vaultStore *vault
 }
 
 // maxMcpBodyBytes caps the write bodies the MCP server endpoints
-// decode — install and edit — at the providers' 1 MiB.
+// decode — install, edit and OAuth prepare — at the providers' 1 MiB.
 const maxMcpBodyBytes = 1 << 20

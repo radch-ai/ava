@@ -546,10 +546,6 @@ func TestInstallWireShape(t *testing.T) {
 	if body(rec) != want {
 		t.Fatalf("wire body = %s\nwant %s", body(rec), want)
 	}
-	// Without a published title the install name is the registry name.
-	if !strings.Contains(want, `"installName":"GitHub"`) {
-		t.Fatal("fixture lost its title")
-	}
 	// The lookup path carries the full name as one encoded segment.
 	if got := fake.URLsHit(); len(got) != 1 || !strings.HasSuffix(got[0], "/v0.1/servers/io.github.github%2Fgithub-mcp-server/versions/latest") {
 		t.Fatalf("lookup paths = %v", got)

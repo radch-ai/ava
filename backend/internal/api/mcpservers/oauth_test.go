@@ -23,6 +23,7 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/auth"
 	"github.com/radch-ai/ava/backend/internal/api"
+	"github.com/radch-ai/ava/backend/internal/api/catalog"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpauth"
@@ -98,6 +99,24 @@ func (c titledCatalog) Install(ctx context.Context, name string) (apitypes.Catal
 	tpl, err := c.inner.Install(ctx, name)
 	tpl.InstallName = c.title
 	return tpl, err
+}
+
+// failingCatalog answers a draft's catalog lookup with err, so a test
+// can pin how prepare reports an unusable entry.
+type failingCatalog struct {
+	inner mcpauth.CatalogResolver
+	err   error
+}
+
+func (c failingCatalog) Metadata(ctx context.Context, name string) (apitypes.CatalogServerDetail, error) {
+	if c.err != nil {
+		return apitypes.CatalogServerDetail{}, c.err
+	}
+	return c.inner.Metadata(ctx, name)
+}
+
+func (c failingCatalog) Install(ctx context.Context, name string) (apitypes.CatalogInstallTemplate, error) {
+	return c.inner.Install(ctx, name)
 }
 
 type oauthStack struct {
@@ -656,12 +675,50 @@ func TestOAuthPrepareRefusals(t *testing.T) {
 		t.Fatalf("prepare body carries a name: %s", ok.Body.String())
 	}
 	testdb.SeedMcpServer(t, s.sqlDB, "Fixture.Remote", "https://taken.example/mcp")
+	attempts, providerRequests, serverCalls := s.attemptCount(), len(s.as.Requests()), s.mcp.Calls()
 	rec = s.request(http.MethodPost, "/mcp/oauth/prepare", catalogTarget, s.sessionCookie())
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("prepare over a taken prefix = %d, want 409", rec.Code)
 	}
 	if want := `{"message":"Another server already uses the tool prefix \"Fixture_Remote\". Change the name."}`; strings.TrimSpace(rec.Body.String()) != want {
 		t.Errorf("body = %s, want %s", rec.Body.String(), want)
+	}
+	if s.attemptCount() != attempts || len(s.as.Requests()) != providerRequests || s.mcp.Calls() != serverCalls {
+		t.Fatalf("taken-prefix refusal had side effects: attempts %d→%d provider %d→%d server %d→%d",
+			attempts, s.attemptCount(), providerRequests, len(s.as.Requests()), serverCalls, s.mcp.Calls())
+	}
+}
+
+// A card's catalog target is trimmed before the one-target rule and
+// bounded like create and the dialog draft, before any catalog work.
+func TestOAuthPrepareCardCatalogNameValidation(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	if rec := s.request(http.MethodPost, "/mcp/oauth/prepare",
+		`{"catalogName":"  ","returnTo":"/plugins/catalog"}`, s.sessionCookie()); rec.Code != http.StatusBadRequest ||
+		body(rec) != `{"message":"Provide exactly one of catalogName, serverId or request"}` {
+		t.Fatalf("whitespace catalogName = %d %s; want the one-target refusal", rec.Code, body(rec))
+	}
+	if rec := s.request(http.MethodPost, "/mcp/oauth/prepare",
+		`{"catalogName":"`+strings.Repeat("x", catalog.MaxParamLen+1)+`","returnTo":"/plugins/catalog"}`,
+		s.sessionCookie()); rec.Code != http.StatusBadRequest || body(rec) != `{"message":"Catalog name too long"}` {
+		t.Fatalf("overlong catalogName = %d %s; want the catalog bound", rec.Code, body(rec))
+	}
+	// A second target makes the request a target-count refusal; the
+	// one-target rule answers before the catalog bound.
+	for _, tc := range []struct{ name, extra string }{
+		{"serverId", `"serverId":"helper"`},
+		{"request", `"request":{}`},
+	} {
+		if rec := s.request(http.MethodPost, "/mcp/oauth/prepare",
+			`{"catalogName":"`+strings.Repeat("x", catalog.MaxParamLen+1)+`",`+tc.extra+`}`,
+			s.sessionCookie()); rec.Code != http.StatusBadRequest ||
+			body(rec) != `{"message":"Provide exactly one of catalogName, serverId or request"}` {
+			t.Fatalf("overlong catalogName with %s = %d %s; want the one-target refusal", tc.name, rec.Code, body(rec))
+		}
+	}
+	if s.attemptCount() != 0 || len(s.as.Requests()) != 0 || s.mcp.Calls() != 0 {
+		t.Fatalf("refused card prepare had side effects: attempts %d provider %d server %d",
+			s.attemptCount(), len(s.as.Requests()), s.mcp.Calls())
 	}
 }
 
@@ -716,6 +773,26 @@ func TestOAuthPrepareDraftDropsABlankAuthorization(t *testing.T) {
 	}
 }
 
+// A dialog draft carries the create request shape, so prepare reads it
+// with create's body bound: a draft larger than the small OAuth control
+// bound still opens a sign-in attempt.
+func TestOAuthPrepareDraftUsesTheCreateBodyLimit(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	yes := true
+	body := draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", URL: s.mcp.URL,
+		Headers:             map[string]string{"X-Pad": strings.Repeat("x", 5<<10)},
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	})
+	if len(body) <= maxOAuthBody {
+		t.Fatalf("fixture body is %d bytes, want over the OAuth control bound", len(body))
+	}
+	rec := s.request(http.MethodPost, "/mcp/oauth/prepare", body, s.sessionCookie())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("large draft = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // A filled Authorization header competes with the managed grant: refused
 // before any provider contact.
 func TestOAuthPrepareDraftRejectsAFilledAuthorization(t *testing.T) {
@@ -754,12 +831,66 @@ func TestOAuthPrepareDraftValidatesShape(t *testing.T) {
 		Name: "Fixture Remote", URL: s.mcp.URL,
 		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
 	}), s.sessionCookie())
-	var refusal struct{ Message string }
-	if err := json.Unmarshal(rec.Body.Bytes(), &refusal); err != nil {
-		t.Fatal(err)
+	want := `{"message":"Another server already uses the tool prefix \"Fixture_Remote\". Change the name."}`
+	if rec.Code != http.StatusConflict || body(rec) != want {
+		t.Fatalf("taken-prefix draft = %d %s, want 409 %s", rec.Code, rec.Body.String(), want)
 	}
-	if rec.Code != http.StatusConflict || refusal.Message != prefixConflictBody("Fixture_Remote") {
-		t.Fatalf("taken-prefix draft = %d %s", rec.Code, rec.Body.String())
+	if s.attemptCount() != 0 || len(s.as.Requests()) != 0 || s.mcp.Calls() != 0 {
+		t.Fatalf("taken-prefix draft had side effects: attempts %d provider %d server %d",
+			s.attemptCount(), len(s.as.Requests()), s.mcp.Calls())
+	}
+}
+
+// An unusable draft catalog entry answers as create does: a missing
+// entry 400 with the catalog-gone message, another lookup failure 502.
+func TestOAuthPrepareDraftCatalogErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+		want string
+	}{
+		{"missing", catalog.ErrNotExist, http.StatusBadRequest,
+			`{"message":"That plugin is no longer available in the catalog"}`},
+		{"unavailable", errors.New("registry down"), http.StatusBadGateway,
+			`{"message":"Catalog unavailable"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newOAuthStack(t, func(cfg *mcpauth.Config) {
+				cfg.Catalog = failingCatalog{inner: cfg.Catalog, err: tc.err}
+			})
+			yes := true
+			rec := s.request(http.MethodPost, "/mcp/oauth/prepare", draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+				Name: "Draft Helper", CatalogName: "io.github.missing/entry",
+				URL: s.mcp.URL, AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+			}), s.sessionCookie())
+			if rec.Code != tc.code || body(rec) != tc.want {
+				t.Fatalf("draft catalog error = %d %s, want %d %s", rec.Code, body(rec), tc.code, tc.want)
+			}
+			if s.attemptCount() != 0 {
+				t.Fatalf("refused draft left %d attempts", s.attemptCount())
+			}
+		})
+	}
+}
+
+// A whitespace-only draft catalogName names no catalog entry: a
+// provider failure gets the generic provider message, not the
+// catalog-specific one.
+func TestOAuthPrepareDraftWhitespaceCatalogNameIsManual(t *testing.T) {
+	s := newOAuthStack(t, nil, oauthtest.WithMetadataVariant(func(doc map[string]any) {
+		doc["registration_endpoint"] = "https://127.0.0.1:1/register"
+	}))
+	yes := true
+	rec := s.request(http.MethodPost, "/mcp/oauth/prepare", draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", CatalogName: "   ", URL: s.mcp.URL,
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}), s.sessionCookie())
+	if rec.Code != http.StatusBadGateway ||
+		!strings.Contains(rec.Body.String(), "could not be reached or refused the request") ||
+		strings.Contains(rec.Body.String(), "cannot sign in to this provider automatically") {
+		t.Fatalf("whitespace catalogName draft = %d %s; want the generic provider message",
+			rec.Code, rec.Body.String())
 	}
 }
 
@@ -1672,9 +1803,15 @@ func TestOAuthConnectInstallsTheDraft(t *testing.T) {
 	if row.Name != "Draft Helper" || row.ToolPrefix != "Draft_Helper" ||
 		row.Url.String != s.mcp.URL || row.AuthMode != mcp.AuthModeOAuth ||
 		!row.TimeoutMs.Valid || row.TimeoutMs.Int64 != 7500 ||
+		row.AllowPrivateNetwork != 1 || row.AllowPlaintext != 1 ||
 		!equalStrings(keys, []string{"X-Api-Key"}) ||
 		row.CatalogName.String != "io.github.x/remote" || row.CatalogTitle.String != "Fixture Remote" {
 		t.Fatalf("draft row = %+v", row)
+	}
+	for _, reason := range []string{"destination_approved", "plaintext_approved"} {
+		if got := auditCount(t, s.sqlDB, id, reason); got != 1 {
+			t.Fatalf("draft %s audit rows = %d, want 1", reason, got)
+		}
 	}
 	if got := unsealedHeaders(t, s.sqlDB, id); got["X-Api-Key"] != "draft-secret" {
 		t.Fatalf("sealed headers = %v", got)
@@ -1700,6 +1837,35 @@ func TestOAuthConnectInstallsTheDraft(t *testing.T) {
 	out, err := live.InvokableRun(s.ctx, `{"text":"draft round"}`)
 	if err != nil || out != "draft round" {
 		t.Fatalf("draft tool call = %q, %v", out, err)
+	}
+}
+
+// A blank Authorization line behaves like the prefill's blank field: it
+// is dropped before the target is sealed, so the committed connection
+// carries only the other static headers beside the managed grant.
+func TestOAuthConnectDraftDropsBlankAuthorization(t *testing.T) {
+	s := newOAuthStack(t, nil)
+	yes := true
+	p := s.prepare(draftPrepareBody(t, apitypes.CreateMcpServerRequest{
+		Name: "Draft Helper", URL: s.mcp.URL,
+		Headers:             map[string]string{"Authorization": "", "X-Keep": "kept"},
+		AllowPrivateNetwork: &yes, AllowPlaintext: &yes,
+	}))
+	id := s.connect(p)
+	row := s.row(id)
+	keys, err := mcpserver.DecodeStrings(row.HeaderKeys)
+	if err != nil {
+		t.Fatalf("decode header keys: %v", err)
+	}
+	if !equalStrings(keys, []string{"X-Keep"}) {
+		t.Fatalf("header keys = %v, want only X-Keep", keys)
+	}
+	headers := unsealedHeaders(t, s.sqlDB, id)
+	if len(headers) != 1 || headers["X-Keep"] != "kept" {
+		t.Fatalf("sealed headers = %v, want X-Keep alone", headers)
+	}
+	if _, ok := headers["Authorization"]; ok {
+		t.Fatalf("sealed headers kept Authorization: %v", headers)
 	}
 }
 

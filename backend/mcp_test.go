@@ -234,6 +234,108 @@ func TestRenameChangesTheNextPromptNames(t *testing.T) {
 	}
 }
 
+// Two tools of one server whose names sanitise alike stay as they are:
+// both publish, advertise the shared model-facing name, and each call
+// reaches its own remote tool.
+func TestSameServerSanitisedNamesBothDispatch(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	ctx := t.Context()
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "research", Name: "Research", Icon: "globe"})
+	srv := mcptest.Start(t, mcptest.WithToolNames("notes.search", "notes_search"), mcptest.WithToolNameResults())
+	seedMcpServer(t, sqlDB, "helper", srv.URL, 5000)
+	svc := bootBackend(t, sqlDB)
+
+	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
+		AgentID: "research", ServerID: "helper", Enabled: 1,
+	}); err != nil {
+		t.Fatalf("approve mcp gate: %v", err)
+	}
+	for _, remote := range []string{"notes.search", "notes_search"} {
+		if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
+			Enabled: 1, ID: mcp.CatalogID("helper", remote),
+		}); err != nil {
+			t.Fatalf("enable %q: %v", remote, err)
+		}
+		if _, err := queries.GetTool(ctx, mcp.CatalogID("helper", remote)); err != nil {
+			t.Fatalf("catalog row for remote %q: %v", remote, err)
+		}
+	}
+	prefix := mcp.ServerPrefix("Test helper")
+	want := mcp.ToolName(prefix, "notes.search")
+	if other := mcp.ToolName(prefix, "notes_search"); other != want {
+		t.Fatalf("fixture names do not collide: %q vs %q", want, other)
+	}
+
+	resolved, err := svc.AgentTools(ctx, "research")
+	if err != nil {
+		t.Fatalf("agent tools: %v", err)
+	}
+	advertised := 0
+	reached := map[string]bool{}
+	for i, info := range resolved.Infos {
+		if info.Name != want {
+			continue
+		}
+		advertised++
+		out, err := resolved.Impls[i].InvokableRun(ctx, `{}`)
+		if err != nil {
+			t.Fatalf("same-name tool call: %v", err)
+		}
+		reached[out] = true
+	}
+	if advertised != 2 {
+		t.Fatalf("advertised %d tools under %q, want both", advertised, want)
+	}
+	if len(reached) != 2 || !reached["notes.search"] || !reached["notes_search"] {
+		t.Fatalf("same-name dispatch reached %v, want both fixture remotes", reached)
+	}
+}
+
+// Boot discovery stores the server's initialize instructions, and the
+// turn's RunServer carries the stored text for the prompt section.
+func TestBootStoresInstructionsAndAgentToolsCarriesThem(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	ctx := t.Context()
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "research", Name: "Research", Icon: "globe"})
+	const text = "Use the echo tool.\nSecond line."
+	srv := mcptest.Start(t, mcptest.WithInstructions(text))
+	seedMcpServer(t, sqlDB, "helper", srv.URL, 5000)
+
+	svc := bootBackend(t, sqlDB)
+	row, err := queries.GetMcpServer(ctx, "helper")
+	if err != nil {
+		t.Fatalf("read boot row: %v", err)
+	}
+	if row.Instructions != text {
+		t.Fatalf("boot stored instructions = %q, want %q", row.Instructions, text)
+	}
+	if _, err := queries.SetAgentMcpEnabled(ctx, db.SetAgentMcpEnabledParams{
+		AgentID: "research", ServerID: "helper", Enabled: 1,
+	}); err != nil {
+		t.Fatalf("approve mcp gate: %v", err)
+	}
+	if _, err := queries.ToggleToolEnabled(ctx, db.ToggleToolEnabledParams{
+		Enabled: 1, ID: mcp.CatalogID("helper", "echo"),
+	}); err != nil {
+		t.Fatalf("enable echo: %v", err)
+	}
+	resolved, err := svc.AgentTools(ctx, "research")
+	if err != nil {
+		t.Fatalf("agent tools: %v", err)
+	}
+	if len(resolved.Servers) != 1 {
+		t.Fatalf("servers = %+v, want one", resolved.Servers)
+	}
+	want := backend.RunServer{
+		ID: "helper", Name: "Test helper", Prefix: "Test_helper", Instructions: text,
+	}
+	if resolved.Servers[0] != want {
+		t.Fatalf("server = %+v, want %+v", resolved.Servers[0], want)
+	}
+}
+
 func advertises(tts backend.RunTools, name string) bool {
 	for _, info := range tts.Infos {
 		if info.Name == name {

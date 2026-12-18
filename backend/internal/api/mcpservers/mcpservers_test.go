@@ -364,6 +364,129 @@ func TestRenameOnlyKeepsInstructions(t *testing.T) {
 	}
 }
 
+// Every successful discovery path writes the disclosed instructions into
+// the row; a failed discovery leaves the previous text alone, and a
+// server publishing none clears it.
+func TestDiscoveryStoresInstructionsAcrossPaths(t *testing.T) {
+	const text = "Use the echo tool.\nSecond line."
+	t.Run("add", func(t *testing.T) {
+		sqlDB := testdb.Open(t, true)
+		queries := db.New(sqlDB)
+		srv := mcptest.Start(t, mcptest.WithInstructions(text))
+		created := createServer(t, sqlDB, "Instructions Helper", srv, "")
+		row, err := queries.GetMcpServer(t.Context(), created.Server.ID)
+		if err != nil {
+			t.Fatalf("read created row: %v", err)
+		}
+		if row.Instructions != text {
+			t.Fatalf("add stored instructions = %q, want %q", row.Instructions, text)
+		}
+	})
+
+	t.Run("connection edit", func(t *testing.T) {
+		sqlDB := testdb.Open(t, true)
+		queries := db.New(sqlDB)
+		first := mcptest.Start(t, mcptest.WithInstructions(text))
+		created := createServer(t, sqlDB, "Instructions Helper", first, "")
+		second := mcptest.Start(t, mcptest.WithInstructions("Edited instructions."))
+		rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+created.Server.ID,
+			fmt.Sprintf(`{"url":%q,"allowPrivateNetwork":true,"allowPlaintext":true,"timeoutMs":8000}`, second.URL))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("connection edit status = %d body %s", rec.Code, body(rec))
+		}
+		row, err := queries.GetMcpServer(t.Context(), created.Server.ID)
+		if err != nil {
+			t.Fatalf("read edited row: %v", err)
+		}
+		if row.Instructions != "Edited instructions." {
+			t.Fatalf("edit stored instructions = %q", row.Instructions)
+		}
+	})
+
+	t.Run("refresh and empty", func(t *testing.T) {
+		sqlDB := testdb.Open(t, true)
+		queries := db.New(sqlDB)
+		srv := mcptest.Start(t, mcptest.WithInstructions(text))
+		created := createServer(t, sqlDB, "Instructions Helper", srv, "")
+		id := created.Server.ID
+
+		if _, err := sqlDB.Exec(`UPDATE mcp_servers SET instructions = ? WHERE id = ?`,
+			"stale instructions", id); err != nil {
+			t.Fatalf("seed stale instructions: %v", err)
+		}
+		rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
+		}
+		row, err := queries.GetMcpServer(t.Context(), id)
+		if err != nil || row.Instructions != text {
+			t.Fatalf("refresh instructions = %q (err %v)", row.Instructions, err)
+		}
+
+		bare := mcptest.Start(t)
+		if _, err := sqlDB.Exec(`UPDATE mcp_servers SET url = ? WHERE id = ?`, bare.URL, id); err != nil {
+			t.Fatalf("repoint row: %v", err)
+		}
+		rec = do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("empty refresh status = %d body %s", rec.Code, body(rec))
+		}
+		row, err = queries.GetMcpServer(t.Context(), id)
+		if err != nil || row.Instructions != "" {
+			t.Fatalf("empty refresh instructions = %q (err %v)", row.Instructions, err)
+		}
+	})
+
+	t.Run("re-enable", func(t *testing.T) {
+		sqlDB := testdb.Open(t, true)
+		queries := db.New(sqlDB)
+		srv := mcptest.Start(t, mcptest.WithInstructions(text))
+		created := createServer(t, sqlDB, "Instructions Helper", srv, "")
+		id := created.Server.ID
+
+		if rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, `{"enabled":false}`); rec.Code != http.StatusOK {
+			t.Fatalf("disable status = %d body %s", rec.Code, body(rec))
+		}
+		if _, err := sqlDB.Exec(`UPDATE mcp_servers SET instructions = ? WHERE id = ?`,
+			"stale instructions", id); err != nil {
+			t.Fatalf("seed stale instructions: %v", err)
+		}
+		initializes := srv.Initializes()
+		if rec := do(t, sqlDB, http.MethodPatch, "/mcp/servers/"+id, `{"enabled":true}`); rec.Code != http.StatusOK {
+			t.Fatalf("enable status = %d body %s", rec.Code, body(rec))
+		}
+		if got := srv.Initializes(); got <= initializes {
+			t.Fatalf("re-enable did not initialize a new connection (%d → %d)", initializes, got)
+		}
+		row, err := queries.GetMcpServer(t.Context(), id)
+		if err != nil || row.Instructions != text || row.LastError.Valid {
+			t.Fatalf("re-enable instructions = %q last_error = %v (err %v)",
+				row.Instructions, row.LastError.Valid, err)
+		}
+	})
+
+	t.Run("failed discovery", func(t *testing.T) {
+		sqlDB := testdb.Open(t, true)
+		queries := db.New(sqlDB)
+		srv := mcptest.Start(t, mcptest.WithInstructions(text))
+		created := createServer(t, sqlDB, "Instructions Helper", srv, "")
+		id := created.Server.ID
+
+		if _, err := sqlDB.Exec(`UPDATE mcp_servers SET url = ? WHERE id = ?`,
+			"http://127.0.0.1:1/mcp", id); err != nil {
+			t.Fatalf("break row: %v", err)
+		}
+		rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("failed refresh status = %d body %s", rec.Code, body(rec))
+		}
+		row, err := queries.GetMcpServer(t.Context(), id)
+		if err != nil || row.Instructions != text {
+			t.Fatalf("failed discovery rewrote instructions = %q (err %v)", row.Instructions, err)
+		}
+	})
+}
+
 // catalogDetailFixture is the resolved display metadata a catalog-origin
 // create records: every supported field populated.
 func catalogDetailFixture() apitypes.CatalogServerDetail {
@@ -606,12 +729,12 @@ func TestCreateSealsSecretsAndDiscovers(t *testing.T) {
 	}
 }
 
-// safeModelName is the provider wire contract for model tool names: at
-// most 128 characters over [a-zA-Z0-9_-].
-var safeModelName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+// safeToolName is the provider wire contract for model-facing tool
+// names: at most 128 characters over [a-zA-Z0-9_-].
+var safeToolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
-// Every listed tool publishes — including one whose model name needs the
-// provider-safe alias: the catalog row keeps the exact remote name, the
+// Every listed tool publishes — including one whose model-facing name
+// needs sanitising: the catalog row keeps the exact remote name, the
 // tool lands globally enabled, and dispatch stays by remote name.
 func TestCreatePublishesEveryToolName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
@@ -626,16 +749,16 @@ func TestCreatePublishesEveryToolName(t *testing.T) {
 	if len(out.Tools) != 2 {
 		t.Fatalf("tools = %+v, want every listed tool published", out.Tools)
 	}
-	aliases := map[string]bool{}
+	modelNames := map[string]bool{}
 	for _, tool := range out.Tools {
-		alias := mcp.ToolName(mcp.ServerPrefix(out.Server.Name), tool.Name)
-		if !safeModelName.MatchString(alias) {
-			t.Fatalf("model name %q for remote %q is not provider-safe", alias, tool.Name)
+		modelName := mcp.ToolName(mcp.ServerPrefix(out.Server.Name), tool.Name)
+		if !safeToolName.MatchString(modelName) {
+			t.Fatalf("model-facing name %q for remote %q is not provider-safe", modelName, tool.Name)
 		}
-		if aliases[alias] {
-			t.Fatalf("model name %q collides between tools", alias)
+		if modelNames[modelName] {
+			t.Fatalf("model-facing name %q collides between tools", modelName)
 		}
-		aliases[alias] = true
+		modelNames[modelName] = true
 		row, err := queries.GetTool(t.Context(), tool.ID)
 		if err != nil {
 			t.Fatalf("tool %q missing from the catalog: %v", tool.Name, err)

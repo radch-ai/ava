@@ -38,7 +38,7 @@ import (
 // and commit — below the http.Server write deadline.
 const oauthCallbackBudget = 12 * time.Second
 
-// maxOAuthBody bounds the JSON bodies prepare and start read.
+// maxOAuthBody bounds the JSON body start reads.
 const maxOAuthBody = 4 << 10
 
 // catalogProviderMessage is the one answer a catalog entry gets when
@@ -74,9 +74,9 @@ type OAuthDeps struct {
 	Logger   zerolog.Logger
 }
 
-// Prepare opens a sign-in attempt for one catalog entry or installed
-// server and answers what the browser does next: the authorization URL,
-// or the client setup the provider still needs.
+// Prepare opens a sign-in attempt for one catalog entry, installed
+// server, or dialog draft and answers what the browser does next: the
+// authorization URL, or the client setup the provider still needs.
 func (d OAuthDeps) Prepare(w http.ResponseWriter, r *http.Request) error {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -90,9 +90,10 @@ func (d OAuthDeps) Prepare(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	var req apitypes.PrepareOAuthRequest
-	if err := decodeOAuthBody(w, r, &req); err != nil {
+	if err := decodeOAuthBody(w, r, &req, maxMcpBodyBytes); err != nil {
 		return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 	}
+	req.CatalogName = strings.TrimSpace(req.CatalogName)
 	targets := 0
 	if req.CatalogName != "" {
 		targets++
@@ -106,6 +107,9 @@ func (d OAuthDeps) Prepare(w http.ResponseWriter, r *http.Request) error {
 	if targets != 1 {
 		return api.WriteError(w, http.StatusBadRequest,
 			"Provide exactly one of catalogName, serverId or request")
+	}
+	if req.CatalogName != "" && len(req.CatalogName) > catalog.MaxParamLen {
+		return api.WriteError(w, http.StatusBadRequest, "Catalog name too long")
 	}
 	var (
 		prep *mcpauth.Preparation
@@ -129,7 +133,7 @@ func (d OAuthDeps) Prepare(w http.ResponseWriter, r *http.Request) error {
 			return api.WriteError(w, http.StatusBadGateway, "Catalog unavailable")
 		}
 		if (req.CatalogName != "" ||
-			(req.Request != nil && req.Request.CatalogName != "")) &&
+			(req.Request != nil && strings.TrimSpace(req.Request.CatalogName) != "")) &&
 			(errors.Is(err, mcpauth.ErrProvider) || errors.Is(err, mcpauth.ErrNoOAuth)) {
 			return api.WriteError(w, http.StatusBadGateway, catalogProviderMessage)
 		}
@@ -204,7 +208,7 @@ func (d OAuthDeps) Start(w http.ResponseWriter, r *http.Request) error {
 		return api.WriteError(w, http.StatusNotFound, "Sign-in attempt not found")
 	}
 	var req apitypes.StartOAuthRequest
-	if err := decodeOAuthBody(w, r, &req); err != nil {
+	if err := decodeOAuthBody(w, r, &req, maxOAuthBody); err != nil {
 		return api.WriteError(w, http.StatusBadRequest, "Invalid request body")
 	}
 	result, err := d.Service.Start(ctx, sessionID, target, attemptID, req.ClientID, req.ClientSecret)
@@ -565,9 +569,9 @@ func pageTarget(w http.ResponseWriter, r *http.Request) (mcpauth.CallbackTarget,
 	return target, true
 }
 
-// decodeOAuthBody reads one bounded JSON body.
-func decodeOAuthBody(w http.ResponseWriter, r *http.Request, into any) error {
-	return json.NewDecoder(http.MaxBytesReader(w, r.Body, maxOAuthBody)).Decode(into)
+// decodeOAuthBody reads one JSON body bounded by limit.
+func decodeOAuthBody(w http.ResponseWriter, r *http.Request, into any, limit int64) error {
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, limit)).Decode(into)
 }
 
 // private keeps sign-in responses and the callback out of caches and

@@ -2112,4 +2112,140 @@ describe('mock OAuth prepare', () => {
 			'Provide exactly one of catalogName, serverId or request'
 		)
 	})
+
+	it('treats an empty draft transport as http', async () => {
+		const res = await prepare({
+			request: {
+				name: 'Draft Helper',
+				transport: '',
+				url: 'https://draft.example/mcp'
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({
+			authorizeUrl: expect.any(String)
+		})
+	})
+
+	it('treats a null draft transport as http', async () => {
+		const res = await prepare({
+			request: {
+				name: 'Draft Helper',
+				transport: null,
+				url: 'https://draft.example/mcp'
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(200)
+		expect(await res.json()).toMatchObject({
+			authorizeUrl: expect.any(String)
+		})
+	})
+
+	it('drops a null Authorization value and refuses non-string header values', async () => {
+		const blank = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				headers: { Authorization: null }
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(blank.status).toBe(200)
+		expect(await blank.json()).toMatchObject({
+			authorizeUrl: expect.any(String)
+		})
+
+		const bad = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				headers: { 'X-Key': 5 }
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(bad.status).toBe(400)
+		expect(await bad.json()).toEqual({ message: 'Invalid request body' })
+	})
+
+	it('trims, bounds and resolves a draft catalogName', async () => {
+		const trimmed = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				catalogName: ' io.github/github-mcp-server '
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(trimmed.status).toBe(200)
+		expect(await trimmed.json()).toMatchObject({
+			authorizeUrl: expect.any(String)
+		})
+
+		const long = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				catalogName: 'x'.repeat(257)
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(long.status).toBe(400)
+		expect(await long.json()).toEqual({ message: 'Catalog name too long' })
+
+		const missing = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				catalogName: 'io.github.missing/entry'
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(missing.status).toBe(400)
+		expect(await missing.json()).toEqual({
+			message: 'That plugin is no longer available in the catalog'
+		})
+	})
+
+	it('refuses any filled Authorization header across letter cases', async () => {
+		const res = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				headers: { Authorization: '', authorization: 'Bearer x' }
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(res.status).toBe(400)
+		expect(await res.json()).toMatchObject({
+			message: expect.stringContaining(
+				'The sign-in manages the Authorization header'
+			)
+		})
+	})
+
+	it('applies create timeout and URL validation to a draft', async () => {
+		const timeout = await prepare({
+			request: {
+				name: 'Draft Helper',
+				url: 'https://draft.example/mcp',
+				timeoutMs: 0
+			},
+			returnTo: '/plugins/catalog'
+		})
+		expect(timeout.status).toBe(400)
+		expect(await timeout.json()).toEqual({
+			message: 'timeoutMs must be between 1 and 600000'
+		})
+
+		const url = await prepare({
+			request: { name: 'Draft Helper', url: 'ftp://draft.example/mcp' },
+			returnTo: '/plugins/catalog'
+		})
+		expect(url.status).toBe(400)
+		expect(await url.json()).toMatchObject({
+			message: expect.stringContaining('url must be an http(s) URL')
+		})
+	})
 })

@@ -602,8 +602,8 @@ func TestAnnotationsReflectedSecretRejectCatalog(t *testing.T) {
 }
 
 // A tool named after the server's own credential rejects the
-// generation: the name persists into the catalog and the model-visible
-// alias prefix — never rewritten under the server's control.
+// generation: the name persists into the catalog and the model-facing
+// tool name — never rewritten under the server's control.
 func TestNameReflectedSecretRejectCatalog(t *testing.T) {
 	const secret = "canary-name-token"
 	srv := mcptest.Start(t, mcptest.WithToolNames(secret))

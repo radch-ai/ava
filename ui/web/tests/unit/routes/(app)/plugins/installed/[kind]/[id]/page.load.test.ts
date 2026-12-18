@@ -28,14 +28,17 @@ const run = async (kind: string, id: string): Promise<unknown> =>
 describe('installed page load error contract', () => {
 	it('an MCP tool id under builtin answers 404, not 500', async () => {
 		vi.mocked(getTool).mockResolvedValue({
-			id: 'notes__search',
+			id: '3f2b9c1e-8a4d-4c7e-9f1a-2b5d8e6c0a3f:search',
 			name: 'search',
 			kind: 'mcp',
 			description: '',
 			enabled: true,
 			definitionChanged: false
 		})
-		const thrown = await run('builtin', 'notes__search')
+		const thrown = await run(
+			'builtin',
+			'3f2b9c1e-8a4d-4c7e-9f1a-2b5d8e6c0a3f:search'
+		)
 		expect(thrown).toMatchObject({
 			status: 404,
 			body: { message: 'Built-in tool not found' }

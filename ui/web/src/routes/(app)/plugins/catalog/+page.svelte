@@ -263,6 +263,7 @@
 	// prefilled from the template, signing in instead of saving.
 	async function connect(entry: CatalogServer): Promise<void> {
 		if (connectingName || installingName) return
+		const view = loadGeneration
 		connectingName = entry.name
 		try {
 			await oauth?.connect(
@@ -271,7 +272,7 @@
 				resolve('/(app)/plugins/catalog')
 			)
 		} catch (e) {
-			if (!isPrefixConflict(e)) return
+			if (!isPrefixConflict(e) || loadGeneration !== view) return
 			const template = await loadTemplate(entry)
 			if (!template) return
 			connectMode = true

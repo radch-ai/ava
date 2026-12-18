@@ -115,6 +115,16 @@ func newFixture(t *testing.T, asOpts ...oauthtest.Option) *fixture {
 	return f
 }
 
+// attemptCount counts the pending sign-in attempts in the fixture.
+func (f *fixture) attemptCount() int {
+	f.t.Helper()
+	var n int
+	if err := f.sqlDB.QueryRow(`SELECT COUNT(*) FROM mcp_oauth_attempts`).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
 // service builds the sign-in service over the fixture; mutate adjusts
 // the configuration for one test.
 func (f *fixture) service(mutate func(*Config)) *Service {
@@ -248,6 +258,10 @@ func TestPrepareRefusesATakenPrefix(t *testing.T) {
 	if reqs := f.as.Requests(); len(reqs) != 0 {
 		t.Fatalf("a refused prefix contacted the provider: %+v", reqs)
 	}
+	if f.attemptCount() != 0 || f.mcp.Calls() != 0 {
+		t.Fatalf("a refused prefix left attempts %d or contacted the server %d",
+			f.attemptCount(), f.mcp.Calls())
+	}
 }
 
 // A draft is checked like any install: the name rule and the prefix
@@ -266,6 +280,10 @@ func TestPrepareDraftRefusesATakenPrefix(t *testing.T) {
 	}
 	if reqs := f.as.Requests(); len(reqs) != 0 {
 		t.Fatalf("a refused draft prefix contacted the provider: %+v", reqs)
+	}
+	if f.attemptCount() != 0 || f.mcp.Calls() != 0 {
+		t.Fatalf("a refused draft prefix left attempts %d or contacted the server %d",
+			f.attemptCount(), f.mcp.Calls())
 	}
 }
 
@@ -340,6 +358,14 @@ func TestPrepareRefusesBeforeAnyProviderContact(t *testing.T) {
 	}
 	if len(f.as.Requests()) != 0 || f.mcp.Calls() != 0 {
 		t.Fatalf("a refused sign-in contacted the provider (%d requests) or the server (%d calls)", len(f.as.Requests()), f.mcp.Calls())
+	}
+}
+
+// ErrNoTarget carries the same message the API answers for the
+// one-target rule.
+func TestErrNoTargetMessage(t *testing.T) {
+	if got, want := ErrNoTarget.Error(), "Provide exactly one of catalogName, serverId or request"; got != want {
+		t.Fatalf("ErrNoTarget = %q, want %q", got, want)
 	}
 }
 

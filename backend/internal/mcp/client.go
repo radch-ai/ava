@@ -340,8 +340,9 @@ func (e *CatalogError) Unwrap() error { return e.Err }
 var errCatalogTooLarge = errors.New("catalog exceeds its bounds")
 
 // buildListing validates every tool in a raw listing, rejecting an unsafe
-// generation as a whole. Provider name restrictions belong to the alias
-// used by the model, never to discovery or the stored remote identity.
+// generation as a whole. Provider name restrictions belong to the
+// per-turn model-facing name, never to discovery or the stored remote
+// identity.
 func (c *Client) buildListing(raw []rawTool) ([]ListedTool, error) {
 	scrub := c.scrub
 	listed := make([]ListedTool, 0, len(raw))
@@ -361,8 +362,8 @@ func (c *Client) buildListing(raw []rawTool) ([]ListedTool, error) {
 		}
 		seen[tool.Name] = struct{}{}
 		// A name reflecting the server's own credential rejects the
-		// generation: the name persists into the catalog and rides the
-		// model-visible alias — authority-bearing, never rewritten.
+		// generation: the name persists into the catalog and feeds the
+		// model-facing tool name — authority-bearing, never rewritten.
 		if len(scrub.ScrubFindingsIn(tool.Name)) > 0 {
 			// The name is never echoed: it may carry the very value
 			// the rejection is about.

@@ -53,12 +53,12 @@ func TestGetInstalledListsServersThenBuiltins(t *testing.T) {
 	}
 	// An MCP tool row must never appear in the sidebar listing.
 	if err := queries.UpsertTool(t.Context(), db.UpsertToolParams{
-		ID: "srv__search", Name: "search", Description: "looks things up",
+		ID: "srv:search", Name: "search", Description: "looks things up",
 	}); err != nil {
 		t.Fatalf("seed mcp tool: %v", err)
 	}
 	if _, err := sqlDB.Exec(
-		`UPDATE tools SET kind = 'mcp', server_id = ? WHERE id = 'srv__search'`,
+		`UPDATE tools SET kind = 'mcp', server_id = ? WHERE id = 'srv:search'`,
 		sql.NullString{String: "srv", Valid: true}); err != nil {
 		t.Fatalf("link mcp tool: %v", err)
 	}

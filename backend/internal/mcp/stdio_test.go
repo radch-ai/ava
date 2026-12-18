@@ -159,7 +159,7 @@ func TestStdioRoundTripKillsGroup(t *testing.T) {
 		t.Fatalf("echo result = %q", out)
 	}
 
-	// A long remote name remains callable through its provider-safe alias.
+	// A long remote name remains callable by its exact remote name.
 	if out := syncOnceAndCall(t, c, strings.Repeat("x", 70), `{}`); out != "long" {
 		t.Fatalf("long-name tool result = %q, want long", out)
 	}

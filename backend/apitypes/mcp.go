@@ -123,8 +123,8 @@ type UpdateMcpServerRequest struct {
 
 // McpServerWithToolsResponse is the body of every write that answers a
 // server plus its listing: create, patch, and refresh. Every tool a
-// discovery pass reports is published — the provider-safe model alias
-// carries names the wire cannot.
+// discovery pass reports is published; the per-turn model-facing name is
+// built from the server's stored prefix.
 type McpServerWithToolsResponse struct {
 	Server McpServer           `json:"server"`
 	Tools  []McpDiscoveredTool `json:"tools"`

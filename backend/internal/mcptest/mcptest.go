@@ -62,6 +62,9 @@ type config struct {
 	delay       time.Duration
 	statusCode  int
 	toolNames   []string
+	// toolNameResults makes WithToolNames tools answer with their invoked
+	// remote name, so dispatch tests can prove which exact tool was called.
+	toolNameResults bool
 	// listErrorMsg answers tools/list with an HTTP-200 JSON-RPC error.
 	listErrorMsg string
 	// initErrorMsg answers the initialize handshake with an HTTP-200
@@ -132,6 +135,13 @@ func WithDelay(d time.Duration) Option {
 // for name-contract and collision cases.
 func WithToolNames(names ...string) Option {
 	return func(c *config) { c.toolNames = append(c.toolNames, names...) }
+}
+
+// WithToolNameResults makes every WithToolNames tool answer with the
+// remote name it was invoked under: a dispatch test can tell which exact
+// tool ran even when two advertised model-facing names collide.
+func WithToolNameResults() Option {
+	return func(c *config) { c.toolNameResults = true }
 }
 
 // WithInstructions publishes instructions on the initialize reply — the
@@ -514,8 +524,12 @@ func registerTools(server *mcpserver.MCPServer, s *Server) {
 		name := fmt.Sprintf("tool-%d", i)
 		server.AddTool(mcpsdk.NewTool(name, mcpsdk.WithDescription("Fixture tool "+name)), EchoHandler)
 	}
+	toolHandler := EchoHandler
+	if s.config.toolNameResults {
+		toolHandler = toolNameHandler
+	}
 	for _, name := range s.config.toolNames {
-		server.AddTool(mcpsdk.NewTool(name, mcpsdk.WithDescription("Fixture tool "+name)), EchoHandler)
+		server.AddTool(mcpsdk.NewTool(name, mcpsdk.WithDescription("Fixture tool "+name)), toolHandler)
 	}
 	if s.config.resultBytes > 0 {
 		server.AddTool(
@@ -545,6 +559,11 @@ func EchoTool() mcpsdk.Tool {
 func EchoHandler(_ context.Context, req mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 	text, _ := req.GetArguments()["text"].(string)
 	return mcpsdk.NewToolResultText(text), nil
+}
+
+// toolNameHandler answers with the remote name it was invoked under.
+func toolNameHandler(_ context.Context, req mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
+	return mcpsdk.NewToolResultText(req.Params.Name), nil
 }
 
 // bigHandler answers an oversized-result call.

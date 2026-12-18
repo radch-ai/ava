@@ -23,7 +23,7 @@ func byIDStore(t *testing.T) (*db.Queries, string) {
 	sqlDB := testdb.Open(t, true)
 	id := testdb.SeedMcpServer(t, sqlDB, "srv", "http://127.0.0.1:9/mcp")
 	queries := db.New(sqlDB)
-	toolID := id + "__search"
+	toolID := id + ":search"
 	if err := queries.UpsertTool(t.Context(), db.UpsertToolParams{
 		ID: toolID, Name: "search", Description: "looks things up",
 	}); err != nil {
@@ -60,7 +60,7 @@ func TestGetAnswersServerWithPersistedTools(t *testing.T) {
 		t.Fatalf("tools = %d, want 1", len(out.Tools))
 	}
 	tool := out.Tools[0]
-	if tool.ID != id+"__search" || !tool.DefinitionChanged || tool.Kind != "mcp" ||
+	if tool.ID != id+":search" || !tool.DefinitionChanged || tool.Kind != "mcp" ||
 		tool.ServerID == nil || *tool.ServerID != id {
 		t.Fatalf("tool = %+v", tool)
 	}

@@ -134,7 +134,8 @@ func TestRefreshDisablesNewToolsPreservesOptOut(t *testing.T) {
 
 	// The next listing reports one more tool.
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
-		Transport: "http", Args: "[]", EnvKeys: "[]",
+		ToolPrefix: "helper",
+		Transport:  "http", Args: "[]", EnvKeys: "[]",
 		Name:                "helper",
 		Url:                 sql.NullString{String: grown.URL, Valid: true},
 		HeaderKeys:          "[]",
@@ -275,7 +276,8 @@ func TestOversizedCatalogPausesAndKeepsPriorRows(t *testing.T) {
 	// Repoint the row at a catalog that exceeds the tool ceiling.
 	huge := mcptest.Start(t, mcptest.WithToolCount(mcp.MaxCatalogTools+1))
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
-		Transport: "http", Args: "[]", EnvKeys: "[]",
+		ToolPrefix: "helper",
+		Transport:  "http", Args: "[]", EnvKeys: "[]",
 		Name:                "helper",
 		Url:                 sql.NullString{String: huge.URL, Valid: true},
 		HeaderKeys:          "[]",
@@ -309,7 +311,8 @@ func TestOversizedCatalogPausesAndKeepsPriorRows(t *testing.T) {
 
 	// A valid refresh publishes and unpauses.
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
-		Transport: "http", Args: "[]", EnvKeys: "[]",
+		ToolPrefix: "helper",
+		Transport:  "http", Args: "[]", EnvKeys: "[]",
 		Name:                "helper",
 		Url:                 sql.NullString{String: good.URL, Valid: true},
 		HeaderKeys:          "[]",
@@ -349,10 +352,10 @@ func TestDeepSchemaRejectsGeneration(t *testing.T) {
 	}
 }
 
-// Two servers whose composite names collide ("a" reporting "b_c",
-// "a_b" reporting "c") both publish and both tools dispatch under their
-// own remote names: the alias digest keeps equal composites distinct
-// tools, so neither generation is rejected or renamed.
+// Two servers with adjacent ids ("a" reporting "b_c", "a_b" reporting
+// "c") both publish and their tools dispatch under their own remote
+// names: identity is the exact catalog row, so neither generation is
+// rejected or renamed.
 func TestCollidingCompositeNamesBothPublish(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
@@ -634,7 +637,8 @@ func TestReconnectFailureKeepsServingClient(t *testing.T) {
 	// previous client must survive the rejected replacement.
 	srv.ExpireSession()
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
-		Transport: "http", Args: "[]", EnvKeys: "[]",
+		ToolPrefix: "helper",
+		Transport:  "http", Args: "[]", EnvKeys: "[]",
 		Name:       row.Name,
 		Url:        sql.NullString{String: srv.URL + "/moved", Valid: true},
 		HeaderKeys: row.HeaderKeys, TimeoutMs: row.TimeoutMs,
@@ -669,7 +673,8 @@ func TestTransientFailureKeepsCatalogActive(t *testing.T) {
 		t.Fatalf("first discover: %v", err)
 	}
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
-		Transport: "http", Args: "[]", EnvKeys: "[]",
+		ToolPrefix: "helper",
+		Transport:  "http", Args: "[]", EnvKeys: "[]",
 		Name:                "helper",
 		Url:                 sql.NullString{String: "http://127.0.0.1:1/mcp", Valid: true},
 		HeaderKeys:          "[]",
@@ -757,7 +762,8 @@ func TestFailedUpsertKeepsOldGeneration(t *testing.T) {
 		t.Fatalf("staged sync: %v", err)
 	}
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
-		Transport: "http", Args: "[]", EnvKeys: "[]",
+		ToolPrefix: "helper",
+		Transport:  "http", Args: "[]", EnvKeys: "[]",
 		Name:       row.Name,
 		Url:        sql.NullString{String: srv.URL + "/moved", Valid: true},
 		HeaderKeys: row.HeaderKeys, TimeoutMs: row.TimeoutMs,
@@ -851,7 +857,8 @@ func TestPublishVerifiedRejectKeepsServingClient(t *testing.T) {
 
 	// The row moves before the publish: the fence rejects the generation.
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
-		Transport: "http", Args: "[]", EnvKeys: "[]",
+		ToolPrefix: "helper",
+		Transport:  "http", Args: "[]", EnvKeys: "[]",
 		Name:       row.Name,
 		Url:        sql.NullString{String: srv.URL + "/moved", Valid: true},
 		HeaderKeys: row.HeaderKeys, TimeoutMs: row.TimeoutMs,
