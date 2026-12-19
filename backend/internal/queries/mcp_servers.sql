@@ -56,8 +56,10 @@ UPDATE mcp_servers SET enabled = ? WHERE id = ?;
 DELETE FROM mcp_servers WHERE id = ?;
 
 -- name: SetMcpServerState :execrows
--- Catalog admission state: paused after a security-rejected
--- generation, active after a valid one. The tools themselves stay put.
+-- Catalog admission state: paused after a listing the catalog
+-- rejects as a whole (over its bounds, a repeated cursor, or every
+-- tool rejected), active after a valid one. The tools themselves
+-- stay put.
 UPDATE mcp_servers SET catalog_state = ? WHERE id = ?;
 
 -- name: SetMcpServerDiagnostics :exec
@@ -68,6 +70,11 @@ UPDATE mcp_servers SET last_error = ? WHERE id = ?;
 -- The initialize reply's scrubbed instructions, written inside the
 -- publication transaction; '' when the server publishes none.
 UPDATE mcp_servers SET instructions = ? WHERE id = ?;
+
+-- name: SetMcpServerSkippedTools :exec
+-- The tools the last listing left out and why, written with the
+-- tools it describes.
+UPDATE mcp_servers SET skipped_tools = ? WHERE id = ?;
 
 -- name: ListMcpServerRefs :many
 -- The Plugins sidebar's lean rows: identity and global switch only.

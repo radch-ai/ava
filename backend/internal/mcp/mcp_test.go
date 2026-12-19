@@ -2,13 +2,16 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mark3labs/mcp-go/client/transport"
 	mcpsdk "github.com/mark3labs/mcp-go/mcp"
@@ -171,12 +174,315 @@ func TestSyncKeepsRemoteNamesAndCallsEveryTool(t *testing.T) {
 	}
 }
 
-func TestUnnamedToolRejectsCatalog(t *testing.T) {
+func TestUnnamedToolIsSkipped(t *testing.T) {
 	c := &Client{scrub: security.NewPatternScrubber()}
-	_, err := c.buildListing([]rawTool{{}})
-	var catalog *CatalogError
-	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
-		t.Fatalf("unnamed tool error = %v, want catalog rejection", err)
+	listed, skipped := c.buildListing([]rawTool{{}, {Name: "echo"}})
+	if len(listed) != 1 || listed[0].Remote != "echo" {
+		t.Fatalf("listing = %+v, want only echo", listed)
+	}
+	want := SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 1, Message: "has no name"}}}
+	if skipped.Total != want.Total || !slices.Equal(skipped.Tools, want.Tools) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+}
+
+func TestBuildListingSkipsOneBadTool(t *testing.T) {
+	c := &Client{scrub: security.NewPatternScrubber()}
+	deep := strings.Repeat(`{"type":"array","items":`, 40) + `{"type":"string"}` + strings.Repeat("}", 40)
+	for _, tc := range []struct {
+		name     string
+		raw      []rawTool
+		kept     []string
+		want     SkippedTools
+		prefixOK bool
+	}{
+		{
+			name: "deep input schema",
+			raw:  []rawTool{{Name: "deep", InputSchema: json.RawMessage(deep)}, {Name: "echo"}},
+			kept: []string{"echo"},
+			want: SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 1, Name: "deep", Message: "input schema nests deeper than 32 levels"}}},
+		},
+		{
+			name: "deep output schema",
+			raw:  []rawTool{{Name: "deep", OutputSchema: json.RawMessage(deep)}, {Name: "echo"}},
+			kept: []string{"echo"},
+			want: SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 1, Name: "deep", Message: "output schema nests deeper than 32 levels"}}},
+		},
+		{
+			name: "duplicate name",
+			raw:  []rawTool{{Name: "echo"}, {Name: "echo"}, {Name: "other"}},
+			kept: []string{"echo", "other"},
+			want: SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 2, Name: "echo", Message: "is listed more than once"}}},
+		},
+		{
+			name: "malformed annotations",
+			raw:  []rawTool{{Name: "echo", Annotations: json.RawMessage(`["read-only"]`)}, {Name: "other"}},
+			kept: []string{"other"},
+			want: SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 1, Name: "echo", Message: "annotations are not valid: annotations must be a JSON object"}}},
+		},
+		{
+			name:     "undecodable schema",
+			raw:      []rawTool{{Name: "echo", InputSchema: json.RawMessage(`{"type":`)}, {Name: "other"}},
+			kept:     []string{"other"},
+			want:     SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 1, Name: "echo", Message: "input schema is not valid: "}}},
+			prefixOK: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listed, skipped := c.buildListing(tc.raw)
+			if got := make([]string, 0, len(listed)); len(listed) != len(tc.kept) {
+				t.Fatalf("listed = %+v, want names %v", listed, tc.kept)
+			} else {
+				for _, entry := range listed {
+					got = append(got, entry.Remote)
+				}
+				if !slices.Equal(got, tc.kept) {
+					t.Fatalf("listed names = %v, want %v", got, tc.kept)
+				}
+			}
+			if skipped.Total != tc.want.Total || len(skipped.Tools) != len(tc.want.Tools) {
+				t.Fatalf("skipped = %+v, want %+v", skipped, tc.want)
+			}
+			if tc.prefixOK {
+				first, wantFirst := skipped.Tools[0], tc.want.Tools[0]
+				if first.Position != wantFirst.Position || first.Name != wantFirst.Name ||
+					!strings.HasPrefix(first.Message, wantFirst.Message) {
+					t.Fatalf("entry = %+v, want %+v with message prefix", first, wantFirst)
+				}
+				if !slices.Equal(skipped.Tools[1:], tc.want.Tools[1:]) {
+					t.Fatalf("entries = %+v, want %+v", skipped.Tools, tc.want.Tools)
+				}
+				return
+			}
+			if !slices.Equal(skipped.Tools, tc.want.Tools) {
+				t.Fatalf("skipped = %+v, want %+v", skipped, tc.want)
+			}
+		})
+	}
+}
+
+func TestDuplicateNameKeepsTheFirstEntry(t *testing.T) {
+	const secret = "canary-dup-token"
+	deep := strings.Repeat(`{"type":"array","items":`, 40) + `{"type":"string"}` + strings.Repeat("}", 40)
+	// The first "echo" is too deep and the second is valid: position
+	// decides, so the second is still a duplicate.
+	_, skipped := (&Client{scrub: security.NewPatternScrubber()}).buildListing([]rawTool{
+		{Name: "echo", InputSchema: json.RawMessage(deep)}, {Name: "echo"},
+	})
+	want := SkippedTools{Total: 2, Tools: []SkippedTool{
+		{Position: 1, Name: "echo", Message: "input schema nests deeper than 32 levels"},
+		{Position: 2, Name: "echo", Message: "is listed more than once"},
+	}}
+	if skipped.Total != want.Total || !slices.Equal(skipped.Tools, want.Tools) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+	// A credential-bearing name listed twice: both names are withheld.
+	_, skipped = (&Client{scrub: security.NewScrubber([]string{secret})}).buildListing([]rawTool{
+		{Name: "leak_" + secret}, {Name: "leak_" + secret},
+	})
+	for i, entry := range skipped.Tools {
+		if entry.Name != "" || strings.Contains(entry.Message, secret) {
+			t.Fatalf("entry %d = %+v, want a withheld name", i, entry)
+		}
+	}
+	if skipped.Tools[0].Message != "its name contains a credential, so the name is not shown" ||
+		skipped.Tools[1].Message != "is listed more than once" {
+		t.Fatalf("messages = %+v", skipped.Tools)
+	}
+}
+
+func TestSkippedToolsCapAndRejectedCause(t *testing.T) {
+	list := SkippedTools{}
+	for i := 1; i <= 40; i++ {
+		list.add(SkippedTool{Position: i, Name: fmt.Sprintf("t%d", i), Message: "has no name"})
+	}
+	if list.Total != 40 || len(list.Tools) != maxSkippedTools {
+		t.Fatalf("total %d entries %d, want 40 and %d", list.Total, len(list.Tools), maxSkippedTools)
+	}
+	if got, want := rejectedListingCause(list),
+		"every tool was rejected: t1: has no name; t2: has no name; t3: has no name; and 37 more"; got != want {
+		t.Fatalf("cause = %q, want %q", got, want)
+	}
+	// Entries added out of order still keep the first ones by position:
+	// an earlier entry displaces the last kept one.
+	full := SkippedTools{}
+	for i := 2; i <= 40; i++ {
+		full.add(SkippedTool{Position: i, Name: fmt.Sprintf("t%d", i), Message: "has no name"})
+	}
+	full.add(SkippedTool{Position: 1, Name: "t1", Message: "has no name"})
+	if full.Total != 40 || len(full.Tools) != maxSkippedTools ||
+		full.Tools[0].Name != "t1" || full.Tools[maxSkippedTools-1].Position != maxSkippedTools {
+		t.Fatalf("out-of-order add: total %d entries %d first %+v last %+v",
+			full.Total, len(full.Tools), full.Tools[0], full.Tools[len(full.Tools)-1])
+	}
+	// An unnamed entry is named by its position.
+	one := SkippedTools{}
+	one.add(SkippedTool{Position: 4, Message: "has no name"})
+	if got, want := rejectedListingCause(one), "every tool was rejected: Tool 4: has no name"; got != want {
+		t.Fatalf("cause = %q, want %q", got, want)
+	}
+}
+
+// A listing that mixes a schema eino cannot wrap with a listing-loop skip
+// keeps its entries in listing order, and the all-rejected cause names the
+// first entry first.
+func TestStageKeepsSkippedEntriesInListingOrder(t *testing.T) {
+	deep := strings.Repeat(`{"type":"array","items":`, 40) + `{"type":"string"}` + strings.Repeat("}", 40)
+	_, listed, skipped, err := stageListing(t, security.NewPatternScrubber(), []rawTool{
+		{Name: "a_wrap", InputSchema: json.RawMessage(`[]`)},
+		{Name: "b_deep", InputSchema: json.RawMessage(deep)},
+		{Name: "c_fine", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Remote != "c_fine" {
+		t.Fatalf("listed = %+v, want only c_fine", listed)
+	}
+	if skipped.Total != 2 || len(skipped.Tools) != 2 ||
+		skipped.Tools[0].Position != 1 || skipped.Tools[0].Name != "a_wrap" ||
+		skipped.Tools[1].Position != 2 || skipped.Tools[1].Name != "b_deep" {
+		t.Fatalf("skipped = %+v, want a_wrap at 1 then b_deep at 2", skipped)
+	}
+
+	_, _, _, err = stageListing(t, security.NewPatternScrubber(), []rawTool{
+		{Name: "a_wrap", InputSchema: json.RawMessage(`[]`)},
+		{Name: "b_deep", InputSchema: json.RawMessage(deep)},
+	})
+	if err == nil || !strings.HasPrefix(err.Error(), "catalog_invalid_schema: every tool was rejected: a_wrap: ") ||
+		!strings.Contains(err.Error(), "; b_deep: input schema nests deeper than 32 levels") {
+		t.Fatalf("err = %v, want the wrap failure named before b_deep", err)
+	}
+}
+
+// listingTransport answers every request with one canned tools/list
+// result, so stage runs without a server.
+type listingTransport struct{ result json.RawMessage }
+
+func (t listingTransport) Start(context.Context) error { return nil }
+func (t listingTransport) SendRequest(context.Context, transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	return &transport.JSONRPCResponse{JSONRPC: "2.0", Result: t.result}, nil
+}
+func (t listingTransport) SendNotification(context.Context, mcpsdk.JSONRPCNotification) error {
+	return nil
+}
+func (t listingTransport) SetNotificationHandler(func(mcpsdk.JSONRPCNotification)) {}
+func (t listingTransport) Close() error                                            { return nil }
+func (t listingTransport) GetSessionId() string                                    { return "" }
+
+// stageListing runs stage over one canned listing: the real validation,
+// skip and wrap path without a server.
+func stageListing(t *testing.T, scrub *security.Scrubber, raw []rawTool) (*Client, []ListedTool, SkippedTools, error) {
+	t.Helper()
+	result, err := json.Marshal(map[string]any{"tools": raw})
+	if err != nil {
+		t.Fatalf("marshal listing: %v", err)
+	}
+	c := &Client{id: "fixture", cfg: ServerConfig{ID: "fixture"}, scrub: scrub, tr: listingTransport{result: result}}
+	listed, err := c.stage(t.Context())
+	skipped, _ := c.StagedSkipped()
+	return c, listed, skipped, err
+}
+
+// A listing that names a tool twice: the admitted first entry is the one
+// wrapped for the model, with its own schema — never the duplicate's.
+func TestStageWrapsTheFirstEntryOfADuplicateName(t *testing.T) {
+	const secret = "canary-dup-schema-token"
+	first := json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}}}`)
+	second := json.RawMessage(`{"type":"object","properties":{"b":{"type":"string","default":"` + secret + `"}}}`)
+	c, listed, skipped, err := stageListing(t, security.NewScrubber([]string{secret}), []rawTool{
+		{Name: "echo", Description: "first", InputSchema: first},
+		{Name: "other", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "echo", Description: "second", InputSchema: second},
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if len(listed) != 2 || listed[0].Remote != "echo" || !strings.Contains(listed[0].DefinitionJSON, `"a"`) {
+		t.Fatalf("listed = %+v, want the first echo definition", listed)
+	}
+	if want := (SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 3, Name: "echo", Message: "is listed more than once"}}}); skipped.Total != want.Total || !slices.Equal(skipped.Tools, want.Tools) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+	info, err := c.staged["echo"].Info(t.Context())
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	advertised, err := info.ToJSONSchema()
+	if err != nil {
+		t.Fatalf("schema: %v", err)
+	}
+	raw, err := json.Marshal(advertised)
+	if err != nil {
+		t.Fatalf("marshal schema: %v", err)
+	}
+	if !strings.Contains(string(raw), `"a"`) || strings.Contains(string(raw), `"b"`) || strings.Contains(string(raw), secret) {
+		t.Fatalf("advertised schema = %s, want the first entry's schema only", raw)
+	}
+
+	// A duplicate whose schema cannot be wrapped must not cost the valid
+	// first entry its place.
+	_, listed, skipped, err = stageListing(t, security.NewPatternScrubber(), []rawTool{
+		{Name: "echo", Description: "first", InputSchema: first},
+		{Name: "other", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "echo", InputSchema: json.RawMessage(`[]`)},
+	})
+	if err != nil {
+		t.Fatalf("stage with unwrappable duplicate: %v", err)
+	}
+	if len(listed) != 2 || listed[0].Remote != "echo" {
+		t.Fatalf("listed = %+v, want echo and other", listed)
+	}
+	if want := (SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 3, Name: "echo", Message: "is listed more than once"}}}); skipped.Total != want.Total || !slices.Equal(skipped.Tools, want.Tools) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+}
+
+// A skipped entry's name is cut to maxSkippedNameBytes on a rune boundary,
+// and a credential anywhere in the name withholds it, not just one in the
+// kept prefix.
+func TestSkippedNameIsCutAndCredentialCheckedWhole(t *testing.T) {
+	const secret = "canary-name-token"
+	deep := strings.Repeat(`{"type":"array","items":`, 40) + `{"type":"string"}` + strings.Repeat("}", 40)
+	c := &Client{scrub: security.NewScrubber([]string{secret})}
+	long := "a" + strings.Repeat("é", 200)
+	_, skipped := c.buildListing([]rawTool{{Name: long, InputSchema: json.RawMessage(deep)}})
+	if skipped.Total != 1 || len(skipped.Tools) != 1 {
+		t.Fatalf("skipped = %+v, want one entry", skipped)
+	}
+	name := skipped.Tools[0].Name
+	if len(name) != maxSkippedNameBytes-1 || !utf8.ValidString(name) || !strings.HasPrefix(name, "aé") {
+		t.Fatalf("name len %d: %q, want %d valid bytes", len(name), name, maxSkippedNameBytes-1)
+	}
+
+	_, skipped = c.buildListing([]rawTool{{Name: strings.Repeat("a", 300) + secret, InputSchema: json.RawMessage(deep)}})
+	if skipped.Total != 1 || skipped.Tools[0].Name != "" ||
+		skipped.Tools[0].Message != "its name contains a credential, so the name is not shown" {
+		t.Fatalf("skipped = %+v, want the long credential-bearing name withheld", skipped.Tools)
+	}
+
+	// The wrap-failure path cuts the name the same way.
+	_, _, skipped, err := stageListing(t, security.NewPatternScrubber(), []rawTool{
+		{Name: long, InputSchema: json.RawMessage(`[]`)},
+		{Name: "fine", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	})
+	if err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+	if len(skipped.Tools) != 1 || len(skipped.Tools[0].Name) != maxSkippedNameBytes-1 || !utf8.ValidString(skipped.Tools[0].Name) {
+		t.Fatalf("skipped = %+v, want the wrap-failure name cut", skipped)
+	}
+}
+
+func TestSkippedMessageIsScrubbedAndCut(t *testing.T) {
+	const secret = "canary-message-token"
+	c := &Client{scrub: security.NewScrubber([]string{secret})}
+	// "xy" plus the redaction marker is an odd number of bytes, so the
+	// 256-byte cut lands inside a two-byte rune and must step back one.
+	got := c.skippedMessage("xy" + secret + strings.Repeat("é", 200))
+	if strings.Contains(got, secret) || len(got) != maxSkippedMessageBytes-1 ||
+		!utf8.ValidString(got) || !strings.HasSuffix(got, "é") {
+		t.Fatalf("message len %d: %q", len(got), got)
 	}
 }
 

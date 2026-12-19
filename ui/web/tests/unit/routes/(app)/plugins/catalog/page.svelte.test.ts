@@ -105,6 +105,7 @@ function mockSaved(): McpServerWithToolsResponse {
 			url: 'https://alpha.example/mcp',
 			enabled: true,
 			toolCount: 0,
+			skippedToolCount: 0,
 			catalogState: 'active',
 			allowPrivateNetwork: false,
 			allowPlaintext: false

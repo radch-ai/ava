@@ -1,5 +1,11 @@
 <script lang="ts">
-	import { LoaderCircle, Pencil, RefreshCw, Trash2 } from '@lucide/svelte'
+	import {
+		LoaderCircle,
+		Pencil,
+		RefreshCw,
+		Trash2,
+		TriangleAlert
+	} from '@lucide/svelte'
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 	import * as AlertDialog from '#components/ui/alert-dialog'
 	import { Button } from '#components/ui/button'
@@ -34,6 +40,7 @@
 	import InfoGrid from '../../../detail/InfoGrid.svelte'
 	import InstructionsSection from '../../../detail/InstructionsSection.svelte'
 	import PluginHeader from '../../../detail/PluginHeader.svelte'
+	import SkippedToolsSection from '../../../detail/SkippedToolsSection.svelte'
 	import ToolsSection from '../../../detail/ToolsSection.svelte'
 	import McpServerDialog from '../../../McpServerDialog.svelte'
 	import OAuthNotice from '../../../OAuthNotice.svelte'
@@ -196,6 +203,9 @@
 			void invalidate('plugins:page')
 		} catch (e) {
 			actionError = errorMessage(e, 'Failed to refresh server')
+			// A rejected refresh pauses the catalog: reload so the pause
+			// notice and its cause stand beside the banner.
+			void invalidate('plugins:page')
 		} finally {
 			refreshing = false
 		}
@@ -418,14 +428,37 @@
 		</section>
 		<InstructionsSection instructions={mcpServer.instructions} />
 	{/if}
+	{#if mcpServer && mcpServer.catalogState === 'paused'}
+		<p
+			role="alert"
+			class="bg-destructive/10 text-destructive flex items-start gap-2 rounded-lg p-3 text-sm"
+		>
+			<TriangleAlert class="mt-0.5 size-4 shrink-0" />
+			<span>
+				Paused. The last refresh was rejected, so this server's tools stay
+				unavailable to every agent until a refresh succeeds.
+				{#if mcpServer.lastError}
+					<span class="text-muted-foreground block text-xs"
+						>{mcpServer.lastError}</span
+					>
+				{/if}
+			</span>
+		</p>
+	{/if}
 	<ToolsSection
 		count={rows.length}
 		rows={rows.length > 0 ? toolRows : undefined}
 	/>
-	{#if mcpServer && rows.length === 0}
+	{#if mcpServer && rows.length === 0 && mcpServer.skippedToolCount === 0}
 		<p class="text-muted-foreground text-sm">
 			No tools discovered yet — refresh the server to look again.
 		</p>
+	{/if}
+	{#if mcpServer && mcpServer.skippedToolCount > 0}
+		<SkippedToolsSection
+			count={mcpServer.skippedToolCount}
+			tools={mcpServer.skippedTools ?? []}
+		/>
 	{/if}
 	{#if toggleError}
 		<p class="bg-destructive/10 text-destructive rounded-lg p-4">

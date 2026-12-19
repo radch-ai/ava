@@ -32,6 +32,7 @@ const server: McpServer = {
 	headerKeys: ['Authorization'],
 	enabled: true,
 	toolCount: 2,
+	skippedToolCount: 0,
 	catalogState: 'active',
 	allowPrivateNetwork: true,
 	allowPlaintext: true,
@@ -330,6 +331,7 @@ const stdioServer: McpServer = {
 	envKeys: ['NOTES_TOKEN'],
 	enabled: true,
 	toolCount: 2,
+	skippedToolCount: 0,
 	catalogState: 'active',
 	allowPrivateNetwork: false,
 	allowPlaintext: false,
@@ -522,6 +524,7 @@ function templateSaved(): McpServerWithToolsResponse {
 			url: 'https://mcp.example/mcp',
 			enabled: true,
 			toolCount: 0,
+			skippedToolCount: 0,
 			catalogState: 'active',
 			allowPrivateNetwork: false,
 			allowPlaintext: false

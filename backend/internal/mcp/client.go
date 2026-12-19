@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +65,7 @@ type Client struct {
 	syncMu         sync.Mutex
 	staged         map[string]tool.InvokableTool
 	stagedListing  []ListedTool
+	stagedSkipped  SkippedTools
 	stagedComplete bool
 
 	closeOnce sync.Once
@@ -320,13 +322,16 @@ func (c *Client) listPage(ctx context.Context, cursor string, page int) (*listin
 	return &out, nil
 }
 
-// CatalogError is a rejected discovery generation: a security-invalid or
-// over-limit catalog pauses the server's new calls until a valid refresh
-// succeeds. Code is a static reason code, safe to store and
-// show.
+// CatalogError is a rejected discovery generation: a listing that is over
+// its bounds, repeats a cursor or whose every tool is rejected pauses the
+// server's new calls until a valid refresh succeeds. One defective tool
+// does not reject the generation: it is skipped (StagedSkipped). Code is a
+// static reason code, safe to store and show. Skipped lists the tools an
+// all-rejected listing reported.
 type CatalogError struct {
-	Code string
-	Err  error
+	Code    string
+	Err     error
+	Skipped SkippedTools
 }
 
 // Error renders the code plus the underlying cause.
@@ -339,71 +344,145 @@ func (e *CatalogError) Unwrap() error { return e.Err }
 // the CatalogError code names which bound tripped.
 var errCatalogTooLarge = errors.New("catalog exceeds its bounds")
 
-// buildListing validates every tool in a raw listing, rejecting an unsafe
-// generation as a whole. Provider name restrictions belong to the
+// SkippedTool is one tool a listing reported and the catalog left out:
+// enough to point at the tool and say why, never its definition.
+type SkippedTool struct {
+	Position int    `json:"position"`
+	Name     string `json:"name"` // "" when empty or holding a credential
+	Message  string `json:"message"`
+}
+
+// SkippedTools lists what one listing left out: Total counts every tool,
+// Tools holds the first maxSkippedTools in listing order.
+type SkippedTools struct {
+	Total int           `json:"total"`
+	Tools []SkippedTool `json:"tools"`
+}
+
+const (
+	maxSkippedTools        = 32
+	maxSkippedMessageBytes = 256
+	maxSkippedNameBytes    = 256
+)
+
+// add records one skipped tool: Total counts every one, Tools keeps the
+// first maxSkippedTools in listing order, whatever order they arrive in.
+func (l *SkippedTools) add(entry SkippedTool) {
+	l.Total++
+	at := 0
+	for at < len(l.Tools) && l.Tools[at].Position <= entry.Position {
+		at++
+	}
+	if at >= maxSkippedTools {
+		return
+	}
+	l.Tools = append(l.Tools, SkippedTool{})
+	copy(l.Tools[at+1:], l.Tools[at:])
+	l.Tools[at] = entry
+	if len(l.Tools) > maxSkippedTools {
+		l.Tools = l.Tools[:maxSkippedTools]
+	}
+}
+
+// rejectedListingCause names the tools an all-rejected listing reported:
+// the first three, then how many more there were.
+func rejectedListingCause(list SkippedTools) string {
+	parts := make([]string, 0, 4)
+	for _, entry := range list.Tools[:min(len(list.Tools), 3)] {
+		if entry.Name == "" {
+			parts = append(parts, fmt.Sprintf("Tool %d: %s", entry.Position, entry.Message))
+			continue
+		}
+		parts = append(parts, entry.Name+": "+entry.Message)
+	}
+	if list.Total > 3 {
+		parts = append(parts, fmt.Sprintf("and %d more", list.Total-3))
+	}
+	return "every tool was rejected: " + strings.Join(parts, "; ")
+}
+
+// skippedMessage scrubs one skip reason with the server's scrubber and
+// cuts it to maxSkippedMessageBytes on a rune boundary.
+func (c *Client) skippedMessage(text string) string {
+	scrubbed, _ := c.scrub.ScrubString(text)
+	return security.TruncateUTF8(scrubbed, maxSkippedMessageBytes)
+}
+
+// skippedName is the name a skipped entry carries: "" when the name is empty
+// or holds a credential, whichever check rejected the tool, cut to
+// maxSkippedNameBytes on a rune boundary. The credential check sees the
+// whole name, never only the kept prefix.
+func (c *Client) skippedName(name string) string {
+	if name == "" || len(c.scrub.ScrubFindingsIn(name)) > 0 {
+		return ""
+	}
+	return security.TruncateUTF8(name, maxSkippedNameBytes)
+}
+
+// buildListing validates every tool in a raw listing: a tool that fails a
+// check is skipped with a reason, and stage rejects the generation only
+// when every tool is rejected. Provider name restrictions belong to the
 // per-turn model-facing name, never to discovery or the stored remote
 // identity.
-func (c *Client) buildListing(raw []rawTool) ([]ListedTool, error) {
+func (c *Client) buildListing(raw []rawTool) ([]ListedTool, SkippedTools) {
 	scrub := c.scrub
 	listed := make([]ListedTool, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
-	for _, tool := range raw {
+	skipped := SkippedTools{Tools: []SkippedTool{}}
+	// skip records one rejected tool. The name is kept only when it holds
+	// no credential, whichever check rejected the tool: a name can be the
+	// very value the rejection is about.
+	skip := func(position int, name, format string, args ...any) {
+		skipped.add(SkippedTool{Position: position, Name: c.skippedName(name),
+			Message: c.skippedMessage(fmt.Sprintf(format, args...))})
+	}
+	for i, tool := range raw {
 		if tool.Name == "" {
-			return nil, &CatalogError{
-				Code: CodeCatalogInvalidSchema,
-				Err:  errors.New("tool has no name"),
-			}
+			skip(i+1, "", "has no name")
+			continue
 		}
 		if _, dup := seen[tool.Name]; dup {
-			return nil, &CatalogError{
-				Code: CodeCatalogInvalidSchema,
-				Err:  fmt.Errorf("duplicate tool name %q in one listing", tool.Name),
-			}
+			skip(i+1, tool.Name, "is listed more than once")
+			continue
 		}
 		seen[tool.Name] = struct{}{}
-		// A name reflecting the server's own credential rejects the
-		// generation: the name persists into the catalog and feeds the
-		// model-facing tool name — authority-bearing, never rewritten.
+		// A name reflecting the server's own credential skips the tool: the
+		// name persists into the catalog and feeds the model-facing tool
+		// name — authority-bearing, never rewritten.
 		if len(scrub.ScrubFindingsIn(tool.Name)) > 0 {
-			// The name is never echoed: it may carry the very value
-			// the rejection is about.
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: errors.New("tool name contains credential material")}
+			skip(i+1, "", "its name contains a credential, so the name is not shown")
+			continue
 		}
 
 		description, _ := scrub.ScrubString(tool.Description)
 		inputSchema, err := schemaValue(tool.InputSchema)
 		if err != nil {
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("tool %q input schema: %w", tool.Name, err)}
+			skip(i+1, tool.Name, "input schema is not valid: %v", err)
+			continue
 		}
 		outputSchema, err := schemaValue(tool.OutputSchema)
 		if err != nil {
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("tool %q output schema: %w", tool.Name, err)}
+			skip(i+1, tool.Name, "output schema is not valid: %v", err)
+			continue
 		}
 		if err := security.ValidateSchema(inputSchema); err != nil {
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("tool %q input schema: %w", tool.Name, err)}
+			skip(i+1, tool.Name, "input schema nests deeper than %d levels", security.MaxSchemaDepth)
+			continue
 		}
 		if err := security.ValidateSchema(outputSchema); err != nil {
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("tool %q output schema: %w", tool.Name, err)}
+			skip(i+1, tool.Name, "output schema nests deeper than %d levels", security.MaxSchemaDepth)
+			continue
 		}
 		// A definition is authority, not a copy — credential material
-		// reflected into a schema or annotation tree rejects the whole
-		// generation instead of being rewritten under the server's name.
-		for _, tree := range []struct {
-			what  string
-			value any
-		}{
-			{"input schema", inputSchema},
-			{"output schema", outputSchema},
-		} {
-			if len(scrub.ScrubFindingsIn(tree.value)) > 0 {
-				return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-					Err: fmt.Errorf("tool %q %s contains credential material", tool.Name, tree.what)}
-			}
+		// reflected into a schema or annotation tree skips the tool instead
+		// of being rewritten under the server's name.
+		if len(scrub.ScrubFindingsIn(inputSchema)) > 0 {
+			skip(i+1, tool.Name, "input schema contains a credential")
+			continue
+		}
+		if len(scrub.ScrubFindingsIn(outputSchema)) > 0 {
+			skip(i+1, tool.Name, "output schema contains a credential")
+			continue
 		}
 
 		definition := map[string]any{
@@ -416,20 +495,20 @@ func (c *Client) buildListing(raw []rawTool) ([]ListedTool, error) {
 		}
 		annotations, err := annotationsValue(tool.Annotations)
 		if err != nil {
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("tool %q: malformed annotations: %w", tool.Name, err)}
+			skip(i+1, tool.Name, "annotations are not valid: %v", err)
+			continue
 		}
 		if annotations != nil {
 			if len(scrub.ScrubFindingsIn(annotations)) > 0 {
-				return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-					Err: fmt.Errorf("tool %q annotations contain credential material", tool.Name)}
+				skip(i+1, tool.Name, "annotations contain a credential")
+				continue
 			}
 			definition["annotations"] = annotations
 		}
 		definitionJSON, err := security.CanonicalJSON(definition)
 		if err != nil {
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
-				Err: fmt.Errorf("tool %q definition: %w", tool.Name, err)}
+			skip(i+1, tool.Name, "definition is not valid: %v", err)
+			continue
 		}
 
 		listed = append(listed, ListedTool{
@@ -439,7 +518,7 @@ func (c *Client) buildListing(raw []rawTool) ([]ListedTool, error) {
 			input:          inputSchema,
 		})
 	}
-	return listed, nil
+	return listed, skipped
 }
 
 // schemaValue decodes advertised schema bytes into a plain JSON value.
@@ -496,8 +575,9 @@ func (c *Client) Config() ServerConfig { return c.cfg }
 
 // SyncStaged reads the bounded listing, validates and fingerprints it, and
 // wraps every tool into a staged generation — without touching the live
-// cache. A security-invalid or over-limit listing fails the whole
-// generation and leaves the live one serving.
+// cache. A tool that fails a check is skipped and reported by
+// StagedSkipped. A listing whose every tool is rejected, or that is over its
+// bounds, fails the whole generation and leaves the live one serving.
 func (c *Client) SyncStaged(ctx context.Context) ([]ListedTool, error) {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
@@ -509,7 +589,7 @@ func (c *Client) SyncStaged(ctx context.Context) ([]ListedTool, error) {
 // entry, so StagedListing never reports a generation this pass did not
 // validate.
 func (c *Client) stage(ctx context.Context) ([]ListedTool, error) {
-	c.staged, c.stagedListing, c.stagedComplete = nil, nil, false
+	c.staged, c.stagedListing, c.stagedSkipped, c.stagedComplete = nil, nil, SkippedTools{}, false
 	raw, err := c.listTools(ctx)
 	if err != nil {
 		if errors.Is(err, errCatalogTooLarge) {
@@ -521,27 +601,34 @@ func (c *Client) stage(ctx context.Context) ([]ListedTool, error) {
 		// A transport-level failure can carry server text too.
 		return nil, fmt.Errorf("mcp server %s: list tools: %s", c.id, c.scrubText(err))
 	}
-	listed, err := c.buildListing(raw)
-	if err != nil {
-		return nil, err
-	}
-
+	listed, skipped := c.buildListing(raw)
 	byName := make(map[string]rawTool, len(raw))
-	for _, tool := range raw {
+	positions := make(map[string]int, len(raw))
+	for i, tool := range raw {
+		if _, seen := byName[tool.Name]; seen {
+			continue // a later entry with this name is skipped; the first is kept
+		}
 		byName[tool.Name] = tool
+		positions[tool.Name] = i + 1
 	}
 	wrapped := make(map[string]tool.InvokableTool, len(listed))
+	admitted := make([]ListedTool, 0, len(listed))
 	for _, entry := range listed {
 		inner, err := newRemoteTool(c, byName[entry.Remote], entry.Description, entry.input)
 		if err != nil {
-			return nil, &CatalogError{Code: CodeCatalogInvalidSchema, Err: err}
+			skipped.add(SkippedTool{Position: positions[entry.Remote], Name: c.skippedName(entry.Remote),
+				Message: c.skippedMessage("input schema is not valid: " + err.Error())})
+			continue
 		}
 		wrapped[entry.Remote] = inner
+		admitted = append(admitted, entry)
 	}
-	c.staged = wrapped
-	c.stagedListing = listed
-	c.stagedComplete = true
-	return listed, nil
+	if len(wrapped) == 0 && skipped.Total > 0 {
+		return nil, &CatalogError{Code: CodeCatalogInvalidSchema,
+			Err: errors.New(rejectedListingCause(skipped)), Skipped: skipped}
+	}
+	c.staged, c.stagedListing, c.stagedSkipped, c.stagedComplete = wrapped, admitted, skipped, true
+	return admitted, nil
 }
 
 // Commit publishes the staged generation: the live cache becomes the one
@@ -555,14 +642,14 @@ func (c *Client) Commit() {
 	c.mu.Lock()
 	c.cache = c.staged
 	c.mu.Unlock()
-	c.staged, c.stagedListing, c.stagedComplete = nil, nil, false
+	c.staged, c.stagedListing, c.stagedSkipped, c.stagedComplete = nil, nil, SkippedTools{}, false
 }
 
 // Discard drops the staged generation, leaving the live one serving.
 func (c *Client) Discard() {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
-	c.staged, c.stagedListing, c.stagedComplete = nil, nil, false
+	c.staged, c.stagedListing, c.stagedSkipped, c.stagedComplete = nil, nil, SkippedTools{}, false
 }
 
 // StagedListing reports the staged generation when one is waiting: the
@@ -575,6 +662,17 @@ func (c *Client) StagedListing() ([]ListedTool, bool) {
 		return nil, false
 	}
 	return c.stagedListing, true
+}
+
+// StagedSkipped reports the tools the staged listing left out. Valid
+// only while a staged generation is waiting.
+func (c *Client) StagedSkipped() (SkippedTools, bool) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	if !c.stagedComplete {
+		return SkippedTools{}, false
+	}
+	return c.stagedSkipped, true
 }
 
 // scrubText sanitizes free-form error text with this server's known values.

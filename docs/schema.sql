@@ -184,6 +184,10 @@ CREATE TABLE mcp_servers (
     -- The initialize reply's instructions, scrubbed at capture; '' when
     -- the server publishes none. Written with each valid publication.
     instructions TEXT NOT NULL DEFAULT '',
+    -- The tools the last listing read to the end left out, and why:
+    -- {"total": N, "tools": [{"position": 1, "name": "…", "message": "…"}]}.
+    -- At most 32 entries are kept; total counts every skipped tool.
+    skipped_tools TEXT NOT NULL DEFAULT '{"total":0,"tools":[]}',
     -- "http" (streamable HTTP endpoint) or "stdio" (local process).
     transport    TEXT NOT NULL DEFAULT 'http'
         CHECK (transport IN ('http', 'stdio')),
@@ -206,9 +210,10 @@ CREATE TABLE mcp_servers (
     timeout_ms   INTEGER NULL,
     -- Server-level kill switch.
     enabled      INTEGER NOT NULL DEFAULT 1,
-    -- Catalog admission state: 'paused' after a
-    -- security-rejected discovery generation -- prior metadata stays
-    -- readable, new calls are denied until a valid refresh succeeds.
+    -- Catalog admission state: 'paused' after a listing the catalog
+    -- rejects as a whole (over its bounds, a repeated cursor, or every
+    -- tool rejected) -- prior metadata stays readable, new calls are
+    -- denied until a valid refresh succeeds.
     catalog_state TEXT NOT NULL DEFAULT 'active'
         CHECK (catalog_state IN ('active', 'paused')),
     -- Destination authority: administrator-approved

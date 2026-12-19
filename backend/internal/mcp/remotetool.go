@@ -8,6 +8,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/cloudwego/eino/components/tool"
@@ -34,8 +35,8 @@ var _ tool.InvokableTool = (*remoteTool)(nil)
 // newRemoteTool builds the adapter for one raw listing entry. The Info
 // carries the remote name — the turn layer renames its per-turn copy from
 // the stored prefix — and the schema. A schema that cannot become eino's
-// JSON-schema form is a security-invalid generation: the tool would be
-// advertised without its argument contract.
+// JSON-schema form skips its tool: it would be advertised without its
+// argument contract.
 func newRemoteTool(owner *Client, remote rawTool, description string, inputTree any) (*remoteTool, error) {
 	raw := remote.InputSchema
 	if len(raw) == 0 {
@@ -43,7 +44,9 @@ func newRemoteTool(owner *Client, remote rawTool, description string, inputTree 
 	}
 	js := &jsonschema.Schema{}
 	if err := json.Unmarshal(raw, js); err != nil {
-		return nil, fmt.Errorf("tool %q input schema: %w", remote.Name, err)
+		// The decoder's message names its own Go types; report the shape,
+		// not the library's internals.
+		return nil, errors.New("not a JSON schema")
 	}
 	// The struct's own UnmarshalJSON re-decodes with plain
 	// encoding/json, which flattens the any-typed fields (default, const,

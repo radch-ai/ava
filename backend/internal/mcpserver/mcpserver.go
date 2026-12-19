@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
@@ -83,10 +82,12 @@ func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manage
 // opt-outs cascade away with them — and records diagnostics. Errors are returned
 // for the caller to answer or log; the row always explains itself.
 //
-// A security-rejected or over-limit generation pauses the catalog: the
-// previous tool rows stay inspectable, new calls resolve nothing, and a
-// valid refresh unpauses. A transient failure leaves the
-// last validated generation active.
+// A listing the catalog rejects as a whole — over its bounds, a repeated
+// cursor, or every tool skipped — pauses the catalog: the previous tool
+// rows stay inspectable, new calls resolve nothing, and a valid refresh
+// unpauses. One defective tool pauses nothing: it is skipped and listed
+// on the row. A transient failure leaves the last validated generation
+// active.
 //
 // grants resolves managed OAuth grants (at most one).
 func Discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, server db.McpServer, grants ...GrantResolver) ([]mcp.ListedTool, error) {
@@ -119,22 +120,31 @@ func firstGrant(grants []GrantResolver) GrantResolver {
 	return grants[0]
 }
 
-// isCatalogRejection reports whether err rejects the generation itself
-// (as opposed to a transient network failure): the catalog must pause.
+// isCatalogRejection reports whether err rejects the generation as a
+// whole (as opposed to a transient network failure): the catalog must
+// pause.
 func isCatalogRejection(err error) bool {
 	var catalog *mcp.CatalogError
 	return errors.As(err, &catalog)
 }
 
-// RecordPublishFailure leaves the row explaining a failed publication:
-// a rejected generation pauses the catalog — the previous tool rows stay
+// RecordPublishFailure leaves the row explaining a failed publication: a
+// rejected generation pauses the catalog — the previous tool rows stay
 // inspectable, new calls resolve nothing, and a valid listing unpauses —
-// and every failure records its diagnostics. The error is returned for
-// the caller to answer.
+// stores the tools an all-rejected listing named, and every failure
+// records its diagnostics. The error is returned for the caller to answer.
 func RecordPublishFailure(ctx context.Context, queries *db.Queries, id string, err error) error {
 	if isCatalogRejection(err) {
 		if stateErr := SetCatalogState(ctx, queries, id, CatalogPaused); stateErr != nil {
 			err = errors.Join(err, stateErr)
+		}
+		// An all-rejected listing names what it rejected; the row keeps
+		// the list beside the pause that explains it.
+		var catalog *mcp.CatalogError
+		if errors.As(err, &catalog) && catalog.Skipped.Total > 0 {
+			if skipErr := SetSkippedTools(ctx, queries, id, catalog.Skipped); skipErr != nil {
+				err = errors.Join(err, skipErr)
+			}
 		}
 	}
 	if diagErr := SetDiagnostics(ctx, queries, id, err); diagErr != nil {
@@ -201,11 +211,12 @@ func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *
 // Publish writes one already-connected client's listing into the catalog
 // as a coherent generation: the definition, the implementation and
 // the authority are accepted together. A staged listing from verification
-// is reused rather than listed twice; the client's live cache only
-// advances after the catalog write succeeds, so a failed or overlapping
-// publication never exposes a replacement implementation under an older
-// approved definition. The client's config is the authority the write
-// fence re-checks, values included (vaultStore unseals the stored set).
+// is reused rather than listed twice; its skipped tools travel with it.
+// The client's live cache only advances after the catalog write succeeds,
+// so a failed or overlapping publication never exposes a replacement
+// implementation under an older approved definition. The client's config
+// is the authority the write fence re-checks, values included (vaultStore
+// unseals the stored set).
 func Publish(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, server db.McpServer, client *mcp.Client) ([]mcp.ListedTool, error) {
 	return publishStaged(ctx, sqlDB, vaultStore, server.ID, client, false, listingCommit{})
 }
@@ -225,7 +236,8 @@ func publishStaged(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 			return nil, fmt.Errorf("%w: %w", errStaging, err)
 		}
 	}
-	if err := upsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed, client.Instructions(), enableNewTools, commit); err != nil {
+	skipped, _ := client.StagedSkipped()
+	if err := upsertListing(ctx, sqlDB, vaultStore, serverID, client.Config(), listed, client.Instructions(), skipped, enableNewTools, commit); err != nil {
 		// Nothing was committed: the live generation keeps serving.
 		client.Discard()
 		return nil, err
@@ -304,8 +316,8 @@ const (
 // run's tool resolution) never see a torn or half-published listing.
 // instructions is the scrubbed initialize reply, stored beside the
 // generation it was discovered with.
-func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, enableNewTools bool) error {
-	return upsertListing(ctx, sqlDB, vaultStore, serverID, cfg, listed, instructions, enableNewTools, listingCommit{})
+func UpsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, skipped mcp.SkippedTools, enableNewTools bool) error {
+	return upsertListing(ctx, sqlDB, vaultStore, serverID, cfg, listed, instructions, skipped, enableNewTools, listingCommit{})
 }
 
 // listingCommit is what a publication transaction does around the
@@ -320,13 +332,13 @@ type listingCommit struct {
 
 // upsertListing is UpsertListing with the commit's row write and
 // credential cutover inside the same transaction.
-func upsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, enableNewTools bool, commit listingCommit) error {
+func upsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, skipped mcp.SkippedTools, enableNewTools bool, commit listingCommit) error {
 	tx, err := sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin listing sync: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := upsertListingTx(ctx, tx, vaultStore, serverID, cfg, listed, instructions, enableNewTools, commit); err != nil {
+	if err := upsertListingTx(ctx, tx, vaultStore, serverID, cfg, listed, instructions, skipped, enableNewTools, commit); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -336,7 +348,7 @@ func upsertListing(ctx context.Context, sqlDB *sql.DB, vaultStore *vault.Store, 
 // transaction: the row write and the credential cutover land first, so
 // the fence below reads exactly the state the client was verified
 // against.
-func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, enableNewTools bool, commit listingCommit) error {
+func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, serverID string, cfg mcp.ServerConfig, listed []mcp.ListedTool, instructions string, skipped mcp.SkippedTools, enableNewTools bool, commit listingCommit) error {
 	queries := db.New(tx)
 	if commit.before != nil {
 		if err := commit.before(ctx, queries); err != nil {
@@ -437,6 +449,9 @@ func upsertListingTx(ctx context.Context, tx *sql.Tx, vaultStore *vault.Store, s
 		Instructions: instructions, ID: serverID,
 	}); err != nil {
 		return fmt.Errorf("store instructions for %q: %w", serverID, err)
+	}
+	if err := SetSkippedTools(ctx, queries, serverID, skipped); err != nil {
+		return err
 	}
 	return nil
 }
@@ -580,6 +595,40 @@ func SetCatalogState(ctx context.Context, queries *db.Queries, id, state string)
 	return nil
 }
 
+// EncodeSkippedTools is the column form of a skipped list: always an
+// object with an array, never null.
+func EncodeSkippedTools(list mcp.SkippedTools) string {
+	if list.Tools == nil {
+		list.Tools = []mcp.SkippedTool{}
+	}
+	encoded, _ := json.Marshal(list)
+	return string(encoded)
+}
+
+// DecodeSkippedTools parses the skipped_tools column. Corrupt text is
+// an error, like every other JSON column: a server fault, not an
+// empty list.
+func DecodeSkippedTools(raw string) (mcp.SkippedTools, error) {
+	var out mcp.SkippedTools
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return out, err
+	}
+	if out.Tools == nil {
+		out.Tools = []mcp.SkippedTool{}
+	}
+	return out, nil
+}
+
+// SetSkippedTools writes the tools the last listing left out.
+func SetSkippedTools(ctx context.Context, queries *db.Queries, id string, list mcp.SkippedTools) error {
+	if err := queries.SetMcpServerSkippedTools(ctx, db.SetMcpServerSkippedToolsParams{
+		SkippedTools: EncodeSkippedTools(list), ID: id,
+	}); err != nil {
+		return fmt.Errorf("store skipped tools for %q: %w", id, err)
+	}
+	return nil
+}
+
 // Config resolves one server row into a connection config, unsealing
 // the secrets blob. A missing blob is an honestly empty config, not an
 // error: servers without secrets never seal one. An oauth row also
@@ -676,7 +725,7 @@ func SetDiagnostics(ctx context.Context, queries *db.Queries, id string, lastErr
 func diagnosticMessage(err error) string {
 	code, detail := Classify(err)
 	detail, _ = security.NewPatternScrubber().ScrubString(detail)
-	detail = truncateUTF8(detail, maxDiagnosticDetail)
+	detail = security.TruncateUTF8(detail, maxDiagnosticDetail)
 	if detail == "" {
 		return code
 	}
@@ -706,15 +755,4 @@ func Classify(err error) (code, detail string) {
 	default:
 		return mcp.CodeTransient, err.Error()
 	}
-}
-
-// truncateUTF8 clips s to at most n bytes on a rune boundary.
-func truncateUTF8(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
 }

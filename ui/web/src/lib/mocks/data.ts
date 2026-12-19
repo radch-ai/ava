@@ -11,6 +11,7 @@ import type {
 	SubagentIdentity
 } from '../types/agent.ts'
 import type { CatalogServerDetail } from '../types/catalog.ts'
+import type { McpSkippedTool } from '../types/mcp.ts'
 import type { ProviderProtocol } from '../types/provider.ts'
 /** A provider row as the mock stores it — apiKey included but never
  * sent in a response (hasKey is the response field). ids are opaque
@@ -275,6 +276,10 @@ export interface McpServerRow {
 	processAck?: string
 	timeoutMs?: number
 	enabled: boolean
+	/** Every tool the last listing left out. */
+	skippedToolCount: number
+	/** The entries the backend kept: at most 32, listing order. */
+	skippedTools?: McpSkippedTool[]
 	/** "active" | "paused" — a rejected generation pauses the catalog. */
 	catalogState: 'active' | 'paused'
 	allowPrivateNetwork: boolean
@@ -319,6 +324,14 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		instructions: NOTES_SERVER_INSTRUCTIONS,
 		headerKeys: ['Authorization'],
 		enabled: true,
+		skippedToolCount: 1,
+		skippedTools: [
+			{
+				position: 3,
+				name: 'deep_tool',
+				message: 'input schema nests deeper than 32 levels'
+			}
+		],
 		catalogState: 'active',
 		allowPrivateNetwork: true,
 		allowPlaintext: true
@@ -331,6 +344,7 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		url: 'https://api.githubcopilot.com/mcp/',
 		headerKeys: ['Authorization'],
 		enabled: true,
+		skippedToolCount: 0,
 		catalogState: 'active',
 		allowPrivateNetwork: false,
 		allowPlaintext: false,
@@ -348,6 +362,7 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		inheritEnv: false,
 		processAck: 'seeded',
 		enabled: true,
+		skippedToolCount: 0,
 		catalogState: 'active',
 		allowPrivateNetwork: false,
 		allowPlaintext: false

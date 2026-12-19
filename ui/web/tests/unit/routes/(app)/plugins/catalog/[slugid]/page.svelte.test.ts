@@ -93,6 +93,7 @@ function saved(): McpServerWithToolsResponse {
 			url: 'https://mcp.context7.com/mcp',
 			enabled: true,
 			toolCount: 0,
+			skippedToolCount: 0,
 			catalogState: 'active',
 			allowPrivateNetwork: false,
 			allowPlaintext: false,

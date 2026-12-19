@@ -64,6 +64,7 @@ const server: McpServer = {
 	headerKeys: ['Authorization'],
 	enabled: true,
 	toolCount: 2,
+	skippedToolCount: 0,
 	catalogState: 'active',
 	allowPrivateNetwork: true,
 	allowPlaintext: true,
@@ -281,6 +282,27 @@ describe('installed MCP page', () => {
 		expect(invalidate).not.toHaveBeenCalledWith('plugins:sidebar')
 	})
 
+	it('reloads the page when a refresh fails so the pause shows beside the banner', async () => {
+		vi.mocked(mcpService.refreshMcpServer).mockRejectedValueOnce(
+			new Error(
+				'Connection check failed: mcp listing unavailable: catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels'
+			)
+		)
+		renderMcp()
+
+		await page.getByRole('button', { name: 'Refresh Notes MCP' }).click()
+
+		await expect
+			.element(
+				page.getByText(/Connection check failed:.*every tool was rejected/)
+			)
+			.toBeVisible()
+		await vi.waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('plugins:page')
+		)
+		expect(invalidate).not.toHaveBeenCalledWith('plugins:sidebar')
+	})
+
 	it('flips the server enable switch through the patch endpoint, refreshing both scopes', async () => {
 		vi.mocked(mcpService.updateMcpServer).mockResolvedValueOnce({
 			server: { ...server, enabled: false },
@@ -479,6 +501,145 @@ describe('installed MCP page', () => {
 			}
 		}
 	)
+
+	it('lists skipped tools under the tool rows', async () => {
+		renderMcp({
+			server: {
+				...server,
+				skippedToolCount: 1,
+				skippedTools: [
+					{
+						position: 1,
+						name: 'deep_tool',
+						message: 'input schema nests deeper than 32 levels'
+					}
+				]
+			}
+		})
+
+		await expect
+			.element(page.getByRole('heading', { name: /^Skipped tools\s*\(1\)$/ }))
+			.toBeVisible()
+		await expect
+			.element(
+				page.getByText('deep_tool — input schema nests deeper than 32 levels')
+			)
+			.toBeVisible()
+		const toolsHeading = await page
+			.getByRole('heading', { name: /^Tools\s*\(2\)$/ })
+			.element()
+		const skippedHeading = await page
+			.getByRole('heading', { name: /^Skipped tools\s*\(1\)$/ })
+			.element()
+		expect(
+			toolsHeading.compareDocumentPosition(skippedHeading) &
+				Node.DOCUMENT_POSITION_FOLLOWING
+		).not.toBe(0)
+	})
+
+	it('names a skipped tool by its position when its name is withheld', async () => {
+		renderMcp({
+			server: {
+				...server,
+				skippedToolCount: 1,
+				skippedTools: [
+					{
+						position: 3,
+						name: '',
+						message: 'its name contains a credential, so the name is not shown'
+					}
+				]
+			}
+		})
+
+		await expect
+			.element(
+				page.getByText(
+					'Tool 3 — its name contains a credential, so the name is not shown'
+				)
+			)
+			.toBeVisible()
+	})
+
+	it('counts every skipped tool and says when the list is cut', async () => {
+		renderMcp({
+			server: {
+				...server,
+				skippedToolCount: 5,
+				skippedTools: [
+					{ position: 1, name: 'a', message: 'first' },
+					{ position: 2, name: 'b', message: 'second' }
+				]
+			}
+		})
+
+		await expect
+			.element(page.getByRole('heading', { name: /^Skipped tools\s*\(5\)$/ }))
+			.toBeVisible()
+		await expect.element(page.getByText('Showing the first 2.')).toBeVisible()
+	})
+
+	it('renders no skipped block at count 0', async () => {
+		renderMcp()
+
+		await expect
+			.element(page.getByRole('heading', { name: /Skipped tools/ }))
+			.not.toBeInTheDocument()
+	})
+
+	it('states the pause with its cause while the catalog is paused', async () => {
+		renderMcp({
+			server: {
+				...server,
+				catalogState: 'paused',
+				lastError:
+					'catalog_invalid_schema: mcp listing unavailable: catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels'
+			}
+		})
+
+		const alert = await page
+			.getByRole('alert')
+			.filter({ hasText: 'Paused.' })
+			.element()
+		expect(alert.textContent).toContain('Paused.')
+		expect(alert.textContent).toContain(
+			'catalog_invalid_schema: mcp listing unavailable: catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels'
+		)
+		const toolsHeading = await page
+			.getByRole('heading', { name: /^Tools\s*\(2\)$/ })
+			.element()
+		expect(
+			toolsHeading.compareDocumentPosition(alert) &
+				Node.DOCUMENT_POSITION_PRECEDING
+		).not.toBe(0)
+	})
+
+	it('renders no pause notice while the catalog is active', async () => {
+		renderMcp()
+
+		await expect.element(page.getByRole('alert')).not.toBeInTheDocument()
+	})
+
+	it('keeps the empty sentence out of a skipped listing', async () => {
+		renderMcp({
+			tools: [],
+			server: {
+				...server,
+				skippedToolCount: 2,
+				skippedTools: [
+					{ position: 1, name: 'a', message: 'first' },
+					{ position: 2, name: 'b', message: 'second' }
+				]
+			}
+		})
+
+		await expect
+			.element(page.getByText(/No tools discovered yet/))
+			.not.toBeInTheDocument()
+		await expect
+			.element(page.getByRole('heading', { name: /^Skipped tools\s*\(2\)$/ }))
+			.toBeVisible()
+	})
 })
 
 describe('definition inspection', () => {
@@ -580,6 +741,15 @@ describe('installed built-in page', () => {
 			)
 			.toBeVisible()
 		await expect.element(page.getByText('Built-in')).toBeVisible()
+	})
+
+	it('renders neither a pause notice nor a skipped block', async () => {
+		renderBuiltin()
+
+		await expect.element(page.getByRole('alert')).not.toBeInTheDocument()
+		await expect
+			.element(page.getByRole('heading', { name: /Skipped tools/ }))
+			.not.toBeInTheDocument()
 	})
 
 	it('offers no server management actions and no definition inspection', async () => {
