@@ -54,9 +54,6 @@ func (s *RunService) ShakeThreadContext(ctx context.Context, agentID, itemID str
 			} else if err != nil {
 				return nil, err
 			}
-			if item.State != "started" {
-				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
-			}
 			if item.Kind != itemKindShake {
 				return nil, fmt.Errorf("shake context: item %s has kind %q", itemID, item.Kind)
 			}
@@ -100,6 +97,9 @@ func (s *RunService) ShakeThreadContext(ctx context.Context, agentID, itemID str
 				CreatedAt: threadpage.ISOTime(stamp),
 			}})
 		})
+	if err != nil {
+		elided = 0 // a failed call reports no flips, whatever the store did
+	}
 	return elided, batch, err
 }
 
@@ -133,6 +133,9 @@ func (s *RunService) ShakeAgentContext(ctx context.Context, agentID string) (int
 			// flips; zero events publish nothing.
 			return s.appendEvents(ctx, qtx, agentID, "", head, stamp, nil)
 		})
+	if err != nil {
+		elided = 0 // a failed call reports no flips, whatever the store did
+	}
 	return elided, err
 }
 

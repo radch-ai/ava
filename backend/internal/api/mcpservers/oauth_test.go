@@ -131,6 +131,7 @@ type oauthStack struct {
 	as       *oauthtest.Server
 	mcp      *mcptest.Server
 	clock    *oauthClock
+	deps     OAuthDeps
 	handler  http.Handler
 	session  string
 	host     string
@@ -204,7 +205,7 @@ func newOAuthStack(t *testing.T, configure func(*mcpauth.Config), asOpts ...oaut
 	}
 	s := &oauthStack{
 		t: t, ctx: ctx, sqlDB: sqlDB, queries: queries, vault: vaultStore, sessions: sessions,
-		manager: manager, grants: grants, as: as, mcp: mcpFixture, clock: clock,
+		manager: manager, grants: grants, as: as, mcp: mcpFixture, clock: clock, deps: deps,
 		handler: middleware.Authenticate(mux, "GET /mcp/oauth/callback"),
 		session: base64.RawURLEncoding.EncodeToString(raw[:]),
 		host:    oauthHost,
@@ -232,6 +233,15 @@ func (s *oauthStack) requestOrigin(method, target, origin, body string, cookies 
 // browser would dial, independent of whichever Origin the test sends.
 func (s *oauthStack) requestHost(method, host, target, origin, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 	s.t.Helper()
+	rec := httptest.NewRecorder()
+	s.handler.ServeHTTP(rec, s.buildRequest(method, host, target, origin, body, cookies...))
+	return rec
+}
+
+// buildRequest is one request through the middleware chain: the
+// authority, the optional Origin and exactly the cookies given.
+func (s *oauthStack) buildRequest(method, host, target, origin, body string, cookies ...*http.Cookie) *http.Request {
+	s.t.Helper()
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
 	req.Host = host
 	if origin != "" {
@@ -240,9 +250,21 @@ func (s *oauthStack) requestHost(method, host, target, origin, body string, cook
 	for _, c := range cookies {
 		req.AddCookie(c)
 	}
+	return req
+}
+
+// callbackErr is callbackTo for a return whose handler error the test
+// reads: the production router hands that error to api.Log.
+func (s *oauthStack) callbackErr(host, target string, cookies ...*http.Cookie) (*httptest.ResponseRecorder, error) {
+	s.t.Helper()
+	u, err := url.Parse(target)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	u.Path = strings.TrimPrefix(u.Path, "/api")
 	rec := httptest.NewRecorder()
-	s.handler.ServeHTTP(rec, req)
-	return rec
+	err = s.deps.Callback(rec, s.buildRequest(http.MethodGet, host, u.RequestURI(), "", "", cookies...))
+	return rec, err
 }
 
 func (s *oauthStack) sessionCookie() *http.Cookie {
@@ -614,6 +636,30 @@ func TestOAuthFailuresLeaveNothingBehind(t *testing.T) {
 			if r.GrantType == "authorization_code" {
 				t.Fatal("a code from a foreign issuer was exchanged")
 			}
+		}
+	})
+	t.Run("a store fault is a 500, not an unknown return", func(t *testing.T) {
+		s := newOAuthStack(t, nil)
+		p := s.prepare(catalogTarget)
+		target := s.as.Consent(t, p.AuthorizeURL)
+		mustExec(t, s.sqlDB, `DROP TABLE mcp_oauth_attempts`)
+		rec := s.callback(target, p.binding)
+		if rec.Code != http.StatusInternalServerError || rec.Header().Get("Location") != "" ||
+			!strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") {
+			t.Fatalf("store-fault callback = %d %q", rec.Code, rec.Header())
+		}
+	})
+	t.Run("a failed cleanup is returned for the log", func(t *testing.T) {
+		s := newOAuthStack(t, nil)
+		p := s.prepare(catalogTarget)
+		mustExec(t, s.sqlDB, `CREATE TRIGGER fail_discard BEFORE DELETE ON mcp_oauth_attempts
+			BEGIN SELECT RAISE(ABORT, 'discard down'); END;`)
+		rec, err := s.callbackErr(s.host, s.as.Deny(t, p.AuthorizeURL), p.binding)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("denied return = %d %s, want the redirect kept", rec.Code, rec.Body.String())
+		}
+		if err == nil || !strings.Contains(err.Error(), "discard down") {
+			t.Fatalf("handler error = %v, want the failed cleanup for the log", err)
 		}
 	})
 }

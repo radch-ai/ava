@@ -543,9 +543,6 @@ func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind
 			} else if err != nil {
 				return nil, err
 			}
-			if item.State != "accepted" {
-				return nil, fmt.Errorf("%s: %w", itemID, errItemNotAccepted)
-			}
 			threadID, err := qtx.GetActiveThreadID(ctx, agentID)
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, ErrUnknownAgent
@@ -627,9 +624,6 @@ func (s *RunService) FailUnstartedItem(ctx context.Context, agentID, itemID, rea
 				return nil, errItemNotAccepted
 			} else if err != nil {
 				return nil, err
-			}
-			if item.State != "accepted" {
-				return nil, fmt.Errorf("%s: %w", itemID, errItemNotAccepted)
 			}
 			if n, err := qtx.FailAcceptedQueueItem(ctx, db.FailAcceptedQueueItemParams{
 				FinishedMs: sql.NullInt64{Int64: stamp, Valid: true},
@@ -717,9 +711,6 @@ func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, in
 				return nil, errInvocationNotOpen
 			} else if err != nil {
 				return nil, err
-			}
-			if invocation.State != "open" {
-				return nil, fmt.Errorf("%s: %w", invocationID, errInvocationNotOpen)
 			}
 			item, err := qtx.GetQueueItem(ctx, db.GetQueueItemParams{AgentID: agentID, ID: itemID})
 			if errors.Is(err, sql.ErrNoRows) {
@@ -844,7 +835,7 @@ func (s *RunService) FinishItem(ctx context.Context, agentID, itemID, outcome, r
 			} else if err != nil {
 				return nil, err
 			}
-			if item.State != "started" || !item.ThreadID.Valid {
+			if !item.ThreadID.Valid {
 				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
 			rows, err := s.insertRows(ctx, qtx, agentID, item.ThreadID.String, stamp, msgs)
@@ -914,9 +905,6 @@ func (s *RunService) ExecuteThreadSwitch(ctx context.Context, agentID, itemID st
 				return nil, errItemNotStarted
 			} else if err != nil {
 				return nil, err
-			}
-			if item.State != "started" {
-				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
 			threadID := uuid.NewString()
 			// The predecessor comes back from the insert itself: the
@@ -1090,9 +1078,6 @@ func (s *RunService) ExecuteCompaction(ctx context.Context, agentID, itemID, sum
 			} else if err != nil {
 				return nil, err
 			}
-			if item.State != "started" {
-				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
-			}
 			if item.Kind != itemKindCompact {
 				return nil, fmt.Errorf("compact thread: item %s has kind %q", itemID, item.Kind)
 			}
@@ -1260,9 +1245,6 @@ func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, su
 				return nil, errItemNotStarted
 			} else if err != nil {
 				return nil, err
-			}
-			if item.State != "started" {
-				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
 			if item.Kind != itemKindPrompt {
 				return nil, fmt.Errorf("rotate thread mid-run: item %s has kind %q", itemID, item.Kind)

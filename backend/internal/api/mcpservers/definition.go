@@ -66,24 +66,33 @@ func ToolDefinitionViewed(throttle *api.Throttle, queries *db.Queries) api.Handl
 		serverID := r.PathValue("id")
 		toolID := r.PathValue("toolId")
 
-		_, ok, fault := readTool(r.Context(), queries, w, serverID, toolID)
-		if !ok {
+		if _, ok, fault := readServer(r.Context(), queries, w, serverID); !ok {
 			return fault
+		}
+		// The existence read sits ahead of the throttle so only a real tool
+		// takes a slot; which server owns it is the write's own fence.
+		if _, err := queries.GetTool(r.Context(), toolID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return api.WriteError(w, http.StatusNotFound, fmt.Sprintf("Tool %q not found", toolID))
+			}
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return fmt.Errorf("read tool %q: %w", toolID, err)
 		}
 		if !throttle.Allow("tool-definition:" + toolID) {
 			return api.WriteError(w, http.StatusTooManyRequests,
 				"Viewing too fast — try again in a moment")
 		}
-		rows, err := queries.SetToolReviewedDigest(r.Context(), toolID)
+		rows, err := queries.SetToolReviewedDigest(r.Context(), db.SetToolReviewedDigestParams{
+			ID: toolID, ServerID: sql.NullString{String: serverID, Valid: true},
+		})
 		if err != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("review tool %q definition: %w", toolID, err)
 		}
 		if rows == 0 {
-			// Pruned between the read and the write: the review
-			// found nothing to record, so it is not a success.
+			// Another server's tool, or pruned between the read and the write.
 			return api.WriteError(w, http.StatusNotFound,
-				fmt.Sprintf("Tool %q not found", toolID))
+				fmt.Sprintf("Tool %q not found on server %q", toolID, serverID))
 		}
 		// 204 forbids a body, so the status goes out bare (WriteJSON
 		// would encode null after the header and fail).

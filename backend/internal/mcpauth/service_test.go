@@ -173,6 +173,7 @@ func (f *fixture) install(cred *Credential, expectMode, expectGeneration string)
 	n, err := queries.SetMcpServerAuth(f.ctx, db.SetMcpServerAuthParams{
 		AuthMode: mcp.AuthModeOAuth, OauthGeneration: cred.Generation, HeaderKeys: "[]",
 		ID: cred.ServerID, ExpectAuthMode: expectMode, ExpectOauthGeneration: expectGeneration,
+		ExpectUrl: sql.NullString{String: f.mcp.URL, Valid: true},
 	})
 	if err != nil || n != 1 {
 		f.t.Fatalf("set auth: rows=%d err=%v", n, err)

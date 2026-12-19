@@ -5,6 +5,7 @@ package agent
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/radch-ai/ava/backend/internal/db"
@@ -99,9 +100,14 @@ func TestUpdateHeartbeatModelPair(t *testing.T) {
 	if m, p := model(t); m != nil || p != nil {
 		t.Errorf("model = %v, provider = %v, want NULL/NULL (null model)", m, p)
 	}
-	patchBody(t, `{"model":{"id":"m1"},"enabled":false,"duration":"1hr","content":""}`)
+	rec, err := serve(t, "PATCH /agent/{id}/heartbeat", UpdateHeartbeat(queries),
+		http.MethodPatch, "/agent/research/heartbeat", `{"model":{"id":"m1"},"enabled":false,"duration":"1hr","content":""}`)
+	if err != nil || rec.Code != http.StatusBadRequest ||
+		strings.TrimSpace(rec.Body.String()) != `{"message":"model needs both id and providerId"}` {
+		t.Fatalf("half a model = %d %s %v, want 400", rec.Code, rec.Body, err)
+	}
 	if m, p := model(t); m != nil || p != nil {
-		t.Errorf("model = %v, provider = %v, want NULL/NULL (partial entry)", m, p)
+		t.Errorf("a refused patch moved the pair: %v, %v", m, p)
 	}
 	patchBody(t, `{"model":{"id":"m1","providerId":"`+providerID+`"},"enabled":false,"duration":"1hr","content":""}`)
 	if m, p := model(t); m != "m1" || p != providerID {

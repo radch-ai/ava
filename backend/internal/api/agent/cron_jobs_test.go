@@ -99,7 +99,7 @@ func TestCreateCronJobMintsID(t *testing.T) {
 	}
 
 	rec, err = serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
-		`{"time":"10:00","frequency":"daily","cronExpression":"ignored","model":{"id":"m1","providerId":"`+providerID+`"},"prompt":"yo"}`)
+		`{"time":"10:00","frequency":"daily","model":{"id":"m1","providerId":"`+providerID+`"},"prompt":"yo"}`)
 	if err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -118,6 +118,39 @@ func TestCreateCronJobMintsID(t *testing.T) {
 	}
 	if daily.Model == nil || daily.Model.ID != "m1" || daily.Model.ProviderID != providerID {
 		t.Errorf("model = %v, want m1/%s (concrete pair)", daily.Model, providerID)
+	}
+
+	rec, err = serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
+		`{"time":"10:00","frequency":"daily","cronExpression":"0 9 * * *","model":null,"prompt":"hi"}`)
+	if err != nil || rec.Code != http.StatusBadRequest ||
+		strings.TrimSpace(rec.Body.String()) != `{"message":"cronExpression applies only to frequency \"custom\""}` {
+		t.Fatalf("daily with an expression = %d %s %v, want 400", rec.Code, rec.Body, err)
+	}
+}
+
+// A model entry names both of its strings or neither: half a pair
+// is refused on create and on rewrite, never stored as a cleared
+// selection.
+func TestCronJobRefusesHalfAModel(t *testing.T) {
+	queries, _ := cronStore(t)
+	rec, err := serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
+		`{"time":"09:00","frequency":"daily","model":{"providerId":"p1"},"prompt":"hi"}`)
+	if err != nil || rec.Code != http.StatusBadRequest {
+		t.Fatalf("create = %d %v, want 400", rec.Code, err)
+	}
+	rec, err = serve(t, "POST /agent/{id}/cron-jobs", CreateCronJob(queries), http.MethodPost, "/agent/research/cron-jobs",
+		`{"time":"09:00","frequency":"daily","model":null,"prompt":"hi"}`)
+	if err != nil || rec.Code != http.StatusCreated {
+		t.Fatalf("seed = %d %v", rec.Code, err)
+	}
+	var seeded apitypes.CronJob
+	if err := json.Unmarshal(rec.Body.Bytes(), &seeded); err != nil {
+		t.Fatal(err)
+	}
+	rec, err = serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(queries), http.MethodPatch,
+		"/agent/research/cron-jobs/"+seeded.ID, `{"time":"09:00","frequency":"daily","model":{"id":"m1"},"prompt":"hi"}`)
+	if err != nil || rec.Code != http.StatusBadRequest {
+		t.Fatalf("rewrite = %d %v, want 400", rec.Code, err)
 	}
 }
 
@@ -155,9 +188,9 @@ func TestUpdateCronJobFullRewrite(t *testing.T) {
 		t.Fatalf("decode seed: %v", err)
 	}
 
-	// custom -> daily clears the expression; nil model -> NULL/NULL.
+	// custom -> daily stores no expression; nil model -> NULL/NULL.
 	rec, err = serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(queries), http.MethodPatch, "/agent/research/cron-jobs/"+seeded.ID,
-		`{"time":"10:00","frequency":"daily","cronExpression":"0 9 * * *","model":null,"prompt":"new"}`)
+		`{"time":"10:00","frequency":"daily","model":null,"prompt":"new"}`)
 	if err != nil {
 		t.Fatalf("serve: %v", err)
 	}
@@ -176,6 +209,12 @@ func TestUpdateCronJobFullRewrite(t *testing.T) {
 	}
 	if job.Prompt != "new" || job.Time != "10:00" {
 		t.Errorf("job = %+v", job)
+	}
+
+	rec, err = serve(t, "PATCH /agent/{id}/cron-jobs/{jobId}", UpdateCronJob(queries), http.MethodPatch,
+		"/agent/research/cron-jobs/"+seeded.ID, `{"time":"10:00","frequency":"daily","cronExpression":"0 9 * * *","model":null,"prompt":"new"}`)
+	if err != nil || rec.Code != http.StatusBadRequest {
+		t.Fatalf("daily with a stale expression = %d %v, want 400", rec.Code, err)
 	}
 
 	// daily -> custom stores the expression; concrete entry roundtrips.

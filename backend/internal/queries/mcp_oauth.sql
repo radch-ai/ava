@@ -43,11 +43,13 @@ DELETE FROM mcp_oauth_attempts WHERE id = ? AND state = 'ready';
 DELETE FROM mcp_oauth_attempts WHERE expires_at <= ?;
 
 -- name: SetMcpServerAuth :execrows
--- Credential-owner cutover, fenced on the auth the caller read: zero
--- rows = the row moved on (reauthorized, switched, deleted, recreated).
+-- Credential-owner cutover, fenced on the auth and the endpoint the
+-- caller read: zero rows = the row moved on (reauthorized, switched,
+-- deleted, recreated).
 UPDATE mcp_servers
 SET auth_mode = sqlc.arg(auth_mode), oauth_generation = sqlc.arg(oauth_generation),
     header_keys = sqlc.arg(header_keys)
 WHERE id = sqlc.arg(id)
   AND auth_mode = sqlc.arg(expect_auth_mode)
-  AND oauth_generation = sqlc.arg(expect_oauth_generation);
+  AND oauth_generation = sqlc.arg(expect_oauth_generation)
+  AND url IS sqlc.arg(expect_url);

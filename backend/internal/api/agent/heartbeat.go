@@ -28,7 +28,10 @@ func UpdateHeartbeat(queries *db.Queries) api.Handler {
 			return agentLookupErr(w, id, err)
 		}
 
-		model, providerID := entryToDB(req.Model)
+		model, providerID, err := entryToDB(req.Model)
+		if err != nil {
+			return api.WriteError(w, http.StatusBadRequest, err.Error())
+		}
 		params := db.UpdateHeartbeatParams{
 			AgentID:    id,
 			Model:      model,

@@ -345,7 +345,11 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			// restriction takes effect even when its audit record fails —
 			// the failure degrades the trail, surfaced through the joined
 			// error, never the save.
-			before := toolIDs(r.Context(), queries, id)
+			before, err := toolIDs(r.Context(), queries, id)
+			if err != nil {
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+				return err
+			}
 			if err := writeRow(); err != nil {
 				return writeRowFault(w, err)
 			}
@@ -457,7 +461,11 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			}()
 		}
 
-		before := toolIDs(r.Context(), queries, id)
+		before, err := toolIDs(r.Context(), queries, id)
+		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return errors.Join(err, withdraw())
+		}
 		// The commit section holds the server's publication lock: the
 		// row write, the credential cutover and the publication advance
 		// as one critical section against OAuth sign-ins and deletes, so
@@ -483,7 +491,7 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			switchOn := req.Enabled != nil && *req.Enabled
 			switchOff := req.Enabled != nil && !*req.Enabled
 			// The row's other columns move inside the cutover's write,
-			// after its expectation check read the stored endpoint.
+			// fenced on the auth and the endpoint the edit read.
 			commit := mcpserver.Commit{
 				Auth: &mcpserver.AuthCutover{
 					Mode:       mcp.AuthModeManual,
@@ -535,9 +543,9 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 					// published, nothing moved.
 					return errors.Join(writeRowFault(w, err), withdraw())
 				}
-				_ = mcpserver.RecordPublishFailure(r.Context(), queries, id, err)
+				fault := mcpserver.RecordPublishFailure(r.Context(), queries, id, err)
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-				return errors.Join(fmt.Errorf("credential cutover for %q: %w", id, err), withdraw())
+				return errors.Join(fmt.Errorf("credential cutover for %q: %w", id, fault), withdraw())
 			}
 			adopted = commit.Client != nil
 			grants.Retire(id)
@@ -609,9 +617,9 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 				// exactly like a refresh: diagnostics land, and a rejected
 				// generation would pause the catalog until a valid listing
 				// arrives (RecordPublishFailure decides).
-				_ = mcpserver.RecordPublishFailure(r.Context(), queries, id, err)
+				fault := mcpserver.RecordPublishFailure(r.Context(), queries, id, err)
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-				return fmt.Errorf("discover mcp server %q: %w", id, err)
+				return fmt.Errorf("discover mcp server %q: %w", id, fault)
 			}
 			// An endpoint, credential or process change retires the
 			// admitted work: the old connection drains without aborting

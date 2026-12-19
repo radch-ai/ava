@@ -949,6 +949,7 @@ func TestConfigRequiresAGrantResolverForOAuthRows(t *testing.T) {
 	if n, err := queries.SetMcpServerAuth(t.Context(), db.SetMcpServerAuthParams{
 		AuthMode: mcp.AuthModeOAuth, OauthGeneration: "gen-1", HeaderKeys: "[]",
 		ID: "helper", ExpectAuthMode: mcp.AuthModeManual,
+		ExpectUrl: sql.NullString{String: "http://127.0.0.1:1/mcp", Valid: true},
 	}); err != nil || n != 1 {
 		t.Fatalf("set auth: rows=%d err=%v", n, err)
 	}
@@ -962,5 +963,36 @@ func TestConfigRequiresAGrantResolverForOAuthRows(t *testing.T) {
 	cfg, err := mcpserver.ConfigStatic(t.Context(), row, newStore(t, sqlDB))
 	if err != nil || cfg.AuthMode == mcp.AuthModeOAuth || cfg.Tokens != nil {
 		t.Fatalf("static read of an oauth row = %+v, %v; want a manual config", cfg, err)
+	}
+}
+
+// The cutover's fence is the write's own: the row must still carry
+// the endpoint the caller verified against, NULL for a stdio row.
+func TestSetMcpServerAuthFencesOnTheStoredEndpoint(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	testdb.SeedMcpServer(t, sqlDB, "helper", "http://127.0.0.1:1/mcp", func(params *db.CreateMcpServerParams) {
+		params.ID = "helper"
+	})
+	cutover := func(expectUrl sql.NullString) int64 {
+		n, err := queries.SetMcpServerAuth(t.Context(), db.SetMcpServerAuthParams{
+			AuthMode: mcp.AuthModeOAuth, OauthGeneration: "gen-1", HeaderKeys: "[]",
+			ID: "helper", ExpectAuthMode: mcp.AuthModeManual, ExpectOauthGeneration: "",
+			ExpectUrl: expectUrl,
+		})
+		if err != nil {
+			t.Fatalf("set auth: %v", err)
+		}
+		return n
+	}
+	endpoint := sql.NullString{String: "http://127.0.0.1:1/mcp", Valid: true}
+	if n := cutover(sql.NullString{String: "http://127.0.0.1:9/other", Valid: true}); n != 0 {
+		t.Fatalf("a moved endpoint matched %d rows, want none", n)
+	}
+	if n := cutover(sql.NullString{}); n != 0 {
+		t.Fatalf("a NULL expectation matched %d rows, want none", n)
+	}
+	if n := cutover(endpoint); n != 1 {
+		t.Fatalf("the stored endpoint matched %d rows, want one", n)
 	}
 }
