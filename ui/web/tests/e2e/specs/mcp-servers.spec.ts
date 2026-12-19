@@ -31,8 +31,8 @@ let toolTwoAgentId = ''
 test.beforeAll(async ({ request }) => {
 	if (!useMocks) {
 		// The suite is serial over the shared catalog: clear any Live
-		// Helper an aborted earlier run left behind, so the create
-		// tests start from absence.
+		// Helper or Skip Helper an aborted earlier run left behind, so
+		// the create tests start from absence.
 		await request.post('/api/auth/exchange', {
 			data: { token: process.env.AVA_UI_TOKEN }
 		})
@@ -40,7 +40,7 @@ test.beforeAll(async ({ request }) => {
 			.servers as { id: string; name: string }[]
 		await Promise.all(
 			servers
-				.filter((server) => server.name === SERVER_NAME)
+				.filter((server) => [SERVER_NAME, 'Skip Helper'].includes(server.name))
 				.map((server) => request.delete(`/api/mcp/servers/${server.id}`))
 		)
 	}
@@ -233,7 +233,14 @@ test('a rejected refresh pauses the catalog until a healthy one', async ({
 	// the banner carries the rejection's own code, not the fallback.
 	await openServerDetail(page)
 	await page.getByRole('button', { name: `Refresh ${SERVER_NAME}` }).click()
-	await expect(page.getByText(/catalog_invalid_schema/)).toBeVisible()
+	await expect(
+		page.getByText(/Connection check failed:.*catalog_invalid_schema/)
+	).toBeVisible()
+	// The failed refresh re-ran the load: the page's own notice carries
+	// the pause and the cause beside the banner.
+	await expect(
+		page.getByRole('alert').filter({ hasText: 'Paused.' })
+	).toBeVisible()
 
 	// The pause is durable where it renders: an agent's panel carries
 	// the server as globally unavailable, linked to this page.
@@ -246,6 +253,13 @@ test('a rejected refresh pauses the catalog until a healthy one', async ({
 	await expect(pausedLink).toBeVisible()
 	await page.keyboard.press('Escape')
 	await expect(sheet).not.toBeVisible({ timeout: 5000 })
+
+	// The pause is durable on the server's own page: it states the pause
+	// and the cause the backend recorded.
+	await openServerDetail(page)
+	await expect(
+		page.getByRole('alert').filter({ hasText: 'Paused.' })
+	).toBeVisible()
 
 	// A healthy listing unpauses the same way: mock mode's second
 	// refresh on the sentinel falls through to the healthy branch, the
@@ -451,4 +465,52 @@ test('deleting the server cascades it out of the agent panel', async ({
 	await expect(
 		sheet.getByRole('switch', { name: 'Enable echo for this agent' })
 	).toHaveCount(0)
+})
+
+test('a bad tool is skipped and the rest install', async ({ page }) => {
+	test.slow()
+	// The real run flips its own fixture to a listing with one deep tool
+	// beside two good ones; mock mode's "skipped" URL is the same case.
+	if (!useMocks) {
+		await page.request.get(`${fixtureUrl}/__fixture/skip`)
+	}
+	await page.goto('/plugins/catalog')
+	await page.getByRole('button', { name: 'Add MCP server' }).click()
+	await page.getByLabel('Name').fill('Skip Helper')
+	await page.getByLabel('URL').fill(`${fixtureUrl}/skipped`)
+	await page
+		.getByRole('checkbox', { name: /Allow non-public destinations/ })
+		.click()
+	await page
+		.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
+		.click()
+	await page.getByRole('button', { name: 'Add server' }).click()
+
+	await expect(sidebarLink(page, 'Skip Helper')).toBeVisible()
+	await openServerDetail(page, 'Skip Helper')
+	await expect(
+		page.getByRole('heading', { name: /^Skipped tools\s*\(1\)$/ })
+	).toBeVisible()
+	await expect(
+		page.getByText('input schema nests deeper than 32 levels')
+	).toBeVisible()
+	// The two good tools installed; the skipped tool has no row, so it has
+	// no switch. The mock's skipped server serves one good tool, not two.
+	if (!useMocks) {
+		await expect(
+			page.getByRole('heading', { name: /^Tools\s*\(2\)$/ })
+		).toBeVisible()
+		await expect(
+			page.getByRole('switch', { name: 'Enable echo globally' })
+		).toHaveCount(0)
+		await page.request.get(`${fixtureUrl}/__fixture/ok`)
+	}
+
+	await page.getByRole('button', { name: 'Remove' }).click()
+	await page
+		.getByRole('alertdialog', { name: 'Delete Skip Helper?' })
+		.getByRole('button', { name: 'Delete server' })
+		.click()
+	await expect(page).toHaveURL(/\/plugins\/catalog$/)
+	await expect(sidebarLink(page, 'Skip Helper')).toHaveCount(0)
 })

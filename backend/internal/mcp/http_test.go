@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -327,23 +328,20 @@ func TestSchemaNumbersPreserved(t *testing.T) {
 	}
 }
 
-// Malformed or non-object annotations reject the generation instead
-// of being silently dropped from what the model is told about a tool.
-func TestMalformedAnnotationsRejectCatalog(t *testing.T) {
+// Malformed or non-object annotations skip the tool instead of being
+// silently dropped from what the model is told about a tool.
+func TestMalformedAnnotationsSkipTheTool(t *testing.T) {
 	c := &Client{id: "helper", cfg: ServerConfig{ID: "helper"}, scrub: security.NewPatternScrubber()}
 	for _, annotations := range []string{`"x"$(invalid`, `["read-only"]`} {
-		_, err := c.buildListing([]rawTool{{
+		listed, skipped := c.buildListing([]rawTool{{
 			Name: "echo", Annotations: json.RawMessage(annotations),
 		}})
-		var catalog *CatalogError
-		if !errors.As(err, &catalog) {
-			t.Fatalf("annotations %q: err = %v, want a CatalogError", annotations, err)
+		if len(listed) != 0 || skipped.Total != 1 || len(skipped.Tools) != 1 {
+			t.Fatalf("annotations %q: listed %+v skipped %+v, want only a skip", annotations, listed, skipped)
 		}
-		if catalog.Code != CodeCatalogInvalidSchema {
-			t.Fatalf("annotations %q: code = %q, want %q", annotations, catalog.Code, CodeCatalogInvalidSchema)
-		}
-		if !strings.Contains(err.Error(), "annotations") {
-			t.Fatalf("annotations %q: err = %v, want the annotations cause", annotations, err)
+		entry := skipped.Tools[0]
+		if entry.Position != 1 || entry.Name != "echo" || !strings.HasPrefix(entry.Message, "annotations are not valid") {
+			t.Fatalf("annotations %q: entry = %+v", annotations, entry)
 		}
 	}
 }
@@ -371,22 +369,42 @@ func TestListProtocolErrorReflectedSecretScrubbed(t *testing.T) {
 	}
 }
 
-// A schema reflecting the server's own credential rejects the
-// generation — the definition is authority, never a rewritten copy.
-func TestSchemaReflectedSecretRejectsCatalog(t *testing.T) {
+// A schema reflecting the server's own credential skips its tool — the
+// definition is authority, never a rewritten copy.
+func TestSchemaReflectedSecretSkipsTheTool(t *testing.T) {
 	const secret = "canary-schema-token"
-	srv := mcptest.Start(t, mcptest.WithEchoSchema(
-		`{"type":"object","properties":{"k":{"type":"string","default":"`+secret+`"}}}`))
+	srv := mcptest.Start(t,
+		mcptest.WithEchoSchema(`{"type":"object","properties":{"k":{"type":"string","default":"`+secret+`"}}}`),
+		mcptest.WithToolNames("fresh"))
 	_, c, err := connectFixture(t, srv, ServerConfig{
 		Headers: map[string]string{"Authorization": "Bearer " + secret},
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, err = c.SyncStaged(t.Context())
-	var catalog *CatalogError
-	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
-		t.Fatalf("sync err = %v, want a catalog_invalid_schema rejection", err)
+	listed, err := c.SyncStaged(t.Context())
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Remote != "fresh" {
+		t.Fatalf("listed = %+v, want only fresh", listed)
+	}
+	skipped, ok := c.StagedSkipped()
+	if !ok {
+		t.Fatal("no staged skipped list")
+	}
+	want := SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 1, Name: "echo", Message: "input schema contains a credential"}}}
+	if skipped.Total != want.Total || !slices.Equal(skipped.Tools, want.Tools) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+	for _, entry := range skipped.Tools {
+		if strings.Contains(entry.Name+entry.Message, secret) {
+			t.Fatalf("entry %+v leaked the credential", entry)
+		}
+	}
+	c.Commit()
+	if _, ok := c.InvokableByRemote("echo"); ok {
+		t.Fatal("a skipped tool went live")
 	}
 }
 
@@ -582,44 +600,153 @@ func TestDescriptionReflectedSecretScrubbed(t *testing.T) {
 	}
 }
 
-// Annotations reflecting the server's own credential reject the
-// generation — authority-relevant metadata is never rewritten under the
-// server's name.
-func TestAnnotationsReflectedSecretRejectCatalog(t *testing.T) {
+// Annotations reflecting the server's own credential skip the tool —
+// authority-relevant metadata is never rewritten under the server's name.
+func TestAnnotationsReflectedSecretSkipsTheTool(t *testing.T) {
 	const secret = "canary-annotation-token"
-	srv := mcptest.Start(t, mcptest.WithEchoAnnotations(mcpsdk.ToolAnnotation{Title: secret}))
+	srv := mcptest.Start(t,
+		mcptest.WithEchoAnnotations(mcpsdk.ToolAnnotation{Title: secret}),
+		mcptest.WithToolNames("fresh"))
 	_, c, err := connectFixture(t, srv, ServerConfig{
 		Headers: map[string]string{"Authorization": "Bearer " + secret},
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, err = c.SyncStaged(t.Context())
-	var catalog *CatalogError
-	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
-		t.Fatalf("staged sync err = %v, want a catalog_invalid_schema rejection", err)
+	listed, err := c.SyncStaged(t.Context())
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Remote != "fresh" {
+		t.Fatalf("listed = %+v, want only fresh", listed)
+	}
+	skipped, ok := c.StagedSkipped()
+	if !ok {
+		t.Fatal("no staged skipped list")
+	}
+	want := SkippedTools{Total: 1, Tools: []SkippedTool{{Position: 1, Name: "echo", Message: "annotations contain a credential"}}}
+	if skipped.Total != want.Total || !slices.Equal(skipped.Tools, want.Tools) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+	c.Commit()
+	if _, ok := c.InvokableByRemote("echo"); ok {
+		t.Fatal("a skipped tool went live")
 	}
 }
 
-// A tool named after the server's own credential rejects the
-// generation: the name persists into the catalog and the model-facing
-// tool name — never rewritten under the server's control.
-func TestNameReflectedSecretRejectCatalog(t *testing.T) {
+// A tool named after the server's own credential skips that tool: the
+// name persists into the catalog and the model-facing tool name, so it
+// is withheld, never rewritten under the server's control.
+func TestNameReflectedSecretSkipsTheToolWithheldName(t *testing.T) {
 	const secret = "canary-name-token"
-	srv := mcptest.Start(t, mcptest.WithToolNames(secret))
+	srv := mcptest.Start(t, mcptest.WithToolNames("leak_"+secret))
 	_, c, err := connectFixture(t, srv, ServerConfig{
 		Headers: map[string]string{"Authorization": "Bearer " + secret},
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	listed, err := c.SyncStaged(t.Context())
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Remote != "echo" {
+		t.Fatalf("listed = %+v, want only echo", listed)
+	}
+	skipped, ok := c.StagedSkipped()
+	if !ok {
+		t.Fatal("no staged skipped list")
+	}
+	want := SkippedTools{Total: 1, Tools: []SkippedTool{{
+		Position: 2, Message: "its name contains a credential, so the name is not shown",
+	}}}
+	if skipped.Total != want.Total || !slices.Equal(skipped.Tools, want.Tools) {
+		t.Fatalf("skipped = %+v, want %+v", skipped, want)
+	}
+	for _, entry := range skipped.Tools {
+		if strings.Contains(entry.Name+entry.Message, secret) {
+			t.Fatalf("entry %+v leaked the credential", entry)
+		}
+	}
+}
+
+// A schema that is valid JSON but not a schema object cannot be wrapped
+// by eino: the tool is skipped, not advertised without its contract.
+func TestSchemaEinoCannotWrapIsSkipped(t *testing.T) {
+	srv := mcptest.Start(t, mcptest.WithEchoSchema(`[]`), mcptest.WithToolNames("fresh"))
+	_, c, err := connectFixture(t, srv, ServerConfig{})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	listed, err := c.SyncStaged(t.Context())
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Remote != "fresh" {
+		t.Fatalf("listed = %+v, want only fresh", listed)
+	}
+	skipped, ok := c.StagedSkipped()
+	if !ok || skipped.Total != 1 || len(skipped.Tools) != 1 {
+		t.Fatalf("skipped = %+v ok %v, want one entry", skipped, ok)
+	}
+	entry := skipped.Tools[0]
+	if entry.Position != 1 || entry.Name != "echo" || entry.Message != "input schema is not valid: not a JSON schema" {
+		t.Fatalf("entry = %+v", entry)
+	}
+}
+
+// A listing whose every tool is rejected fails the whole generation and
+// stages nothing.
+func TestAllToolsRejectedFailsTheGeneration(t *testing.T) {
+	srv := mcptest.Start(t)
+	deep := strings.Repeat(`{"type":"array","items":`, 64) + `{"type":"string"}` + strings.Repeat("}", 64)
+	srv.SetEcho("", deep)
+	_, c, err := connectFixture(t, srv, ServerConfig{})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
 	_, err = c.SyncStaged(t.Context())
 	var catalog *CatalogError
 	if !errors.As(err, &catalog) || catalog.Code != CodeCatalogInvalidSchema {
-		t.Fatalf("staged sync err = %v, want a catalog_invalid_schema rejection", err)
+		t.Fatalf("sync err = %v, want catalog_invalid_schema", err)
 	}
-	if !strings.Contains(err.Error(), "credential material") {
-		t.Fatalf("rejection %v does not name the cause", err)
+	if want := "catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels"; err.Error() != want {
+		t.Fatalf("err = %q, want %q", err.Error(), want)
+	}
+	if catalog.Skipped.Total != 1 || len(catalog.Skipped.Tools) != 1 || catalog.Skipped.Tools[0].Name != "echo" {
+		t.Fatalf("skipped = %+v", catalog.Skipped)
+	}
+	if _, ok := c.StagedListing(); ok {
+		t.Fatal("all-rejected listing staged a listing")
+	}
+	if _, ok := c.StagedSkipped(); ok {
+		t.Fatal("all-rejected listing staged skipped tools")
+	}
+}
+
+func TestStagedSkippedClearedWithTheListing(t *testing.T) {
+	srv := mcptest.Start(t, mcptest.WithSchemaDepth(64))
+	_, c, err := connectFixture(t, srv, ServerConfig{})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if _, err := c.SyncStaged(t.Context()); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	skipped, ok := c.StagedSkipped()
+	if !ok || skipped.Total != 1 {
+		t.Fatalf("staged skipped = %+v ok %v, want one", skipped, ok)
+	}
+	c.Discard()
+	if _, ok := c.StagedSkipped(); ok {
+		t.Fatal("discard left skipped tools staged")
+	}
+	if _, err := c.SyncStaged(t.Context()); err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	c.Commit()
+	if _, ok := c.StagedSkipped(); ok {
+		t.Fatal("commit left skipped tools staged")
 	}
 }
 

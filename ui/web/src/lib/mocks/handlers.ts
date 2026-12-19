@@ -41,6 +41,7 @@ import type {
 	GetMcpServerResponse,
 	McpDiscoveredTool,
 	McpServer,
+	McpSkippedTool,
 	UpdateMcpServerRequest
 } from '../types/mcp.ts'
 import type {
@@ -454,6 +455,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		...(row.timeoutMs ? { timeoutMs: row.timeoutMs } : {}),
 		enabled: row.enabled,
 		toolCount: store.tools.filter((tool) => tool.serverId === row.id).length,
+		skippedToolCount: row.skippedToolCount,
+		...(row.skippedTools?.length ? { skippedTools: row.skippedTools } : {}),
 		catalogState: row.catalogState,
 		allowPrivateNetwork: row.allowPrivateNetwork,
 		allowPlaintext: row.allowPlaintext,
@@ -552,6 +555,14 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			},
 			{ status }
 		)
+
+	// The one entry the "skipped" and "paused" cases report: a tool
+	// whose input schema nests deeper than the catalog's 32 levels.
+	const SKIPPED_TOOL: McpSkippedTool = {
+		position: 2,
+		name: 'deep_tool',
+		message: 'input schema nests deeper than 32 levels'
+	}
 
 	// A created mock server deterministically reports one echo tool;
 	// a re-verified server re-reports it. Discovery installs it globally
@@ -1832,6 +1843,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				headerKeys: stdio ? [] : Object.keys(body.headers ?? {}),
 				...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
 				enabled: true,
+				skippedToolCount: 0,
 				catalogState: 'active',
 				allowPrivateNetwork: stdio ? false : body.allowPrivateNetwork === true,
 				allowPlaintext: stdio ? false : body.allowPlaintext === true,
@@ -1839,6 +1851,11 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			store.mcpServers.push(row)
 			seedServerTools(row.id)
+			// "skipped" simulates a listing with one bad tool beside echo.
+			if (`${row.url ?? ''}`.includes('skipped')) {
+				row.skippedToolCount = 1
+				row.skippedTools = [{ ...SKIPPED_TOOL }]
+			}
 			return listingResponse(row, 201)
 		}),
 
@@ -2022,7 +2039,17 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			if (catalogCleared) delete row.catalog
 			if (connectionChanged) {
 				reconcileServerTools(id)
+				row.catalogState = 'active'
 				row.lastError = undefined
+				// The new connection publishes its own listing, so the
+				// skipped list follows the URL, like the refresh path.
+				if (`${row.url ?? ''}`.includes('skipped')) {
+					row.skippedToolCount = 1
+					row.skippedTools = [{ ...SKIPPED_TOOL }]
+				} else {
+					row.skippedToolCount = 0
+					row.skippedTools = undefined
+				}
 			}
 			return listingResponse(row)
 		}),
@@ -2073,16 +2100,30 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				`${row.url ?? ''}`.includes('paused') &&
 				row.catalogState === 'active'
 			) {
+				// The backend stores diagnosticMessage(err): the code, then
+				// the wrapped cause that repeats it before the listing text.
+				const cause =
+					'mcp listing unavailable: catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels'
 				row.catalogState = 'paused'
-				row.lastError =
-					'catalog_invalid_schema: tool "boom" input schema: depth > 32'
+				row.lastError = `catalog_invalid_schema: ${cause}`
+				row.skippedToolCount = 1
+				row.skippedTools = [{ ...SKIPPED_TOOL, position: 1, name: 'echo' }]
 				return HttpResponse.json(
-					{ message: `Connection check failed: ${row.lastError}` },
+					{ message: `Connection check failed: ${cause}` },
 					{ status: 502 }
 				)
 			}
 			row.catalogState = 'active'
 			row.lastError = undefined
+			// A "skipped" listing still has its bad tool; every healthy
+			// listing has none, like the backend's publisher.
+			if (`${row.url ?? ''}`.includes('skipped')) {
+				row.skippedToolCount = 1
+				row.skippedTools = [{ ...SKIPPED_TOOL }]
+			} else {
+				row.skippedToolCount = 0
+				row.skippedTools = undefined
+			}
 			return listingResponse(row)
 		}),
 

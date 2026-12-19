@@ -104,7 +104,7 @@ func requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // verify dials cfg directly — no manager, no cache — and stages the
 // candidate's catalog under the admission bounds: a server that cannot
-// connect, initialize or list a security-valid generation is rejected
+// connect or initialize, or whose listing cannot be staged, is refused
 // before anything is written. On success it returns
 // the connected client with its staged listing, and the caller publishes
 // that listing instead of listing twice; on any failure nothing is
@@ -225,7 +225,19 @@ func serverView(row db.McpServer, toolCount int64) (apitypes.McpServer, error) {
 		msg := row.LastError.String
 		out.LastError = &msg
 	}
-	var err error
+	skipped, err := mcpserver.DecodeSkippedTools(row.SkippedTools)
+	if err != nil {
+		return apitypes.McpServer{}, fmt.Errorf("decode skippedTools for %q: %w", row.ID, err)
+	}
+	out.SkippedToolCount = int64(skipped.Total)
+	if len(skipped.Tools) > 0 {
+		out.SkippedTools = make([]apitypes.McpSkippedTool, 0, len(skipped.Tools))
+		for _, entry := range skipped.Tools {
+			out.SkippedTools = append(out.SkippedTools, apitypes.McpSkippedTool{
+				Position: entry.Position, Name: entry.Name, Message: entry.Message,
+			})
+		}
+	}
 	if out.HeaderKeys, err = mcpserver.DecodeStrings(row.HeaderKeys); err != nil {
 		return apitypes.McpServer{}, fmt.Errorf("decode headerKeys for %q: %w", row.ID, err)
 	}

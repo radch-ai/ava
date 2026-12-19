@@ -2328,3 +2328,153 @@ describe('mock OAuth prepare', () => {
 		})
 	})
 })
+
+describe('mock skipped tools', () => {
+	it('answers skippedToolCount on every server, and skippedTools only when a row has them', async () => {
+		const notes = (await (
+			await fetch(`${BASE}/mcp/servers/${NOTES_SERVER_ID}`)
+		).json()) as {
+			server: { skippedToolCount: number; skippedTools?: { name: string }[] }
+		}
+		expect(notes.server.skippedToolCount).toBe(1)
+		expect(notes.server.skippedTools?.map((tool) => tool.name)).toEqual([
+			'deep_tool'
+		])
+
+		const github = (await (
+			await fetch(`${BASE}/mcp/servers/${GITHUB_SERVER_ID}`)
+		).json()) as {
+			server: Record<string, unknown>
+		}
+		expect(github.server.skippedToolCount).toBe(0)
+		expect('skippedTools' in github.server).toBe(false)
+	})
+
+	it('reports one skipped tool for the "skipped" URL on create and on refresh', async () => {
+		const created = await send(
+			'POST',
+			'/mcp/servers',
+			JSON.stringify({
+				name: 'Skip Helper',
+				url: 'http://127.0.0.1:3333/skipped',
+				allowPrivateNetwork: true,
+				allowPlaintext: true
+			})
+		)
+		expect(created.status).toBe(201)
+		const { server, tools } = (await created.json()) as {
+			server: {
+				id: string
+				skippedToolCount: number
+				skippedTools: { position: number; name: string; message: string }[]
+			}
+			tools: { name: string }[]
+		}
+		expect(server.skippedToolCount).toBe(1)
+		expect(server.skippedTools).toEqual([
+			{
+				position: 2,
+				name: 'deep_tool',
+				message: 'input schema nests deeper than 32 levels'
+			}
+		])
+		expect(tools.map((tool) => tool.name)).toEqual(['echo'])
+
+		const refreshed = await send(
+			'POST',
+			`/mcp/servers/${server.id}/refresh`,
+			''
+		)
+		expect(refreshed.status).toBe(200)
+		const again = (await refreshed.json()) as { server: typeof server }
+		expect(again.server.skippedToolCount).toBe(1)
+	})
+
+	it('stores the rejected listing on the "paused" refresh, then clears it on recovery', async () => {
+		const created = await send(
+			'POST',
+			'/mcp/servers',
+			JSON.stringify({
+				name: 'Pause Helper',
+				url: 'http://127.0.0.1:3333/paused',
+				allowPrivateNetwork: true,
+				allowPlaintext: true
+			})
+		)
+		expect(created.status).toBe(201)
+		const { server } = (await created.json()) as { server: { id: string } }
+
+		const rejected = await send('POST', `/mcp/servers/${server.id}/refresh`, '')
+		expect(rejected.status).toBe(502)
+		const rejectedBody = (await rejected.json()) as { message: string }
+		expect(rejectedBody.message).toContain('every tool was rejected')
+		const paused = (await (
+			await fetch(`${BASE}/mcp/servers/${server.id}`)
+		).json()) as {
+			server: {
+				catalogState: string
+				skippedToolCount: number
+				lastError?: string
+			}
+		}
+		expect(paused.server.catalogState).toBe('paused')
+		expect(paused.server.skippedToolCount).toBe(1)
+		expect(paused.server.lastError).toBe(
+			'catalog_invalid_schema: mcp listing unavailable: catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels'
+		)
+
+		const recovered = await send(
+			'POST',
+			`/mcp/servers/${server.id}/refresh`,
+			''
+		)
+		expect(recovered.status).toBe(200)
+		const active = (await recovered.json()) as {
+			server: { catalogState: string; skippedToolCount: number }
+		}
+		expect(active.server.catalogState).toBe('active')
+		expect(active.server.skippedToolCount).toBe(0)
+	})
+
+	it('clears a pause on an edit that changes the connection and recomputes the skipped list', async () => {
+		const created = await send(
+			'POST',
+			'/mcp/servers',
+			JSON.stringify({
+				name: 'Edit Helper',
+				url: 'http://127.0.0.1:3333/paused',
+				allowPrivateNetwork: true,
+				allowPlaintext: true
+			})
+		)
+		expect(created.status).toBe(201)
+		const { server } = (await created.json()) as { server: { id: string } }
+		const rejected = await send('POST', `/mcp/servers/${server.id}/refresh`, '')
+		expect(rejected.status).toBe(502)
+
+		const edited = await send(
+			'PATCH',
+			`/mcp/servers/${server.id}`,
+			JSON.stringify({
+				url: 'http://127.0.0.1:3333/skipped',
+				allowPrivateNetwork: true,
+				allowPlaintext: true
+			})
+		)
+		expect(edited.status).toBe(200)
+		const body = (await edited.json()) as {
+			server: {
+				catalogState: string
+				skippedToolCount: number
+				skippedTools?: { name: string }[]
+				lastError?: string
+			}
+		}
+		expect(body.server.catalogState).toBe('active')
+		expect(body.server.lastError).toBeUndefined()
+		expect(body.server.skippedToolCount).toBe(1)
+		expect(body.server.skippedTools?.map((tool) => tool.name)).toEqual([
+			'deep_tool'
+		])
+	})
+})

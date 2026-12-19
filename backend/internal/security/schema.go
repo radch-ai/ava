@@ -5,8 +5,9 @@ import (
 	"fmt"
 )
 
-// MaxSchemaDepth bounds schema nesting. A listing with a deeper value
-// is rejected as a whole — never truncated, never partially accepted.
+// MaxSchemaDepth bounds schema nesting. A tool with a deeper value is
+// skipped from its server's listing and reported with a reason — never
+// truncated.
 const MaxSchemaDepth = 32
 
 // ErrSchemaTooDeep: nesting exceeded MaxSchemaDepth.

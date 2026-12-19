@@ -110,6 +110,9 @@ func TestDiscoverPublishesDefinitions(t *testing.T) {
 	if server.CatalogState != mcpserver.CatalogActive {
 		t.Fatalf("catalog state = %q, want active", server.CatalogState)
 	}
+	if server.SkippedTools != `{"total":0,"tools":[]}` {
+		t.Fatalf("clean listing stored skipped tools %s", server.SkippedTools)
+	}
 }
 
 // A refresh that reports a new tool lands it disabled while a stored
@@ -329,26 +332,212 @@ func TestOversizedCatalogPausesAndKeepsPriorRows(t *testing.T) {
 	}
 }
 
-// A schema bomb is security-invalid, not cosmetic: the whole generation
-// is rejected and the catalog pauses.
-func TestDeepSchemaRejectsGeneration(t *testing.T) {
+// A schema bomb skips its own tool and nothing else: the rest of the
+// listing publishes, the catalog stays active and the row says why.
+func TestDeepSchemaSkipsTheTool(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	store, manager := newStore(t, sqlDB), mcp.NewManager()
 	t.Cleanup(manager.CloseAll)
 	srv := mcptest.Start(t, mcptest.WithSchemaDepth(64))
+	seedServer(t, sqlDB, "helper", srv.URL)
+
+	listed, err := discover(t, sqlDB, manager, store, "helper")
+	if err != nil || len(listed) != 1 || listed[0].Remote != "echo" {
+		t.Fatalf("discover = %+v err %v, want only echo", listed, err)
+	}
+	row, err := queries.GetMcpServer(t.Context(), "helper")
+	if err != nil || row.CatalogState != mcpserver.CatalogActive || row.LastError.Valid {
+		t.Fatalf("row = %+v err %v, want active and healthy", row, err)
+	}
+	if want := `{"total":1,"tools":[{"position":1,"name":"deep","message":"input schema nests deeper than 32 levels"}]}`; row.SkippedTools != want {
+		t.Fatalf("skipped_tools = %s, want %s", row.SkippedTools, want)
+	}
+	if _, err := queries.GetTool(t.Context(), "helper:deep"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("a skipped tool got a row: %v", err)
+	}
+}
+
+// A listing whose every tool fails is rejected as a whole: the catalog
+// pauses, keeps its previous rows, and stores the list it rejected.
+func TestAllToolsRejectedPausesTheCatalog(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	store, manager := newStore(t, sqlDB), mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	srv := mcptest.Start(t)
 	seedServer(t, sqlDB, "bomb", srv.URL)
+
+	if _, err := discover(t, sqlDB, manager, store, "bomb"); err != nil {
+		t.Fatalf("first discover: %v", err)
+	}
+	deep := strings.Repeat(`{"type":"array","items":`, 64) + `{"type":"string"}` + strings.Repeat("}", 64)
+	srv.SetEcho("", deep)
 
 	_, err := discover(t, sqlDB, manager, store, "bomb")
 	var catalogErr *mcp.CatalogError
 	if !errors.As(err, &catalogErr) || catalogErr.Code != mcp.CodeCatalogInvalidSchema {
-		t.Fatalf("deep-schema discover err = %v, want catalog_invalid_schema", err)
+		t.Fatalf("all-rejected discover err = %v, want catalog_invalid_schema", err)
 	}
-	if state := catalogState(t, queries, "bomb"); state != mcpserver.CatalogPaused {
-		t.Fatalf("catalog state = %q, want paused", state)
+	row, err := queries.GetMcpServer(t.Context(), "bomb")
+	if err != nil {
+		t.Fatalf("read row: %v", err)
 	}
-	if tools, err := queries.ListMcpServerTools(t.Context(), sql.NullString{String: "bomb", Valid: true}); err != nil || len(tools) != 0 {
-		t.Fatalf("rejected generation published %d tools (err %v)", len(tools), err)
+	if row.CatalogState != mcpserver.CatalogPaused {
+		t.Fatalf("catalog state = %q, want paused", row.CatalogState)
+	}
+	if want := "catalog_invalid_schema: mcp listing unavailable: catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels"; row.LastError.String != want {
+		t.Fatalf("last_error = %q, want %q", row.LastError.String, want)
+	}
+	if want := `{"total":1,"tools":[{"position":1,"name":"echo","message":"input schema nests deeper than 32 levels"}]}`; row.SkippedTools != want {
+		t.Fatalf("skipped_tools = %s, want %s", row.SkippedTools, want)
+	}
+	if _, err := queries.GetTool(t.Context(), "bomb:echo"); err != nil {
+		t.Fatalf("previous tool row disappeared: %v", err)
+	}
+}
+
+// A transient failure leaves the last validated generation and its
+// skipped list alone.
+func TestTransientFailureLeavesSkippedTools(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	store, manager := newStore(t, sqlDB), mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	srv := mcptest.Start(t, mcptest.WithSchemaDepth(64))
+	seedServer(t, sqlDB, "helper", srv.URL)
+
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+		t.Fatalf("first discover: %v", err)
+	}
+	before, err := queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	srv.Close()
+	_, err = discover(t, sqlDB, manager, store, "helper")
+	var catalogErr *mcp.CatalogError
+	if err == nil || errors.As(err, &catalogErr) {
+		t.Fatalf("dead-server discover err = %v, want a transient failure", err)
+	}
+	after, err := queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatalf("read row after failure: %v", err)
+	}
+	if after.SkippedTools != before.SkippedTools || after.CatalogState != before.CatalogState {
+		t.Fatalf("transient failure changed skipped %s state %s, want %s and %s",
+			after.SkippedTools, after.CatalogState, before.SkippedTools, before.CatalogState)
+	}
+}
+
+// A skipped tool's catalog row is pruned like a vanished tool's; when a
+// later refresh admits it again, it comes back disabled.
+func TestSkippedToolRowIsPrunedAndReturnsDisabled(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	store, manager := newStore(t, sqlDB), mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	srv := mcptest.Start(t, mcptest.WithToolNames("fresh"))
+	seedServer(t, sqlDB, "helper", srv.URL)
+
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+		t.Fatalf("first discover: %v", err)
+	}
+	if _, err := queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{
+		Enabled: 1, ID: "helper:echo",
+	}); err != nil {
+		t.Fatalf("enable echo: %v", err)
+	}
+	deep := strings.Repeat(`{"type":"array","items":`, 64) + `{"type":"string"}` + strings.Repeat("}", 64)
+	srv.SetEcho("", deep)
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+		t.Fatalf("skipping discover: %v", err)
+	}
+	if _, err := queries.GetTool(t.Context(), "helper:echo"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("a skipped tool kept its row: %v", err)
+	}
+	srv.SetEcho("", "")
+	if _, err := discover(t, sqlDB, manager, store, "helper"); err != nil {
+		t.Fatalf("return discover: %v", err)
+	}
+	echo, err := queries.GetTool(t.Context(), "helper:echo")
+	if err != nil {
+		t.Fatalf("returned tool missing: %v", err)
+	}
+	if echo.Enabled != 0 {
+		t.Fatalf("returned tool enabled = %d, want 0", echo.Enabled)
+	}
+	row, err := queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if row.SkippedTools != `{"total":0,"tools":[]}` {
+		t.Fatalf("skipped_tools = %s, want an empty list", row.SkippedTools)
+	}
+}
+
+// A publication stores the skipped list beside the generation; a fenced
+// rejection leaves the stored list alone.
+func TestStaleGenerationLeavesSkippedTools(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	store := newStore(t, sqlDB)
+	srv := mcptest.Start(t)
+	row := seedServer(t, sqlDB, "helper", srv.URL)
+
+	cfg, err := mcpserver.Config(t.Context(), row, store, nil)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	listed := []mcp.ListedTool{{Remote: "echo", Description: "d", DefinitionJSON: `{}`}}
+	first := mcp.SkippedTools{Total: 1, Tools: []mcp.SkippedTool{{Position: 2, Name: "deep", Message: "input schema nests deeper than 32 levels"}}}
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "Use me.", first, false); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	stored, err := queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	want := `{"total":1,"tools":[{"position":2,"name":"deep","message":"input schema nests deeper than 32 levels"}]}`
+	if stored.SkippedTools != want {
+		t.Fatalf("skipped_tools = %s, want %s", stored.SkippedTools, want)
+	}
+
+	stale := cfg
+	stale.URL = "http://127.0.0.1:9/mcp"
+	other := mcp.SkippedTools{Total: 1, Tools: []mcp.SkippedTool{{Position: 3, Name: "other", Message: "has no name"}}}
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "Replaced.", other, false); err == nil {
+		t.Fatal("stale generation published")
+	}
+	stored, err = queries.GetMcpServer(t.Context(), "helper")
+	if err != nil {
+		t.Fatalf("read row after rejection: %v", err)
+	}
+	if stored.SkippedTools != want {
+		t.Fatalf("a rejected publish overwrote the skipped list: %s", stored.SkippedTools)
+	}
+}
+
+func TestEncodeSkippedToolsRoundTrip(t *testing.T) {
+	if got, want := mcpserver.EncodeSkippedTools(mcp.SkippedTools{}), `{"total":0,"tools":[]}`; got != want {
+		t.Fatalf("empty encode = %s, want %s", got, want)
+	}
+	empty, err := mcpserver.DecodeSkippedTools(`{"total":0,"tools":[]}`)
+	if err != nil || empty.Total != 0 || empty.Tools == nil {
+		t.Fatalf("empty decode = %+v err %v, want total 0 and an empty array", empty, err)
+	}
+	one := `{"total":1,"tools":[{"position":2,"name":"deep","message":"input schema nests deeper than 32 levels"}]}`
+	decoded, err := mcpserver.DecodeSkippedTools(one)
+	if err != nil {
+		t.Fatalf("decode one: %v", err)
+	}
+	if got := mcpserver.EncodeSkippedTools(decoded); got != one {
+		t.Fatalf("round trip = %s, want %s", got, one)
+	}
+	for _, raw := range []string{`[]`, `not json`} {
+		if _, err := mcpserver.DecodeSkippedTools(raw); err == nil {
+			t.Fatalf("DecodeSkippedTools(%q) accepted", raw)
+		}
 	}
 }
 
@@ -419,7 +608,7 @@ func TestPublishStoresInstructions(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	listed := []mcp.ListedTool{{Remote: "echo", Description: "d", DefinitionJSON: `{}`}}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "Use me.", false); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "Use me.", mcp.SkippedTools{}, false); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	stored, err := queries.GetMcpServer(t.Context(), "helper")
@@ -432,7 +621,7 @@ func TestPublishStoresInstructions(t *testing.T) {
 
 	stale := cfg
 	stale.URL = "http://127.0.0.1:9/mcp"
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "Replaced.", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "Replaced.", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("stale generation published")
 	}
 	stored, err = queries.GetMcpServer(t.Context(), "helper")
@@ -466,7 +655,7 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("disabled server published a generation")
 	}
 	if _, err := queries.GetTool(t.Context(), "helper:echo"); !errors.Is(err, sql.ErrNoRows) {
@@ -481,13 +670,13 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	// Destination changed mid-flight.
 	stale := cfg
 	stale.URL = "http://127.0.0.1:9/mcp"
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("changed destination published a generation")
 	}
 	// Credential authority changed mid-flight.
 	stale = cfg
 	stale.Headers = map[string]string{"Authorization": "Bearer new"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("changed credential authority published a generation")
 	}
 	// Credential values rotated mid-flight: same key names, new values —
@@ -499,13 +688,13 @@ func TestPublishFenceRejectsStaleGeneration(t *testing.T) {
 	if err := store.Put(t.Context(), vault.NameRuntime, mcpserver.EntryName("helper"), mcpserver.Kind, blob, nil); err != nil {
 		t.Fatalf("seal secrets: %v", err)
 	}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("rotated credential values published a generation")
 	}
 	// The stored values still publish.
 	current := cfg
 	current.Headers = map[string]string{"Authorization": "Bearer old"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, "", false); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, "", mcp.SkippedTools{}, false); err != nil {
 		t.Fatalf("current generation rejected: %v", err)
 	}
 }
@@ -535,17 +724,17 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 
 	stale := cfg
 	stale.Command = "/usr/bin/other-server"
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("changed command published a generation")
 	}
 	stale = cfg
 	stale.Args = []string{"-x"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("changed args published a generation")
 	}
 	stale = cfg
 	stale.InheritEnv = !stale.InheritEnv
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("changed env inheritance published a generation")
 	}
 	// Sealed env values rotated mid-flight: the fence unseals the
@@ -559,13 +748,13 @@ func TestPublishFenceRejectsChangedProcess(t *testing.T) {
 	}
 	stale = cfg
 	stale.Env = map[string]string{"NOTES_TOKEN": "new"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", false); err == nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", stale, listed, "", mcp.SkippedTools{}, false); err == nil {
 		t.Fatal("rotated env values published a generation")
 	}
 	// The stored values still publish.
 	current := cfg
 	current.Env = map[string]string{"NOTES_TOKEN": "old"}
-	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, "", false); err != nil {
+	if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", current, listed, "", mcp.SkippedTools{}, false); err != nil {
 		t.Fatalf("current generation rejected: %v", err)
 	}
 }
@@ -900,7 +1089,7 @@ func TestDefinitionDigests(t *testing.T) {
 	publish := func(definitionJSON string) {
 		t.Helper()
 		listed := []mcp.ListedTool{{Remote: "echo", Description: "d", DefinitionJSON: definitionJSON}}
-		if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "", true); err != nil {
+		if err := mcpserver.UpsertListing(t.Context(), sqlDB, store, "helper", cfg, listed, "", mcp.SkippedTools{}, true); err != nil {
 			t.Fatalf("publish: %v", err)
 		}
 	}

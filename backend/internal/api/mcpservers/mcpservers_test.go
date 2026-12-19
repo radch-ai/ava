@@ -1953,15 +1953,61 @@ func TestCreateRejectsUnapprovedDestination(t *testing.T) {
 	createServer(t, sqlDB, "With Approval", srv, "")
 }
 
-// A refresh that returns a security-invalid generation answers 502, pauses
-// the catalog, and keeps the previous tools listed.
-func TestRefreshPausesOnRejectedGeneration(t *testing.T) {
+// A refresh whose listing has one defective tool publishes the rest, stays
+// active, and answers the skipped entry.
+func TestRefreshPublishesPartialListing(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	queries := db.New(sqlDB)
 	good := mcptest.Start(t)
 	id := createServer(t, sqlDB, "Paused Helper", good, "").Server.ID
 
-	bomb := mcptest.Start(t, mcptest.WithSchemaDepth(64))
+	partial := mcptest.Start(t, mcptest.WithSchemaDepth(64))
+	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
+		Transport: "http", Args: "[]", EnvKeys: "[]",
+		Name:                "Paused Helper",
+		ToolPrefix:          "Paused_Helper",
+		Url:                 sql.NullString{String: partial.URL, Valid: true},
+		HeaderKeys:          "[]",
+		TimeoutMs:           sql.NullInt64{Int64: 5000, Valid: true},
+		AllowPrivateNetwork: 1, AllowPlaintext: 1, ID: id,
+	}); err != nil {
+		t.Fatalf("repoint row: %v", err)
+	}
+
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/refresh", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d body %s, want 200", rec.Code, body(rec))
+	}
+	var out apitypes.McpServerWithToolsResponse
+	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
+		t.Fatalf("decode refresh body: %v", err)
+	}
+	if out.Server.CatalogState != "active" || out.Server.SkippedToolCount != 1 ||
+		len(out.Server.SkippedTools) != 1 ||
+		out.Server.SkippedTools[0] != (apitypes.McpSkippedTool{
+			Position: 1, Name: "deep", Message: "input schema nests deeper than 32 levels",
+		}) {
+		t.Fatalf("server = %+v skipped = %+v", out.Server, out.Server.SkippedTools)
+	}
+	if len(out.Tools) != 1 || out.Tools[0].Name != "echo" {
+		t.Fatalf("refresh tools = %+v, want only echo", out.Tools)
+	}
+	if _, err := queries.GetTool(t.Context(), id+":deep"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("a skipped tool got a row: %v", err)
+	}
+}
+
+// A refresh whose listing rejects every tool answers 502, pauses the
+// catalog, and keeps the previous tools listed.
+func TestRefreshPausesWhenEveryToolIsRejected(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	good := mcptest.Start(t)
+	id := createServer(t, sqlDB, "Paused Helper", good, "").Server.ID
+
+	bomb := mcptest.Start(t)
+	deep := strings.Repeat(`{"type":"array","items":`, 64) + `{"type":"string"}` + strings.Repeat("}", 64)
+	bomb.SetEcho("", deep)
 	if err := queries.UpdateMcpServer(t.Context(), db.UpdateMcpServerParams{
 		Transport: "http", Args: "[]", EnvKeys: "[]",
 		Name:                "Paused Helper",
@@ -1980,6 +2026,9 @@ func TestRefreshPausesOnRejectedGeneration(t *testing.T) {
 	}
 	if !strings.Contains(body(rec), mcp.CodeCatalogInvalidSchema) {
 		t.Fatalf("body %s does not carry the catalog code", body(rec))
+	}
+	if !strings.Contains(body(rec), "every tool was rejected: echo: input schema nests deeper than 32 levels") {
+		t.Fatalf("body %s does not name what it rejected", body(rec))
 	}
 	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.CatalogState != "paused" {
@@ -2008,6 +2057,93 @@ func TestRefreshPausesOnRejectedGeneration(t *testing.T) {
 	row, err = queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.CatalogState != "active" {
 		t.Fatalf("catalog state after recovery = %q err %v", row.CatalogState, err)
+	}
+}
+
+// A listing with one defective tool installs the rest and says on the
+// row what it skipped.
+func TestCreatePublishesPartialListing(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	created := createServer(t, sqlDB, "Partial Helper", mcptest.Start(t, mcptest.WithSchemaDepth(64)), "")
+	if created.Server.SkippedToolCount != 1 {
+		t.Fatalf("skippedToolCount = %d, want 1", created.Server.SkippedToolCount)
+	}
+	if len(created.Server.SkippedTools) != 1 ||
+		created.Server.SkippedTools[0] != (apitypes.McpSkippedTool{Position: 1, Name: "deep", Message: "input schema nests deeper than 32 levels"}) {
+		t.Fatalf("skippedTools = %+v", created.Server.SkippedTools)
+	}
+	if len(created.Tools) != 1 || created.Tools[0].ID != mcp.CatalogID(created.Server.ID, "echo") {
+		t.Fatalf("tools = %+v, want only echo", created.Tools)
+	}
+}
+
+// An install whose every tool is rejected refuses the save and writes
+// nothing.
+func TestCreateRefusesWhenEveryToolIsRejected(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	all := mcptest.Start(t)
+	deep := strings.Repeat(`{"type":"array","items":`, 64) + `{"type":"string"}` + strings.Repeat("}", 64)
+	all.SetEcho("", deep)
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("All Bad", all.URL, ""))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body %s, want 400", rec.Code, body(rec))
+	}
+	if want := "Connection check failed: catalog_invalid_schema: every tool was rejected: echo: input schema nests deeper than 32 levels"; !strings.Contains(body(rec), want) {
+		t.Fatalf("body %s does not carry %q", body(rec), want)
+	}
+	if n := countTools(t, sqlDB); n != 0 {
+		t.Fatalf("refused install wrote %d tool rows", n)
+	}
+	if servers, err := queries.ListMcpServers(t.Context()); err != nil || len(servers) != 0 {
+		t.Fatalf("refused install wrote %d servers (err %v)", len(servers), err)
+	}
+}
+
+// A skipped tool whose name holds a credential never echoes it, neither
+// in the answer nor in the stored row.
+func TestSkippedNameNeverCarriesACredential(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	const secret = "canary-api-token"
+	srv := mcptest.Start(t, mcptest.WithToolNames("leak_"+secret))
+	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers", createBody("Leak Helper", srv.URL, `,"headers":{"Authorization":"Bearer `+secret+`"}`))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d body %s, want 201", rec.Code, body(rec))
+	}
+	if strings.Contains(body(rec), secret) {
+		t.Fatalf("answer leaked the credential: %s", body(rec))
+	}
+	id := createdID(t, rec)
+	row, err := queries.GetMcpServer(t.Context(), id)
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	want := `{"total":1,"tools":[{"position":2,"name":"","message":"its name contains a credential, so the name is not shown"}]}`
+	if row.SkippedTools != want {
+		t.Fatalf("skipped_tools = %s, want %s", row.SkippedTools, want)
+	}
+}
+
+// A row that never published carries the column default and still renders
+// with count 0 and no skippedTools field.
+func TestGetServerRendersARowThatNeverPublished(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	srv := mcptest.Start(t)
+	id := testdb.SeedMcpServer(t, sqlDB, "Unpublished", srv.URL)
+	rec := do(t, sqlDB, http.MethodGet, "/mcp/servers/"+id, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body %s, want 200", rec.Code, body(rec))
+	}
+	var out apitypes.GetMcpServerResponse
+	if err := json.Unmarshal([]byte(body(rec)), &out); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if out.Server.SkippedToolCount != 0 || out.Server.SkippedTools != nil {
+		t.Fatalf("skipped = %d %+v, want 0 and none", out.Server.SkippedToolCount, out.Server.SkippedTools)
+	}
+	if strings.Contains(body(rec), "skippedTools") {
+		t.Fatalf("body %s carries skippedTools on an empty row", body(rec))
 	}
 }
 
@@ -2956,6 +3092,9 @@ func TestRejectedGenerationKeepsCachedClient(t *testing.T) {
 		t.Fatalf("refresh status = %d body %s, want 502 carrying %s",
 			rec.Code, body(rec), mcp.CodeCatalogInvalidSchema)
 	}
+	if !strings.Contains(body(rec), "every tool was rejected: echo: input schema nests deeper than 32 levels") {
+		t.Fatalf("body %s does not name what it rejected", body(rec))
+	}
 	if got := srv.Initializes() - dials; got != 0 {
 		t.Fatalf("rejected generation reconnected %d time(s), want none", got)
 	}
@@ -2965,6 +3104,9 @@ func TestRejectedGenerationKeepsCachedClient(t *testing.T) {
 	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.CatalogState != mcpserver.CatalogPaused {
 		t.Fatalf("catalog state = %q err %v, want paused", row.CatalogState, err)
+	}
+	if want := `{"total":1,"tools":[{"position":1,"name":"echo","message":"input schema nests deeper than 32 levels"}]}`; row.SkippedTools != want {
+		t.Fatalf("skipped_tools = %s, want %s", row.SkippedTools, want)
 	}
 	if _, err := queries.GetTool(t.Context(), id+":echo"); err != nil {
 		t.Fatalf("paused catalog lost its previous rows: %v", err)
@@ -2995,6 +3137,9 @@ func TestEditVerifyRejectionWritesNothing(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(body(rec), mcp.CodeCatalogInvalidSchema) {
 		t.Fatalf("edit status = %d body %s, want 400 carrying %s",
 			rec.Code, body(rec), mcp.CodeCatalogInvalidSchema)
+	}
+	if !strings.Contains(body(rec), "every tool was rejected") {
+		t.Fatalf("body %s does not name the all-rejected cause", body(rec))
 	}
 	row, err := queries.GetMcpServer(t.Context(), id)
 	if err != nil || row.CatalogState != mcpserver.CatalogActive {

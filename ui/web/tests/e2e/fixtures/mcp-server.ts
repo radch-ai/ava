@@ -4,11 +4,13 @@
  * A minimal streamable-HTTP MCP server for real-backend e2e runs, started
  * by the specs themselves on an ephemeral port so the suite needs nothing
  * outside the repo. It serves the tools the specs name (echo, notes, plus
- * one name too long for the provider wire) and the /__fixture pause
- * controls the paused-catalog flow drives:
+ * one name too long for the provider wire) and the /__fixture controls
+ * the paused-catalog and skipped-tool flows drive:
  *
- *   GET /__fixture/pause — listings carry a schema too deep for the
- *                          catalog (a rejected generation).
+ *   GET /__fixture/pause — every tool's schema is too deep for the
+ *                          catalog (a listing rejected as a whole).
+ *   GET /__fixture/skip  — only echo's schema is too deep (one tool
+ *                          skipped, the rest install).
  *   GET /__fixture/ok    — listings return to the healthy shape.
  *
  * Node built-ins only; one JSON object per POST, JSON-RPC over HTTP.
@@ -37,45 +39,55 @@ export function startMcpFixture(
 	host = '127.0.0.1',
 	port = 0
 ): Promise<McpFixture> {
-	let paused = false
+	let mode: 'ok' | 'paused' | 'skip' = 'ok'
 
 	const tools = () => [
 		{
 			name: 'echo',
-			description: paused ? 'Echoes (rejected).' : 'Echoes its input text.',
-			inputSchema: paused
-				? rejectedSchema()
-				: {
-						type: 'object',
-						properties: { text: { type: 'string' } },
-						required: ['text']
-					}
+			description:
+				mode === 'paused' ? 'Echoes (rejected).' : 'Echoes its input text.',
+			inputSchema:
+				mode === 'ok'
+					? {
+							type: 'object',
+							properties: { text: { type: 'string' } },
+							required: ['text']
+						}
+					: rejectedSchema()
 		},
 		{
 			name: 'notes',
 			description: 'Append a note to the shared notepad.',
-			inputSchema: {
-				type: 'object',
-				properties: { note: { type: 'string' } },
-				required: ['note']
-			}
+			inputSchema:
+				mode === 'paused'
+					? rejectedSchema()
+					: {
+							type: 'object',
+							properties: { note: { type: 'string' } },
+							required: ['note']
+						}
 		},
 		{
 			name: LONG_NAME,
 			description: 'Name over the provider wire cap, served via its alias.',
-			inputSchema: { type: 'object' }
+			inputSchema: mode === 'paused' ? rejectedSchema() : { type: 'object' }
 		}
 	]
 
 	const server: Server = createServer((req, res) => {
 		const url = new URL(req.url ?? '/', `http://${host}`)
 		if (req.method === 'GET' && url.pathname === '/__fixture/pause') {
-			paused = true
+			mode = 'paused'
 			res.writeHead(200).end('paused')
 			return
 		}
+		if (req.method === 'GET' && url.pathname === '/__fixture/skip') {
+			mode = 'skip'
+			res.writeHead(200).end('skip')
+			return
+		}
 		if (req.method === 'GET' && url.pathname === '/__fixture/ok') {
-			paused = false
+			mode = 'ok'
 			res.writeHead(200).end('ok')
 			return
 		}

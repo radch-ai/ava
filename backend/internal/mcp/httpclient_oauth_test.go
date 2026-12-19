@@ -259,9 +259,9 @@ func TestOriginOfNormalizesDefaultPorts(t *testing.T) {
 	}
 }
 
-// A listing that reflects the managed token in a tool name rejects the
-// generation without echoing the token: the name persists into the
-// catalog, API errors and logs, so it is never interpolated.
+// A listing that reflects the managed token in a tool name skips that
+// tool without echoing the token: the name persists into the catalog,
+// API errors and logs, so it is withheld.
 func TestOAuthTokenReflectedInToolNameIsNotEchoed(t *testing.T) {
 	const token = "oat-live-access-token-1"
 	srv := mcptest.Start(t, mcptest.WithToolNames("leak_"+token))
@@ -272,16 +272,19 @@ func TestOAuthTokenReflectedInToolNameIsNotEchoed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	_, err = client.SyncStaged(t.Context())
-	if err == nil {
-		t.Fatal("a listing naming the managed token was accepted")
+	listed, err := client.SyncStaged(t.Context())
+	if err != nil {
+		t.Fatalf("sync: %v", err)
 	}
-	if strings.Contains(err.Error(), token) {
-		t.Fatalf("the rejected listing echoed the token: %q", err)
+	if len(listed) != 1 || listed[0].Remote != "echo" {
+		t.Fatalf("listed = %+v, want only echo", listed)
 	}
-	var catalogErr *CatalogError
-	if !errors.As(err, &catalogErr) || catalogErr.Code != CodeCatalogInvalidSchema {
-		t.Fatalf("listing error = %v, want %s", err, CodeCatalogInvalidSchema)
+	skipped, ok := client.StagedSkipped()
+	if !ok || len(skipped.Tools) != 1 || skipped.Tools[0].Name != "" {
+		t.Fatalf("skipped = %+v ok %v, want one entry with a withheld name", skipped, ok)
+	}
+	if strings.Contains(skipped.Tools[0].Message, token) {
+		t.Fatalf("the skipped entry echoed the token: %+v", skipped.Tools[0])
 	}
 }
 

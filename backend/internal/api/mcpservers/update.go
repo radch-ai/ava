@@ -614,9 +614,9 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			adopted = err == nil
 			if err != nil {
 				// A failed publication leaves the row explaining itself,
-				// exactly like a refresh: diagnostics land, and a rejected
-				// generation would pause the catalog until a valid listing
-				// arrives (RecordPublishFailure decides).
+				// exactly like a refresh: diagnostics land, and a listing
+				// rejected as a whole would pause the catalog until a valid
+				// listing arrives (RecordPublishFailure decides).
 				fault := mcpserver.RecordPublishFailure(r.Context(), queries, id, err)
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 				return fmt.Errorf("discover mcp server %q: %w", id, fault)

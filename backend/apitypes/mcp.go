@@ -8,23 +8,28 @@ package apitypes
 // McpServer is one configured MCP server as the API returns it:
 // connection config plus diagnostics. HeaderKeys and EnvKeys are the
 // sealed maps' key names, never their values. CatalogState is "active"
-// or "paused" (a security-rejected discovery generation pauses new
-// calls). Transport is "http" or "stdio": only the fields of its own
-// transport are populated.
+// or "paused" (a listing the catalog rejects as a whole pauses new
+// calls). SkippedToolCount and SkippedTools name the tools the last
+// listing left out. Transport is "http" or "stdio": only the fields of
+// its own transport are populated.
 type McpServer struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	Transport    string   `json:"transport"` // "http" | "stdio"
-	URL          string   `json:"url,omitempty"`
-	Command      string   `json:"command,omitempty"`
-	Args         []string `json:"args,omitempty"`
-	HeaderKeys   []string `json:"headerKeys,omitempty"`
-	EnvKeys      []string `json:"envKeys,omitempty"`
-	InheritEnv   bool     `json:"inheritEnv,omitempty"`
-	TimeoutMs    *int64   `json:"timeoutMs,omitempty"`
-	Enabled      bool     `json:"enabled"`
-	ToolCount    int64    `json:"toolCount"`
-	CatalogState string   `json:"catalogState"` // "active" | "paused"
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Transport  string   `json:"transport"` // "http" | "stdio"
+	URL        string   `json:"url,omitempty"`
+	Command    string   `json:"command,omitempty"`
+	Args       []string `json:"args,omitempty"`
+	HeaderKeys []string `json:"headerKeys,omitempty"`
+	EnvKeys    []string `json:"envKeys,omitempty"`
+	InheritEnv bool     `json:"inheritEnv,omitempty"`
+	TimeoutMs  *int64   `json:"timeoutMs,omitempty"`
+	Enabled    bool     `json:"enabled"`
+	ToolCount  int64    `json:"toolCount"`
+	// SkippedToolCount counts the tools the last listing read to the end
+	// left out. SkippedTools holds the first 32 of them.
+	SkippedToolCount int64            `json:"skippedToolCount"`
+	SkippedTools     []McpSkippedTool `json:"skippedTools,omitempty"`
+	CatalogState     string           `json:"catalogState"` // "active" | "paused"
 	// AllowPrivateNetwork approves loopback/LAN destinations for this
 	// endpoint; AllowPlaintext approves sending credentials to it over
 	// plaintext HTTP.
@@ -50,6 +55,13 @@ type McpDiscoveredTool struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
+}
+
+// McpSkippedTool is one tool a listing reported and the catalog left out.
+type McpSkippedTool struct {
+	Position int    `json:"position"`
+	Name     string `json:"name"` // "" when it is empty or holds a credential
+	Message  string `json:"message"`
 }
 
 // CreateMcpServerRequest is POST /api/mcp/servers' body. Headers and env
