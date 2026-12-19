@@ -50,6 +50,9 @@ func TestMemorySnapshotStartsOff(t *testing.T) {
 	if out.Config.Mode != apitypes.MemoryModeOff {
 		t.Errorf("mode = %q, want off", out.Config.Mode)
 	}
+	if !out.LocalSupported {
+		t.Error("localSupported = false on Linux")
+	}
 }
 
 func TestMemorySaveOffWithoutConnection(t *testing.T) {

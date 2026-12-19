@@ -769,3 +769,17 @@ func TestFailedSyncClearsStaleStaging(t *testing.T) {
 		t.Fatal("stale staging survived a failed sync")
 	}
 }
+
+func TestValidateWrapsConfigError(t *testing.T) {
+	err := ServerConfig{Transport: TransportStdio}.Validate()
+	var cfgErr *ConfigError
+	if !errors.As(err, &cfgErr) {
+		t.Fatalf("Validate error = %v, want *ConfigError", err)
+	}
+	if cfgErr.Error() == "" {
+		t.Error("ConfigError has no message")
+	}
+	if err := (ServerConfig{Transport: TransportStdio, Command: "/bin/true"}).Validate(); err != nil {
+		t.Fatalf("valid config Validate = %v, want nil", err)
+	}
+}

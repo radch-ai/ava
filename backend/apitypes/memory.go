@@ -26,11 +26,13 @@ type MemoryConfig struct {
 }
 
 // GetMemoryResponse is GET /api/memory's body: saved config (mode
-// "off", empty fields before first save) and the server-computed
-// default local runtime path that prefills the path input.
+// "off", empty fields before first save), the server-computed default
+// local runtime path that prefills the path input, and whether this
+// server can run the local runtime at all (Linux only).
 type GetMemoryResponse struct {
 	Config             MemoryConfig `json:"config"`
 	DefaultRuntimePath string       `json:"defaultRuntimePath"`
+	LocalSupported     bool         `json:"localSupported"`
 }
 
 // PutMemoryRequest is PUT /api/memory's body (Save) and POST

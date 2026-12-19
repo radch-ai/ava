@@ -18,9 +18,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/rs/zerolog"
+	"github.com/thejerf/suture/v4"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
@@ -39,10 +41,11 @@ const (
 	// to an interactive local operation rather than a plain probe.
 	StartupTimeout = 10 * time.Minute
 	// StopGrace is the graceful-shutdown window before the owned process
-	// group is killed. The whole stop chain (grace, group waits, and the
-	// forced sweep) stays under the binary's 85-second shutdown budget,
-	// and every wait yields to a shutdown deadline that ends sooner.
-	StopGrace = 45 * time.Second
+	// group is killed. 60 s is Hindsight's own Kubernetes setting; the
+	// stop chain (grace, the 20 s marker sweep) stays under the binary's
+	// 85-second shutdown budget, and every wait yields to a shutdown
+	// deadline that ends sooner.
+	StopGrace = 60 * time.Second
 	// InstallBudget bounds one whole package operation (interpreter,
 	// wheels, entrypoint): a stalled mirror must not hold the
 	// transition lock — and thereby shutdown — indefinitely.
@@ -72,6 +75,14 @@ type Manager struct {
 	dataDir string
 	log     zerolog.Logger
 	resolve func(context.Context, *apitypes.ModelEntry) (ModelConfig, error)
+	// sup keeps an enabled local runtime alive across crashes.
+	sup *supervisor.Manager
+	// svc is the one keep-alive service instance; Ensure treats a
+	// repeated registration of the same instance as a no-op.
+	svc *memoryService
+	// localSupported reports whether this platform can run the local
+	// runtime at all (Linux only). Tests force it false.
+	localSupported bool
 
 	probe func(context.Context, string, string) (string, error)
 	run   commandRunner
@@ -83,10 +94,8 @@ type Manager struct {
 	// failures to exercise an interrupted copy.
 	snapshotState func(src, dst string) error
 
-	mu       sync.Mutex
-	proc     *localProcess
-	bootMu   sync.Mutex
-	bootStop context.CancelFunc
+	mu   sync.Mutex
+	proc *localProcess
 	// stateLock is the state directory's exclusive runtime lock. It is
 	// held across a whole transition — recovery, stop, snapshot, and
 	// the replacement start — and released only when no owned runtime
@@ -102,7 +111,7 @@ type Manager struct {
 // and ownership receipts. resolve maps a saved selection to its
 // endpoint, following the same default-routing rule as chat.
 func New(sqlDB *sql.DB, q *db.Queries, vaultStore *vault.Store, dataDir string,
-	log zerolog.Logger, resolve func(context.Context, *apitypes.ModelEntry) (ModelConfig, error)) *Manager {
+	log zerolog.Logger, resolve func(context.Context, *apitypes.ModelEntry) (ModelConfig, error), sup *supervisor.Manager) *Manager {
 	m := &Manager{
 		sqlDB:           sqlDB,
 		q:               q,
@@ -110,12 +119,15 @@ func New(sqlDB *sql.DB, q *db.Queries, vaultStore *vault.Store, dataDir string,
 		dataDir:         dataDir,
 		log:             log,
 		resolve:         resolve,
+		sup:             sup,
+		localSupported:  localRuntimeSupported(),
 		probe:           probeHindsight,
 		run:             runCommand,
 		operationBudget: OperationBudget,
 	}
 	m.writePending = m.writePendingUpdate
 	m.snapshotState = snapshotDir
+	m.svc = &memoryService{m}
 	return m
 }
 
@@ -142,6 +154,21 @@ func (m *Manager) DefaultRuntimePath() string {
 // is not running: the mode still wants memory, but no live destination
 // exists until the process starts. It is not Off.
 var ErrRuntimeUnavailable = errors.New("local memory runtime is not running")
+
+// errLocalUnsupported refuses the local runtime on platforms where ava
+// cannot verify a stop. Off and External stay available everywhere.
+var errLocalUnsupported = StateError("local memory runtime is only supported on Linux — use External HTTP mode on this platform")
+
+// memoryUnitKey is the Local runtime's key in the supervisor.
+const memoryUnitKey = "memory-local"
+
+// memoryStopTimeout lets a cancelled start unwind for up to about two
+// minutes: an install or startup probe the cancellation interrupted.
+const memoryStopTimeout = 180 * time.Second
+
+// errRuntimeExited marks a runtime that died while ava was not
+// stopping it: the supervisor restarts the unit.
+var errRuntimeExited = errors.New("the local Hindsight runtime exited unexpectedly")
 
 // Connection returns the destination the conversation-memory client
 // talks to for the selected mode: the mode itself, plus the local
@@ -229,6 +256,7 @@ func (m *Manager) snapshot(st state, keySet bool) apitypes.GetMemoryResponse {
 			Model:            st.model,
 		},
 		DefaultRuntimePath: m.DefaultRuntimePath(),
+		LocalSupported:     m.localSupported,
 	}
 }
 
@@ -245,12 +273,9 @@ func (m *Manager) Test(ctx context.Context, req apitypes.PutMemoryRequest) apity
 		return m.failed(fmt.Errorf("operation cancelled: %w", err))
 	}
 	// A transition that ends with no runtime running gives up the
-	// state directory; the next local operation re-acquires it.
-	defer func() {
-		if m.proc == nil {
-			m.releaseStateLock()
-		}
-	}()
+	// state directory; the next local operation re-acquires it. One
+	// that leaves a runtime running keeps it supervised.
+	defer m.finishTransition()
 	draft, err := m.normalize(req)
 	if err != nil {
 		return m.failed(err)
@@ -269,6 +294,9 @@ func (m *Manager) Test(ctx context.Context, req apitypes.PutMemoryRequest) apity
 		}
 		return m.probeResult(m.probe(ctx, draft.baseURL, key))
 	case apitypes.MemoryModeLocal:
+		if !m.localSupported {
+			return m.failed(errLocalUnsupported)
+		}
 		saved, err := m.load(ctx)
 		if err != nil {
 			return m.failed(err)
@@ -314,12 +342,9 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 		return apitypes.GetMemoryResponse{}, fmt.Errorf("operation cancelled: %w", err)
 	}
 	// A transition that ends with no runtime running gives up the
-	// state directory; the next local operation re-acquires it.
-	defer func() {
-		if m.proc == nil {
-			m.releaseStateLock()
-		}
-	}()
+	// state directory; the next local operation re-acquires it. One
+	// that leaves a runtime running keeps it supervised.
+	defer m.finishTransition()
 	draft, err := m.normalize(req)
 	if err != nil {
 		return apitypes.GetMemoryResponse{}, err
@@ -336,6 +361,7 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 		if err := m.persist(ctx, state{mode: apitypes.MemoryModeOff}, keyClear, ""); err != nil {
 			return apitypes.GetMemoryResponse{}, err
 		}
+		m.sup.Remove(memoryUnitKey)
 		m.stopLocked(context.Background())
 	case apitypes.MemoryModeExternal:
 		key, err := m.effectiveKey(ctx, saved, req.APIKey, draft.baseURL)
@@ -361,8 +387,12 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 		if err := m.persist(ctx, next, op, req.APIKey); err != nil {
 			return apitypes.GetMemoryResponse{}, err
 		}
+		m.sup.Remove(memoryUnitKey)
 		m.stopLocked(context.Background())
 	case apitypes.MemoryModeLocal:
+		if !m.localSupported {
+			return apitypes.GetMemoryResponse{}, errLocalUnsupported
+		}
 		p, base, err := m.prepareLocal(ctx, draft, draft.installIfMissing)
 		if err != nil {
 			m.restoreSaved(ctx, saved)
@@ -424,74 +454,127 @@ func (m *Manager) DeleteAPIKey(ctx context.Context) error {
 	return nil
 }
 
-// Start brings up the saved local runtime, if any, in the background:
-// ordinary chat and API traffic must not wait on memory readiness.
-// Startup never installs or upgrades — only an explicit Test/Save may.
-func (m *Manager) Start(ctx context.Context) {
-	// bootStop has its own mutex: Close must cancel the boot context
-	// without waiting for the transition lock the boot goroutine holds.
-	m.bootMu.Lock()
-	if m.bootStop != nil {
-		m.bootMu.Unlock()
-		return
-	}
-	bootCtx, stop := context.WithCancel(ctx)
-	m.bootStop = stop
-	m.bootMu.Unlock()
-
-	go func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		// Boot is one transition under the same operation budget:
-		// recovery it triggers is bounded, and shutdown's cancel still
-		// applies — the pending record survives either way.
-		ctx, cancel := context.WithTimeout(bootCtx, m.operationBudget)
-		defer cancel()
-
-		st, err := m.load(ctx)
-		if err != nil {
-			m.log.Warn().Err(err).Msg("memory: read saved configuration failed")
-			return
-		}
-		if st.mode != apitypes.MemoryModeLocal {
-			return
-		}
-		if _, _, err := m.prepareLocal(ctx, st, false); err != nil {
-			m.log.Warn().Err(err).Msg("memory: local runtime unavailable at startup")
-		}
-		if m.proc == nil {
-			m.releaseStateLock()
-		}
-	}()
+// Start keeps the saved local runtime running under the supervisor:
+// ordinary chat and API traffic must not wait on memory readiness, and
+// a crashed runtime comes back without an ava restart. Startup never
+// installs or upgrades — only an explicit Test/Save may.
+func (m *Manager) Start(context.Context) {
+	m.sup.Ensure(memoryUnitKey, m.service())
 }
 
 // Close stops accepting new transitions and terminates the owned
 // process tree. It is safe to call twice and never outlives ctx: the
-// transition lock is awaited only until ctx expires (a boot-time recovery
+// transition lock is awaited only until ctx expires (a start attempt
 // sheds the caller's cancellation by design), and the stop chain caps
 // every wait at the remaining deadline, signalling the tree but keeping
 // its launch record when the budget runs out. The durable records let
 // the next start finish the transition.
 func (m *Manager) Close(ctx context.Context) {
-	m.bootMu.Lock()
-	stop := m.bootStop
-	m.bootStop = nil
-	m.bootMu.Unlock()
-	if stop != nil {
-		stop()
-	}
+	// Units first: a watcher that saw its runtime die would respawn it.
+	m.sup.Remove(memoryUnitKey)
 	if !m.lockWithin(ctx) {
 		m.log.Warn().Msg("memory: shutdown left an in-flight memory transition; the next start reconciles it")
 		return
 	}
+	// A transition that finished while Close waited may have re-registered
+	// the unit through finishTransition; finishTransition runs under m.mu,
+	// so removing again here is the last word for this process.
+	m.sup.Remove(memoryUnitKey)
 	m.stopLocked(ctx)
 	m.releaseStateLock()
 	m.mu.Unlock()
 }
 
+// memoryService keeps an enabled local runtime alive under the
+// supervisor: one start attempt per run, retried with backoff when an
+// attempt fails for a transient reason.
+type memoryService struct{ m *Manager }
+
+func (m *Manager) service() *memoryService { return m.svc }
+
+func (s *memoryService) String() string { return memoryUnitKey }
+
+func (s *memoryService) StopTimeout() time.Duration { return memoryStopTimeout }
+
+func (s *memoryService) Serve(ctx context.Context) error {
+	m := s.m
+	if !m.localSupported {
+		m.log.Warn().Msg(errLocalUnsupported.Error())
+		return suture.ErrDoNotRestart
+	}
+	for {
+		p, err := m.beginAttempt(ctx)
+		if err != nil || p == nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err != nil {
+				return err // suture retries with backoff
+			}
+			return suture.ErrDoNotRestart // the saved mode is not Local
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-p.done:
+		}
+		if !m.lockWithin(ctx) {
+			return nil
+		}
+		crashed := m.proc == p
+		m.mu.Unlock()
+		if !crashed {
+			continue // deliberately stopped or replaced: watch the replacement
+		}
+		return errRuntimeExited
+	}
+}
+
+// beginAttempt runs one start attempt inside the operation budget: it
+// locks the transition, reads the saved mode, and brings a saved Local
+// runtime up when none is alive. nil, nil means the saved mode wants no
+// local runtime; a non-nil error lets the supervisor retry.
+func (m *Manager) beginAttempt(ctx context.Context) (*localProcess, error) {
+	attempt, cancel := context.WithTimeout(ctx, m.operationBudget)
+	defer cancel()
+	if !m.lockWithin(attempt) {
+		return nil, attempt.Err()
+	}
+	defer m.mu.Unlock()
+	st, err := m.load(attempt)
+	if err != nil {
+		return nil, err // a failed read retries
+	}
+	if st.mode != apitypes.MemoryModeLocal {
+		return nil, nil
+	}
+	if m.proc == nil || !m.proc.alive() {
+		if _, _, err := m.prepareLocal(attempt, st, false); err != nil { // never installs; runs update recovery and leftover reconciliation
+			if m.proc == nil {
+				m.releaseStateLock()
+			}
+			return nil, err
+		}
+	}
+	return m.proc, nil
+}
+
+// finishTransition is the deferred tail of Test, Save, and ApplyUpdate:
+// a transition that ended with no owned runtime gives up the state
+// directory; one that left a runtime running keeps it supervised. It
+// runs before the deferred m.mu.Unlock() and never blocks.
+func (m *Manager) finishTransition() {
+	if m.proc == nil {
+		m.releaseStateLock()
+		return
+	}
+	m.sup.Ensure(memoryUnitKey, m.service())
+}
+
 // lockWithin acquires the transition lock, giving up when ctx expires.
-// The boot goroutine holds it for its whole body, so acquiring it also
-// waits out a boot transition — bounded, unlike a plain Lock.
+// The keep-alive service holds it for a whole start attempt, so
+// acquiring it also waits out a start transition — bounded, unlike a
+// plain Lock.
 func (m *Manager) lockWithin(ctx context.Context) bool {
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()

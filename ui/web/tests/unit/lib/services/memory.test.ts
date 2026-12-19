@@ -23,7 +23,8 @@ const snapshot: GetMemoryResponse = {
 		installIfMissing: false,
 		avaProvisioned: false
 	},
-	defaultRuntimePath: '/var/lib/ava/hindsight'
+	defaultRuntimePath: '/var/lib/ava/hindsight',
+	localSupported: true
 }
 
 const draft: PutMemoryRequest = {

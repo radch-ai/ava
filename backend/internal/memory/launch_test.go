@@ -99,6 +99,16 @@ func TestReconcileKillsLeaderAndDescendants(t *testing.T) {
 	stateDir := t.TempDir()
 
 	cmd := spawnLeftover(t, "launch-two", filepath.Join(stateDir, "pg0"), "sleep 300 & exec sleep 300")
+	// The background child must exist before reconcile scans for markers:
+	// under load its fork can land after the one scan settle builds its
+	// signal list from.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(launchMarkerPidsForTest(t, "launch-two")) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("background child never appeared in the marker scan")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	rec := recordFor(t, cmd, "launch-two")
 	b, _ := json.Marshal(rec)
 	if err := os.WriteFile(filepath.Join(stateDir, "runtime-process.json"), b, 0o600); err != nil {
@@ -249,22 +259,6 @@ func TestStartLocalPublishesAndClearsLaunchRecord(t *testing.T) {
 	}
 }
 
-func TestWaitGroupGoneReportsLiveGroup(t *testing.T) {
-	cmd := spawnLeftover(t, "launch-wait", filepath.Join(t.TempDir(), "pg0"), "exec sleep 300")
-	defer func() { _ = cmd.Process.Kill() }()
-
-	if err := waitGroupGone(cmd, 100*time.Millisecond); err == nil {
-		t.Fatal("live group reported gone")
-	}
-	if err := killGroup(cmd); err != nil {
-		t.Fatalf("kill group: %v", err)
-	}
-	// spawnLeftover's reaper goroutine owns cmd.Wait().
-	if err := waitGroupGone(cmd, 5*time.Second); err != nil {
-		t.Fatalf("dead group reported live: %v", err)
-	}
-}
-
 // launchMarkerPidsForTest exposes the marker scan for descendant
 // assertions in this file only.
 func launchMarkerPidsForTest(t *testing.T, launchID string) []int {
@@ -331,9 +325,9 @@ func TestReconcileEmptyBootIDRefuses(t *testing.T) {
 // TestReconcileForcesOnlyStillMarkedProcesses: the forced phase must
 // re-scan instead of signalling pids from before the graceful wait.
 func TestReconcileForcesOnlyStillMarkedProcesses(t *testing.T) {
-	prev := leftoverGrace
-	leftoverGrace = 200 * time.Millisecond
-	t.Cleanup(func() { leftoverGrace = prev })
+	prev := settleTermWait
+	settleTermWait = 200 * time.Millisecond
+	t.Cleanup(func() { settleTermWait = prev })
 
 	m, _ := newTestManager(t, t.TempDir())
 	stateDir := t.TempDir()
@@ -431,6 +425,8 @@ func TestCloseBoundsTheStopChainByItsDeadline(t *testing.T) {
 		done:       make(chan struct{}),
 		startTime:  start,
 		recordFile: processRecordFile(stateDir),
+		launchID:   "spent",
+		pgDataDir:  pgDataDir(stateDir),
 	}
 	m.mu.Unlock()
 
@@ -441,8 +437,15 @@ func TestCloseBoundsTheStopChainByItsDeadline(t *testing.T) {
 	if elapsed := time.Since(begin); elapsed > 2*time.Second {
 		t.Errorf("Close waited %v past a spent shutdown deadline", elapsed)
 	}
-	if _, err := os.Stat(processRecordFile(stateDir)); err != nil {
-		t.Errorf("unconfirmed stop removed the launch record: %v", err)
+	// A clean scan can confirm even with a spent deadline; if the record
+	// remains, reconciliation clears it.
+	if _, err := os.Stat(processRecordFile(stateDir)); err == nil {
+		if rerr := m.reconcilePreviousLaunch(stateDir); rerr != nil {
+			t.Errorf("reconcile after a bounded close: %v", rerr)
+		}
+		if _, err := os.Stat(processRecordFile(stateDir)); !os.IsNotExist(err) {
+			t.Errorf("record survived reconciliation after a bounded close (err=%v)", err)
+		}
 	}
 	if !waitNotAlive(cmd.Process.Pid, 10*time.Second) {
 		t.Error("the owned tree was not signalled")

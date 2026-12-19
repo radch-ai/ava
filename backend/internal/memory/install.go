@@ -53,6 +53,11 @@ func lockfile(version string) ([]byte, error) {
 // default captures bounded combined output for diagnosis.
 type commandRunner func(ctx context.Context, dir, name string, args, env []string) error
 
+// pipeWaitDelay bounds how long Wait keeps waiting on a child that
+// ignores cancellation or on an I/O pipe a leftover grandchild still
+// holds. Tests shorten it.
+var pipeWaitDelay = 5 * time.Second
+
 var runCommand commandRunner = func(ctx context.Context, dir, name string, args, env []string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
@@ -60,7 +65,16 @@ var runCommand commandRunner = func(ctx context.Context, dir, name string, args,
 	out := &tailWriter{max: 16 << 10}
 	cmd.Stdout = out
 	cmd.Stderr = out
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return terminateGroup(cmd) }
+	cmd.WaitDelay = pipeWaitDelay
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			// The direct child may have left its own children in the
+			// group holding the pipes; the kill reaches them without
+			// another wait.
+			_ = killGroup(cmd)
+		}
 		msg := clip(strings.TrimSpace(out.String()), 1200)
 		if msg == "" {
 			return fmt.Errorf("%s: %w", filepath.Base(name), err)
@@ -118,7 +132,7 @@ func (i *installer) install(ctx context.Context, version string) (receipt, error
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return receipt{}, fmt.Errorf("create installation directory: %w", err)
 	}
-	entrypoint := filepath.Join(root, "versions", version, "venv", binDir(), "hindsight-api"+exeSuffix())
+	entrypoint := filepath.Join(root, "versions", version, "venv", "bin", "hindsight-api")
 	if executableFile(entrypoint) {
 		return receipt{Path: root, Entrypoint: entrypoint, Version: version, Python: PinnedPythonVersion, Recipe: receiptRecipeVersion}, nil
 	}
@@ -133,7 +147,7 @@ func (i *installer) install(ctx context.Context, version string) (receipt, error
 	if err := i.run(ctx, root, uv, []string{"venv", "--python", PinnedPythonVersion, venv}, env); err != nil {
 		return receipt{}, fmt.Errorf("create runtime environment: %w", err)
 	}
-	python := filepath.Join(venv, binDir(), "python"+exeSuffix())
+	python := filepath.Join(venv, "bin", "python")
 	lock, err := lockfile(version)
 	if err != nil {
 		return receipt{}, fmt.Errorf("no pinned requirements for Hindsight %s: %w", version, err)
@@ -173,7 +187,7 @@ func (i *installer) env() []string {
 // system package manager is modified.
 func (i *installer) ensureUV(ctx context.Context) (string, error) {
 	dir := filepath.Join(i.root, "toolchain")
-	exe := filepath.Join(dir, "uv"+exeSuffix())
+	exe := filepath.Join(dir, "uv")
 	if executableFile(exe) {
 		return exe, nil
 	}
@@ -214,8 +228,6 @@ func (i *installer) ensureUV(ctx context.Context) (string, error) {
 var uvDigests = map[string]string{
 	"uv-x86_64-unknown-linux-gnu.tar.gz":  "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c",
 	"uv-aarch64-unknown-linux-gnu.tar.gz": "14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2",
-	"uv-x86_64-apple-darwin.tar.gz":       "153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4",
-	"uv-aarch64-apple-darwin.tar.gz":      "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d",
 }
 
 func (i *installer) download(ctx context.Context, url, dest string) error {
@@ -255,10 +267,6 @@ func uvArtifact() (string, bool) {
 		return "uv-x86_64-unknown-linux-gnu.tar.gz", true
 	case "linux/arm64":
 		return "uv-aarch64-unknown-linux-gnu.tar.gz", true
-	case "darwin/amd64":
-		return "uv-x86_64-apple-darwin.tar.gz", true
-	case "darwin/arm64":
-		return "uv-aarch64-apple-darwin.tar.gz", true
 	default:
 		return "", false
 	}

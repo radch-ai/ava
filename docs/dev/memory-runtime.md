@@ -33,11 +33,18 @@ timings, update phases, and dependency pins live in the code and its tests.
   managers, or shell profiles. The child binds loopback with a generated
   tenant token, isolated `HOME`/PG0 directories, MCP disabled, and an
   allowlisted environment.
-- On Unix, a state-directory lock prevents two owners. ava supervises only its
-  own child and never adopts by port or PID. `runtime-process.json` identifies
-  the previous runtime; a confirmed stop removes it and an unconfirmed stop
-  retains it for reconciliation. Linux can reconcile verified leftovers;
-  unprovable state requires manual verification before removing the record.
+- The Local runtime is Linux-only: other platforms refuse Test, Save, Start,
+  and updates before touching any state. A state-directory lock prevents two
+  owners. ava supervises only its own child and never adopts by port or PID.
+  `runtime-process.json` identifies the previous runtime; a confirmed stop
+  removes it and an unconfirmed stop retains it for reconciliation. **Stopped**
+  means no process carries `AVA_MEMORY_LAUNCH_ID` and `postmaster.pid` names no
+  live postmaster (PID and start time matched, 5 s tolerance; the start time
+  is derived from the wall clock, so a clock step beyond the tolerance can
+  make a live unowned postmaster read as absent — the marker scan still finds
+  an owned one). Only marker-carrying processes are signalled; a postmaster
+  without the marker is reported and left alone, and unprovable state requires
+  manual verification before removing the record.
 - Updates target only the saved receipt-owned installation. The candidate is
   installed beside the previous version, the database is snapshotted, and the
   candidate is probed before commit.
@@ -46,8 +53,11 @@ timings, update phases, and dependency pins live in the code and its tests.
   cleanup and is never rolled back for cleanup failure. A missing required
   snapshot is an error. Off/External restores on disk and validates on the next
   Local start.
-- One transition has a 45-minute budget. Shutdown is bounded at 85 seconds;
-  unfinished recovery resumes at the next start.
+- One transition has a 45-minute budget. Shutdown is bounded at 85 seconds for
+  the Local runtime: a 60 s stop grace and a 20 s marker sweep; closing the
+  supervisor then gives remaining MCP units up to 20 s. Unfinished recovery
+  resumes at the next start. An enabled runtime runs under the `suture/v4`
+  supervisor and restarts after a crash.
 
 ## Conversation memory
 
@@ -97,10 +107,8 @@ timings, update phases, and dependency pins live in the code and its tests.
 
 - Recovery covers process crashes, not power loss. Record writes/removals,
   receipts, and database snapshots are not power-loss durable.
-- Post-exit group killing and unknown-identity sweeping are accepted risks.
-- Verified leftover recovery and whole-group stop confirmation are Linux-only.
-  Other Unix platforms keep the state lock; Windows has neither lock nor
-  verified recovery.
+- A SIGKILLed ava leaves the Hindsight API and PostgreSQL running until the
+  next start, which finds them by launch marker and stops them first.
 
 ## Verification
 

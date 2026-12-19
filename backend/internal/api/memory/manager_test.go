@@ -10,12 +10,14 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/memory"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -33,10 +35,16 @@ func newManagerService(t *testing.T) (*memory.Manager, *vault.Store, *sql.DB) {
 	if err != nil {
 		t.Fatalf("vault store: %v", err)
 	}
+	sup := supervisor.New("memoryapi-test", zerolog.Nop())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = sup.Close(ctx)
+	})
 	m := memory.New(sqlDB, db.New(sqlDB), store, t.TempDir(), zerolog.Nop(),
 		func(context.Context, *apitypes.ModelEntry) (memory.ModelConfig, error) {
 			return memory.ModelConfig{}, nil
-		})
+		}, sup)
 	t.Cleanup(func() { m.Close(context.Background()) })
 	return m, store, sqlDB
 }

@@ -32,6 +32,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/memories"
 	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	toolreg "github.com/radch-ai/ava/backend/internal/tools"
 	"github.com/radch-ai/ava/backend/internal/vault"
@@ -140,6 +141,15 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	// registry per process, shared by every run.
 	registry2 := tooladmission.NewCancelRegistry()
 	admitter := tooladmission.New(queries, limits, registry2, logger)
+	sup := supervisor.New("ava", logger)
+	booted := false
+	defer func() {
+		if !booted {
+			ctx, cancel := context.WithTimeout(context.Background(), supervisor.DefaultStopTimeout)
+			defer cancel()
+			_ = sup.Close(ctx)
+		}
+	}()
 	runs := &RunService{
 		queries:         queries,
 		sqlDB:           sqlDB,
@@ -150,6 +160,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		catalog:         catalog,
 		lastPersistedMs: watermark,
 		historyID:       historyID,
+		supervisor:      sup,
 	}
 	runs.grants = grants
 	memMgr := mem.New(sqlDB, queries, vaultStore, dataDir, logger,
@@ -163,7 +174,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 				APIKey:  resolved.APIKey,
 				Model:   resolved.Model,
 			}, nil
-		})
+		}, sup)
 	runs.memory = memMgr
 	runs.memSvc = memories.NewService(sqlDB, memMgr.Connection, logger)
 	runs.memDeliver = memories.NewDeliverer(sqlDB, memMgr.Connection, logger)
@@ -180,7 +191,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	}
 	// MCP discovery is best-effort per server: a down server's
 	// tools stay listed but inert; boot never fails on it.
-	if err := mcpserver.SyncEnabled(context.Background(), sqlDB, queries, registry.MCP(), vaultStore, logger, grants); err != nil {
+	if err := mcpserver.SyncEnabled(context.Background(), sqlDB, queries, registry.MCP(), vaultStore, logger, sup, grants); err != nil {
 		runs.stopPrune()
 		return nil, nil, nil, err
 	}
@@ -238,13 +249,13 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	// MCP servers: CRUD + refresh; writes throttled per server.
 	mcpThrottle := api.NewThrottle(500 * time.Millisecond)
 	mux.Handle("GET /mcp/servers/{id}", api.Log(logger, mcpservers.Get(queries)))
-	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sqlDB, queries, vaultStore, catalogService)))
+	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sup, sqlDB, queries, vaultStore, catalogService, logger)))
 	mux.Handle("PATCH /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, runs, logger, grants)))
+		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sup, sqlDB, queries, vaultStore, runs, logger, grants)))
 	mux.Handle("DELETE /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), queries, vaultStore, runs, grants)))
+		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), sup, queries, vaultStore, runs, grants)))
 	mux.Handle("POST /mcp/servers/{id}/refresh",
-		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, runs, logger, grants)))
+		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sup, sqlDB, queries, vaultStore, runs, logger, grants)))
 	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition",
 		api.Log(logger, mcpservers.ToolDefinition(queries)))
 	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed",
@@ -309,5 +320,6 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		return nil, nil, nil, fmt.Errorf("dev providers: %w", err)
 	}
 
+	booted = true
 	return mux, sessions, runs, nil
 }

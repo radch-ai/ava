@@ -4,8 +4,10 @@ package memory
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -124,4 +126,70 @@ func waitPidsGone(pids []int, launchID string, deadline time.Duration) bool {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// postmasterAlive reports whether the PostgreSQL postmaster named by
+// the data directory's pidfile is running. Line 1 is the PID and line 3
+// its start time (PostgreSQL's CreateLockFile); the pid must be alive
+// and its kernel start time must match, so a stale or recycled PID is
+// reported not alive and is never signalled.
+func postmasterAlive(dataDir string) (int, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(dataDir, "postmaster.pid"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("read postmaster.pid: %w", err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) < 3 {
+		return 0, false, errors.New("postmaster.pid is truncated")
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(lines[0]))
+	if err != nil {
+		return 0, false, fmt.Errorf("parse postmaster.pid: %w", err)
+	}
+	started, err := strconv.ParseInt(strings.TrimSpace(lines[2]), 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("parse postmaster.pid: %w", err)
+	}
+	if !pidAlive(pid) {
+		return pid, false, nil // stale: its postmaster is gone
+	}
+	actual, ok := procStartSeconds(pid)
+	if !ok {
+		return pid, false, errors.New("read postmaster start time")
+	}
+	if actual > started || started-actual > int64(pidStartTolerance/time.Second) {
+		return pid, false, nil // recycled PID
+	}
+	return pid, true, nil
+}
+
+// procStartSeconds returns the process's start time in whole Unix
+// seconds: the boot time from /proc/stat plus the stat starttime ticks
+// (USER_HZ is 100 on Linux, and the tick count is floored).
+func procStartSeconds(pid int) (int64, bool) {
+	ticks, ok := procStartTime(pid)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(ticks, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(line, "btime "); ok {
+			btime, err := strconv.ParseInt(strings.TrimSpace(rest), 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			return btime + n/100, true
+		}
+	}
+	return 0, false
 }

@@ -1,12 +1,12 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 // runtimeProcessRecord identifies the runtime launch ava placed on one
@@ -22,10 +22,6 @@ type runtimeProcessRecord struct {
 }
 
 const processRecordName = "runtime-process.json"
-
-// leftoverGrace bounds each wait on a reaped leftover's process tree.
-// Tests shorten it.
-var leftoverGrace = 15 * time.Second
 
 func processRecordFile(stateDir string) string {
 	return filepath.Join(stateDir, processRecordName)
@@ -159,45 +155,22 @@ func (m *Manager) reconcilePreviousLaunch(stateDir string) error {
 	if err != nil {
 		return launchRefusal(stateDir, "scanning for the previous runtime failed")
 	}
-	if len(pids) == 0 {
-		return removeProcessRecord(stateDir)
-	}
-
-	// Verified leftovers: graceful first (the embedded PostgreSQL
-	// checkpoints), forced only for what survives.
-	termLeftovers(pids)
-	if !waitPidsGone(pids, rec.LaunchID, leftoverGrace) {
-		// Re-verify before forcing: a pid freed by the graceful phase
-		// may already name someone else's process.
-		if pids, err = launchMarkerPids(rec.LaunchID); err != nil {
-			return launchRefusal(stateDir, "scanning for the previous runtime failed")
-		}
-		killLeftovers(pids)
-	}
-	if !waitPidsGone(pids, rec.LaunchID, leftoverGrace) {
-		return launchRefusal(stateDir, "the previous local runtime did not stop")
-	}
-	// A leader can fork after the scan that built the TERM list, and its
-	// exit leaves that child behind. Only a fresh, empty scan proves the
-	// tree is gone: sweep whatever a dying member spawned, within one
-	// more grace.
-	reaped := pids
-	deadline := time.Now().Add(leftoverGrace)
-	for {
-		if pids, err = launchMarkerPids(rec.LaunchID); err != nil {
-			return launchRefusal(stateDir, "scanning for the previous runtime failed")
-		}
-		if len(pids) == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
+	reaped := len(pids) > 0
+	// settle forces what survived the graceful stop and proves absence:
+	// no marker carrier left, and no live postmaster on the data dir.
+	if err := settle(context.Background(), rec.LaunchID, pgDataDir(stateDir)); err != nil {
+		switch {
+		case errors.Is(err, errForeignPostmaster):
+			return launchRefusal(stateDir, err.Error())
+		case errors.Is(err, errRuntimePresent):
 			return launchRefusal(stateDir, "the previous local runtime did not stop")
+		default:
+			return launchRefusal(stateDir, "scanning for the previous runtime failed")
 		}
-		reaped = append(reaped, pids...)
-		killLeftovers(pids)
-		waitPidsGone(pids, rec.LaunchID, min(time.Until(deadline), leftoverGrace))
 	}
-	m.log.Warn().Ints("pids", reaped).Str("stateDir", stateDir).
-		Msg("memory: reaped an orphaned local runtime from a previous ava launch")
+	if reaped {
+		m.log.Warn().Ints("pids", pids).Str("stateDir", stateDir).
+			Msg("memory: reaped an orphaned local runtime from a previous ava launch")
+	}
 	return removeProcessRecord(stateDir)
 }

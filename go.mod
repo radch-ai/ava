@@ -19,6 +19,7 @@ require (
 	github.com/rs/zerolog v1.35.1
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
+	github.com/thejerf/suture/v4 v4.0.6
 	github.com/tink-crypto/tink-go/v2 v2.9.0
 	github.com/vectorize-io/hindsight/hindsight-clients/go v0.0.0-20261127174016-c828c7e41527
 	golang.org/x/oauth2 v0.36.0

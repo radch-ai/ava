@@ -191,6 +191,10 @@
 	const busy = $derived(
 		testBusy || saveBusy || checkBusy || updateBusy || removeKeyBusy
 	)
+
+	// Servers off Linux cannot run the local runtime: the option stays
+	// visible but disabled, with the reason on hover.
+	const localUnsupported = $derived(!data.localSupported)
 </script>
 
 <svelte:head>
@@ -227,6 +231,9 @@
 						option.value
 							? 'border-primary'
 							: 'border-border/60'}"
+						title={option.value === 'local' && localUnsupported
+							? 'Supported on Linux only — use External HTTP on this platform.'
+							: undefined}
 					>
 						<span
 							class="flex items-center gap-2 text-sm font-medium whitespace-nowrap"
@@ -236,6 +243,7 @@
 								name="memory-mode"
 								value={option.value}
 								bind:group={mode}
+								disabled={option.value === 'local' && localUnsupported}
 								onchange={() => (testResult = null)}
 							>
 							{option.label}

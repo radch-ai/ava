@@ -1,3 +1,5 @@
+//go:build linux
+
 package memory
 
 import (
@@ -17,6 +19,7 @@ import (
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -32,10 +35,18 @@ func newTestManager(t *testing.T, dataDir string) (*Manager, *vault.Store) {
 	if err != nil {
 		t.Fatalf("vault store: %v", err)
 	}
+	sup := supervisor.New("memory-test", zerolog.Nop())
+	// Registered before the manager's cleanup, so LIFO runs it after
+	// m.Close has stopped every unit.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = sup.Close(ctx)
+	})
 	m := New(sqlDB, db.New(sqlDB), store, dataDir, zerolog.Nop(),
 		func(context.Context, *apitypes.ModelEntry) (ModelConfig, error) {
 			return ModelConfig{BaseURL: "https://llm.example/v1", APIKey: "sk-llm", Model: "glm-4.7"}, nil
-		})
+		}, sup)
 	// Registered after testdb.Open registered its close, so LIFO runs
 	// it before the database closes: a t.Fatal mid-test must not leak
 	// an owned child against a closing database. Close is idempotent,

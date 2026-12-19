@@ -1,3 +1,5 @@
+//go:build linux
+
 package memory
 
 import (
@@ -94,8 +96,10 @@ func TestStartupNeverInstallsAMissingRuntime(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "hindsight")
 	saveRow(t, m, apitypes.MemoryModeLocal, missing)
 
-	m.Start(context.Background())
-	m.Close(context.Background())
+	p, err := m.beginAttempt(context.Background())
+	if p != nil || !IsStateError(err) {
+		t.Fatalf("beginAttempt = (%v, %v), want (nil, state error)", p, err)
+	}
 
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Fatalf("startup created %s (err=%v), want no installation", missing, err)

@@ -1,4 +1,4 @@
-//go:build unix
+//go:build linux
 
 package memory
 
@@ -12,9 +12,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 )
@@ -28,9 +31,9 @@ func fakeInstallRun(t *testing.T, m *Manager, helper bool) {
 	m.run = func(_ context.Context, _, _ string, args, _ []string) error {
 		switch args[0] {
 		case "venv":
-			return os.MkdirAll(filepath.Join(args[3], binDir()), 0o700)
+			return os.MkdirAll(filepath.Join(args[3], "bin"), 0o700)
 		case "pip":
-			entry := filepath.Join(filepath.Dir(args[3]), "hindsight-api"+exeSuffix())
+			entry := filepath.Join(filepath.Dir(args[3]), "hindsight-api")
 			content := []byte("#!/bin/sh\nexit 3\n")
 			if helper {
 				data, err := os.ReadFile(helperScript)
@@ -123,7 +126,7 @@ func TestInterruptedInstallIsResumable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resume interrupted install: %v", err)
 	}
-	want := filepath.Join(root, "versions", PinnedHindsightVersion, "venv", binDir(), "hindsight-api")
+	want := filepath.Join(root, "versions", PinnedHindsightVersion, "venv", "bin", "hindsight-api")
 	if entry != want {
 		t.Errorf("entrypoint = %q, want %q", entry, want)
 	}
@@ -627,5 +630,48 @@ func TestInterruptedSnapshotIsNeverUsedAsRecovery(t *testing.T) {
 	assertBackupAbsent(t, m2)
 	if _, exists := readPending(t, m2.stateDirPath()); exists {
 		t.Error("completed update left a recovery record")
+	}
+}
+
+// TestRunCommandKillsGroupAndReturnsWithinWaitDelay: a child that
+// ignores TERM and leaves a pipe-holding grandchild must not hold the
+// installer past its context; WaitDelay ends the wait, and the group
+// kill reaps the grandchild.
+func TestRunCommandKillsGroupAndReturnsWithinWaitDelay(t *testing.T) {
+	prev := pipeWaitDelay
+	pipeWaitDelay = 200 * time.Millisecond
+	t.Cleanup(func() { pipeWaitDelay = prev })
+
+	dir := t.TempDir()
+	pidPath := filepath.Join(t.TempDir(), "child.pid")
+	script := filepath.Join(dir, "blocker")
+	body := "#!/bin/sh\ntrap '' TERM; sleep 300 & echo $! > " + pidPath + "; wait\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(pidPath); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- runCommand(ctx, dir, script, nil, baseEnv()) }()
+	var err error
+	select {
+	case err = <-errCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("runCommand blocked past 3s after its context expired")
+	}
+	if err == nil {
+		t.Fatal("runCommand succeeded after its context expired")
+	}
+	child := waitPidFile(t, pidPath)
+	if !waitNotAlive(child, 3*time.Second) {
+		t.Fatal("the pipe-holding grandchild survived runCommand")
 	}
 }

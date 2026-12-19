@@ -16,12 +16,13 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
 // Refresh re-runs discovery for one enabled server. grants resolves the
 // managed OAuth grant of an oauth row.
-func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger, grants mcpserver.GrantResolver) api.Handler {
+func Refresh(throttle *api.Throttle, manager *mcp.Manager, sup *supervisor.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger, grants mcpserver.GrantResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 
@@ -51,6 +52,11 @@ func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, querie
 		if err != nil {
 			return api.WriteError(w, http.StatusBadGateway,
 				"Connection check failed: "+err.Error())
+		}
+		// A successful refresh re-arms supervision: a watcher retired on a
+		// permanent failure gets a fresh start, and a live one is replaced.
+		if row.Transport == mcp.TransportStdio {
+			sup.Ensure(mcpserver.StdioKey(id), mcpserver.NewStdioService(id, sqlDB, queries, manager, vaultStore, logger, grants))
 		}
 
 		cancelRemovedTools(canceler, id, before, keptFromListing(id, listed))

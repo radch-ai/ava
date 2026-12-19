@@ -18,7 +18,8 @@ const snapshot: GetMemoryResponse = {
 		installIfMissing: true,
 		avaProvisioned: true
 	},
-	defaultRuntimePath: '/var/lib/ava/hindsight'
+	defaultRuntimePath: '/var/lib/ava/hindsight',
+	localSupported: true
 }
 
 function loadEvent(): Parameters<typeof load>[0] {
@@ -39,6 +40,7 @@ describe('memory page load', () => {
 		const result = (await load(event)) as {
 			config: unknown
 			defaultRuntimePath: string
+			localSupported: boolean
 			error: string | null
 		}
 
@@ -46,6 +48,7 @@ describe('memory page load', () => {
 		expect(mockGetMemory).toHaveBeenCalled()
 		expect(result.config).toEqual(snapshot.config)
 		expect(result.defaultRuntimePath).toBe('/var/lib/ava/hindsight')
+		expect(result.localSupported).toBe(true)
 		expect(result.error).toBeNull()
 	})
 

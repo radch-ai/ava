@@ -36,6 +36,9 @@ func IsStateError(err error) bool {
 // this build's approved release set. It never downloads, stops, or
 // touches a user-managed runtime.
 func (m *Manager) CheckUpdates(ctx context.Context) (apitypes.MemoryUpdateCheckResponse, error) {
+	if !m.localSupported {
+		return apitypes.MemoryUpdateCheckResponse{}, errLocalUnsupported
+	}
 	// Deliberately not under the transition lock: this is a read of the
 	// saved row plus the receipt file, both atomically published, and a
 	// mere check must not queue behind an install or a slow runtime
@@ -74,16 +77,15 @@ func (m *Manager) ApplyUpdate(ctx context.Context) (apitypes.MemoryUpdateRespons
 	if err := ctx.Err(); err != nil {
 		return apitypes.MemoryUpdateResponse{}, fmt.Errorf("operation cancelled: %w", err)
 	}
+	if !m.localSupported {
+		return apitypes.MemoryUpdateResponse{}, errLocalUnsupported
+	}
 	// The state directory is held across reconciliation, the snapshot,
 	// and the replacement start: ownership must not drop in between.
 	if err := m.acquireStateLock(); err != nil {
 		return apitypes.MemoryUpdateResponse{}, err
 	}
-	defer func() {
-		if m.proc == nil {
-			m.releaseStateLock()
-		}
-	}()
+	defer m.finishTransition()
 	if err := m.reconcilePendingUpdate(ctx); err != nil {
 		return apitypes.MemoryUpdateResponse{Result: apitypes.MemoryTestResult{OK: false, Message: clip(scrubSecrets(err.Error()), 300)}}, nil
 	}

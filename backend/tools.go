@@ -13,6 +13,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
 	"github.com/radch-ai/ava/backend/internal/security"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 )
 
@@ -212,6 +213,14 @@ func (s *RunService) CloseTools() {
 	if s.stopPrune != nil {
 		s.stopPrune()
 		s.stopPrune = nil
+	}
+	if s.supervisor != nil {
+		// Units first: a watcher that saw its client die would respawn the
+		// server. Every unit left at this point is an MCP unit —
+		// CloseMemory already removed the memory one.
+		ctx, cancel := context.WithTimeout(context.Background(), supervisor.DefaultStopTimeout)
+		_ = s.supervisor.Close(ctx)
+		cancel()
 	}
 	s.registry.MCP().CloseAll()
 }

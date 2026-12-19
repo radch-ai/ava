@@ -32,6 +32,7 @@ var minimalEnv = []string{"PATH", "HOME", "TMPDIR"}
 type stdioProc struct {
 	cmd    *exec.Cmd
 	stdout io.Closer     // the protocol pipe's read end, closed on teardown
+	stderr io.Closer     // the drained stderr pipe's read end, closed on teardown
 	exited chan struct{} // closed by the reaper's Wait
 	once   sync.Once
 }
@@ -83,7 +84,7 @@ func spawnStdio(cfg ServerConfig, scrub *security.Scrubber) (*stdioProc, *transp
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 
-	proc := &stdioProc{cmd: cmd, stdout: stdoutR, exited: make(chan struct{})}
+	proc := &stdioProc{cmd: cmd, stdout: stdoutR, stderr: stderrR, exited: make(chan struct{})}
 	go func() {
 		_ = cmd.Wait()
 		close(proc.exited)
@@ -161,6 +162,9 @@ func (p *stdioProc) terminate() {
 	case <-time.After(closeGrace):
 	}
 	// The framing owns no descriptor of its own: the read end is ava's to
-	// close once the process is gone.
+	// close once the process is gone. Closing stderr's read end also
+	// unblocks drainStderr if a surviving grandchild still holds the
+	// write end.
 	_ = p.stdout.Close()
+	_ = p.stderr.Close()
 }

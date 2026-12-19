@@ -32,6 +32,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
 	"github.com/radch-ai/ava/backend/internal/mcptest"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -101,6 +102,19 @@ func doWithCatalog(t *testing.T, sqlDB *sql.DB, resolver CatalogResolver, method
 	return doWithResolver(t, sqlDB, manager, nil, resolver, method, target, body)
 }
 
+// newTestSupervisor builds the root the handlers supervise stdio rows
+// under; units stop when the test ends.
+func newTestSupervisor(t *testing.T) *supervisor.Manager {
+	t.Helper()
+	sup := supervisor.New("test", zerolog.Nop())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = sup.Close(ctx)
+	})
+	return sup
+}
+
 // doWithResolver is the one route table these tests exercise; every
 // variant above delegates here, and the handler error is discarded.
 func doWithResolver(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) *httptest.ResponseRecorder {
@@ -109,9 +123,23 @@ func doWithResolver(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler 
 	return rec
 }
 
+// doSupervised is the route table over a caller-supplied supervisor, so
+// the stdio supervision tests can keep one watcher unit across requests.
+func doSupervised(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, sup *supervisor.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec, _ := serveSupervised(t, sqlDB, manager, sup, canceler, resolver, method, target, body)
+	return rec
+}
+
 // serveRoutes is the route table plus the handler's returned error —
 // the value the router hands to api.Log.
 func serveRoutes(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) (*httptest.ResponseRecorder, error) {
+	t.Helper()
+	return serveSupervised(t, sqlDB, manager, newTestSupervisor(t), canceler, resolver, method, target, body)
+}
+
+// serveSupervised is serveRoutes over a caller-supplied supervisor.
+func serveSupervised(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, sup *supervisor.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) (*httptest.ResponseRecorder, error) {
 	t.Helper()
 	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
 	throttle := api.NewThrottle(time.Nanosecond)
@@ -121,10 +149,10 @@ func serveRoutes(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api
 		mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = h(w, r) }))
 	}
 	mount("GET /mcp/servers/{id}", Get(queries))
-	mount("POST /mcp/servers", Create(manager, sqlDB, queries, vaultStore, resolver))
-	mount("PATCH /mcp/servers/{id}", Update(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil))
-	mount("DELETE /mcp/servers/{id}", Delete(throttle, manager, queries, vaultStore, nil, nil))
-	mount("POST /mcp/servers/{id}/refresh", Refresh(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil))
+	mount("POST /mcp/servers", Create(manager, sup, sqlDB, queries, vaultStore, resolver, zerolog.Nop()))
+	mount("PATCH /mcp/servers/{id}", Update(throttle, manager, sup, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil))
+	mount("DELETE /mcp/servers/{id}", Delete(throttle, manager, sup, queries, vaultStore, nil, nil))
+	mount("POST /mcp/servers/{id}/refresh", Refresh(throttle, manager, sup, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil))
 	mount("GET /mcp/servers/{id}/tools/{toolId}/definition", ToolDefinition(queries))
 	mount("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed", ToolDefinitionViewed(throttle, queries))
 	rec := httptest.NewRecorder()
@@ -1691,7 +1719,7 @@ func TestCreateDuplicateNameRace(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				mux := http.NewServeMux()
-				mux.Handle("POST /mcp/servers", api.Log(logger, Create(managers[i], sqlDB, queries, store, stubCatalog{err: errNoCatalogStub})))
+				mux.Handle("POST /mcp/servers", api.Log(logger, Create(managers[i], newTestSupervisor(t), sqlDB, queries, store, stubCatalog{err: errNoCatalogStub}, zerolog.Nop())))
 				rec := httptest.NewRecorder()
 				mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp/servers", strings.NewReader(req)))
 				codes <- rec.Code
@@ -2441,7 +2469,7 @@ func TestPatchDisconnectMidCheckWithdrawsApprovals(t *testing.T) {
 	throttle := api.NewThrottle(time.Nanosecond)
 	mux := http.NewServeMux()
 	mux.Handle("PATCH /mcp/servers/{id}", api.Log(zerolog.Nop(),
-		Update(throttle, manager, sqlDB, queries, vaultStore, nil, zerolog.Nop(), nil)))
+		Update(throttle, manager, newTestSupervisor(t), sqlDB, queries, vaultStore, nil, zerolog.Nop(), nil)))
 
 	reasonCount := func(reason string) int {
 		t.Helper()

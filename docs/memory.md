@@ -20,8 +20,9 @@ previous configuration and API key remain unchanged.
   and Local data are not deleted.
 - **External HTTP** — use Hindsight Cloud or a Hindsight server you run.
   That server keeps its own model configuration and data.
-- **Local runtime** — let ava install, start, stop, and update Hindsight on
-  this machine. The Memory model is separate from the agents' chat models.
+- **Local runtime** (Linux only) — let ava install, start, stop, and update
+  Hindsight on this machine. The Memory model is separate from the agents'
+  chat models.
 
 ## External HTTP
 
@@ -53,7 +54,8 @@ directory.
 
 The first installation can take a while and needs network access and disk
 space. Starting ava later starts the saved runtime in the background, but
-never installs or updates it.
+never installs or updates it. If the runtime stops unexpectedly, ava restarts it
+automatically.
 
 ### Update a Local runtime
 
@@ -113,13 +115,9 @@ and deletion.
   that the server exposes a compatible Hindsight 1.x API.
 - **Local runtime is unavailable:** chat and the API continue without
   memory. Check the runtime path and Memory model, then Test and Save again.
-- **Automatic installation is unavailable:** ava supports it on Linux and
-  macOS for x86-64 and arm64. On other platforms, point ava at an existing
-  compatible Hindsight runtime.
-- **A previous Local process may remain:** Linux can verify and clean up its
-  own crash leftovers. Elsewhere follow the on-screen instruction to confirm
-  that no Hindsight process remains before retrying.
-- **Windows:** do not run multiple ava processes against the same Local data
-  directory.
+- **Local runtime is disabled:** it runs on Linux only. On other systems,
+  choose External HTTP.
+- **A previous Local process may remain:** after a crash or a forced quit, ava
+  verifies and cleans up its own leftovers on the next start.
 - **Power loss:** recovery covers process crashes; power-loss durability is
   not guaranteed.

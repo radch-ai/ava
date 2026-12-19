@@ -7,64 +7,66 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
-	"time"
+	"syscall"
 )
 
-// waitGroupGone blocks until no live process remains in cmd's process
-// group. A dying embedded PostgreSQL must be fully gone before its
-// state directory is snapshotted or reused; a deadline expiry is a
-// failure, never a silent success.
-func waitGroupGone(cmd *exec.Cmd, deadline time.Duration) error {
+// localRuntimeSupported reports whether this platform can run the
+// local Hindsight runtime under ava's stop proof.
+func localRuntimeSupported() bool { return true }
+
+// setProcessGroup puts the runtime in its own group so teardown reaches
+// the API's children. Embedded PostgreSQL is outside the group (pg_ctl
+// starts it through setsid) and is settled by its launch marker.
+func setProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+// lockFile takes a non-blocking exclusive advisory lock: the second
+// process gets an error instead of a second runtime over the same data.
+func lockFile(f *os.File) error {
+	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+}
+
+func unlockFile(f *os.File) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+}
+
+// terminateProcess asks the leader to drain. Children (the embedded
+// PostgreSQL) are stopped by Hindsight's own shutdown handler first; a
+// leader that ignores SIGTERM is killed as a group after the grace.
+func terminateProcess(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
+}
+
+func killGroup(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	pgid := cmd.Process.Pid
-	end := time.Now().Add(deadline)
-	for {
-		entries, err := os.ReadDir("/proc")
-		if err != nil {
-			return fmt.Errorf("scan /proc: %w", err)
-		}
-		member := false
-		for _, entry := range entries {
-			pid, err := strconv.Atoi(entry.Name())
-			if err != nil || pid <= 0 {
-				continue
-			}
-			data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-			if err != nil {
-				continue
-			}
-			// comm can contain spaces and parentheses; the pgid is the
-			// third field after the closing paren of comm.
-			closer := strings.LastIndexByte(string(data), ')')
-			if closer < 0 {
-				continue
-			}
-			fields := strings.Fields(string(data)[closer+1:])
-			if len(fields) < 3 {
-				continue
-			}
-			if g, err := strconv.Atoi(fields[2]); err == nil && g == pgid {
-				member = true
-				break
-			}
-		}
-		if !member {
-			return nil
-		}
-		if time.Now().After(end) {
-			return errors.New("the runtime process group still has live members")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }
 
-// procStartTime reads a PID's start time (the /proc stat starttime
-// field). It identifies the process behind the number: a recycled PID
-// reports a different value and must never be swept as ours.
+// terminateGroup asks every process in cmd's group to drain. The
+// installer's uv and python children share the group, so a cancelled
+// install stops with its leader.
+func terminateGroup(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	if errors.Is(err, syscall.ESRCH) {
+		return os.ErrProcessDone
+	}
+	return err
+}
+
+// procStartTime reads a PID's start time in clock ticks (the /proc stat
+// starttime field). It identifies the process behind the number: a
+// recycled PID reports a different value and must never be swept as
+// ours. procStartSeconds converts it to whole Unix seconds.
 func procStartTime(pid int) (string, bool) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {

@@ -25,6 +25,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/security"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
@@ -47,10 +48,11 @@ func EntryName(id string) string { return "mcp-server/" + id }
 const bootDiscoveryParallel = 4
 
 // SyncEnabled runs discovery for every enabled server at boot, bounded
-// parallel. Only a broken catalog read fails the boot; per-server
-// failures land in the row's diagnostics. grants resolves managed OAuth
-// grants (at most one; absent leaves oauth rows unconnectable here).
-func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, grants ...GrantResolver) error {
+// parallel, and registers a watcher unit for every enabled stdio row.
+// Only a broken catalog read fails the boot; per-server failures land
+// in the row's diagnostics. grants resolves managed OAuth grants (at
+// most one; absent leaves oauth rows unconnectable here).
+func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, logger zerolog.Logger, sup *supervisor.Manager, grants ...GrantResolver) error {
 	servers, err := queries.ListMcpServers(ctx)
 	if err != nil {
 		return fmt.Errorf("list mcp servers: %w", err)
@@ -67,9 +69,16 @@ func SyncEnabled(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manage
 			// One bounded pass per server: initialization, pagination and
 			// every protocol exchange share the discovery budget.
 			discoverCtx, cancel := context.WithTimeout(ctx, mcp.DiscoveryTimeout)
-			defer cancel()
-			if _, err := Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, server, grants...); err != nil {
+			_, err := Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, server, grants...)
+			cancel()
+			if err != nil {
 				logger.Warn().Err(err).Str("server", server.ID).Msg("mcp discovery failed")
+			}
+			// Whether or not the boot dial succeeded, an enabled stdio
+			// server gets a watcher: a failed boot dial retries in the
+			// background instead of staying down until a refresh.
+			if server.Transport == mcp.TransportStdio {
+				sup.Ensure(StdioKey(server.ID), NewStdioService(server.ID, sqlDB, queries, manager, vaultStore, logger, firstGrant(grants)))
 			}
 			return nil
 		})
@@ -162,10 +171,22 @@ var errStaging = errors.New("mcp listing unavailable")
 // the remote no longer knows is replaced by one freshly validated
 // connection and published: a restarted server must recover on the next
 // refresh rather than explain itself forever.
+//
+// The caller's row snapshot may predate this pass's publication lock:
+// the row is re-read under the lock, and a snapshot that no longer
+// describes the same connection is refused before any dial — a replaced
+// command is never spawned with the freshly unsealed secrets.
 func discover(ctx context.Context, sqlDB *sql.DB, queries *db.Queries, manager *mcp.Manager, vaultStore *vault.Store, server db.McpServer, grants GrantResolver) ([]mcp.ListedTool, error) {
 	cfg, err := Config(ctx, server, vaultStore, grants)
 	if err != nil {
 		return nil, err
+	}
+	fresh, err := queries.GetMcpServer(ctx, server.ID)
+	if err != nil {
+		return nil, fmt.Errorf("re-read mcp server %q: %w", server.ID, err)
+	}
+	if !sameAuthority(fresh, cfg) {
+		return nil, errStaleGeneration{serverID: server.ID, reason: "the row changed before the dial"}
 	}
 	client, err := manager.Connect(ctx, cfg)
 	if err != nil {

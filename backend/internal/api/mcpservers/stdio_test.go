@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcptest"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
@@ -718,4 +720,217 @@ func processGone(pid int) bool {
 		return s[i+2] == 'Z'
 	}
 	return false
+}
+
+// sendSupervised runs one route with a JSON payload over a caller-supplied
+// manager and supervisor, so a test can watch one watcher unit across
+// several requests.
+func sendSupervised(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, sup *supervisor.Manager, method, target string, payload any) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode payload: %v", err)
+	}
+	return doSupervised(t, sqlDB, manager, sup, nil, stubCatalog{err: errNoCatalogStub}, method, target, string(raw))
+}
+
+// waitNewPid waits until the pidfile names a different live process.
+func waitNewPid(t *testing.T, path string, old int) int {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(path)
+		if err == nil {
+			fields := strings.Fields(string(b))
+			if len(fields) > 0 {
+				if pid, err := strconv.Atoi(fields[0]); err == nil && pid > 0 && pid != old && !processGone(pid) {
+					return pid
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("pidfile %s did not name a live replacement for %d", path, old)
+	return 0
+}
+
+func waitStdioRoute(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, what)
+}
+
+func TestStdioCreateIsSupervised(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	sup := newTestSupervisor(t)
+	pidfile := filepath.Join(t.TempDir(), "pid")
+
+	rec := sendSupervised(t, sqlDB, manager, sup, http.MethodPost, "/mcp/servers",
+		createStdioRequest("Local Notes", stdioBin, []string{"-pidfile", pidfile}, nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
+	}
+	id := createdID(t, rec)
+	first := waitPids(t, pidfile)[0]
+	if err := syscall.Kill(first, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill server: %v", err)
+	}
+	waitNewPid(t, pidfile, first)
+	row, err := queries.GetMcpServer(t.Context(), id)
+	if err != nil {
+		t.Fatalf("read row: %v", err)
+	}
+	if row.LastError.Valid {
+		t.Errorf("restarted server kept diagnostics: %+v", row.LastError)
+	}
+}
+
+// TestStdioFailedWithdrawalKeepsSupervision: a withdrawal-only PATCH
+// whose commit fails must re-arm the watcher; the enabled server still
+// respawns after a kill.
+func TestStdioFailedWithdrawalKeepsSupervision(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	sup := newTestSupervisor(t)
+	pidfile := filepath.Join(t.TempDir(), "pid")
+	otherPidfile := filepath.Join(t.TempDir(), "other-pid")
+
+	rec := sendSupervised(t, sqlDB, manager, sup, http.MethodPost, "/mcp/servers",
+		createStdioRequest("Local Notes", stdioBin, []string{"-pidfile", pidfile}, nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
+	}
+	id := createdID(t, rec)
+	rec = sendSupervised(t, sqlDB, manager, sup, http.MethodPost, "/mcp/servers",
+		createStdioRequest("Taken", stdioBin, []string{"-pidfile", otherPidfile}, nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create second status = %d body %s", rec.Code, body(rec))
+	}
+	first := waitPids(t, pidfile)[0]
+
+	rec = sendSupervised(t, sqlDB, manager, sup, http.MethodPatch, "/mcp/servers/"+id,
+		apitypes.UpdateMcpServerRequest{Enabled: ptr(false), Name: ptr("Taken")})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("failed withdrawal status = %d body %s, want 409", rec.Code, body(rec))
+	}
+	if err := syscall.Kill(first, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill server: %v", err)
+	}
+	waitNewPid(t, pidfile, first)
+}
+
+func TestStdioDisableStopsSupervision(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	sup := newTestSupervisor(t)
+	pidfile := filepath.Join(t.TempDir(), "pid")
+
+	rec := sendSupervised(t, sqlDB, manager, sup, http.MethodPost, "/mcp/servers",
+		createStdioRequest("Local Notes", stdioBin, []string{"-pidfile", pidfile}, nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
+	}
+	id := createdID(t, rec)
+	pids := waitPids(t, pidfile)
+
+	rec = sendSupervised(t, sqlDB, manager, sup, http.MethodPatch, "/mcp/servers/"+id,
+		apitypes.UpdateMcpServerRequest{Enabled: ptr(false)})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable status = %d body %s", rec.Code, body(rec))
+	}
+	waitPidsGone(t, pids)
+	if err := os.Remove(pidfile); err != nil {
+		t.Fatalf("remove pidfile: %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Stat(pidfile); !os.IsNotExist(err) {
+		t.Fatalf("disabled server respawned (err=%v)", err)
+	}
+
+	rec = sendSupervised(t, sqlDB, manager, sup, http.MethodPatch, "/mcp/servers/"+id,
+		apitypes.UpdateMcpServerRequest{Enabled: ptr(true)})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable status = %d body %s", rec.Code, body(rec))
+	}
+	waitPids(t, pidfile)
+}
+
+func TestStdioDeleteStopsSupervision(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	sup := newTestSupervisor(t)
+	pidfile := filepath.Join(t.TempDir(), "pid")
+
+	rec := sendSupervised(t, sqlDB, manager, sup, http.MethodPost, "/mcp/servers",
+		createStdioRequest("Local Notes", stdioBin, []string{"-pidfile", pidfile}, nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
+	}
+	id := createdID(t, rec)
+	pids := waitPids(t, pidfile)
+
+	rec = sendSupervised(t, sqlDB, manager, sup, http.MethodDelete, "/mcp/servers/"+id, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete status = %d body %s", rec.Code, body(rec))
+	}
+	waitPidsGone(t, pids)
+	if err := os.Remove(pidfile); err != nil {
+		t.Fatalf("remove pidfile: %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if _, err := os.Stat(pidfile); !os.IsNotExist(err) {
+		t.Fatalf("deleted server respawned (err=%v)", err)
+	}
+}
+
+func TestStdioRefreshRearmsSupervision(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	queries := db.New(sqlDB)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	sup := newTestSupervisor(t)
+	dir := t.TempDir()
+	command := filepath.Join(dir, "mcpserver")
+	copyBinary(t, stdioBin, command)
+	pidfile := filepath.Join(dir, "pid")
+
+	rec := sendSupervised(t, sqlDB, manager, sup, http.MethodPost, "/mcp/servers",
+		createStdioRequest("Local Notes", command, []string{"-pidfile", pidfile}, nil))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body %s", rec.Code, body(rec))
+	}
+	id := createdID(t, rec)
+	first := waitPids(t, pidfile)[0]
+	if err := os.Remove(command); err != nil {
+		t.Fatalf("remove command: %v", err)
+	}
+	if err := syscall.Kill(first, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill server: %v", err)
+	}
+	waitStdioRoute(t, 15*time.Second, "the permanent failure diagnostics", func() bool {
+		row, err := queries.GetMcpServer(t.Context(), id)
+		return err == nil && row.LastError.Valid
+	})
+	copyBinary(t, stdioBin, command)
+	rec = sendSupervised(t, sqlDB, manager, sup, http.MethodPost, "/mcp/servers/"+id+"/refresh", struct{}{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d body %s", rec.Code, body(rec))
+	}
+	restored := waitNewPid(t, pidfile, first)
+	if err := syscall.Kill(restored, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill refreshed server: %v", err)
+	}
+	waitNewPid(t, pidfile, restored)
 }

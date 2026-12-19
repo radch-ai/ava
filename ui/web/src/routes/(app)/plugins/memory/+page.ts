@@ -13,12 +13,16 @@ export const load: PageLoad = async ({ depends }) => {
 		return {
 			config: snapshot.config as MemoryConfig | null,
 			defaultRuntimePath: snapshot.defaultRuntimePath,
+			localSupported: snapshot.localSupported,
 			error: null as string | null
 		}
 	} catch (e) {
 		return {
 			config: null as MemoryConfig | null,
 			defaultRuntimePath: '',
+			// The form is not rendered on a load failure; no capability
+			// restriction applies.
+			localSupported: true,
 			error: errorMessage(e, 'Failed to load memory configuration')
 		}
 	}

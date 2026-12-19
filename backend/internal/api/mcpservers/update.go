@@ -23,6 +23,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -41,7 +42,7 @@ var errPrefixTaken = errors.New("the tool prefix is taken")
 // re-verify, the vault, and discovery; anything that changes what a dial
 // looks like proves the new config connects before a single write
 // happens. grants resolves the managed OAuth grant of an oauth row.
-func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger, grants mcpserver.GrantResolver) api.Handler {
+func Update(throttle *api.Throttle, manager *mcp.Manager, sup *supervisor.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, logger zerolog.Logger, grants mcpserver.GrantResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		r.Body = http.MaxBytesReader(w, r.Body, maxMcpBodyBytes)
 		var req apitypes.UpdateMcpServerRequest
@@ -335,6 +336,20 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		}
 
 		if withdrawalOnly {
+			// Units first: a watcher that saw its client die would respawn
+			// the server the teardown below disables. The deferred re-arm
+			// puts a watcher back when the withdrawal fails before its
+			// commit lands.
+			stoppedWatcher := false
+			if row.Transport == mcp.TransportStdio {
+				_ = sup.Stop(mcpserver.StdioKey(id), mcpserver.StdioStopWait)
+				stoppedWatcher = true
+				defer func() {
+					if stoppedWatcher {
+						sup.Ensure(mcpserver.StdioKey(id), mcpserver.NewStdioService(id, sqlDB, queries, manager, vaultStore, logger, grants))
+					}
+				}()
+			}
 			// The commit section holds the publication lock against
 			// OAuth cutovers and deletes.
 			defer mcpserver.Lock(id)()
@@ -354,11 +369,16 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 				return writeRowFault(w, err)
 			}
 			if req.Enabled == nil {
-				// A pure flag withdrawal carries no switch toggle.
+				// A pure flag withdrawal carries no switch toggle. The
+				// row stays as enabled as it was, so restore its watcher.
 				manager.Close(id)
 				if canceler != nil {
 					canceler.CancelServerTools(id)
 				}
+				if row.Transport == mcp.TransportStdio && row.Enabled != 0 {
+					sup.Ensure(mcpserver.StdioKey(id), mcpserver.NewStdioService(id, sqlDB, queries, manager, vaultStore, logger, grants))
+				}
+				stoppedWatcher = false
 			}
 			// The live source refreshed under the withdrawn approval;
 			// retiring it forces the next resolve to re-read the row
@@ -371,6 +391,9 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 				return err
 			}
+			// A committed disable leaves no watcher to keep; a failed
+			// toggle returns above and the deferred Ensure re-arms it.
+			stoppedWatcher = false
 			listed, err := catalogListing(r.Context(), queries, id)
 			if err != nil {
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
@@ -457,6 +480,22 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			defer func() {
 				if !adopted {
 					_ = verified.Close()
+				}
+			}()
+		}
+
+		// A disabling switch or a transport move stops the watcher before
+		// the publication lock: a watcher queued on that mutex cannot
+		// observe cancellation, so Stop would burn its whole wait. The
+		// deferred re-arm puts a watcher back for the unchanged row when
+		// the edit fails before committing the disable or the move.
+		stoppedWatcher := false
+		if row.Transport == mcp.TransportStdio && (transportChanged || disabling) {
+			_ = sup.Stop(mcpserver.StdioKey(id), mcpserver.StdioStopWait)
+			stoppedWatcher = true
+			defer func() {
+				if stoppedWatcher {
+					sup.Ensure(mcpserver.StdioKey(id), mcpserver.NewStdioService(id, sqlDB, queries, manager, vaultStore, logger, grants))
 				}
 			}()
 		}
@@ -578,6 +617,11 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		if err := writeRow(); err != nil {
 			return errors.Join(writeRowFault(w, err), withdraw())
 		}
+		if next.transport != mcp.TransportStdio {
+			// The committed row names another transport: the watcher stays
+			// stopped.
+			stoppedWatcher = false
+		}
 		// An edit that withdrew the private approval also ends the live
 		// source: the next resolve re-reads the row and refreshes under
 		// the public-only policy.
@@ -588,6 +632,10 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 		if err != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
+		}
+		if disabling {
+			// The switch is off: the watcher stays stopped.
+			stoppedWatcher = false
 		}
 
 		saved, err := queries.GetMcpServer(r.Context(), id)
@@ -650,6 +698,13 @@ func Update(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, queries
 			}
 		}
 
+		// An enabled stdio row keeps its watcher: Ensure re-arms one that
+		// retired on a permanent failure or installs this request's fresh
+		// watcher, so the deferred re-arm above has nothing left to do.
+		if next.transport == mcp.TransportStdio && saved.Enabled != 0 {
+			sup.Ensure(mcpserver.StdioKey(id), mcpserver.NewStdioService(id, sqlDB, queries, manager, vaultStore, logger, grants))
+			stoppedWatcher = false
+		}
 		// Only tools the publish dropped lose their in-flight calls.
 		cancelRemovedTools(canceler, id, before, keptFromListing(id, listed))
 		// Authority removals are recorded after the tightening persisted —

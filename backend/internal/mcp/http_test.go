@@ -950,3 +950,17 @@ func TestClientKeepsInitializeInstructions(t *testing.T) {
 		t.Fatalf("scrubbing dropped the instruction text: %q", scrubbed.Instructions())
 	}
 }
+
+func TestHTTPClientIsAlwaysAlive(t *testing.T) {
+	srv := mcptest.Start(t)
+	_, c, err := connectFixture(t, srv, ServerConfig{})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if c.Done() != nil {
+		t.Fatal("HTTP client Done() != nil")
+	}
+	if !c.Alive() {
+		t.Fatal("HTTP client reports !Alive()")
+	}
+}

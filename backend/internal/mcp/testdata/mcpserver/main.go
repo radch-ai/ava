@@ -12,6 +12,7 @@
 //	                    undrained pipe fills and blocks every later call
 //	-die-fast           exit before answering the handshake: a dead child
 //	                    must fail the dial immediately, not on the deadline
+//	-extra-tool-file p  register the late tool when p exists at startup
 package main
 
 import (
@@ -38,6 +39,7 @@ func main() {
 	spawnChild := flag.Bool("spawn-child", false, "spawn a long-lived child in our process group")
 	stderrFlood := flag.Int("stderr-flood", 0, "write this many bytes to stderr before serving")
 	dieFast := flag.Bool("die-fast", false, "exit before answering the handshake")
+	extraToolFile := flag.String("extra-tool-file", "", "register the late tool when this file exists at startup")
 	flag.Parse()
 
 	if *dieFast {
@@ -99,6 +101,16 @@ func main() {
 	), func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return mcp.NewToolResultText("long"), nil
 	})
+
+	if *extraToolFile != "" {
+		if _, err := os.Stat(*extraToolFile); err == nil {
+			s.AddTool(mcp.NewTool("late",
+				mcp.WithDescription("Present only when the marker file existed at startup."),
+			), func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("late"), nil
+			})
+		}
+	}
 
 	if err := server.ServeStdio(s); err != nil {
 		fmt.Fprintln(os.Stderr, "serve:", err)

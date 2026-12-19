@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/radch-ai/ava/backend/internal/security"
 )
 
 // helperBin is the compiled testdata/mcpserver, built once per package run:
@@ -283,5 +286,115 @@ func TestStdioSpawnFailureIsReported(t *testing.T) {
 	}
 	if !errors.Is(err, exec.ErrNotFound) && !strings.Contains(err.Error(), "start") {
 		t.Fatalf("error %q does not name the start stage", err)
+	}
+}
+
+func TestClientDoneTracksProcessExit(t *testing.T) {
+	pidfile := filepath.Join(t.TempDir(), "pid")
+	c, err := Dial(context.Background(), stdioConfig(t, "-pidfile", pidfile))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if c.Done() == nil {
+		t.Fatal("stdio client Done() = nil")
+	}
+	if !c.Alive() {
+		t.Fatal("fresh stdio client reports !Alive()")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done() not closed after Close")
+	}
+	if c.Alive() {
+		t.Fatal("closed stdio client reports Alive()")
+	}
+}
+
+func TestConnectReplacesDeadStdioClient(t *testing.T) {
+	m := NewManager()
+	t.Cleanup(m.CloseAll)
+	pidfile := filepath.Join(t.TempDir(), "pid")
+	cfg := stdioConfig(t, "-pidfile", pidfile)
+	c1, err := m.Connect(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("first connect: %v", err)
+	}
+	pid := readPids(t, pidfile)[0]
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill helper: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for c1.Alive() {
+		if time.Now().After(deadline) {
+			t.Fatal("killed client still reports Alive()")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c2, err := m.Connect(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("second connect: %v", err)
+	}
+	if c2 == c1 {
+		t.Fatal("Connect returned the dead cached client")
+	}
+	if !c2.Alive() {
+		t.Fatal("replacement client is not alive")
+	}
+	if got, ok := m.Get("helper"); !ok || got != c2 {
+		t.Fatalf("Get = (%v, %v), want the replacement", got, ok)
+	}
+}
+
+func TestTerminateClosesStderr(t *testing.T) {
+	c, err := Dial(context.Background(), stdioConfig(t))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	proc := c.proc
+	if err := c.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	f, ok := proc.stderr.(*os.File)
+	if !ok {
+		t.Fatalf("stderr is %T, want *os.File", proc.stderr)
+	}
+	if _, err := f.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("read of closed stderr = %v, want os.ErrClosed", err)
+	}
+	// drainStderr must unblock when its pipe's read end closes.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		drainStderr(r, security.NewScrubber(nil))
+		close(done)
+	}()
+	_ = r.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("drainStderr did not exit after its pipe closed")
+	}
+	_ = w.Close()
+}
+
+func TestDialKeepsSpawnSentinels(t *testing.T) {
+	missing := ServerConfig{ID: "missing", Transport: TransportStdio, Command: filepath.Join(t.TempDir(), "missing")}
+	if _, err := Dial(context.Background(), missing); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("missing command error = %v, want exec.ErrNotFound", err)
+	}
+	script := filepath.Join(t.TempDir(), "script")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	denied := ServerConfig{ID: "denied", Transport: TransportStdio, Command: script}
+	if _, err := Dial(context.Background(), denied); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("non-executable script error = %v, want fs.ErrPermission", err)
 	}
 }

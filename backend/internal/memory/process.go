@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +45,12 @@ type localProcess struct {
 	// recordFile is the launch record behind this process; a confirmed
 	// stop removes it, an unconfirmed one leaves it for reconciliation.
 	recordFile string
+	// launchID is this launch's marker value, carried by every process
+	// the runtime spawns; it is how a stop proves what is ava's.
+	launchID string
+	// pgDataDir is the embedded PostgreSQL data directory whose
+	// postmaster.pid names any postmaster still running there.
+	pgDataDir string
 	// startTime is the leader's /proc identity, captured right after
 	// the spawn; a recycled PID no longer matches and is never swept.
 	startTime string
@@ -244,6 +249,9 @@ func (m *Manager) startLocal(ctx context.Context, spec runtimeSpec) (*localProce
 		"HINDSIGHT_API_LLM_BASE_URL="+spec.modelURL,
 	)
 	setProcessGroup(cmd)
+	// p.done closes only when cmd.Wait returns; a leftover holding the
+	// output pipes would otherwise hide the crash behind a blocked Wait.
+	cmd.WaitDelay = pipeWaitDelay
 
 	p := &localProcess{
 		cmd:     cmd,
@@ -257,6 +265,8 @@ func (m *Manager) startLocal(ctx context.Context, spec runtimeSpec) (*localProce
 		stdout:     &tailWriter{max: 32 << 10},
 		stderr:     &tailWriter{max: 96 << 10},
 		recordFile: processRecordFile(stateDir),
+		launchID:   launchID,
+		pgDataDir:  pgDataDir(stateDir),
 	}
 	cmd.Stdout = p.stdout
 	cmd.Stderr = p.stderr
@@ -347,10 +357,107 @@ func (m *Manager) runtimeFailure(p *localProcess, headline string) error {
 	return errors.New(scrubRuntime(p, msg))
 }
 
+// pgDataDir is embedded PostgreSQL's data directory under one state dir.
+func pgDataDir(stateDir string) string {
+	return filepath.Join(stateDir, "pg0", "instances", "ava", "data")
+}
+
+// errForeignPostmaster refuses to treat a postmaster ava did not start
+// as a leftover of ava's own runtime.
+var errForeignPostmaster = StateError("a PostgreSQL postmaster not started by ava is running on the state directory")
+
+// errRuntimePresent reports a runtime that survived the forced sweep.
+var errRuntimePresent = errors.New("the local runtime is still running after the forced sweep")
+
+const (
+	// settleRecheck is the pause between the two presence checks that
+	// close a stop proof: a dying parent that forks after the scan is
+	// caught by the second look.
+	settleRecheck = 100 * time.Millisecond
+	// pidStartTolerance absorbs the one-second floor of /proc stat
+	// start times and postmaster.pid's integer start seconds.
+	pidStartTolerance = 5 * time.Second
+)
+
+// settleTermWait and settleKillWait bound settle's two forced phases.
+// Tests shorten them.
+var (
+	settleTermWait = 10 * time.Second
+	settleKillWait = 5 * time.Second
+)
+
+// presence is what a stop proof can establish about one launch.
+type presence int
+
+const (
+	absent presence = iota
+	owned
+	foreign
+)
+
+// runtimePresent reports whether anything of this launch is still
+// alive: any marked process, else a live postmaster named by the data
+// directory's pidfile (owned when it carries the marker, foreign when
+// ava did not start it).
+func runtimePresent(launchID, dataDir string) (presence, error) {
+	pids, err := launchMarkerPids(launchID)
+	if err != nil || len(pids) > 0 {
+		return owned, err
+	}
+	pid, alive, err := postmasterAlive(dataDir)
+	if err != nil || !alive {
+		return absent, err
+	}
+	if pidHasLaunchMarker(pid, launchID) {
+		return owned, nil
+	}
+	return foreign, nil // on our data directory, but not started by ava
+}
+
+// settle forces what survived the graceful stop and then proves the
+// launch is gone: no process carries its marker and postmaster.pid
+// names no live postmaster. Only marker-carrying processes are
+// signalled; a postmaster without the marker is reported, never
+// touched.
+func settle(ctx context.Context, launchID, dataDir string) error {
+	pids, err := launchMarkerPids(launchID)
+	if err != nil {
+		return fmt.Errorf("scan for the runtime: %w", err)
+	}
+	if len(pids) > 0 {
+		termLeftovers(pids)
+		if !waitPidsGone(pids, launchID, stopWait(ctx, settleTermWait)) {
+			// Re-scan: a pid freed by the graceful phase may already
+			// name someone else's process.
+			if pids, err = launchMarkerPids(launchID); err != nil {
+				return fmt.Errorf("scan for the runtime: %w", err)
+			}
+			killLeftovers(pids)
+			waitPidsGone(pids, launchID, stopWait(ctx, settleKillWait))
+		}
+	}
+	for i := range 2 {
+		state, err := runtimePresent(launchID, dataDir)
+		switch {
+		case err != nil:
+			return err
+		case state == owned:
+			return errRuntimePresent
+		case state == foreign:
+			return errForeignPostmaster
+		}
+		if i == 0 {
+			time.Sleep(settleRecheck)
+		}
+	}
+	return nil
+}
+
 // stopProcess terminates the owned tree and reports whether the
-// termination was confirmed. The launch record is removed only on a
-// confirmed stop: an unconfirmed one stays for reconciliation. The
-// state-directory lock is deliberately untouched: releasing it between
+// termination was confirmed: no process carries the launch marker and
+// postmaster.pid names no live postmaster. The launch record is removed
+// only on a confirmed stop: an unconfirmed one stays for reconciliation.
+// The state-directory lock is deliberately untouched: releasing it between
 // stopping the old runtime and starting a replacement would drop
 // exclusive ownership exactly where shared state is being rewritten.
 // ctx bounds every wait in the chain. Shutdown passes its budget, so a
@@ -370,43 +477,23 @@ func stopProcess(p *localProcess, ctx context.Context) error {
 		// unproven — and so does the stop.
 		return errors.New("runtime PID was recycled; ownership cannot be proven")
 	}
-	confirmed := false
 	select {
 	case <-p.done:
-		// The leader is gone, but its group may still hold the
-		// embedded database: sweep the tree ava placed there, then
-		// wait for it to actually disappear — a snapshot or restart
-		// racing a dying PostgreSQL corrupts the state directory.
-		// Identity cannot be re-checked after exit; a pid recycled
-		// onto this group number before the sweep is the residual
-		// risk this path accepts.
-		_ = killGroup(p.cmd)
-		confirmed = waitGroupGone(p.cmd, stopWait(ctx, 15*time.Second)) == nil
+		// The leader is gone. Children it left in the group may still
+		// live; while any group member lives the kernel keeps the
+		// leader's PID number allocated, so an existing group is the
+		// one ava created.
 	default:
-	}
-	if !confirmed {
-		terminateProcess(p.cmd)
+		terminateProcess(p.cmd) // SIGTERM first: Hindsight runs pg0 stop cleanly
 		select {
 		case <-p.done:
-			confirmed = waitGroupGone(p.cmd, stopWait(ctx, 15*time.Second)) == nil
 		case <-time.After(stopWait(ctx, StopGrace)):
 		case <-ctx.Done():
 		}
 	}
-	if !confirmed {
-		if !p.pidIsOurs() {
-			return errors.New("runtime PID was recycled; ownership cannot be proven")
-		}
-		_ = killGroup(p.cmd)
-		select {
-		case <-p.done:
-		case <-time.After(stopWait(ctx, 5*time.Second)):
-		case <-ctx.Done():
-		}
-		confirmed = waitGroupGone(p.cmd, stopWait(ctx, 15*time.Second)) == nil
-	}
-	if !confirmed {
-		return errors.New("the local runtime process group did not fully stop")
+	_ = killGroup(p.cmd) // the API's children in the group; the setsid'd postmaster is settled by marker
+	if err := settle(ctx, p.launchID, p.pgDataDir); err != nil {
+		return err // unconfirmed: the record stays
 	}
 	if p.recordFile != "" {
 		if err := os.Remove(p.recordFile); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -528,20 +615,6 @@ func randomToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
-}
-
-func binDir() string {
-	if runtime.GOOS == "windows" {
-		return "Scripts"
-	}
-	return "bin"
-}
-
-func exeSuffix() string {
-	if runtime.GOOS == "windows" {
-		return ".exe"
-	}
-	return ""
 }
 
 // tailWriter keeps the last max bytes written: a runtime's diagnostics

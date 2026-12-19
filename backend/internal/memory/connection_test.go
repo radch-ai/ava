@@ -1,3 +1,5 @@
+//go:build linux
+
 package memory
 
 // Connection is the read-only seam the conversation-memory service

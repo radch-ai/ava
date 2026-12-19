@@ -158,9 +158,8 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 
 	// Stop the owned runtime tree before the tool layer and database
 	// go away: a fresh context, because the signal context is already
-	// cancelled. 85s covers stopProcess's worst case — 45s drain
-	// grace and two 15s group-exit waits around a 5s kill wait —
-	// with headroom.
+	// cancelled. 85s covers stopProcess's worst case — a 60s drain
+	// grace and a 20s marker sweep — with headroom.
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 85*time.Second)
 	defer shutdownCancel()
 	runSvc.CloseMemory(shutdownCtx)

@@ -260,7 +260,20 @@ func (c ServerConfig) validate() error {
 // Validate applies the transport rules to one fully folded config: the
 // single rule every server input passes through, whatever its caller
 // answers on failure.
-func (c ServerConfig) Validate() error { return c.validate() }
+func (c ServerConfig) Validate() error {
+	if err := c.validate(); err != nil {
+		return &ConfigError{err}
+	}
+	return nil
+}
+
+// ConfigError wraps a config the transport rules reject: a permanent
+// failure the operator must fix, never a transient connection problem.
+// Its message is the transport rule's text, unchanged.
+type ConfigError struct{ Err error }
+
+func (e *ConfigError) Error() string { return e.Err.Error() }
+func (e *ConfigError) Unwrap() error { return e.Err }
 
 // errURLCredentials rejects stored endpoints that carry userinfo:
 // stdlib would turn it into an unapproved Basic-auth header.
@@ -322,7 +335,7 @@ func BoundedDial(ctx context.Context, cfg ServerConfig) (*Client, error) {
 // other servers. A race between two dials for the same id resolves in Adopt:
 // the first installed client wins and the loser is closed.
 func (m *Manager) Connect(ctx context.Context, cfg ServerConfig) (*Client, error) {
-	if cached, ok := m.Get(cfg.ID); ok && sameConfig(cached.cfg, cfg) {
+	if cached, ok := m.Get(cfg.ID); ok && cached.Alive() && sameConfig(cached.cfg, cfg) {
 		return cached, nil
 	}
 	client, err := Dial(ctx, cfg)
@@ -344,7 +357,7 @@ func (m *Manager) Adopt(cfg ServerConfig, c *Client) *Client {
 	m.mu.Lock()
 	var replaced *Client
 	if existing, ok := m.clients[cfg.ID]; ok {
-		if sameConfig(existing.cfg, cfg) {
+		if sameConfig(existing.cfg, cfg) && existing.Alive() {
 			m.mu.Unlock()
 			_ = c.Close()
 			return existing

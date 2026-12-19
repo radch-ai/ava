@@ -32,6 +32,7 @@ import {
 interface TestPageData {
 	config: MemoryConfig | null
 	defaultRuntimePath: string
+	localSupported: boolean
 	error: string | null
 }
 
@@ -68,6 +69,7 @@ function createData(overrides: Partial<TestPageData> = {}): TestPageData {
 	return {
 		config: OFF,
 		defaultRuntimePath: '/var/lib/ava/hindsight',
+		localSupported: true,
 		error: null,
 		...overrides
 	}
@@ -76,7 +78,8 @@ function createData(overrides: Partial<TestPageData> = {}): TestPageData {
 function snapshotOf(config: MemoryConfig) {
 	return {
 		config,
-		defaultRuntimePath: '/var/lib/ava/hindsight'
+		defaultRuntimePath: '/var/lib/ava/hindsight',
+		localSupported: true
 	}
 }
 
@@ -131,6 +134,37 @@ describe('memory page', () => {
 		await expect.element(page.getByLabelText('Runtime path')).toBeVisible()
 		await expect.element(page.getByText(/Install if missing/)).toBeVisible()
 		await expect.element(page.getByText('Memory model')).toBeVisible()
+	})
+
+	it('disables Local runtime where the server cannot run it', async () => {
+		render(TestMemoryPage, { data: createData({ localSupported: false }) })
+
+		await expect
+			.element(page.getByRole('radio', { name: 'Local runtime' }))
+			.toBeDisabled()
+		await expect.element(page.getByRole('radio', { name: 'Off' })).toBeEnabled()
+		await expect
+			.element(page.getByRole('radio', { name: 'External HTTP' }))
+			.toBeEnabled()
+		await expect
+			.element(
+				page.getByTitle(
+					'Supported on Linux only — use External HTTP on this platform.'
+				)
+			)
+			.toBeVisible()
+
+		// A disabled radio makes its label's text non-actionable for the
+		// driver too; force the click to prove it selects nothing.
+		await page
+			.getByText('Local runtime', { exact: true })
+			.click({ force: true })
+		await expect
+			.element(page.getByLabelText('Runtime path'))
+			.not.toBeInTheDocument()
+
+		await page.getByText('External HTTP').click()
+		await expect.element(page.getByLabelText('Base URL')).toBeVisible()
 	})
 
 	it('shows the stored-key placeholder, never the key', async () => {
