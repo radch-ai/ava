@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/api"
 )
 
 // maxRefreshBody bounds one exact-name lookup response: generous for a
@@ -23,24 +24,31 @@ import (
 const maxRefreshBody = 2 << 20 // 2 MiB
 
 // ManifestEntry is one curated Featured reference: the registry identity
-// plus the sign-in capability ava records for it. The authored value is
-// copied verbatim into the snapshot; refresh never probes it.
+// plus the sign-in capability ava records for it. The authored values are
+// copied into the snapshot; refresh never probes them.
+//
+// Title names the card when the registry publishes none. A published
+// title always wins, so a Title on an entry the registry titles has no
+// effect.
 type ManifestEntry struct {
 	Name           string
 	OAuthSupported bool
+	Title          string
 }
 
 // ParseManifest decodes the curated reference list: an ordered JSON
-// array of {name, oauthSupported} objects. It rejects anything the
+// array of {name, oauthSupported[, title]} objects. It rejects anything the
 // runtime could not resolve exactly — empty or padded identities,
-// duplicates, a missing capability — before any network traffic.
+// duplicates, a missing capability, an unusable title — before any
+// network traffic.
 func ParseManifest(data []byte) ([]ManifestEntry, error) {
 	var raw []struct {
 		Name           string `json:"name"`
 		OAuthSupported *bool  `json:"oauthSupported"`
+		Title          string `json:"title"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("manifest must be a JSON array of {name, oauthSupported} objects: %w", err)
+		return nil, fmt.Errorf("manifest must be a JSON array of {name, oauthSupported[, title]} objects: %w", err)
 	}
 	seen := make(map[string]struct{}, len(raw))
 	entries := make([]ManifestEntry, 0, len(raw))
@@ -54,6 +62,17 @@ func ParseManifest(data []byte) ([]ManifestEntry, error) {
 		if entry.OAuthSupported == nil {
 			return nil, fmt.Errorf("manifest entry %q must set oauthSupported explicitly", entry.Name)
 		}
+		title := ""
+		if entry.Title != "" {
+			normalized, problem := api.CheckServerName(entry.Title)
+			if problem != "" {
+				return nil, fmt.Errorf("manifest entry %q has an unusable title: %s", entry.Name, problem)
+			}
+			if len(normalized) > maxTemplateString {
+				return nil, fmt.Errorf("manifest entry %q has an unusable title: Title is limited to %d bytes", entry.Name, maxTemplateString)
+			}
+			title = normalized
+		}
 		if _, dup := seen[entry.Name]; dup {
 			return nil, fmt.Errorf("manifest contains duplicate name %q", entry.Name)
 		}
@@ -61,6 +80,7 @@ func ParseManifest(data []byte) ([]ManifestEntry, error) {
 		entries = append(entries, ManifestEntry{
 			Name:           entry.Name,
 			OAuthSupported: *entry.OAuthSupported,
+			Title:          title,
 		})
 	}
 	return entries, nil
@@ -156,6 +176,10 @@ func Refresh(ctx context.Context, opts RefreshOptions) error {
 			return fmt.Errorf("refresh %q: %w", ref.Name, err)
 		}
 		card := cardView(normalizeEntry(entry))
+		// The published title wins; the curated one only fills a blank.
+		if strings.TrimSpace(card.Title) == "" {
+			card.Title = ref.Title
+		}
 		supported := ref.OAuthSupported
 		card.OAuthSupported = &supported
 		entries = append(entries, card)

@@ -190,6 +190,46 @@ func TestListMapsRegistryPageAndForwardsQuery(t *testing.T) {
 	}
 }
 
+// A registry row of a featured entry that published no title is titled
+// like its card, whitespace and control characters count as none; a
+// published title and a non-featured row are untouched.
+// The page cache holds the resolved page, so the second read must agree
+// without a second fetch.
+func TestListFillsCuratedTitleForUntitledFeaturedRows(t *testing.T) {
+	const untitledPageJSON = `{"servers":[
+		{"server":{"name":"com.stripe/mcp","description":"Payments."}},
+		{"server":{"name":"com.notion/mcp","title":"Notion MCP","description":"Docs."}},
+		{"server":{"name":"io.github.appwrite/mcp","title":" ","description":"Builds."}},
+		{"server":{"name":"com.gitlab/mcp","title":"\u0000","description":"Repos."}},
+		{"server":{"name":"io.demo/spaced","title":"   ","description":"Spaced."}},
+		{"server":{"name":"io.demo/untitled","description":"Nothing curated."}}
+	],"metadata":{}}`
+	fake := newFakeRegistry(t, untitledPageJSON)
+	svc, err := New(fake.srv.URL, time.Hour, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Stripe", "Notion MCP", "Appwrite", "GitLab", "", ""}
+	for read := 1; read <= 2; read++ {
+		rec := do(t, svc, "/catalog/servers")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("read %d: status = %d, body %s", read, rec.Code, body(rec))
+		}
+		page := decode(t, rec)
+		if len(page.Servers) != len(want) {
+			t.Fatalf("read %d: servers = %d, want %d", read, len(page.Servers), len(want))
+		}
+		for i, title := range want {
+			if page.Servers[i].Title != title {
+				t.Errorf("read %d: %s title = %q, want %q", read, page.Servers[i].Name, page.Servers[i].Title, title)
+			}
+		}
+	}
+	if got := int(fake.hits.Load()); got != 1 {
+		t.Fatalf("registry hits = %d, want 1: the second read must come from the page cache", got)
+	}
+}
+
 // Limit defaults to 20 with no search or cursor; out-of-range or
 // unparseable values are a 400 that never reaches the registry.
 func TestListLimitValidationAndDefault(t *testing.T) {

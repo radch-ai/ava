@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/radch-ai/ava/backend/internal/api"
 )
 
 // fakeRegistry serves exact-name lookups from a name->response map and
@@ -135,6 +137,11 @@ func TestParseManifestRejectsMalformed(t *testing.T) {
 		"missing support":  `[{"name": "io.github.a/x"}]`,
 		"null support":     `[{"name": "io.github.a/x", "oauthSupported": null}]`,
 		"non-bool support": `[{"name": "io.github.a/x", "oauthSupported": "yes"}]`,
+		"blank title":      `[{"name": "io.github.a/x", "oauthSupported": false, "title": "   "}]`,
+		"symbol title":     `[{"name": "io.github.a/x", "oauthSupported": false, "title": "!!!"}]`,
+		"overlong title":   `[{"name": "io.github.a/x", "oauthSupported": false, "title": "` + strings.Repeat("x", api.MaxNameRunes+1) + `"}]`,
+		"long bytes title": `[{"name": "io.github.a/x", "oauthSupported": false, "title": "A` + strings.Repeat("漢", 86) + `"}]`,
+		"control in title": `[{"name": "io.github.a/x", "oauthSupported": false, "title": "a\u0000b"}]`,
 	} {
 		if _, err := ParseManifest([]byte(raw)); err == nil {
 			t.Errorf("%s: ParseManifest(%q) = nil error, want rejection", name, raw)
@@ -246,6 +253,99 @@ func TestRefreshCarriesAuthoredOAuthSupport(t *testing.T) {
 	}
 	if entries[1].OAuthSupported == nil || *entries[1].OAuthSupported {
 		t.Fatalf("authored false lost: %v", entries[1].OAuthSupported)
+	}
+	if _, err := ParseSnapshot(data); err != nil {
+		t.Fatalf("generated snapshot rejected: %v", err)
+	}
+}
+
+// A manifest title is stored trimmed and NFC; empty and absent are both none.
+func TestParseManifestTitle(t *testing.T) {
+	refs, err := ParseManifest([]byte(`[
+		{"name": "io.github.a/x", "oauthSupported": true, "title": "  Curated  "},
+		{"name": "io.github.b/y", "oauthSupported": false, "title": "Cafe\u0301"},
+		{"name": "io.github.c/z", "oauthSupported": false, "title": ""},
+		{"name": "io.github.d/w", "oauthSupported": false}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs[0].Title != "Curated" {
+		t.Fatalf("title = %q, want it trimmed", refs[0].Title)
+	}
+	if refs[1].Title != "Café" {
+		t.Fatalf("title = %q, want NFC", refs[1].Title)
+	}
+	if refs[2].Title != "" || refs[3].Title != "" {
+		t.Fatalf("empty and absent titles = %q, %q, want none", refs[2].Title, refs[3].Title)
+	}
+}
+
+// An unusable title fails the manifest before any registry traffic.
+func TestRefreshInvalidTitleNeverHitsRegistry(t *testing.T) {
+	fake := newFakeRefreshRegistry(t)
+	srv := fake.start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "featured.json")
+	unusable := `[{"name":"io.github.a/x","oauthSupported":false,"title":"!!!"}]`
+	if err := os.WriteFile(manifest, []byte(unusable), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRefresh(t, srv.URL, manifest, filepath.Join(dir, "out.json")); err == nil {
+		t.Fatal("unusable title = nil error, want rejection")
+	}
+	if fake.hits != 0 {
+		t.Fatalf("registry hits = %d, want 0 for an invalid manifest", fake.hits)
+	}
+}
+
+// A curated title fills a missing published title, whitespace counts as
+// missing, a published title wins even when a curated one exists, and
+// whitespace alone is stored as none.
+func TestRefreshCuratedTitleFillsMissingPublishedTitle(t *testing.T) {
+	fake := newFakeRefreshRegistry(t)
+	fake.resps["io.github.a/untitled"] = entryBody("io.github.a/untitled", "", "active")
+	fake.resps["io.github.b/padded"] = entryBody("io.github.b/padded", " \t ", "active")
+	fake.resps["io.github.c/titled"] = entryBody("io.github.c/titled", "Published", "active")
+	fake.resps["io.github.d/bare"] = entryBody("io.github.d/bare", "", "active")
+	fake.resps["io.github.e/spaced"] = entryBody("io.github.e/spaced", " \t ", "active")
+	srv := fake.start()
+	defer srv.Close()
+
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "featured.json")
+	authored := `[
+		{"name":"io.github.a/untitled","oauthSupported":false,"title":"Curated"},
+		{"name":"io.github.b/padded","oauthSupported":false,"title":"Curated Too"},
+		{"name":"io.github.c/titled","oauthSupported":false,"title":"Ignored"},
+		{"name":"io.github.d/bare","oauthSupported":false},
+		{"name":"io.github.e/spaced","oauthSupported":false}
+	]`
+	if err := os.WriteFile(manifest, []byte(authored), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "featured.snapshot.json")
+	if err := runRefresh(t, srv.URL, manifest, out); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []catalogServerJSON
+	if err := json.Unmarshal(data, &entries); err != nil {
+		t.Fatalf("snapshot JSON: %v", err)
+	}
+	want := []string{"Curated", "Curated Too", "Published", "", ""}
+	if len(entries) != len(want) {
+		t.Fatalf("entries = %d, want %d", len(entries), len(want))
+	}
+	for i, title := range want {
+		if entries[i].Title != title {
+			t.Errorf("%s title = %q, want %q", entries[i].Name, entries[i].Title, title)
+		}
 	}
 	if _, err := ParseSnapshot(data); err != nil {
 		t.Fatalf("generated snapshot rejected: %v", err)

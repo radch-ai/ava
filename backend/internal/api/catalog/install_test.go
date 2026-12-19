@@ -526,6 +526,43 @@ func TestInstallNameFallsBackToTheRegistryName(t *testing.T) {
 	}
 }
 
+// A featured entry that published no title installs under its curated
+// title; a published title still wins, control characters count as none,
+// and a non-featured entry installs under its registry name. The install
+// cache holds the resolved template, so the second read must agree
+// without a new lookup.
+func TestInstallNameUsesCuratedTitleForUntitledFeaturedEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name, regName, server, want string
+	}{
+		{"untitled featured", "com.stripe/mcp", `{"name":"com.stripe/mcp","description":"Payments."}`, "Stripe"},
+		{"titled featured", "com.stripe/mcp", `{"name":"com.stripe/mcp","title":"Stripe MCP","description":"Payments."}`, "Stripe MCP"},
+		{"control-only featured", "com.stripe/mcp", `{"name":"com.stripe/mcp","title":"\u0000","description":"Payments."}`, "Stripe"},
+		{"non-featured untitled", "io.demo/untitled", `{"name":"io.demo/untitled","description":"Payments."}`, "io.demo/untitled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeRegistry(t, entryJSON(tc.server))
+			svc, err := New(fake.srv.URL, time.Hour, time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := "/catalog/install?name=" + url.QueryEscape(tc.regName)
+			for read := 1; read <= 2; read++ {
+				rec := doInstall(t, svc, target)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("read %d: status = %d, body %s", read, rec.Code, body(rec))
+				}
+				if got := decodeTemplate(t, rec); got.InstallName != tc.want {
+					t.Fatalf("read %d: installName = %q, want %q", read, got.InstallName, tc.want)
+				}
+			}
+			if got := int(fake.hits.Load()); got != 1 {
+				t.Fatalf("registry hits = %d, want 1: the second read must come from the install cache", got)
+			}
+		})
+	}
+}
+
 // The github fixture pins the exact wire shape the UI typegen
 // consumes: blank-value names only, never published secrets.
 func TestInstallWireShape(t *testing.T) {
