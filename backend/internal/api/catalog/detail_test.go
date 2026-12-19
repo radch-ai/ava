@@ -6,6 +6,7 @@ package catalog
 // and TTL caching.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -96,6 +97,53 @@ func TestDetailMapsDisplayFieldsAndVersion(t *testing.T) {
 		got.RepositoryURL != "https://github.com/upstash/context7" ||
 		got.IconURL != "https://context7.com/icon.png" {
 		t.Fatalf("links = %+v", got)
+	}
+}
+
+// A featured entry that published no title is named by its curated one on
+// both display reads; a published title still wins, whitespace and
+// control characters count as none, and an entry that is neither curated
+// nor titled stays untitled. The display cache holds registry facts, so
+// the second read of each entry must carry the title without a second
+// upstream call.
+func TestDetailAndMetadataUseCuratedTitleForUntitledFeaturedEntry(t *testing.T) {
+	bodies := map[string]string{
+		"com.stripe/mcp":   `{"name":"com.stripe/mcp","description":"Payments."}`,
+		"com.notion/mcp":   `{"name":"com.notion/mcp","title":"  ","description":"Docs."}`,
+		"com.gitlab/mcp":   `{"name":"com.gitlab/mcp","title":"GitLab Duo","description":"Repos."}`,
+		"com.airtable/mcp": `{"name":"com.airtable/mcp","title":"\u001f","description":"Bases."}`,
+		"io.demo/untitled": `{"name":"io.demo/untitled","description":"Nothing curated."}`,
+	}
+	svc, hits := newDetailService(t, func(w http.ResponseWriter, r *http.Request) {
+		name, _ := nameFromPath(r.URL.EscapedPath())
+		_, _ = w.Write([]byte(entryJSON(bodies[name])))
+	})
+	titles := map[string]string{
+		"com.stripe/mcp":   "Stripe",
+		"com.notion/mcp":   "Notion",
+		"com.gitlab/mcp":   "GitLab Duo",
+		"com.airtable/mcp": "Airtable",
+		"io.demo/untitled": "",
+	}
+	for name, want := range titles {
+		rec := doDetail(t, svc, "/catalog/server?name="+url.QueryEscape(name))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("detail %s: status = %d, body %s", name, rec.Code, body(rec))
+		}
+		got := decodeDetail(t, rec)
+		if got.Title != want {
+			t.Errorf("detail %s title = %q, want %q", name, got.Title, want)
+		}
+		meta, err := svc.Metadata(context.Background(), name)
+		if err != nil {
+			t.Fatalf("metadata %s: %v", name, err)
+		}
+		if meta.Title != want {
+			t.Errorf("metadata %s title = %q, want %q", name, meta.Title, want)
+		}
+	}
+	if got, want := hits.Load(), int64(len(bodies)); got != want {
+		t.Fatalf("registry hits = %d, want %d: the second read of each entry must come from the display cache", got, want)
 	}
 }
 

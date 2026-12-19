@@ -26,11 +26,13 @@
   },
   {
     "name": "com.stripe/mcp",
+    "title": "Stripe",
     "description": "MCP server integrating with Stripe - tools for customers, products, payments, and more.",
     "oauthSupported": true
   },
   {
     "name": "com.notion/mcp",
+    "title": "Notion",
     "description": "Notion's official MCP server: search, read, and update your Notion workspace from AI tools.",
     "oauthSupported": true
   },
@@ -56,6 +58,7 @@
   },
   {
     "name": "com.gitlab/mcp",
+    "title": "GitLab",
     "description": "Official GitLab MCP Server",
     "oauthSupported": true
   },
@@ -76,11 +79,12 @@
     "name": "ai.exa/exa",
     "title": "Exa",
     "description": "Official Exa MCP for web search, content fetching, and multi-step research.",
-    "iconUrl": "https://exa.ai/images/logo/exa-logomark-blue.svg",
+    "iconUrl": "https://exa.ai/icon.svg",
     "oauthSupported": false
   },
   {
     "name": "io.github.firebase/firebase-mcp",
+    "title": "Firebase",
     "description": "Gives AI development tools Firebase-specific capabilities and expertise.",
     "oauthSupported": false
   },
@@ -92,16 +96,19 @@
   },
   {
     "name": "io.github.appwrite/mcp",
+    "title": "Appwrite",
     "description": "Build and deploy backends: auth, Postgres/MySQL/vector databases, storage, functions, hosting, CDN",
     "oauthSupported": false
   },
   {
     "name": "com.cloudflare.mcp/mcp",
+    "title": "Cloudflare",
     "description": "Cloudflare MCP servers",
     "oauthSupported": false
   },
   {
     "name": "io.github.mongodb-js/mongodb-mcp-server",
+    "title": "MongoDB",
     "description": "Official MongoDB MCP server: let AI agents search and manage databases and the Atlas data platform",
     "oauthSupported": false
   },
@@ -120,6 +127,7 @@
   },
   {
     "name": "com.airtable/mcp",
+    "title": "Airtable",
     "description": "Official Airtable MCP server — database and operations layer for agents.",
     "oauthSupported": true
   },
@@ -138,16 +146,19 @@
   },
   {
     "name": "com.googleapis.compute/mcp",
+    "title": "Google Cloud Compute",
     "description": "Provides capabilities that let LLM agents perform a range of infrastructure management tasks.",
     "oauthSupported": true
   },
   {
     "name": "com.googleapis.firestore/mcp",
+    "title": "Google Cloud Firestore",
     "description": "Interact with your Google Cloud Firestore resources using natural language commands.",
     "oauthSupported": true
   },
   {
     "name": "com.googleapis.sqladmin/mcp",
+    "title": "Google Cloud SQL",
     "description": "Create, manage, and query your Google Cloud SQL resources.",
     "oauthSupported": true
   }

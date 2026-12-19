@@ -128,7 +128,7 @@ func (s *Service) Fetch(ctx context.Context, search, cursor string, limit int) (
 	return v.(apitypes.GetCatalogServersResponse), nil
 }
 
-// fetch performs one upstream page fetch and normalizes the wire shape.
+// fetch performs one upstream page fetch, normalizes the wire shape, and titles featured rows like their cards.
 func (s *Service) fetch(ctx context.Context, search, cursor string, limit int) (apitypes.GetCatalogServersResponse, error) {
 	query := url.Values{}
 	query.Set("version", "latest")
@@ -156,7 +156,12 @@ func (s *Service) fetch(ctx context.Context, search, cursor string, limit int) (
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&page); err != nil {
 		return apitypes.GetCatalogServersResponse{}, fmt.Errorf("decode registry page: %w", err)
 	}
-	return normalize(page), nil
+	out := normalize(page)
+	// A featured row that published no title is titled like its card.
+	for i := range out.Servers {
+		out.Servers[i].Title = s.displayTitle(out.Servers[i].Name, out.Servers[i].Title)
+	}
+	return out, nil
 }
 
 // registryPage and its children mirror the registry's raw JSON: the
@@ -301,6 +306,23 @@ func cardView(entry normalizedEntry) apitypes.CatalogServer {
 		Description: boundText(entry.Description, maxDetailDescription),
 		IconURL:     entry.IconURL,
 	}
+}
+
+// displayTitle returns the title one entry is named by: the publisher's
+// when it published a non-blank one, else the curated title a featured
+// snapshot card carries, else "". The published title is bounded like a
+// card's, so blankness is decided on the same string every surface
+// renders; one rule for every read that names an entry, so the card,
+// the detail page and the install name agree.
+func (s *Service) displayTitle(name, published string) string {
+	published = boundText(published, maxTemplateString)
+	if strings.TrimSpace(published) != "" {
+		return published
+	}
+	if curated, ok := s.featuredByName[name]; ok && strings.TrimSpace(curated.Title) != "" {
+		return curated.Title
+	}
+	return ""
 }
 
 // detailOf extends the card's bounded base with the remaining display

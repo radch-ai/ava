@@ -72,6 +72,7 @@ vendor-model-catalog:
 # manifest (backend/internal/api/catalog/featured.json →
 # featured.snapshot.json) by resolving every reference against the
 # official MCP Registry. Maintenance-only; ava embeds the result.
+# A manifest entry's optional "title" fills the card's title when the registry publishes none; a published title always wins.
 refresh-catalog:
     go build -o bin/catalog-refresh ./backend/cmd/catalog-refresh
     bin/catalog-refresh \

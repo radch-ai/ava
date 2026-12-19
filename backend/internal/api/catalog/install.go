@@ -70,12 +70,14 @@ func (s *Service) Install(ctx context.Context, name string) (apitypes.CatalogIns
 }
 
 // install resolves one entry through the registry's exact-name
-// endpoint and derives its template.
+// endpoint and derives its template. A featured entry that published no
+// title installs under its curated one.
 func (s *Service) install(ctx context.Context, name string) (apitypes.CatalogInstallTemplate, error) {
 	entry, err := resolveLatest(ctx, s.client, s.baseURL, name)
 	if err != nil {
 		return apitypes.CatalogInstallTemplate{}, err
 	}
+	entry.Server.Title = s.displayTitle(name, entry.Server.Title)
 	return installTemplate(entry), nil
 }
 

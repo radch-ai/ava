@@ -240,8 +240,7 @@ func TestFeaturedHandlerRejectsUnknownSourceAndBadCursor(t *testing.T) {
 	}
 }
 
-// The committed manifest and snapshot must agree on identity and
-// order — deterministic, no network.
+// The committed manifest and snapshot must agree on identity, order and curated titles — deterministic, no network.
 func TestFeaturedSnapshotMatchesManifest(t *testing.T) {
 	manifestData, err := os.ReadFile("featured.json")
 	if err != nil {
@@ -264,6 +263,9 @@ func TestFeaturedSnapshotMatchesManifest(t *testing.T) {
 		}
 		if snapshot[i].OAuthSupported == nil || *snapshot[i].OAuthSupported != refs[i].OAuthSupported {
 			t.Fatalf("position %d: manifest support %v vs snapshot %v", i, refs[i].OAuthSupported, snapshot[i].OAuthSupported)
+		}
+		if refs[i].Title != "" && snapshot[i].Title == "" {
+			t.Fatalf("position %d: manifest title %q is missing from the snapshot — run just refresh-catalog", i, refs[i].Title)
 		}
 	}
 }

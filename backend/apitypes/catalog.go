@@ -5,7 +5,9 @@ package apitypes
 // ship via CatalogServerDetail, connection prefill via
 // CatalogInstallTemplate — each surface carries what it renders.
 type CatalogServer struct {
-	Name        string `json:"name"`
+	Name string `json:"name"`
+	// Title is the publisher's. A featured entry that published none carries
+	// the curated title from featured.json instead, on either listing source.
 	Title       string `json:"title,omitempty"`
 	Description string `json:"description,omitempty"`
 	IconURL     string `json:"iconUrl,omitempty"`
@@ -40,8 +42,9 @@ type CatalogServerDetail struct {
 type CatalogInstallTemplate struct {
 	Name string `json:"name"`
 	// InstallName is the display name an install starts from: the
-	// entry's title when it published one, else the registry name. The
-	// Add dialog prefills it; the user may edit it.
+	// entry's title when it published one, else its curated featured
+	// title, else the registry name. The Add dialog prefills it; the
+	// user may edit it.
 	InstallName string                `json:"installName,omitempty"`
 	Transports  []string              `json:"transports"`
 	Remote      *CatalogRemoteInstall `json:"remote,omitempty"`

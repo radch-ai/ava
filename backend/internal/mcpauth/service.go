@@ -616,8 +616,8 @@ func (s *Service) resolveTarget(ctx context.Context, catalogName, serverID strin
 	if u, err := url.Parse(tpl.Remote.URL); err == nil && u.Scheme == "http" && !plain {
 		return Target{}, ErrNoEndpoint
 	}
-	// The catalog's own name, as given: the entry's title, else its
-	// registry name — the template carries exactly that choice.
+	// The catalog's own name, as given: the template carries the entry's
+	// title, else its curated featured title, else its registry name.
 	name := tpl.InstallName
 	if strings.TrimSpace(name) == "" {
 		name = catalogName
