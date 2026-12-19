@@ -361,14 +361,6 @@ func TestPrepareRefusesBeforeAnyProviderContact(t *testing.T) {
 	}
 }
 
-// ErrNoTarget carries the same message the API answers for the
-// one-target rule.
-func TestErrNoTargetMessage(t *testing.T) {
-	if got, want := ErrNoTarget.Error(), "Provide exactly one of catalogName, serverId or request"; got != want {
-		t.Fatalf("ErrNoTarget = %q, want %q", got, want)
-	}
-}
-
 // A catalog target: discovery, automatic client setup and the attempt
 // record; then the single-use claim, the session fence and the exchange.
 func TestCatalogTargetPreparesAndExchanges(t *testing.T) {

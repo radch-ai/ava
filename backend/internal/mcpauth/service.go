@@ -34,7 +34,7 @@ const (
 
 // Flow errors: static text; the API layer maps them to answers.
 var (
-	ErrNoTarget       = errors.New("Provide exactly one of catalogName, serverId or request")
+	ErrNoTarget       = errors.New("provide exactly one of catalogName, serverId or request")
 	ErrTargetNotFound = errors.New("the server or catalog entry was not found")
 	ErrNoEndpoint     = errors.New("this entry has no HTTP endpoint a sign-in can use; add it manually")
 	ErrNoOAuth        = errors.New("this server does not advertise OAuth sign-in")
