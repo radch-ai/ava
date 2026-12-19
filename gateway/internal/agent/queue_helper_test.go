@@ -12,7 +12,11 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
-func testAdmit(s *agentState, content string, model *apitypes.ModelEntry, kind string) (*queuedItem, error) {
-	return s.admit("item-"+uuid.NewString(), content, model, kind,
+func testAdmitID(s *agentState, itemID, content string, model *apitypes.ModelEntry, kind string) (*queuedItem, error) {
+	return s.admit(itemID, content, model, kind,
 		func(context.Context) (*backend.JournalBatch, error) { return nil, nil })
+}
+
+func testAdmit(s *agentState, content string, model *apitypes.ModelEntry, kind string) (*queuedItem, error) {
+	return testAdmitID(s, "item-"+uuid.NewString(), content, model, kind)
 }

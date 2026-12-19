@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -43,6 +44,9 @@ type ModelResolver = func(ctx context.Context, entry *apitypes.ModelEntry) (back
 type LifecycleJournal interface {
 	// AcceptItem records one admitted submission under its stable item id.
 	AcceptItem(ctx context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) (*backend.JournalBatch, error)
+	// UpdateAcceptedItem replaces accepted content/kind/model before start;
+	// no lifecycle event.
+	UpdateAcceptedItem(ctx context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) error
 	// StartItem resolves the execution thread and commits a prompt's
 	// user row with the transition; a non-nil bind stores the resolved
 	// model's provider protocol on the thread in the same transaction.
@@ -56,9 +60,6 @@ type LifecycleJournal interface {
 	// FinishItem settles the item with its one terminal outcome and any
 	// final rows.
 	FinishItem(ctx context.Context, agentID, itemID, outcome, reason string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error)
-	// FailUnstartedItem settles an accepted item that never started:
-	// one failed outcome and event, no thread row, no binding change.
-	FailUnstartedItem(ctx context.Context, agentID, itemID, reason string) (*backend.JournalBatch, error)
 	// ExecuteThreadSwitch runs a command's durable thread switch.
 	ExecuteThreadSwitch(ctx context.Context, agentID, itemID string) (*backend.ActivatedThread, *backend.JournalBatch, error)
 	// ExecuteCompaction commits a compact item's rotation: successor
@@ -161,8 +162,8 @@ type UserAgent struct {
 
 	// working reports a run in flight; reasoning reports the model
 	// streaming reasoning tokens within it; compacting reports
-	// auto-compaction's summarization call in flight — the pre-prompt
-	// checker's or a mid-loop rotation's. All guarded by mu.
+	// auto-compaction's summarization call in flight — the claim's prep
+	// or a mid-loop rotation's. All guarded by mu.
 	working    bool
 	reasoning  bool
 	compacting bool
@@ -356,6 +357,13 @@ func (a *UserAgent) prefixSnapshotLocked() *wstypes.RunPrefix {
 		Text:    a.runPrefix.String(),
 		LastSeq: a.runSeq.Load(),
 	}
+	a.state.mu.Lock()
+	if a.state.active != nil && a.state.active.id == a.runMsgID &&
+		a.state.active.kind == wstypes.QueueItemKindPrompt && a.state.userMsgID != "" {
+		prefix.UserMessageID = a.state.userMsgID
+		prefix.Content = a.state.active.content
+	}
+	a.state.mu.Unlock()
 	if a.recorder != nil {
 		prefix.Invocations = a.recorder.snapshotInvocations()
 	}
@@ -364,36 +372,20 @@ func (a *UserAgent) prefixSnapshotLocked() *wstypes.RunPrefix {
 
 func (a *UserAgent) loop() {
 	for {
-		var handoff *prePromptHandoff
-		if peeked := a.state.peekClaimable(); peeked != nil &&
-			peeked.kind == wstypes.QueueItemKindPrompt {
-			handoff = a.runPrePromptCheck(peeked)
-		}
-		claim := a.state.claim()
+		claim := a.state.claimWith(func() { a.setWorking(true) })
 		if claim == nil {
-			// Nothing may run now — paused, drained, or empty. Exit
-			// outright: the transcript lives in the backend's thread
-			// store, and runnable work respawns a worker on arrival.
+			// Nothing may run now — held, draining, halted, or empty.
+			// Exit outright: the transcript lives in the backend's
+			// thread store, and runnable work respawns a worker on
+			// arrival.
 			a.exit()
 			return
 		}
-		if handoff != nil && !handoff.matches(claim) {
-			// A send-now overtook the checked item, or rebound its
-			// selection while the checker measured: the claim runs
-			// unchecked — the same benign one-off degradation as any
-			// checker seam failure; its own claim was never peeked.
-			// No recheck here: running the checker after the claim
-			// installs checking while the run context is live, and a
-			// stop or send-now in that window would cancel the claimed
-			// prompt instead of skipping automation.
-			handoff = nil
-		}
-		a.setWorking(true)
-		outcome := a.processRun(claim, handoff)
+		outcome := a.processRun(claim)
 		a.setWorking(false)
-		// finish reports whether more work may run now; its false
-		// arm is claim's own nil predicate, so the worker retires
-		// here instead of paying another claim round to learn it.
+		// finish reports whether more work may run now; its false arm is
+		// claim's own nil predicate, so the worker retires here instead
+		// of paying another claim round to learn it.
 		if !a.state.finish(outcome) {
 			a.exit()
 			return
@@ -420,15 +412,13 @@ func (a *UserAgent) exit() {
 	}
 }
 
-// processRun runs exactly one claimed item: persist its prompt, read
-// the conversation the backend owns, run the model, and settle —
-// assembled, or whatever streamed when the item was stopped. A
-// non-nil handoff carries the pre-prompt checker's single read and
-// resolutions; the run then performs no second fetch or resolution.
-// The returned outcome drives the queue's pause gate.
-func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOutcome {
+// processRun runs exactly one claimed item: for a prompt, prep runs
+// under the claim, the durable start commits the user row and removes
+// the pending entry, the model runs, and the run settles. A command
+// runs its own skeleton. The returned outcome tells finish whether to
+// pause, mark queued again, or halt.
+func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	msgID := claim.item.id
-	entry := claim.item.model
 
 	// Events outlive the run's context: an interrupted run still
 	// reports why it ended.
@@ -450,150 +440,53 @@ func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOu
 		return a.processCompact(claim, emitCtx, msgID)
 	}
 
-	// The seams a prompt needs are required up front, like the journal:
-	// resolve, thread-pointer, history, and start. The resolver is
-	// immutable after construction, read directly like every other seam.
-	if a.journal == nil {
-		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no lifecycle journal")
-		a.failRun(emitCtx, msgID, "no lifecycle journal configured", "")
-		return outcomeMessageFailed
+	// Prep runs under the claim: resolve, load and check the thread,
+	// fetch persona and tools, and run any compaction or shake. Every
+	// seam failure here precedes the durable start; the entry stays in
+	// the queue and is marked paused by finish, with a quiet stop when
+	// the claim context was cancelled.
+	prepared, err := a.preparePrompt(claim.ctx, claim.item)
+	if err != nil {
+		return a.prepareFailure(emitCtx, claim, msgID, "prepare prompt", err)
 	}
-	if a.resolveModel == nil {
-		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no model resolver")
-		return a.preStartFailure(emitCtx, claim, msgID, "resolve model", errors.New("no model resolver configured"))
+	if runStopped(claim.ctx) {
+		return a.prepareFailure(emitCtx, claim, msgID, "prepare prompt", claim.ctx.Err())
 	}
-	if a.activeThreadID == nil || a.getAgentThread == nil {
-		a.logger.Error().Str("agent_id", a.state.agentID).Msg("lane has no thread source")
-		return a.preStartFailure(emitCtx, claim, msgID, "resolve active thread", errors.New("no thread source configured"))
-	}
-	// Resolve and read the thread BEFORE the prompt row commits: the
-	// pre-prompt history the input builds from, plus the binding the
-	// check decides against. A checker handoff replaces both reads with
-	// the pair it measured — the same instances, fetched before the
-	// claim, without the prompt (its row commits only at StartItem).
-	var (
-		thread backend.AgentThread
-		cfg    backend.ResolvedModel
-		err    error
-	)
-	if handoff != nil {
-		thread, cfg = handoff.thread, handoff.cfg
-	} else {
-		cfg, err = a.resolveModel(claim.ctx, entry)
-		if err != nil {
-			return a.preStartFailure(emitCtx, claim, msgID, "resolve model", err)
-		}
-		var threadID string
-		threadID, err = a.activeThreadID(claim.ctx, a.state.agentID)
-		if err != nil {
-			return a.preStartFailure(emitCtx, claim, msgID, "resolve active thread", err)
-		}
-		thread, err = a.getAgentThread(claim.ctx, a.state.agentID, threadID)
-		if err != nil {
-			return a.preStartFailure(emitCtx, claim, msgID, "load conversation history", err)
-		}
-	}
-	// The provider credential is a known value for this run: observable
-	// copies redact it exactly, whatever the pattern battery misses.
-	a.setRunAPIKey(cfg.APIKey)
-	// The one protocol check, before any history leaves or any row
-	// changes: a bound thread accepts only its own protocol's models.
-	// The failure settles exactly like any other pre-start failure —
-	// nothing was written, the binding stands, and the item is settled
-	// terminally instead of being left accepted for a restart to
-	// resurrect.
-	if err := checkThreadProtocol(thread.ProviderProtocol, cfg); err != nil {
-		return a.preStartFailure(emitCtx, claim, msgID, "thread protocol", err)
-	}
-	// The replay view, computed once: a call left without a result
-	// stays with Ava's record after it, so the mid-loop cut and the
-	// request agree on one view.
-	replayed := replayView(thread.Messages)
 	// Starting is the first durable step: the execution thread resolves,
-	// the user row commits, and the item is running before any model or
-	// tool work. A prompt that cannot start never reaches the model. A
-	// first prompt on an unbound, effectively empty thread binds its
-	// model's protocol here; the SQL guard inside the backend keeps the
-	// write exact — it never overwrites an existing binding — and the
-	// lane's single worker per agent serializes prompts in-process.
-	bind := promptBind(thread, cfg)
+	// the user row commits, and the pending entry is removed. A prompt
+	// that cannot start never reaches the model. A first prompt on an
+	// unbound, effectively empty thread binds its model's protocol here;
+	// the SQL guard inside the backend keeps the write exact — it never
+	// overwrites an existing binding — and the lane's single worker per
+	// agent serializes prompts in-process.
+	bind := promptBind(prepared.thread, prepared.cfg)
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
 		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, bind)
 	}); err != nil {
-		a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("start item")
-		a.failRun(emitCtx, msgID, "persist item start: "+err.Error(), "")
-		return outcomeMessageFailed
+		return a.prepareFailure(emitCtx, claim, msgID, "start item", fmt.Errorf("persist item start: %w", err))
 	}
 	// The model's input is the pre-prompt history — a call left without
 	// a result carried with Ava's record, never invented as an outcome,
 	// never rerun — plus the incoming prompt exactly once: its row
 	// committed just now, so appending it here is the same single
-	// appearance the handoff path has always had.
+	// appearance the stored row carries.
+	replayed := replayView(prepared.thread.Messages)
 	runInput := replayed
 	runInput = append(runInput, schema.UserAgenticMessage(claim.item.content))
-	bridge, err := createModel(claim.ctx, cfg)
+	bridge, err := createModel(claim.ctx, prepared.cfg)
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build model", err)
 	}
-	// The persona is fetched per run: config edits apply to the next
-	// prompt without lane churn. A missing config or a failed read
-	// fails open — a persona-less answer beats none, unlike the
-	// resolver, where no model means no answer at all — but the tool
-	// call notices section is Ava's, not the agent's: the read failure
-	// still builds the rule-only prompt. The checker's instruction rides
-	// the handoff instead.
-	var instruction string
-	if handoff != nil {
-		instruction = handoff.instruction
-	} else if a.getAgentConfig != nil {
-		cfg, err := a.getAgentConfig(claim.ctx, a.state.agentID)
-		if err != nil {
-			a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).
-				Msg("fetch agent config; run proceeds without persona")
-			instruction = BuildSystemPrompt(nil)
-		} else {
-			instruction = BuildSystemPrompt(cfg)
-		}
-	}
+	instruction := prepared.instruction
 	// The recorder owns this run's replay rows: the native assistant
 	// hook writes call groups, the tool wrapper writes outcomes. Its
 	// window closes on every exit from here — a setup failure must not
 	// leave the recorder accepting rows after the run is over.
 	rec := newRunRecorder(a, msgID, emitCtx)
-	rec.protocol = cfg.ProviderProtocol
+	rec.protocol = prepared.cfg.ProviderProtocol
 	a.setRecorder(rec)
 	defer rec.close()
-	// Tools arrive through their own seam — permissions and global
-	// switches already applied, ready to wrap; the bound backend seam
-	// always includes the internal read tool, so only an unbound seam
-	// runs a tool-less run. A failed read or an unreadable manifest
-	// fails the run. A stop during setup is not a failure.
-	var resolved backend.RunTools
-	if handoff != nil {
-		resolved = handoff.tools
-		// The run's scrubber rides the same resolution, empty toolset
-		// included: known values and implementations come from one
-		// pass, and a tool-less run must not fall back to the pattern
-		// battery over its seam's scrubber.
-		a.setRunScrubber(resolved.Scrubber, cfg.APIKey)
-	} else if a.tools != nil {
-		fetched, err := a.tools(claim.ctx, a.state.agentID)
-		if err != nil {
-			return a.setupFailure(emitCtx, claim, msgID, "resolve tools", err)
-		}
-		resolved = fetched
-		// The run's scrubber rides the same resolution, empty toolset
-		// included: known values and implementations come from one
-		// pass, and a tool-less run must not fall back to the pattern
-		// battery over its seam's scrubber.
-		a.setRunScrubber(resolved.Scrubber, cfg.APIKey)
-	}
-	// The MCP section follows the tools that resolved it. The checker's
-	// handoff already baked the section into the instruction it
-	// measured, so only the fresh path appends it here.
-	if handoff == nil {
-		instruction = appendMcpServers(instruction, resolved.Servers)
-	}
+	resolved := prepared.tools
 	var runTools []tool.BaseTool
 	if len(resolved.Impls) > 0 {
 		var err error
@@ -610,7 +503,7 @@ func (a *UserAgent) processRun(claim *runClaim, handoff *prePromptHandoff) runOu
 	// compacts through the rolling fallback. The run's tool infos ride
 	// the same resolution — no refetch at any checkpoint.
 	mlc := &midLoopCompactor{
-		lane: a, itemID: msgID, cfg: cfg, emitCtx: emitCtx,
+		lane: a, itemID: msgID, cfg: prepared.cfg, emitCtx: emitCtx,
 		instruction: instruction, toolInfos: resolved.Infos, scrub: resolved.Scrubber,
 		olderMessages:      replayed,
 		olderIsSummaryOnly: len(replayed) == 1 && summarySeed(replayed[0]),
@@ -735,8 +628,8 @@ func summarySeed(msg *schema.AgenticMessage) bool {
 // setupFailure classifies a failure after the durable start: the item
 // is running, so the message-level failure settles durably — and when
 // even that write fails, the outcome is unrecorded and the lane halts.
-// An intentional cancel (a send-now reservation landing before the
-// first token) is a stop, not a failure.
+// An intentional cancel (Stop or Send now before the first token) is a
+// stop, not a failure.
 func (a *UserAgent) setupFailure(emitCtx context.Context, claim *runClaim, msgID, site string, err error) runOutcome {
 	if runStopped(claim.ctx) {
 		return a.finishInterrupted(emitCtx, msgID, &strings.Builder{})
@@ -748,16 +641,19 @@ func (a *UserAgent) setupFailure(emitCtx context.Context, claim *runClaim, msgID
 	return outcomeTerminalUnrecorded
 }
 
-// preStartFailure settles a failure that precedes the durable start.
-// The item is settled terminally — never left accepted, where a
-// restart would resurrect a prompt the model can never serve — with
-// one item_finished event and no thread row: nothing was written, the
-// binding stands, and the transient error frame carries the cause.
-// A settlement that cannot commit halts the lane like any unrecorded
-// terminal outcome. A stop here is the quiet stop: the prompt never
-// ran, so it stays queued exactly as a crash between the two would
-// leave it.
-func (a *UserAgent) preStartFailure(emitCtx context.Context, claim *runClaim, msgID, site string, err error) runOutcome {
+// prepareFailure handles any failure before the item's durable start.
+// Nothing was written, so the entry stays in the queue and finish marks
+// it paused (and stamps same-model queued entries); the failure is
+// reported transiently. A stop here is quiet: the entry is marked
+// queued again and nothing is emitted.
+func (a *UserAgent) prepareFailure(emitCtx context.Context, claim *runClaim, msgID, site string, err error) runOutcome {
+	return a.prepareFailureWithMessage(emitCtx, claim, msgID, site, err.Error(), err)
+}
+
+// prepareFailureWithMessage is prepareFailure with a fixed user-facing
+// message and the underlying cause logged separately, so one failure
+// emits one scrubbed cause line and the intended bubble.
+func (a *UserAgent) prepareFailureWithMessage(emitCtx context.Context, claim *runClaim, msgID, site, message string, cause error) runOutcome {
 	if runStopped(claim.ctx) {
 		// The run never started: retire the replay state so a device
 		// synchronizing while the worker moves on is not handed a
@@ -765,18 +661,9 @@ func (a *UserAgent) preStartFailure(emitCtx context.Context, claim *runClaim, ms
 		a.clearRunPrefix()
 		return outcomeStopped
 	}
-	a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg(site)
-	message := a.scrubCopy(err.Error())
-	if a.journal != nil {
-		if jerr := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-			return a.journal.FailUnstartedItem(emitCtx, a.state.agentID, msgID, message)
-		}); jerr != nil {
-			a.logger.Warn().Str("error", a.scrubCopy(jerr.Error())).Str("agent_id", a.state.agentID).Msg("persist item outcome")
-			a.emitError(emitCtx, message, "", msgID)
-			return outcomeTerminalUnrecorded
-		}
-	}
-	a.emitError(emitCtx, message, "", msgID)
+	a.logger.Error().Str("error", a.scrubCopy(cause.Error())).Str("agent_id", a.state.agentID).Msg(site)
+	a.state.markFailureBoundary()
+	a.emitError(emitCtx, a.scrubCopy(message), "", msgID)
 	return outcomeMessageFailed
 }
 

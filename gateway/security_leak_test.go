@@ -329,6 +329,7 @@ func driveLeakRun(t *testing.T, p *leakPipeline, content string) leakRun {
 		"type":     "prompt",
 		"agent_id": p.agentID,
 		"data": map[string]any{
+			"item_id": newItemID(),
 			"content": content,
 			"model":   map[string]string{"id": p.entry.ID, "provider_id": p.entry.ProviderID},
 		},

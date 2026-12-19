@@ -66,6 +66,31 @@ func TestGetAnswersServerWithPersistedTools(t *testing.T) {
 	}
 }
 
+// The stored initialize reply rides the GET: the installed page shows it.
+func TestGetAnswersStoredInstructions(t *testing.T) {
+	queries, id := byIDStore(t)
+	const text = "Use the echo tool.\nSecond line."
+	if err := queries.SetMcpServerInstructions(t.Context(), db.SetMcpServerInstructionsParams{
+		Instructions: text, ID: id,
+	}); err != nil {
+		t.Fatalf("store instructions: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/mcp/servers/"+id, nil)
+	req.SetPathValue("id", id)
+	rec := httptest.NewRecorder()
+	if err := Get(queries)(rec, req); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	var out apitypes.GetMcpServerResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Server.Instructions != text {
+		t.Fatalf("instructions = %q, want %q", out.Server.Instructions, text)
+	}
+}
+
 func TestGetUnknownServerIs404(t *testing.T) {
 	queries := db.New(testdb.Open(t, true))
 

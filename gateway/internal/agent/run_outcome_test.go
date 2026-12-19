@@ -74,7 +74,7 @@ func TestStreamOutcomesOtherThanCompletedFailTheRun(t *testing.T) {
 				"a non-completed response records no assistant turn")
 			states := itemStates(t, b.sqlDB, agentID)
 			require.Equal(t, apitypes.ItemFailed, states[itemID])
-			require.Equal(t, "accepted", states[behind], "the failure pauses the queue")
+			require.Equal(t, "accepted", states[behind], "the queued same-model prompt is paused in the runtime queue")
 		})
 	}
 }

@@ -106,7 +106,11 @@ func (a *UserAgent) failRun(ctx context.Context, msgID, message, toolName string
 			}}
 		}
 		err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-			return a.journal.FinishItem(ctx, a.state.agentID, msgID, apitypes.ItemFailed, "", drafts)
+			batch, err := a.journal.FinishItem(ctx, a.state.agentID, msgID, apitypes.ItemFailed, "", drafts)
+			if err == nil && toolName == "" {
+				a.state.markFailureBoundaryLocked()
+			}
+			return batch, err
 		})
 		if err == nil {
 			a.clearRunPrefix()

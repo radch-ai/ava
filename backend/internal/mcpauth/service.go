@@ -34,7 +34,7 @@ const (
 
 // Flow errors: static text; the API layer maps them to answers.
 var (
-	ErrNoTarget       = errors.New("Provide exactly one of catalogName, serverId or request")
+	ErrNoTarget       = errors.New("provide exactly one of catalogName, serverId or request")
 	ErrTargetNotFound = errors.New("the server or catalog entry was not found")
 	ErrNoEndpoint     = errors.New("this entry has no HTTP endpoint a sign-in can use; add it manually")
 	ErrNoOAuth        = errors.New("this server does not advertise OAuth sign-in")
@@ -616,8 +616,8 @@ func (s *Service) resolveTarget(ctx context.Context, catalogName, serverID strin
 	if u, err := url.Parse(tpl.Remote.URL); err == nil && u.Scheme == "http" && !plain {
 		return Target{}, ErrNoEndpoint
 	}
-	// The catalog's own name, as given: the entry's title, else its
-	// registry name — the template carries exactly that choice.
+	// The catalog's own name, as given: the template carries the entry's
+	// title, else its curated featured title, else its registry name.
 	name := tpl.InstallName
 	if strings.TrimSpace(name) == "" {
 		name = catalogName

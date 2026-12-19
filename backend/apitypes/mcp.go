@@ -36,6 +36,9 @@ type McpServer struct {
 	// ownership, never connection health.
 	AuthMode  string  `json:"authMode"`
 	LastError *string `json:"lastError,omitempty"`
+	// Instructions is the scrubbed text the server sent in its initialize
+	// reply, as stored; absent when the server publishes none.
+	Instructions string `json:"instructions,omitempty"`
 	// Catalog is the display metadata of the catalog entry this server
 	// was installed from; absent for manual or legacy installs.
 	Catalog *CatalogServerDetail `json:"catalog,omitempty"`

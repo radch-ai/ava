@@ -24,9 +24,10 @@ func TestUserAgent_SubmitAdmitsAndRunsWorker(t *testing.T) {
 			},
 		})
 
-	id, err := mgr.Submit("agent-start-test", "test message", &apitypes.ModelEntry{ID: "gpt-4o"}, "")
+	id := newItemID()
+	err := mgr.Submit("agent-start-test", id, "test message", &apitypes.ModelEntry{ID: "gpt-4o"}, "")
 	require.NoError(t, err)
-	require.NotEmpty(t, id, "admission returns the item's stable id")
+	require.NotEmpty(t, id, "admission uses the caller's item id")
 
 	// The worker exists to run the queue.
 	require.NotNil(t, agent.Worker(mgr, "agent-start-test"))
@@ -51,7 +52,7 @@ func TestUserAgent_ConcurrentSubmit(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range numMessagesPerGoroutine {
-				_, _ = mgr.Submit("agent-concurrent-test", "concurrent message", nil, "")
+				_ = mgr.Submit("agent-concurrent-test", newItemID(), "concurrent message", nil, "")
 			}
 		}()
 	}
@@ -62,14 +63,14 @@ func TestUserAgent_StatusReportsQueue(t *testing.T) {
 	mgr := newJournaledManager(t,
 		&agent.UserAgentManagerOptions{GetAgentThread: emptyThread})
 
-	_, err := mgr.Submit("agent-status-test", "test", &apitypes.ModelEntry{ID: "gpt-4o"}, "")
+	err := mgr.Submit("agent-status-test", newItemID(), "test", &apitypes.ModelEntry{ID: "gpt-4o"}, "")
 	require.NoError(t, err)
 
 	require.True(t, agent.LaneStatus(mgr, "agent-status-test").Active)
 
-	// The worker claims asynchronously: whatever raced, the queue
-	// ends up empty once the item runs.
+	// The run cannot resolve a model, so the entry stays in the queue
+	// paused for recovery rather than disappearing.
 	require.Eventually(t, func() bool {
-		return agent.QueueLen(mgr, "agent-status-test") == 0
-	}, 5*time.Second, 10*time.Millisecond, "the submitted item never left the queue")
+		return agent.QueueLen(mgr, "agent-status-test") == 1
+	}, 5*time.Second, 10*time.Millisecond, "the failed entry stayed in the queue paused")
 }

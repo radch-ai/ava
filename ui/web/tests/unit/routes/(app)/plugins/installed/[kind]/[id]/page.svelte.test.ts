@@ -1,3 +1,4 @@
+import '#app.css'
 import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
@@ -378,6 +379,106 @@ describe('installed MCP page', () => {
 			.element(page.getByRole('link', { name: 'Open Source in a new tab' }))
 			.not.toBeInTheDocument()
 	})
+
+	const INSTRUCTIONS =
+		'Use the note tools for anything stored in Notes MCP.\n- Search before you read.'
+
+	it('shows the server instructions between the switch section and the Tools heading', async () => {
+		renderMcp({ server: { ...server, instructions: INSTRUCTIONS } })
+
+		const heading = await page
+			.getByRole('heading', { name: 'Server instructions', level: 2 })
+			.element()
+		await expect
+			.element(
+				page.getByText("Sent with every run that has this server's tools.")
+			)
+			.toBeVisible()
+		// The whole text, its line break included.
+		expect(
+			(await page.getByText('Search before you read.').element()).textContent
+		).toBe(INSTRUCTIONS)
+
+		const gate = await page
+			.getByRole('heading', { name: 'Server availability', level: 2 })
+			.element()
+		const tools = await page
+			.getByRole('heading', { name: /^Tools\s*\(2\)$/ })
+			.element()
+		expect(
+			gate.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING
+		).toBeTruthy()
+		expect(
+			heading.compareDocumentPosition(tools) & Node.DOCUMENT_POSITION_FOLLOWING
+		).toBeTruthy()
+	})
+
+	it('keeps the line breaks and indentation of the instructions', async () => {
+		const indented = 'Search before you read.\n    Start with the newest note.'
+		renderMcp({ server: { ...server, instructions: indented } })
+
+		const style = getComputedStyle(
+			await page.getByText('Start with the newest note.').element()
+		)
+		expect(style.whiteSpace).toBe('pre-wrap')
+		expect(style.overflowWrap).toBe('break-word')
+	})
+
+	it('shows markup in the instructions as text, never as elements', async () => {
+		renderMcp({
+			server: {
+				...server,
+				instructions: '<a href="https://evil.test">read this</a>'
+			}
+		})
+
+		await expect
+			.element(page.getByText('<a href="https://evil.test">read this</a>'))
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('link', { name: 'read this' }))
+			.not.toBeInTheDocument()
+	})
+
+	it.each([
+		['absent', undefined],
+		['empty', '']
+	])(
+		'states that the server publishes no instructions (%s)',
+		async (_, instructions) => {
+			renderMcp({ server: { ...server, instructions } })
+
+			await expect
+				.element(
+					page.getByText('This server publishes no instructions for the model.')
+				)
+				.toBeVisible()
+			await expect
+				.element(page.getByText(/^Sent with every run/))
+				.not.toBeInTheDocument()
+		}
+	)
+
+	const CUT_LINE =
+		'The model receives only the first 4,096 characters of these instructions.'
+
+	it.each([
+		['4,096 code points', 'a'.repeat(4096), false],
+		['4,097 code points', `${'a'.repeat(4096)}b`, true],
+		// 4,098 UTF-16 units, 2,049 code points: the gateway counts code points.
+		['2,049 two-unit characters', '😀'.repeat(2049), false]
+	])(
+		'adds the cut line only past the cut (%s)',
+		async (_, instructions, cut) => {
+			renderMcp({ server: { ...server, instructions } })
+
+			if (cut) {
+				await expect.element(page.getByText(CUT_LINE)).toBeVisible()
+			} else {
+				await expect.element(page.getByText(CUT_LINE)).not.toBeInTheDocument()
+			}
+		}
+	)
 })
 
 describe('definition inspection', () => {
@@ -520,6 +621,14 @@ describe('installed built-in page', () => {
 		await vi.waitFor(() =>
 			expect(invalidate).toHaveBeenCalledWith('plugins:sidebar')
 		)
+	})
+
+	it('offers no server instructions section', async () => {
+		renderBuiltin()
+
+		await expect
+			.element(page.getByRole('heading', { name: 'Server instructions' }))
+			.not.toBeInTheDocument()
 	})
 })
 

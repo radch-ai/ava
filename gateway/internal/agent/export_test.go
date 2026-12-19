@@ -43,13 +43,19 @@ func LaneStatus(m *UserAgentManager, agentID string) wstypes.LaneStatus {
 	return w.LaneStatus()
 }
 
-// QueueLen reports one agent's waiting work: the FIFO plus the reserved
-// slot, excluding the active item.
+// QueueLen reports one agent's wait-list entries: queued and paused
+// entries, excluding the preparing entry.
 func QueueLen(m *UserAgentManager, agentID string) int {
 	s := m.state(agentID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.pending) + s.nextSlotCount()
+	n := 0
+	for _, it := range s.pending {
+		if it.status != statusPreparing {
+			n++
+		}
+	}
+	return n
 }
 
 // Subscribe attaches a connection to one agent's feed without replay —

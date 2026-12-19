@@ -110,10 +110,9 @@ func TestNewThreadStartsUnboundAndRebinds(t *testing.T) {
 	require.Equal(t, "openai", protocolOf(t, b.sqlDB, "agent-rebind", "agent-rebind-t1").String)
 
 	// The switch itself binds nothing; the new thread starts NULL.
-	cmdID, err := mgr.Submit("agent-rebind", "/new", nil, wstypes.QueueItemKindNewThread)
-	require.NoError(t, err)
+	cmdID := newItemID()
+	require.NoError(t, mgr.Submit("agent-rebind", cmdID, "/new", nil, wstypes.QueueItemKindNewThread))
 	switched := readUntilCommandCompleted(t, c)
-	_ = cmdID
 	require.NotNil(t, switched)
 	fresh := switched.ThreadID
 	require.Equal(t, "agent-rebind-t1", switched.PreviousThreadID)

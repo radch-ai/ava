@@ -18,7 +18,9 @@
 		onsubmit,
 		oninterrupt,
 		working = false,
-		blocked = false
+		editing = false,
+		blocked = false,
+		value = $bindable('')
 	}: {
 		/** Resolves when the gateway accepted the prompt — or left the
 		 * outcome unconfirmed, which resolves too: the queue snapshot is
@@ -27,12 +29,17 @@
 		onsubmit?: (text: string) => Promise<void>
 		oninterrupt?: () => void
 		working?: boolean
+		/** Editing a queued entry keeps the Send control available even
+		 * while the lane is running. */
+		editing?: boolean
 		/** Submissions are blocked while the lane is not synchronized:
 		 * the gateway would reject them anyway; the composer says why. */
 		blocked?: boolean
+		/** The composer draft, bindable so the page can load queue content
+		 * into it for an edit. */
+		value?: string
 	} = $props()
 
-	let input = $state('')
 	let submitting = $state(false)
 	let submitError = $state<string | null>(null)
 	// The draft an Escape dismissed completion for: any other draft
@@ -40,17 +47,17 @@
 	let dismissedFor = $state<string | null>(null)
 	let textareaRef = $state<HTMLTextAreaElement | null>(null)
 	let isSendButtonDisabled = $derived(
-		input.trim() === '' || submitting || blocked
+		value.trim() === '' || submitting || blocked
 	)
 
 	/** The rows the draft still completes, first match on top. A
 	 * fully typed command has nothing left to complete, so Enter
 	 * submits it. */
 	const suggestions = $derived.by(() => {
-		if (dismissedFor === input) return []
-		if (!input.startsWith('/') || /\s/.test(input)) return []
+		if (dismissedFor === value) return []
+		if (!value.startsWith('/') || /\s/.test(value)) return []
 		return COMMANDS.filter(
-			(command) => command.name.startsWith(input) && command.name !== input
+			(command) => command.name.startsWith(value) && command.name !== value
 		)
 	})
 
@@ -62,7 +69,7 @@
 	)
 
 	function acceptSuggestion(name: string) {
-		input = name
+		value = name
 		cursor = -1
 	}
 
@@ -91,7 +98,7 @@
 			return
 		}
 		if (event.key === 'Escape' && suggestions.length > 0) {
-			dismissedFor = input
+			dismissedFor = value
 			cursor = -1
 			return
 		}
@@ -102,7 +109,7 @@
 
 	async function handleSubmit(e: KeyboardEvent | MouseEvent) {
 		e.preventDefault()
-		const text = input.trim()
+		const text = value.trim()
 		if (!text || submitting || blocked) {
 			return
 		}
@@ -112,8 +119,8 @@
 			await onsubmit?.(text)
 			// Accepted: only now does the draft leave the composer —
 			// whatever the user typed while waiting stays theirs.
-			if (input.trim() === text) {
-				input = ''
+			if (value.trim() === text) {
+				value = ''
 			}
 		} catch (err) {
 			submitError = err instanceof Error ? err.message : 'submission failed'
@@ -140,7 +147,7 @@
 	maximum height and scrolls past it. -->
 	<Popover.Root open={suggestions.length > 0}>
 		<Textarea
-			bind:value={input}
+			bind:value
 			bind:ref={textareaRef}
 			onkeydown={handleKeydown}
 			placeholder="Enter your query!"
@@ -177,29 +184,32 @@
 				</Command.List>
 			</Command.Root>
 		</Popover.Content>
-		{#if working}
-			<Button
-				size="icon"
-				variant="ghost"
-				aria-label="Stop"
-				class="mb-[2.5px] size-9 shrink-0 cursor-pointer rounded-full"
-				onclick={handleStop}
-			>
-				<CircleStop
-					class="[&_circle]:fill-destructive [&_circle]:stroke-destructive [&_rect]:fill-primary-foreground [&_rect]:stroke-primary-foreground size-9 animate-pulse"
-				/>
-			</Button>
-		{:else}
-			<Button
-				size="icon"
-				aria-label={submitting ? 'Sending' : 'Send'}
-				class="mb-[2.5px] size-9 shrink-0 cursor-pointer rounded-full"
-				disabled={isSendButtonDisabled}
-				onclick={handleSubmit}
-			>
-				<ArrowUp class="size-5" />
-			</Button>
-		{/if}
+		<div class="mb-[2.5px] flex shrink-0 items-center gap-1">
+			{#if working}
+				<Button
+					size="icon"
+					variant="ghost"
+					aria-label="Stop"
+					class="size-9 shrink-0 cursor-pointer rounded-full"
+					onclick={handleStop}
+				>
+					<CircleStop
+						class="[&_circle]:fill-destructive [&_circle]:stroke-destructive [&_rect]:fill-primary-foreground [&_rect]:stroke-primary-foreground size-9 animate-pulse"
+					/>
+				</Button>
+			{/if}
+			{#if !working || editing}
+				<Button
+					size="icon"
+					aria-label={submitting ? 'Sending' : 'Send'}
+					class="size-9 shrink-0 cursor-pointer rounded-full"
+					disabled={isSendButtonDisabled}
+					onclick={handleSubmit}
+				>
+					<ArrowUp class="size-5" />
+				</Button>
+			{/if}
+		</div>
 	</Popover.Root>
 </div>
 

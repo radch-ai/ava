@@ -307,12 +307,18 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 			return true
 		}
 
-		// answer replies to one prompt or send_now on the requesting
-		// connection; false means the reply itself failed, so the
-		// handler ends — nothing else may ride a socket that cannot
-		// answer its own admission frames.
-		answer := func(agentID, requestID, itemID string, queueErr error) bool {
-			if rerr := replyQueueResult(ctx, conn, agentID, requestID, itemID, queueErr); rerr != nil {
+		// answer replies to one mutating frame on the requesting
+		// connection, correlated by the frame's item_id; false means the
+		// reply itself failed, so the handler ends — nothing else may
+		// ride a socket that cannot answer its own mutation frames.
+		answer := func(agentID, itemID string, queueErr error) bool {
+			var rerr error
+			if synced {
+				rerr = mgr.ReplyQueueResult(agentID, connID, itemID, queueErr)
+			} else {
+				rerr = replyQueueResult(ctx, conn, agentID, itemID, queueErr)
+			}
+			if rerr != nil {
 				logger.Warn().Err(rerr).Msg("failed to send queue_result event")
 				return false
 			}
@@ -353,18 +359,22 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 				}
 				if !synced {
 					logger.Warn().Str("agent_id", env.AgentID).Msg("prompt before synchronization")
-					if !answer(env.AgentID, msg.RequestID, "", errNotSynchronized) {
+					if !answer(env.AgentID, msg.ItemID, errNotSynchronized) {
 						return
 					}
 					continue
 				}
-				// Admission validates content before anything binds or
-				// mutates: empty-after-trim and over-length prompts are
-				// answered through queue_result and dropped.
+				// For the bound agent, admission validates content before
+				// anything mutates: empty-after-trim and over-length prompts
+				// are answered through queue_result and dropped.
+				if !bindAgent(&joinedAgent, env.AgentID) {
+					logger.Warn().Str("agent_id", env.AgentID).Msg("connection already bound to another agent")
+					continue
+				}
 				content := strings.TrimSpace(msg.Content)
 				if reject := validatePromptContent(msg.Content, content); reject != nil {
 					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("prompt rejected")
-					if !answer(env.AgentID, msg.RequestID, "", reject) {
+					if !answer(env.AgentID, msg.ItemID, reject) {
 						return
 					}
 					continue
@@ -375,13 +385,17 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 				kind, reject := classifySubmission(content)
 				if reject != nil {
 					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("command rejected")
-					if !answer(env.AgentID, msg.RequestID, "", reject) {
+					if !answer(env.AgentID, msg.ItemID, reject) {
 						return
 					}
 					continue
 				}
-				if !bindAgent(&joinedAgent, env.AgentID) {
-					logger.Warn().Str("agent_id", env.AgentID).Msg("connection already bound to another agent")
+				itemID, reject := parseItemID(msg.ItemID)
+				if reject != nil {
+					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("item id rejected")
+					if !answer(env.AgentID, msg.ItemID, reject) {
+						return
+					}
 					continue
 				}
 				// Admit into the agent's queue: the journal commits the
@@ -396,16 +410,15 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 				}
 				logger.Info().
 					Str("agent_id", env.AgentID).
+					Str("item_id", itemID).
 					Str("model", modelID).
 					Str("provider_id", providerID).
 					Int("content_len", len(content)).
 					Msg("prompt received over ws")
-				itemID, err := mgr.Submit(env.AgentID, content, entry, kind)
-				if !answer(env.AgentID, msg.RequestID, itemID, err) {
+				if err := mgr.Submit(env.AgentID, itemID, content, entry, kind); !answer(env.AgentID, msg.ItemID, err) {
 					return
-				}
-				if err != nil {
-					logger.Warn().Err(err).Str("agent_id", env.AgentID).Msg("queue admission rejected")
+				} else if err != nil {
+					logger.Warn().Err(err).Str("agent_id", env.AgentID).Str("item_id", itemID).Msg("queue admission rejected")
 				}
 			case wstypes.EnvelopeTypeSendNow:
 				var msg wstypes.SendNowMessage
@@ -415,7 +428,7 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 				}
 				if !synced {
 					logger.Warn().Str("agent_id", env.AgentID).Msg("send_now before synchronization")
-					if !answer(env.AgentID, msg.RequestID, "", errNotSynchronized) {
+					if !answer(env.AgentID, msg.ItemID, errNotSynchronized) {
 						return
 					}
 					continue
@@ -424,16 +437,98 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 					logger.Warn().Str("agent_id", env.AgentID).Msg("connection already bound to another agent")
 					continue
 				}
+				itemID, reject := parseItemID(msg.ItemID)
+				if reject != nil {
+					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("send_now item id rejected")
+					if !answer(env.AgentID, msg.ItemID, reject) {
+						return
+					}
+					continue
+				}
+				if err := mgr.SendNow(env.AgentID, itemID); !answer(env.AgentID, msg.ItemID, err) {
+					return
+				} else if err != nil {
+					logger.Warn().Err(err).Str("agent_id", env.AgentID).Str("item_id", itemID).Msg("send_now rejected")
+				}
+			case wstypes.EnvelopeTypeEditBegin:
+				var msg wstypes.EditBeginMessage
+				if err := json.Unmarshal(env.Data, &msg); err != nil {
+					logger.Warn().Err(err).Msg("malformed edit_begin message")
+					continue
+				}
+				if !synced {
+					logger.Warn().Str("agent_id", env.AgentID).Msg("edit_begin before synchronization")
+					if !answer(env.AgentID, msg.ItemID, errNotSynchronized) {
+						return
+					}
+					continue
+				}
+				if !bindAgent(&joinedAgent, env.AgentID) {
+					logger.Warn().Str("agent_id", env.AgentID).Msg("connection already bound to another agent")
+					continue
+				}
+				itemID, reject := parseItemID(msg.ItemID)
+				if reject != nil {
+					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("edit_begin item id rejected")
+					if !answer(env.AgentID, msg.ItemID, reject) {
+						return
+					}
+					continue
+				}
+				if err := mgr.EditBegin(env.AgentID, itemID); !answer(env.AgentID, msg.ItemID, err) {
+					return
+				} else if err != nil {
+					logger.Warn().Err(err).Str("agent_id", env.AgentID).Str("item_id", itemID).Msg("edit_begin rejected")
+				}
+			case wstypes.EnvelopeTypeEditUpdate:
+				var msg wstypes.EditUpdateMessage
+				if err := json.Unmarshal(env.Data, &msg); err != nil {
+					logger.Warn().Err(err).Msg("malformed edit_update message")
+					continue
+				}
+				if !synced {
+					logger.Warn().Str("agent_id", env.AgentID).Msg("edit_update before synchronization")
+					if !answer(env.AgentID, msg.ItemID, errNotSynchronized) {
+						return
+					}
+					continue
+				}
+				if !bindAgent(&joinedAgent, env.AgentID) {
+					logger.Warn().Str("agent_id", env.AgentID).Msg("connection already bound to another agent")
+					continue
+				}
+				content := strings.TrimSpace(msg.Content)
+				if reject := validatePromptContent(msg.Content, content); reject != nil {
+					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("edit_update content rejected")
+					if !answer(env.AgentID, msg.ItemID, reject) {
+						return
+					}
+					continue
+				}
+				kind, reject := classifySubmission(content)
+				if reject != nil {
+					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("edit_update command rejected")
+					if !answer(env.AgentID, msg.ItemID, reject) {
+						return
+					}
+					continue
+				}
+				itemID, reject := parseItemID(msg.ItemID)
+				if reject != nil {
+					logger.Warn().Err(reject).Str("agent_id", env.AgentID).Msg("edit_update item id rejected")
+					if !answer(env.AgentID, msg.ItemID, reject) {
+						return
+					}
+					continue
+				}
 				var entry *apitypes.ModelEntry
 				if msg.Model != nil {
 					entry = &apitypes.ModelEntry{ID: msg.Model.ID, ProviderID: msg.Model.ProviderID}
 				}
-				itemID, err := mgr.SendNow(env.AgentID, msg.ItemID, entry)
-				if !answer(env.AgentID, msg.RequestID, itemID, err) {
+				if err := mgr.EditUpdate(env.AgentID, itemID, content, kind, entry); !answer(env.AgentID, msg.ItemID, err) {
 					return
-				}
-				if err != nil {
-					logger.Warn().Err(err).Str("item_id", msg.ItemID).Msg("send_now rejected")
+				} else if err != nil {
+					logger.Warn().Err(err).Str("agent_id", env.AgentID).Str("item_id", itemID).Msg("edit_update rejected")
 				}
 			case wstypes.EnvelopeTypeSync:
 				// One conversation per socket: the sync frame binds its
@@ -522,11 +617,22 @@ const maxPromptBytes = 64 << 10
 var (
 	errPromptEmpty   = errors.New("prompt is empty")
 	errPromptTooLong = errors.New("prompt is too long")
+	errItemIDInvalid = errors.New("item_id must be a UUID")
 	// errNotSynchronized answers a mutation from a peer that has not
 	// finished recovery: it cannot act on a conversation it has not
 	// yet seen.
 	errNotSynchronized = errors.New("not synchronized; retry once the connection is live")
 )
+
+// parseItemID validates one client-minted item id and returns it only
+// in canonical hyphenated lowercase UUID form.
+func parseItemID(raw string) (string, error) {
+	itemID, err := uuid.Parse(raw)
+	if err != nil || itemID.String() != raw {
+		return "", errItemIDInvalid
+	}
+	return itemID.String(), nil
+}
 
 // errCommandArguments rejects a recognized command carrying extra
 // text: a command is the whole submission or it is an ordinary
@@ -589,16 +695,15 @@ func validatePromptContent(raw, trimmed string) error {
 	return nil
 }
 
-// replyQueueResult answers one prompt or send_now frame on the
-// requesting connection. Admission rejections carry a user-facing
-// reason and change no queue state.
-func replyQueueResult(ctx context.Context, conn *websocket.Conn, agentID, requestID, itemID string, queueErr error) error {
-	ev := wstypes.QueueResultEvent{RequestID: requestID}
+// replyQueueResult answers one unsynchronized mutating frame directly on
+// the requesting connection, echoing the item id as received. Rejections
+// carry a user-facing reason and change no queue state.
+func replyQueueResult(ctx context.Context, conn *websocket.Conn, agentID, itemID string, queueErr error) error {
+	ev := wstypes.QueueResultEvent{ItemID: itemID}
 	if queueErr != nil {
 		ev.Error = queueErr.Error()
 	} else {
 		ev.Accepted = true
-		ev.ItemID = itemID
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

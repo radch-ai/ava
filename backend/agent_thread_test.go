@@ -700,51 +700,120 @@ func TestThreadMessagesRejectCorruptShapes(t *testing.T) {
 	}
 }
 
-// FailUnstartedItem settles an accepted row terminally with no thread
-// row; a started row is refused, so a racing settlement never overwrites
-// a real start.
-func TestFailUnstartedItemSettlesAcceptedOnly(t *testing.T) {
+// A duplicate item id is rejected through the durable primary key with
+// a clean user-facing error.
+func TestAcceptItemRejectsDuplicateIDWithUserError(t *testing.T) {
 	sqlDB, _, svc := resolverDB(t, nil)
-	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "unstarted", Name: "Unstarted", Icon: "globe"})
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "dup-item", Name: "Dup Item", Icon: "globe"})
 	ctx := context.Background()
 
-	if _, err := svc.AcceptItem(ctx, "unstarted", "item-u", "hello", "prompt", nil); err != nil {
+	if _, err := svc.AcceptItem(ctx, "dup-item", "item-dup", "first", "prompt", nil); err != nil {
+		t.Fatalf("first AcceptItem: %v", err)
+	}
+	if _, err := svc.AcceptItem(ctx, "dup-item", "item-dup", "second", "prompt", nil); err == nil ||
+		err.Error() != "item id is already in use" {
+		t.Fatalf("duplicate AcceptItem error = %v, want item id is already in use", err)
+	}
+	var content, state string
+	if err := sqlDB.QueryRow(
+		`SELECT content, state FROM queue_items WHERE agent_id = 'dup-item' AND id = 'item-dup'`,
+	).Scan(&content, &state); err != nil {
+		t.Fatalf("read queue item: %v", err)
+	}
+	if content != "first" || state != "accepted" {
+		t.Fatalf("queue item = %q/%q, want first accepted", content, state)
+	}
+}
+
+// A client-minted item id also cannot reuse a stored thread message row
+// id: live stream keys share the item id, so a collision would hide the
+// stored row behind the streamed answer.
+func TestAcceptItemRejectsStoredMessageIDCollision(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "row-id", Name: "Row ID", Icon: "globe"})
+	ctx := context.Background()
+
+	if _, err := svc.AcceptItem(ctx, "row-id", "source-item", "hello", "prompt", nil); err != nil {
+		t.Fatalf("AcceptItem source: %v", err)
+	}
+	start, _, err := svc.StartItem(ctx, "row-id", "source-item", nil)
+	if err != nil {
+		t.Fatalf("StartItem source: %v", err)
+	}
+	if start.UserMessageID == "" {
+		t.Fatal("StartItem wrote no user row")
+	}
+	if _, err := svc.AcceptItem(ctx, "row-id", start.UserMessageID, "collision", "prompt", nil); err == nil ||
+		err.Error() != "item id is already in use" {
+		t.Fatalf("AcceptItem with stored row id error = %v, want item id is already in use", err)
+	}
+}
+
+// Stored message row ids are scoped to the agent's own conversation: an
+// item id matching another agent's row does not collide in this agent's
+// queue or thread history.
+func TestAcceptItemAllowsStoredMessageIDCollisionFromAnotherAgent(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "row-id", Name: "Row ID", Icon: "globe"})
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "other-agent", Name: "Other", Icon: "globe"})
+	ctx := context.Background()
+
+	userMsgID := startedItem(t, svc, "row-id", "source-item", "hello")
+	if _, err := svc.AcceptItem(ctx, "other-agent", userMsgID, "cross-agent", "prompt", nil); err != nil {
+		t.Fatalf("AcceptItem cross-agent stored row id collision = %v, want accepted", err)
+	}
+}
+
+// UpdateAcceptedItem replaces the accepted row's content/kind/model before
+// start; the start event and user row observe the edited prompt, and a
+// second update after start is refused.
+func TestUpdateAcceptedItemReplacesAcceptedRow(t *testing.T) {
+	sqlDB, _, svc := resolverDB(t, nil)
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{ID: "edit-item", Name: "Edit Item", Icon: "globe"})
+	ctx := context.Background()
+
+	if _, err := svc.AcceptItem(ctx, "edit-item", "item-edit", "before", "prompt", nil); err != nil {
 		t.Fatalf("AcceptItem: %v", err)
 	}
-	batch, err := svc.FailUnstartedItem(ctx, "unstarted", "item-u", "no model")
-	if err != nil {
-		t.Fatalf("FailUnstartedItem: %v", err)
+	model := &apitypes.ModelEntry{ID: "m2", ProviderID: "p2"}
+	if err := svc.UpdateAcceptedItem(ctx, "edit-item", "item-edit", "after", "new_thread", model); err != nil {
+		t.Fatalf("UpdateAcceptedItem: %v", err)
 	}
-	if batch == nil || len(batch.Events) != 1 || batch.Events[0].Kind != apitypes.LifecycleItemFinished {
-		t.Fatalf("batch = %+v, want one item_finished event", batch)
+	var content, kind, state, modelJSON string
+	readRow := func() {
+		t.Helper()
+		if err := sqlDB.QueryRow(
+			`SELECT content, kind, state, model FROM queue_items WHERE agent_id = 'edit-item' AND id = 'item-edit'`,
+		).Scan(&content, &kind, &state, &modelJSON); err != nil {
+			t.Fatalf("read queue item: %v", err)
+		}
 	}
-	event := batch.Events[0]
-	if event.Outcome != apitypes.ItemFailed || event.Content != "hello" || event.Reason != "no model" || event.Model != nil {
-		t.Fatalf("event = %+v, want failed/hello/no model and no selection", event)
+	readRow()
+	if content != "after" || kind != "new_thread" || state != "accepted" || !strings.Contains(modelJSON, `"m2"`) || !strings.Contains(modelJSON, `"p2"`) {
+		t.Fatalf("queue item = content %q kind %q state %q model %s, want edited accepted row", content, kind, state, modelJSON)
 	}
-	var state string
-	if err := sqlDB.QueryRow(`SELECT state FROM queue_items WHERE id = 'item-u'`).Scan(&state); err != nil {
-		t.Fatalf("read state: %v", err)
+	if err := svc.UpdateAcceptedItem(ctx, "edit-item", "item-edit", "after", "prompt", model); err != nil {
+		t.Fatalf("UpdateAcceptedItem back to prompt: %v", err)
 	}
-	if state != apitypes.ItemFailed {
-		t.Errorf("state = %q, want failed", state)
+	readRow()
+	if kind != "prompt" {
+		t.Fatalf("queue item kind = %q, want prompt after re-edit", kind)
 	}
-	var rows int
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'unstarted'`).Scan(&rows); err != nil {
-		t.Fatalf("count rows: %v", err)
-	}
-	if rows != 0 {
-		t.Errorf("thread rows = %d, want 0 (nothing was written)", rows)
+	if err := svc.UpdateAcceptedItem(ctx, "edit-item", "item-edit", "after", "prompt2", model); err == nil {
+		t.Fatal("UpdateAcceptedItem with unknown kind = nil error, want refusal")
 	}
 
-	// A started item is not this method's to settle.
-	if _, err := svc.AcceptItem(ctx, "unstarted", "item-s", "again", "prompt", nil); err != nil {
-		t.Fatalf("AcceptItem 2: %v", err)
-	}
-	if _, _, err := svc.StartItem(ctx, "unstarted", "item-s", nil); err != nil {
+	start, started, err := svc.StartItem(ctx, "edit-item", "item-edit", nil)
+	if err != nil {
 		t.Fatalf("StartItem: %v", err)
 	}
-	if _, err := svc.FailUnstartedItem(ctx, "unstarted", "item-s", "late"); err == nil {
-		t.Fatal("FailUnstartedItem on a started item = nil error, want refusal")
+	if start.UserMessageID == "" || len(started.Events) != 1 || started.Events[0].Kind != apitypes.LifecycleItemStarted ||
+		started.Events[0].ItemKind != "prompt" ||
+		len(started.Events[0].Rows) != 1 || started.Events[0].Rows[0].Content != "after" {
+		t.Fatalf("prompt start = %+v / event %+v, want edited user row and kind", start, started.Events)
+	}
+
+	if err := svc.UpdateAcceptedItem(ctx, "edit-item", "item-edit", "late", "prompt", nil); !errors.Is(err, backend.ErrItemNotAccepted) {
+		t.Fatalf("UpdateAcceptedItem on a started item = %v, want wrapping ErrItemNotAccepted", err)
 	}
 }

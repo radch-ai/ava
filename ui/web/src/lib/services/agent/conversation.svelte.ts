@@ -10,7 +10,6 @@ import type { ModelSelection } from '#lib/models'
 import type { ThreadItem } from '#lib/types/agent'
 import type {
 	LaneStatus,
-	QueueActiveItem,
 	QueueItem,
 	QueueStateEvent,
 	SyncReadyEvent
@@ -26,7 +25,8 @@ import {
 import {
 	type AgentSocketEvent,
 	type AgentSocketState,
-	createAgentSocket
+	createAgentSocket,
+	type QueueOperation
 } from './ws'
 
 /** One thread's rows, oldest first; a divider row at the head names
@@ -74,27 +74,62 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	// The gateway-owned queue projection: full-replacement snapshots
 	// only — the surface never schedules or mutates the queue itself.
 	let queueItems = $state<QueueItem[]>([])
-	let queuePaused = $state(false)
-	let queueActiveItem = $state<QueueActiveItem | null>(null)
-	// The send-now reservation: claimed-but-not-started work, pinned
-	// above the waiting list until its claim snapshot lands.
-	let queueNextItem = $state<QueueItem | null>(null)
-	let pendingSendNowId = $state<string | null>(null)
+	let queueHeld = $state(false)
+	// Item ids with a mutation in flight; only those rows' controls disable.
+	let pendingItemIds = $state<string[]>([])
+	// The queue item whose edit the composer owns; set by an accepted
+	// edit_begin from the paused snapshot and cleared by an accepted or
+	// unconfirmed update, or when a snapshot shows it no longer paused.
+	let editingItemId = $state<string | null>(null)
+	// Incremented only when an active edit session is lost externally
+	// (queued again, removed, or superseded); submit completion never
+	// bumps it so the page keeps text typed while the update was in flight.
+	let editLostVersion = $state(0)
 
-	/** Waiting rows: the pending list plus the pinned reservation. The
-	 * wire does not project a count, so the projection is the count. */
+	/** Waiting rows: every queued or paused entry still in the list. */
 	function queueLen() {
-		return queueItems.length + (queueNextItem ? 1 : 0)
+		return queueItems.length
+	}
+
+	/** Clears an externally lost edit session and marks the loss. */
+	function loseEditing() {
+		if (editingItemId === null) return
+		editingItemId = null
+		editLostVersion += 1
+	}
+
+	/** Reconciles edit mode with a snapshot once no mutation for the
+	 * editing item is in flight; its own queued update snapshot is not a
+	 * loss. */
+	function reconcileEditing() {
+		if (editingItemId === null || pendingItemIds.includes(editingItemId)) {
+			return
+		}
+		const editing = queueItems.find((it) => it.id === editingItemId)
+		if (editing?.status !== 'paused') {
+			loseEditing()
+		}
 	}
 
 	/** Applies one authoritative queue snapshot. The projection is a full
-	 * replacement: the gateway's list, pause gate, running item, and
-	 * reservation are the queue's whole truth. */
+	 * replacement: the gateway's waiting list and hold are the queue's
+	 * whole truth. A snapshot clears edit state when the entry is gone or
+	 * no longer paused; edit_begin snapshots precede their acknowledgement
+	 * on the same connection. */
 	function applyQueueState(q: QueueStateEvent) {
 		queueItems = q.items
-		queuePaused = q.paused
-		queueActiveItem = q.active ?? null
-		queueNextItem = q.next ?? null
+		queueHeld = q.held
+		reconcileEditing()
+	}
+
+	function markPending(itemId: string) {
+		if (!pendingItemIds.includes(itemId)) {
+			pendingItemIds = [...pendingItemIds, itemId]
+		}
+	}
+
+	function clearPending(itemId: string) {
+		pendingItemIds = pendingItemIds.filter((id) => id !== itemId)
 	}
 
 	/** Seeds the display from one authoritative page — the page load's or
@@ -224,6 +259,7 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 				// A prompt's user row is committed with its start: it belongs
 				// to the stored display immediately, and the live tail holds
 				// only the answer being streamed.
+				liveRuns.clearErrors(event.itemId)
 				placeStoredRows(event.threadId, event.rows ?? [])
 				break
 			}
@@ -359,20 +395,29 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	 * state replaces the queue projection and the live tail wholesale, so
 	 * nothing from a previous connection survives as pending work. */
 	function handleSyncReady(data: SyncReadyEvent) {
+		pendingItemIds = []
 		applyQueueState(data.queue)
-		const active = queueActiveItem
-		pendingSendNowId = null
 		laneStatus = data.lane
 		const prefix = data.prefix
 		if (!prefix) {
 			liveRuns.replaceWith(undefined)
 		} else {
+			const userID = prefix.user_message_id
+			const liveUserID =
+				userID &&
+				!segments.some((segment) =>
+					segment.items.some((m) => m.id === userID && m.role === 'user')
+				)
+					? userID
+					: null
 			liveRuns.replaceWith({
 				itemId: prefix.item_id,
-				userRow:
-					active?.user_message_id && active.kind === 'prompt'
-						? { id: active.user_message_id, content: active.content }
-						: undefined,
+				userRow: liveUserID
+					? {
+							id: liveUserID,
+							content: prefix.content ?? ''
+						}
+					: undefined,
 				text: prefix.text
 			})
 			for (const inv of prefix.invocations ?? []) {
@@ -506,22 +551,90 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		}
 	}
 
-	/** Promotes one pending item to run next; the pending mark keeps
-	 * every queue action disabled while the request is in flight. */
-	async function sendNow(itemId: string, selection: ModelSelection) {
-		if (pendingSendNowId) {
-			return
-		}
-		pendingSendNowId = itemId
+	/** Submits one new prompt and keeps its minted item pending until
+	 * the gateway answers, so a queue snapshot published before the
+	 * queue_result cannot enable controls the socket still rejects. */
+	async function sendPrompt(
+		content: string,
+		selection: ModelSelection
+	): Promise<QueueOperation> {
+		const itemId = crypto.randomUUID()
+		markPending(itemId)
 		try {
-			// The current selection rides the frame: a paused queue
-			// rebinds its failed-model entries to it.
-			await socket.sendNow(itemId, selection)
+			return await socket.sendPrompt(content, selection, itemId)
+		} finally {
+			clearPending(itemId)
+		}
+	}
+
+	/** Moves one queued item to the front; the item id alone rides the
+	 * frame. Its row's controls stay disabled until the request settles. */
+	async function sendNow(itemId: string) {
+		if (pendingItemIds.includes(itemId)) return
+		markPending(itemId)
+		try {
+			await socket.sendNow(itemId)
 		} catch {
 			// Unconfirmed, not rejected: the next queue snapshot is the
 			// truth; nothing to resubmit.
 		} finally {
-			pendingSendNowId = null
+			clearPending(itemId)
+		}
+	}
+
+	/** Pauses one queue entry for editing and returns its authoritative
+	 * paused snapshot item so the composer can load its content and model;
+	 * null when rejected, superseded, or not paused. */
+	async function beginEdit(itemId: string): Promise<QueueItem | null> {
+		if (pendingItemIds.includes(itemId)) return null
+		markPending(itemId)
+		try {
+			const op = await socket.editBegin(itemId)
+			if (op.unconfirmed || !op.accepted) {
+				return null
+			}
+			const item = queueItems.find((it) => it.id === itemId)
+			if (item?.status !== 'paused') {
+				return null
+			}
+			editingItemId = item.id
+			return item
+		} catch {
+			return null
+		} finally {
+			clearPending(itemId)
+			reconcileEditing()
+		}
+	}
+
+	/** Replaces the editing entry in place. Editing clears on accepted or
+	 * unconfirmed updates; a rejection keeps the composer in edit mode. */
+	async function submitEdit(
+		content: string,
+		selection: ModelSelection
+	): Promise<QueueOperation> {
+		const itemId = editingItemId
+		if (!itemId) {
+			return { accepted: false, error: 'not editing' }
+		}
+		if (pendingItemIds.includes(itemId)) {
+			return {
+				accepted: false,
+				error: 'a mutation for this item is already in flight'
+			}
+		}
+		markPending(itemId)
+		try {
+			const op = await socket.editUpdate(itemId, content, selection)
+			if (editingItemId === itemId && (op.accepted || op.unconfirmed)) {
+				// Submit completion is not an external loss: the draft
+				// stays for TextArea to clear only if unchanged.
+				editingItemId = null
+			}
+			return op
+		} finally {
+			clearPending(itemId)
+			reconcileEditing()
 		}
 	}
 
@@ -555,24 +668,24 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		get queueItems() {
 			return queueItems
 		},
-		get queuePaused() {
-			return queuePaused
+		get queueHeld() {
+			return queueHeld
 		},
-		get queueActiveItem() {
-			return queueActiveItem
+		get pendingItemIds() {
+			return pendingItemIds
 		},
-		get queueNextItem() {
-			return queueNextItem
+		get editingItemId() {
+			return editingItemId
 		},
-		get pendingSendNowId() {
-			return pendingSendNowId
+		get editLostVersion() {
+			return editLostVersion
 		},
 		queueLen,
 		loadMore,
-		sendPrompt(content: string, selection: ModelSelection) {
-			return socket.sendPrompt(content, selection)
-		},
+		sendPrompt,
 		sendNow,
+		beginEdit,
+		submitEdit,
 		interrupt() {
 			socket.sendInterrupt()
 		},

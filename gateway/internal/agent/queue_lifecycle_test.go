@@ -1,10 +1,9 @@
 package agent_test
 
-// Lifecycle pins: the pause gate arms only while work waits — a
-// paused queue never drops or auto-runs pending work, and it
-// releases its worker — while an empty-queue failure never pauses;
-// the manager-owned state (pause flag, subscribers) survives the
-// worker's exit, with an explicit selection restarting execution.
+// Lifecycle pins: a failure stamps same-model queued entries paused and
+// leaves them in the list; a paused-only queue releases its worker but
+// keeps its manager-owned state; Stop sets the lane hold and send-now
+// clears it.
 
 import (
 	"context"
@@ -47,36 +46,40 @@ func TestPausedPendingWorkStaysIntact(t *testing.T) {
 
 	c, sc := wsPair(t)
 
-	// A claims and fails at message level while B already waits
-	// behind it — the gate arms because work was queued before the
-	// failure.
+	// A's prep fails at message level while B waits behind it on the
+	// same model: both entries stay in the list paused, with the hold
+	// clear.
 	submitStackEntry(t, mgr, "agent-paused", "conn-1", sc, "fails", &entry)
 	bID, err := admitItem(t, mgr, "agent-paused", "conn-1", sc, "survivor", &entry, "")
 	require.NoError(t, err)
 	readUntilError(t, c)
-	snapshot := readQueueState(t, c)
-	require.True(t, snapshot.Paused)
-	require.Len(t, snapshot.Items, 1)
-	require.Equal(t, bID, snapshot.Items[0].ID, "B stays pending behind the gate")
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 2 && p.Items[0].Status == "paused" && p.Items[1].Status == "paused"
+	})
+	require.False(t, snapshot.Held)
+	require.Equal(t, bID, snapshot.Items[1].ID, "B stays in place behind the failed entry")
+	require.Equal(t, "model failed", snapshot.Items[1].PauseReason)
 
-	// The paused queue releases its worker — nothing may run — but
-	// the manager-owned state keeps the items and the pause intact,
-	// and no respawn loop spins against the gate.
+	// The paused-only queue releases its worker — nothing may run — but
+	// the manager-owned state keeps the items intact without respawn looping.
 	require.Eventually(t, func() bool {
 		return agent.Worker(mgr, "agent-paused") == nil
 	}, 2*time.Second, 5*time.Millisecond, "paused waiting work releases the worker")
 
-	// The explicit selection resumes: B runs. The caller's current
-	// selection rides the send-now — a paused rebind would otherwise
-	// hand B default routing, and this stack has no default row.
+	// Edit resumes B in place on the now-working resolver; the failed
+	// entry stays paused untouched.
 	r.quick.Store(true)
-	_, err = mgr.SendNow("agent-paused", bID, &entry)
-	require.NoError(t, err)
+	require.NoError(t, mgr.EditUpdate("agent-paused", bID, "survivor", wstypes.QueueItemKindPrompt, &entry))
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "resumed", p.Content)
+	final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 1 && p.Items[0].ID != bID
+	})
+	require.Equal(t, "paused", final.Items[0].Status)
+	require.False(t, final.Held)
 }
 
-func TestEmptyQueueFailureNeverPausesAndStateSurvivesEviction(t *testing.T) {
+func TestEmptyQueueFailureKeepsHoldClearAndStateSurvivesEviction(t *testing.T) {
 	b := newStackBackend(t)
 	// Resolver-side failure injection: every resolution fails by
 	// design, so no provider is registered and the model never runs.
@@ -91,32 +94,32 @@ func TestEmptyQueueFailureNeverPausesAndStateSurvivesEviction(t *testing.T) {
 
 	c, sc := wsPair(t)
 
-	// A message-level failure with nothing waiting never arms the
-	// pause gate: the closing snapshot is unpaused.
+	// A prep failure with nothing queued stamps only its own entry; the
+	// hold stays clear.
 	submit(t, mgr, "agent-evict", "conn-1", sc, "fails")
 	readUntilError(t, c)
-	snapshot := readQueueState(t, c)
-	require.False(t, snapshot.Paused, "an empty queue never pauses")
-	// The worker exits as soon as the failed run leaves nothing
-	// runnable; the attached connection keeps the manager-owned
-	// state alive past the exit.
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 1 && p.Items[0].Status == "paused"
+	})
+	require.False(t, snapshot.Held, "a failure never sets the hold")
+	// The worker exits as soon as the failed entry is paused; the
+	// attached connection keeps the manager-owned state alive past exit.
 	require.Eventually(t, func() bool {
 		return agent.Worker(mgr, "agent-evict") == nil
 	}, 2*time.Second, 5*time.Millisecond, "the quiet queue releases the worker")
 	require.Equal(t, 1, agent.ConnCount(mgr, "agent-evict"))
 
 	// A later prompt runs normally after the failure — no explicit
-	// selection needed — respawning a worker: it fails too, and with
-	// nothing behind it the queue still does not pause.
+	// selection needed — respawning a worker; it fails too, stamping
+	// only itself (the earlier entry is already paused).
 	_, err := admitItem(t, mgr, "agent-evict", "conn-1", sc, "after eviction", nil, "")
 	require.NoError(t, err)
 	readUntilError(t, c)
-	// Two resolves per prompt: the checker's measurement (degraded by
-	// the resolver error) and the run's own.
-	require.Equal(t, int32(4), resolverCalls.Load(), "each prompt ran without an explicit selection")
-	snapshot = readQueueState(t, c)
-	require.False(t, snapshot.Paused)
-	require.Empty(t, snapshot.Items)
+	snapshot = queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 2 && p.Items[0].Status == "paused" && p.Items[1].Status == "paused"
+	})
+	require.False(t, snapshot.Held)
+	require.Equal(t, int32(2), resolverCalls.Load(), "each prompt's prep resolves once")
 }
 
 func TestStopInterruptsAndHoldsQueue(t *testing.T) {
@@ -148,24 +151,24 @@ func TestStopInterruptsAndHoldsQueue(t *testing.T) {
 		}
 	}
 
-	// Stop: the gate arms first — the paused snapshot is on the wire
-	// before the interrupted run settles.
+	// Stop sets the hold first — the snapshot is on the wire before the
+	// interrupted run settles.
 	mgr.Interrupt("agent-stop")
-	snapshot := readQueueState(t, c)
-	require.True(t, snapshot.Paused)
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool { return p.Held })
 	require.Len(t, snapshot.Items, 1)
 	require.Equal(t, bID, snapshot.Items[0].ID)
+	require.Equal(t, "queued", snapshot.Items[0].Status)
 
-	// The parked run settles its partial — a stop, not a failure —
-	// and B does not run behind it.
+	// The parked run settles its partial — a stop, not a failure — and
+	// B does not run behind it.
 	_, settled := readUntilSettled(t, c)
 	require.Equal(t, "slow ", settled.Content)
 	require.Equal(t, apitypes.ItemStopped, settled.Event.Outcome)
 	require.Zero(t, quickHits.Load(), "the held queue ran nothing behind the stop")
 
-	// Send immediately is the resume: B runs on its own selection.
-	_, err = mgr.SendNow("agent-stop", bID, nil)
-	require.NoError(t, err)
+	// Send now is the resume: it clears the hold and runs B on its own
+	// admitted selection.
+	require.NoError(t, mgr.SendNow("agent-stop", bID))
 	_, resumed := readUntilMessage(t, c)
 	require.Equal(t, "quick answer", resumed.Content)
 	require.Equal(t, int32(1), quickHits.Load())

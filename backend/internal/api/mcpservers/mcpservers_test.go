@@ -392,6 +392,9 @@ func TestDiscoveryStoresInstructionsAcrossPaths(t *testing.T) {
 		queries := db.New(sqlDB)
 		srv := mcptest.Start(t, mcptest.WithInstructions(text))
 		created := createServer(t, sqlDB, "Instructions Helper", srv, "")
+		if created.Server.Instructions != text {
+			t.Fatalf("add reply instructions = %q, want %q", created.Server.Instructions, text)
+		}
 		row, err := queries.GetMcpServer(t.Context(), created.Server.ID)
 		if err != nil {
 			t.Fatalf("read created row: %v", err)

@@ -210,7 +210,7 @@ describe('live runs', () => {
 		live.applyEvent(laneStatus(false))
 		live.applyEvent({
 			type: 'queue_state',
-			data: { items: [], paused: false }
+			data: { items: [], held: false }
 		})
 		live.applyEvent({
 			type: 'lifecycle',
@@ -475,6 +475,15 @@ describe('live run settlement', () => {
 		})
 	})
 
+	it('settle drops a transient error owned by the settled run', () => {
+		const live = createLiveRuns()
+		live.applyEvent(errorEvent('model failed', undefined, { runId: 'q-1' }))
+
+		live.settleRun('q-1', [])
+
+		expect(live.messages).toEqual([])
+	})
+
 	it('settle keeps a later run in progress while retiring a stored error', () => {
 		const live = createLiveRuns()
 		live.replaceWith({
@@ -527,6 +536,18 @@ describe('taking rows at a boundary', () => {
 		const taken = live.takeRows()
 
 		expect(taken.map((m) => m.role)).toEqual(['user', 'assistant'])
+		expect(live.messages).toHaveLength(0)
+	})
+
+	it('drops transient error rows — failures never freeze', () => {
+		const live = createLiveRuns()
+		live.applyEvent(chunk('msg-1', 'partial'))
+		live.applyEvent(errorEvent('model failed', undefined, { runId: 'q-1' }))
+
+		const taken = live.takeRows()
+
+		expect(taken.map((m) => m.id)).toEqual(['msg-1'])
+		expect(taken.some((m) => m.role === 'error')).toBe(false)
 		expect(live.messages).toHaveLength(0)
 	})
 })

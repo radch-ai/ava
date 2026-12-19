@@ -280,6 +280,9 @@ export interface McpServerRow {
 	allowPrivateNetwork: boolean
 	allowPlaintext: boolean
 	lastError?: string
+	/** The initialize reply's scrubbed instructions; absent when the
+	 * server publishes none. */
+	instructions?: string
 	/** Display metadata of the catalog entry this row was installed
 	 * from; absent for manual installs. */
 	catalog?: CatalogServerDetail
@@ -298,6 +301,14 @@ const CATALOG_ROW_SNAPSHOT: CatalogServerDetail = {
 	version: '0.9.0'
 }
 
+/** The Notes server's initialize reply in the seed: a line and a short
+ * list, the shape most real instructions have. */
+export const NOTES_SERVER_INSTRUCTIONS = [
+	'Use the note tools for anything stored in Notes MCP.',
+	'- Search before you read a note.',
+	'- Ask before you write or delete one.'
+].join('\n')
+
 const MCP_SERVER_SEEDS: McpServerRow[] = [
 	{
 		id: NOTES_SERVER_ID,
@@ -305,6 +316,7 @@ const MCP_SERVER_SEEDS: McpServerRow[] = [
 		toolPrefix: 'Notes_MCP',
 		transport: 'http',
 		url: 'http://127.0.0.1:3333/mcp',
+		instructions: NOTES_SERVER_INSTRUCTIONS,
 		headerKeys: ['Authorization'],
 		enabled: true,
 		catalogState: 'active',

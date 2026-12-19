@@ -23,34 +23,44 @@ type ModelRef struct {
 	ProviderID string `json:"provider_id"`
 }
 
-// PromptMessage is the payload of a prompt frame; the item ID is
-// assigned server-side and returns via queue_result, which echoes
-// RequestID. Model nil = default routing.
+// PromptMessage is the payload of a prompt frame; the client mints the
+// item UUID and queue_result echoes it. Model nil = default routing.
 type PromptMessage struct {
-	RequestID string    `json:"request_id,omitempty"`
-	Content   string    `json:"content"`
-	Model     *ModelRef `json:"model"`
+	ItemID  string    `json:"item_id"`
+	Content string    `json:"content"`
+	Model   *ModelRef `json:"model" tstype:"ModelRef | null"`
 }
 
-// SendNowMessage is the payload of a send_now frame: promote one
-// pending item to run next, interrupting the active run. The item
-// is addressed by its queue ID, never resubmitted as text. Model is
-// the caller's current selection; a paused queue rebinds its failed-
-// model entries to it, a healthy queue ignores it. Model nil =
-// default routing.
+// SendNowMessage is the payload of a send_now frame: move one queued
+// entry to the front, interrupt the active run, and clear the hold. The
+// item is addressed by its queue ID alone; no model rides the frame.
 type SendNowMessage struct {
-	RequestID string    `json:"request_id,omitempty"`
-	ItemID    string    `json:"item_id"`
-	Model     *ModelRef `json:"model"`
+	ItemID string `json:"item_id"`
+}
+
+// EditBeginMessage is the payload of an edit_begin frame: pause one
+// queued or paused entry for editing.
+type EditBeginMessage struct {
+	ItemID string `json:"item_id"`
+}
+
+// EditUpdateMessage is the payload of an edit_update frame: replace one
+// paused entry's content, kind, and model in place and mark it queued.
+// Model nil = default routing.
+type EditUpdateMessage struct {
+	ItemID  string    `json:"item_id"`
+	Content string    `json:"content"`
+	Model   *ModelRef `json:"model" tstype:"ModelRef | null"`
 }
 
 // LaneStatus is the payload of a lane_status event. Model is the
 // active lane's model id — display only. Working reports a run in
-// flight; the composer's stop control tracks it. Reasoning reports
-// the model streaming reasoning tokens right now. Compacting reports
-// auto-compaction's summarization in flight — the pre-prompt
-// checker's or a mid-loop rotation's; the stream's pulse marker and
-// the send-now disable track it.
+// flight from claim through the run's end; the composer's stop control
+// tracks it. Reasoning reports the model streaming reasoning tokens
+// right now.
+// Compacting reports auto-compaction's summarization in flight — the
+// claim's prep or a mid-loop rotation; the stream's pulse marker
+// tracks it.
 type LaneStatus struct {
 	Active     bool   `json:"active"`
 	Working    bool   `json:"working"`
@@ -59,46 +69,35 @@ type LaneStatus struct {
 	Model      string `json:"model"`
 }
 
-// QueueItem is one queued prompt. Kind is always set — a command or an
-// ordinary prompt. The item's model selection is not projected: routing
-// is the queue's business, and the transcript shows what actually ran.
+// QueueItem is one waiting entry: queued or paused. Kind is always set
+// — a command or an ordinary prompt. Status is queued or paused;
+// PauseReason is display text present only while paused. Model is the
+// entry's selection (null = default routing).
 type QueueItem struct {
-	ID      string `json:"id"`
-	Content string `json:"content"`
-	Kind    string `json:"kind"`
+	ID          string    `json:"id"`
+	Content     string    `json:"content"`
+	Kind        string    `json:"kind"`
+	Status      string    `json:"status"`
+	PauseReason string    `json:"pause_reason,omitempty"`
+	Model       *ModelRef `json:"model" tstype:"ModelRef | null"`
 }
 
-// QueueActiveItem is the executing item. UserMessageID names its
-// persisted user row — server-assigned and distinct from the stream ID,
-// which stays the item ID. Commands persist no user row, so they omit
-// it. Kind is always set, like the queued item's.
-type QueueActiveItem struct {
-	ID            string `json:"id"`
-	Content       string `json:"content"`
-	Kind          string `json:"kind"`
-	UserMessageID string `json:"user_message_id,omitempty"`
-}
-
-// QueueResultEvent is the payload of a queue_result event: the reply
-// to one prompt or send_now frame, correlated by RequestID. A
-// rejection carries a user-facing reason and changes no queue state.
+// QueueResultEvent is the per-frame ack on the requesting connection,
+// correlated by item_id. A rejection carries a user-facing reason and
+// changes no queue state.
 type QueueResultEvent struct {
-	RequestID string `json:"request_id"`
-	Accepted  bool   `json:"accepted"`
-	ItemID    string `json:"item_id,omitempty"`
-	Error     string `json:"error,omitempty"`
+	ItemID   string `json:"item_id"`
+	Accepted bool   `json:"accepted"`
+	Error    string `json:"error,omitempty"`
 }
 
 // QueueStateEvent is the payload of a queue_state event: the
 // authoritative queue snapshot, always a full replacement. Items are
-// pending work oldest-first, excluding the active item and the
-// reserved-next one; Next is claimed-but-not-started work so a
-// reconnect cannot mistake it for lost.
+// every entry still in the list — queued and paused, oldest first;
+// preparing entries are omitted. Held is the lane-level stop hold.
 type QueueStateEvent struct {
-	Items  []QueueItem      `json:"items"`
-	Active *QueueActiveItem `json:"active,omitempty"`
-	Next   *QueueItem       `json:"next,omitempty"`
-	Paused bool             `json:"paused"`
+	Items []QueueItem `json:"items"`
+	Held  bool        `json:"held"`
 }
 
 // MessageChunkEvent is the payload of a message_chunk event: one
@@ -150,12 +149,17 @@ type SyncReadyEvent struct {
 
 // RunPrefix is one in-flight run's replayable state: the answer text
 // streamed so far, the last chunk sequence it includes, and every
-// invocation of the run — pending ones included.
+// invocation of the run — pending ones included. UserMessageID and
+// Content describe the in-flight prompt's user row; both are omitted for
+// commands, before the run's start commits, and after a mid-loop
+// rotation clears the user row identity.
 type RunPrefix struct {
-	ItemID      string                `json:"item_id"`
-	Text        string                `json:"text"`
-	LastSeq     int64                 `json:"last_seq"`
-	Invocations []ToolInvocationState `json:"invocations,omitempty"`
+	ItemID        string                `json:"item_id"`
+	UserMessageID string                `json:"user_message_id,omitempty"`
+	Content       string                `json:"content,omitempty"`
+	Text          string                `json:"text"`
+	LastSeq       int64                 `json:"last_seq"`
+	Invocations   []ToolInvocationState `json:"invocations,omitempty"`
 }
 
 // ToolInvocationState is one tool invocation of the in-flight run, keyed

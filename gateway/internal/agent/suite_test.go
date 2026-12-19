@@ -17,6 +17,7 @@ import (
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
@@ -49,14 +50,19 @@ func subscribe(mgr *agent.UserAgentManager, agentID, connID string, conn *websoc
 	agent.Subscribe(mgr, agentID, connID, conn)
 }
 
+// newItemID mints one canonical UUID for a test submission.
+func newItemID() string { return uuid.NewString() }
+
 // admitItem subscribes the connection (the hand-off's subscription half) and
-// admits one prompt or command, returning its stable item id.
+// admits one prompt or command under a fresh client-minted item id, returning it.
 func admitItem(t *testing.T, mgr *agent.UserAgentManager, agentID, connID string, conn *websocket.Conn, content string, model *apitypes.ModelEntry, kind string) (string, error) {
 	t.Helper()
 	if conn != nil {
 		subscribe(mgr, agentID, connID, conn)
 	}
-	return mgr.Submit(agentID, content, model, kind)
+	itemID := newItemID()
+	err := mgr.Submit(agentID, itemID, content, model, kind)
+	return itemID, err
 }
 
 // readLifecycle drains frames until one committed lifecycle event satisfies
@@ -337,8 +343,8 @@ func (h *journalHook) ShakeAgentContext(ctx context.Context, agentID string) (in
 	return h.LifecycleJournal.ShakeAgentContext(ctx, agentID)
 }
 
-// RotateThreadCompacted needs no hook: no test parks or fails it — the
-// checker's rotation paths exercise through the real journal.
+// RotateThreadCompacted needs no hook: no test parks or fails it —
+// prep rotations exercise through the real journal.
 func (h *journalHook) RotateThreadCompacted(ctx context.Context, agentID, tagItemID, summary string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 	return h.LifecycleJournal.RotateThreadCompacted(ctx, agentID, tagItemID, summary)
 }

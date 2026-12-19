@@ -141,44 +141,9 @@ func TestRunLeadsModelCallWithPersonaAnthropic(t *testing.T) {
 	}
 }
 
-// The fresh run path — no checker handoff — appends the MCP section to
-// the persona after tools resolve: one persona, one section.
-func TestRunAppendsMcpServersSection(t *testing.T) {
-	cfg := &apitypes.AgentConfig{
-		AgentEditableFields: apitypes.AgentEditableFields{
-			Soul: &apitypes.SoulConfig{Personality: "You are warm."},
-		},
-	}
-	servers := []backend.RunServer{{
-		ID: "gh", Name: "GitHub MCP", Prefix: "GitHub_MCP", Instructions: "Use issues.",
-	}}
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hi"))
-	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		GetAgentConfig: fixedConfig(cfg),
-		ResolveModel:   failFirstStackResolver(b.runs),
-		Tools: func(context.Context, string) (backend.RunTools, error) {
-			return backend.RunTools{Servers: servers}, nil
-		},
-	})
-
-	c, sc := wsPair(t)
-	submitStackEntry(t, mgr, "agent-mcpsection", "conn-1", sc, "hi", &entry)
-	_, p := readUntilMessage(t, c)
-	require.Equal(t, "hi", p.Content)
-
-	reqs := stackRecorded(t, sess)
-	require.NotEmpty(t, reqs)
-	require.NotEmpty(t, reqs[0].Input)
-	require.Equal(t, "system", reqs[0].Input[0].Role)
-	want := agent.BuildSystemPrompt(cfg) + "\n\n" + agent.McpServersSection(servers)
-	require.Equal(t, want, contentText(t, reqs[0].Input[0].Content))
-}
-
-// The checker's handoff already carries the section it measured; the
-// run must not append it a second time.
-func TestPrePromptHandoffCarriesTheSectionOnce(t *testing.T) {
+// The MCP section joins the instruction the pre-run measurement reads;
+// the run carries it once without appending it again.
+func TestRunCarriesMcpServersSectionOnce(t *testing.T) {
 	cfg := &apitypes.AgentConfig{
 		AgentEditableFields: apitypes.AgentEditableFields{
 			Soul: &apitypes.SoulConfig{Personality: "You are warm."},

@@ -145,25 +145,13 @@ func readUntilSettled(t *testing.T, c *websocket.Conn) (wstypes.Event, settledRu
 	}
 }
 
-// readQueueState drains until the next queue snapshot and returns
-// its payload.
-func readQueueState(t *testing.T, c *websocket.Conn) wstypes.QueueStateEvent {
-	t.Helper()
-	for {
-		ev := readEvent(t, c)
-		if ev.Type == wstypes.EventTypeQueueState {
-			return eventPayload[wstypes.QueueStateEvent](t, ev)
-		}
-	}
-}
-
 // submit accommodates one prompt on a subscribed connection and returns the
 // admitted item's stable id — the run's stream id on the wire.
 func submit(t *testing.T, mgr *agent.UserAgentManager, agentID, connID string, conn *websocket.Conn, content string) string {
 	t.Helper()
 	subscribe(mgr, agentID, connID, conn)
-	id, err := mgr.Submit(agentID, content, nil, "")
-	require.NoError(t, err)
+	id := newItemID()
+	require.NoError(t, mgr.Submit(agentID, id, content, nil, ""))
 	return id
 }
 
@@ -287,24 +275,15 @@ func TestRunBroadcastsAnswer(t *testing.T) {
 	require.Equal(t, "hello from the model", p.Content)
 }
 
-func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
+func TestRunResolverErrorPausesUntilEdit(t *testing.T) {
 	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "recovered"))
 	b := newStackBackend(t)
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 
 	var resolveCalls atomic.Int32
-	// The failures ride a wrapper over the real resolver: the scenario
-	// injects resolver-side failures to arm the pause gate, and every
-	// later resolution runs the registered provider. Each call reports
-	// the selection it ran on: the routing choice is not projected on
-	// the wire, so the rebind is proven where it takes effect. The
-	// first two calls fail — the pre-prompt checker's measurement
-	// first, then the run's own resolve — so the failure the pause gate
-	// records is the run's, not the checker's degraded one.
 	resolved := make(chan string, 8)
-	// Both submissions must be admitted before the first resolution
-	// fails, or the gated item could land after the pause armed (and a
-	// missing gate would be a test artifact, not the behavior).
+	// Both submissions are admitted before the first prep resolves; the
+	// first resolution fails and stamps the queued same-model entry.
 	admitted := make(chan struct{})
 	resolver := func(ctx context.Context, sel *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		<-admitted
@@ -313,7 +292,7 @@ func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 			selection = sel.ID
 		}
 		resolved <- selection
-		if resolveCalls.Add(1) <= 2 {
+		if resolveCalls.Add(1) == 1 {
 			return backend.ResolvedModel{}, errors.New("read default model: no rows")
 		}
 		return b.runs.ResolveModel(ctx, sel)
@@ -323,129 +302,52 @@ func TestRunResolverErrorPausesUntilExplicitSelection(t *testing.T) {
 
 	c, sc := wsPair(t)
 
-	// The first item claims on default routing; a second waits behind
-	// it, so the resolver failure arms the pause with work to gate.
 	item1 := submit(t, mgr, "agent-rerr", "conn-1", sc, "hi")
 	item2 := submit(t, mgr, "agent-rerr", "conn-1", sc, "again")
 	close(admitted)
 
-	// The failure is transient: the item never started, so no row can
-	// carry the cause — the error frame is the report and the pause
-	// gate holds the queued work behind it.
 	failure := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
 	require.Equal(t, item1, failure.RunID)
 	require.Contains(t, failure.Message, "no rows")
 
-	// The message-level failure paused the queue with item2 gated;
-	// the silence is probed on a disposable conn, because a timed-out
-	// read closes a coder/websocket connection.
-	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool { return p.Paused })
-	require.Len(t, snapshot.Items, 1)
-	require.Equal(t, item2, snapshot.Items[0].ID)
-	_, probe := wsPair(t)
-	quiet := time.Now().Add(250 * time.Millisecond)
-	for {
-		ev, arrived := readEventMaybe(t, probe, time.Until(quiet))
-		if !arrived {
-			break
-		}
-		if ev.Type != wstypes.EventTypeQueueState && ev.Type != wstypes.EventTypeLaneStatus {
-			t.Fatalf("paused queue emitted %v", ev.Type)
-		}
-	}
+	// The prep failure leaves the first entry paused in place and
+	// stamps the queued same-model entry; the hold stays clear and the
+	// worker exits with nothing claimable.
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 2 && p.Items[0].Status == "paused" && p.Items[1].Status == "paused"
+	})
+	require.False(t, snapshot.Held)
+	require.Equal(t, item1, snapshot.Items[0].ID)
+	require.Equal(t, item2, snapshot.Items[1].ID)
+	require.Equal(t, "model failed", snapshot.Items[0].PauseReason)
+	require.Equal(t, "model failed", snapshot.Items[1].PauseReason)
+	require.Eventually(t, func() bool {
+		return agent.Worker(mgr, "agent-rerr") == nil
+	}, 2*time.Second, 10*time.Millisecond, "paused entries leave no worker")
 
-	// The explicit selection resumes — and, paused, carries the
-	// recovery rebind: item2 was captured on default routing like the
-	// failed run, so the caller's current selection replaces it
-	// before the claim.
-	_, err := mgr.SendNow("agent-rerr", item2, &entry)
-	require.NoError(t, err)
-	snapshot = readQueueState(t, c)
-	require.NotNil(t, snapshot.Next)
-	require.Equal(t, item2, snapshot.Next.ID)
+	// Edit resumes the second entry in place with the explicit model;
+	// the run resolves that selection and answers.
+	require.NoError(t, mgr.EditUpdate("agent-rerr", item2, "again", wstypes.QueueItemKindPrompt, &entry))
 	_, p2 := readUntilMessage(t, c)
 	require.Equal(t, "recovered", p2.Content)
-	require.Equal(t, "", <-resolved, "the checker measured the first item on default routing")
-	require.Equal(t, "", <-resolved, "the failed run ran on default routing")
-	require.Equal(t, entry.ID, <-resolved, "the paused rebind replaced the gated item's selection")
+	require.Equal(t, "", <-resolved, "the failed prep resolved default routing")
+	require.Equal(t, entry.ID, <-resolved, "the edit_update selection resolved the run")
 
-	// The failed item left nothing: its failure preceded the durable
-	// start, so the thread holds only the recovered run's rows.
+	// The failed entry wrote nothing; the edited entry's rows are the
+	// only thread rows.
 	rows := storedRows(t, sqlDB, "agent-rerr")
 	require.Len(t, rows, 2, describe(rows))
 	for _, row := range rows {
-		require.Equal(t, item2, row.RunID, "no row may name the failed item: "+describe(rows))
+		require.Equal(t, item2, row.RunID, "no row may name the accepted entry: "+describe(rows))
 	}
-}
-
-// A send-now rebind while the pre-prompt checker is running aborts the
-// stale measurement: the claimed run resolves the rebound selection, and
-// the model the checker measured is never called.
-func TestSendNowRebindAbortsStaleChecker(t *testing.T) {
-	oldSess := testprovidertest.Session(t,
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""))
-	newSess := testprovidertest.Session(t, testprovider.TextStream("resp-2", "final_answer", "rebound"))
-	b := newStackBackend(t)
-	oldEntry := registerProvider(t, b, oldSess, apitypes.ProviderProtocolOpenAI, "sk-old")
-	newEntry := registerProvider(t, b, newSess, apitypes.ProviderProtocolOpenAI, "sk-new")
-
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var calls atomic.Int32
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
-			// The first call is the failing item's own checker (its run
-			// reuses that resolution); the second is the queued item's
-			// checker, which parks until the send-now rebind cancels it.
-			if calls.Add(1) == 2 {
-				close(entered)
-				select {
-				case <-release:
-				case <-ctx.Done():
-				}
-			}
-			if ctx.Err() != nil {
-				return backend.RunTools{}, ctx.Err()
-			}
-			return backend.RunTools{}, nil
-		},
+	states := itemStates(t, sqlDB, "agent-rerr")
+	require.Equal(t, "accepted", states[item1])
+	require.Equal(t, "completed", states[item2])
+	final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 1 && p.Items[0].ID == item1
 	})
-	defer close(release)
-
-	c, sc := wsPair(t)
-
-	// The first item fails on the old selection after it started,
-	// arming the pause gate with the second item waiting behind it —
-	// both captured on the same selection.
-	failed := submitStackEntry(t, mgr, "agent-rebindq", "conn-1", sc, "fail first", &oldEntry)
-	queued := submitStackEntry(t, mgr, "agent-rebindq", "conn-1", sc, "behind", &oldEntry)
-	terminal := readTerminal(t, c, failed)
-	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
-
-	// Send immediately reserves the gated item on the old selection;
-	// its checker starts and parks inside the tools fetch.
-	_, err := mgr.SendNow("agent-rebindq", queued, &oldEntry)
-	require.NoError(t, err)
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the pre-prompt checker never reached the parked fetch (tools calls: %d)", calls.Load())
-	}
-
-	// The rebind lands while the checker still measures: the checker is
-	// aborted and the claim runs the new selection.
-	_, err = mgr.SendNow("agent-rebindq", queued, &newEntry)
-	require.NoError(t, err)
-	_, p := readUntilMessage(t, c)
-	require.Equal(t, "rebound", p.Content)
-
-	require.Len(t, stackRequests(t, newSess, http.MethodPost, "/responses"), 1,
-		"the rebound selection must answer the run")
-	require.Len(t, stackRequests(t, oldSess, http.MethodPost, "/responses"), 3,
-		"the stale selection's only calls are the first item's failed run and its SDK retries")
-	require.Equal(t, "completed", itemStates(t, b.sqlDB, "agent-rebindq")[queued])
+	require.False(t, final.Held)
+	require.Equal(t, "paused", final.Items[0].Status)
 }
 
 func TestRunInterruptCancelsQuery(t *testing.T) {
@@ -592,21 +494,17 @@ func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 	defer close(release)
 	var calls atomic.Int32
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-		// Resolver-failure stub, kept off the stack: the scenario parks
-		// the run's own resolve to stop it mid-resolve.
-		// The checker resolves first and must degrade quickly; the
-		// parked call below is the run's own — the stop-during-
-		// resolve scenario under test.
+		// Resolver-failure stub, kept off the stack: prep parks in the
+		// first resolution so the stop lands mid-resolve.
 		if calls.Add(1) == 1 {
-			return backend.ResolvedModel{}, errors.New("no default model set")
-		}
-		select {
-		case started <- struct{}{}:
-		default:
-		}
-		select {
-		case <-ctx.Done():
-		case <-release:
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
 		}
 		// A short-circuit failure that is not context.Canceled.
 		return backend.ResolvedModel{}, errors.New("no default model set")
@@ -1007,7 +905,7 @@ func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
 	require.Equal(t, "ordered", rows[1].Content)
 }
 
-func TestRunResolveErrorSettlesItemBeforeStart(t *testing.T) {
+func TestRunResolveErrorPausesItemBeforeStart(t *testing.T) {
 	// Resolver-failure stub, kept off the stack: the scenario injects a
 	// resolver-side failure, which the real resolver cannot produce
 	// on demand.
@@ -1027,15 +925,20 @@ func TestRunResolveErrorSettlesItemBeforeStart(t *testing.T) {
 
 	// The resolve failure precedes the durable start: no thread row can
 	// carry it, so the transient error frame is the report — and the
-	// item settles failed rather than staying accepted for a restart
-	// to resurrect.
+	// entry stays accepted and paused in the queue.
 	failure := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
 	require.Equal(t, itemID, failure.RunID)
 	require.Equal(t, "read provider p-1: no rows", failure.Message)
 
-	// Nothing was written to the thread; the item is terminal.
+	// Nothing was written to the thread; the item is accepted and paused.
 	require.Empty(t, storedRows(t, sqlDB, "agent-errrow"), "a pre-start failure must write no row")
-	require.Equal(t, "failed", itemStates(t, sqlDB, "agent-errrow")[itemID])
+	require.Equal(t, "accepted", itemStates(t, sqlDB, "agent-errrow")[itemID])
+	snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 1 && p.Items[0].Status == "paused"
+	})
+	require.Equal(t, itemID, snapshot.Items[0].ID)
+	require.Equal(t, "model failed", snapshot.Items[0].PauseReason)
+	require.False(t, snapshot.Held)
 }
 
 func TestRunErrorPersistsBeforeEvent(t *testing.T) {

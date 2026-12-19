@@ -95,19 +95,15 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 				wstypes.QueueItemKindNewThread)
 			require.NoError(t, err)
 
-			// The started event names the pre-switch thread; the running
-			// projection follows it with the kind and no user row: there
-			// is nothing to render in the transcript.
+			// The started event names the pre-switch thread and carries
+			// the command kind with no user row.
 			started := readLifecycle(t, c, func(ev apitypes.LifecycleEvent) bool {
 				return ev.Kind == apitypes.LifecycleItemStarted
 			})
 			require.Equal(t, "agent-cmd-t1", started.ThreadID,
 				"a command's start records the pre-switch thread")
-			snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-				return p.Active != nil
-			})
-			require.Equal(t, wstypes.QueueItemKindNewThread, snapshot.Active.Kind)
-			require.Empty(t, snapshot.Active.UserMessageID)
+			require.Equal(t, wstypes.QueueItemKindNewThread, started.ItemKind)
+			require.Empty(t, started.UserMessageID)
 
 			payload := readUntilCommandCompleted(t, c)
 			require.Equal(t, itemID, payload.ItemID)
@@ -118,11 +114,11 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 			require.Equal(t, "New session", payload.Divider.Content)
 			require.NotEmpty(t, payload.Divider.CreatedAt)
 
-			// The run ends: the active item clears, nothing pends.
+			// The run ends: nothing pends and the hold stays clear.
 			final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-				return p.Active == nil
+				return len(p.Items) == 0
 			})
-			require.False(t, final.Paused)
+			require.False(t, final.Held)
 			require.Empty(t, final.Items)
 
 			require.Empty(t, llm.recorded(), "a command never calls the model")
@@ -214,7 +210,7 @@ func TestCommandQueuedBehindPrompt(t *testing.T) {
 	}, threads, "A's rows stay in the old thread, B's land in the new one")
 }
 
-// Send-immediately promotes a command like any item: the running
+// Send-now moves a command to the front like any item: the running
 // prompt settles as a partial answer, the switch commits, and the
 // prompt behind it runs in the new thread.
 func TestCommandSendNowPromotion(t *testing.T) {
@@ -242,8 +238,7 @@ func TestCommandSendNowPromotion(t *testing.T) {
 	_, err = admitItem(t, mgr, "agent-cmdsn", "conn-1", sc, "prompt B", &entry, "")
 	require.NoError(t, err)
 
-	_, err = mgr.SendNow("agent-cmdsn", cmdID, nil)
-	require.NoError(t, err)
+	require.NoError(t, mgr.SendNow("agent-cmdsn", cmdID))
 
 	// A settles without the gated tail: the promotion cancels its
 	// read, so releasing the model now can only feed later requests.
@@ -258,9 +253,9 @@ func TestCommandSendNowPromotion(t *testing.T) {
 }
 
 // A failed switch is a message-level failure: the error persists in the
-// unchanged thread, the pause gate holds the work behind it, and
-// send-immediately resumes.
-func TestCommandFailurePausesAndReports(t *testing.T) {
+// unchanged thread, the hold stays clear, and a queued prompt on a
+// different model runs on its own.
+func TestCommandFailureReportsAndKeepsQueueMoving(t *testing.T) {
 	b := contextStack(t, "agent-cmdf")
 	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "answer B"))
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
@@ -278,25 +273,20 @@ func TestCommandFailurePausesAndReports(t *testing.T) {
 
 	failure := readRunError(t, c)
 	require.Equal(t, errSink.Error(), failure.Message)
-	paused := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Paused
-	})
-	require.Len(t, paused.Items, 1)
-	require.Equal(t, bID, paused.Items[0].ID)
 
-	// The failure is durable in the thread that never switched.
+	// The failure is durable in the thread that never switched; B is
+	// not on the failed command's default model, so it stays queued and
+	// answers normally.
+	answer := readTerminal(t, c, bID)
+	require.Equal(t, apitypes.ItemCompleted, answer.Outcome)
 	rows := storedRows(t, sqlDB, "agent-cmdf")
-	require.Len(t, rows, 1)
+	require.Len(t, rows, 3, describe(rows))
 	require.Equal(t, apitypes.ThreadRoleError, rows[0].Role)
 	require.Equal(t, failure.Message, rows[0].Content)
 	require.Equal(t, "agent-cmdf-t1", rows[0].ThreadID)
-
-	// The gate holds the queue until the user decides; the promoted
-	// prompt answers normally.
-	_, err = mgr.SendNow("agent-cmdf", bID, nil)
-	require.NoError(t, err)
-	_, answer := readUntilMessage(t, c)
-	require.Equal(t, "answer B", answer.Content)
+	require.Equal(t, apitypes.ThreadRoleUser, rows[1].Role)
+	require.Equal(t, "prompt B", rows[1].Content)
+	require.Equal(t, "answer B", rows[2].Content)
 	require.Equal(t, "agent-cmdf-t1", activeThreadRow(t, sqlDB, "agent-cmdf"))
 }
 
@@ -339,9 +329,9 @@ func TestCommandCancelBeforeCommitIsQuietStop(t *testing.T) {
 	mgr.Interrupt("agent-cmdc")
 
 	final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Active == nil && len(p.Items) == 0 && !p.Paused
+		return len(p.Items) == 0 && !p.Held
 	})
-	require.False(t, final.Paused, "a stop is not a failure")
+	require.False(t, final.Held, "a stop is not a failure")
 	require.Equal(t, "agent-cmdc-t1", activeThreadRow(t, sqlDB, "agent-cmdc"))
 	require.Empty(t, storedRows(t, sqlDB, "agent-cmdc"), "a stopped command stores nothing")
 	require.Equal(t, apitypes.ItemStopped, itemStates(t, sqlDB, "agent-cmdc")[itemID],
@@ -382,9 +372,9 @@ func TestCommandAfterCommitStopStillReports(t *testing.T) {
 func TestCommandWithoutJournalRejectsAdmission(t *testing.T) {
 	mgr := agent.NewUserAgentManager(zerolog.Nop(), &agent.UserAgentManagerOptions{})
 
-	itemID, err := mgr.Submit("agent-cmdm", "/new", nil, wstypes.QueueItemKindNewThread)
+	itemID := newItemID()
+	err := mgr.Submit("agent-cmdm", itemID, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.Error(t, err)
-	require.Empty(t, itemID)
 }
 
 // Draining admits nothing new, but a command already claimed still
@@ -419,10 +409,9 @@ func TestCommandDrainingAdmitsNothing(t *testing.T) {
 	<-drained
 
 	// A drained queue admits nothing — the gate never reopens, so no
-	// submission mints an item after shutdown began.
-	itemID, err := mgr.Submit("agent-cmdd", "/new", nil, wstypes.QueueItemKindNewThread)
+	// submission is admitted after shutdown began.
+	err = mgr.Submit("agent-cmdd", newItemID(), "/new", nil, wstypes.QueueItemKindNewThread)
 	require.Error(t, err, "a draining queue admits nothing")
-	require.Empty(t, itemID)
 
 	// The claimed switch committed anyway: the pointer moved.
 	require.NotEqual(t, "agent-cmdd-t1", activeThreadRow(t, sqlDB, "agent-cmdd"),

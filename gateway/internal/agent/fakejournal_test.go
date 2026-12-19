@@ -33,6 +33,7 @@ type fakeItem struct {
 	id            string
 	kind          string
 	content       string
+	model         *apitypes.ModelEntry
 	state         string
 	threadID      string
 	userMessageID string
@@ -95,11 +96,24 @@ func (f *fakeJournal) AcceptItem(_ context.Context, agentID, itemID, content, ki
 		return nil, f.failAccept
 	}
 	f.items[fakeKey(agentID, itemID)] = &fakeItem{
-		agentID: agentID, id: itemID, kind: kind, content: content, state: "accepted",
+		agentID: agentID, id: itemID, kind: kind, content: content, model: model, state: "accepted",
 	}
 	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
 		Kind: apitypes.LifecycleItemAccepted, ItemID: itemID, ItemKind: kind, Content: content,
 	}), nil
+}
+
+func (f *fakeJournal) UpdateAcceptedItem(_ context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	item := f.items[fakeKey(agentID, itemID)]
+	if item == nil || item.state != "accepted" {
+		return errors.New("item is not accepted")
+	}
+	item.content = content
+	item.kind = kind
+	item.model = model
+	return nil
 }
 
 func (f *fakeJournal) StartItem(_ context.Context, agentID, itemID string, _ *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
@@ -220,23 +234,6 @@ func (f *fakeJournal) FinishItem(_ context.Context, agentID, itemID, outcome, re
 	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
 		Kind: apitypes.LifecycleItemFinished, ItemID: itemID, ItemKind: item.kind,
 		ThreadID: item.threadID, Rows: rows, Outcome: outcome, Reason: reason,
-	}), nil
-}
-
-func (f *fakeJournal) FailUnstartedItem(_ context.Context, agentID, itemID, reason string) (*backend.JournalBatch, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.failFinish != nil {
-		return nil, f.failFinish
-	}
-	item := f.items[fakeKey(agentID, itemID)]
-	if item == nil || item.state != "accepted" {
-		return nil, errors.New("item is not accepted")
-	}
-	item.state = apitypes.ItemFailed
-	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
-		Kind: apitypes.LifecycleItemFinished, ItemID: itemID, ItemKind: item.kind,
-		Content: item.content, Outcome: apitypes.ItemFailed, Reason: reason,
 	}), nil
 }
 

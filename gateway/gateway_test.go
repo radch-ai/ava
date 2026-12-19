@@ -20,6 +20,7 @@ import (
 
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
@@ -156,14 +157,13 @@ func readTerminal(t *testing.T, conn *coderws.Conn, itemID string) apitypes.Life
 	}
 }
 
-// readAdmission answers the named admission reply, collecting the
-// queue snapshots passed on the way: the pending-rows snapshot is
-// published by the broadcast pump and can precede the direct reply,
-// and the start snapshot that follows carries the item as active
-// rather than pending — either may be the only one that ever names it.
-// A rejected admission must change no queue state, so
-// allowQueueState fails the read on any snapshot.
-func readAdmission(t *testing.T, conn *coderws.Conn, requestID string, allowQueueState bool) (wstypes.QueueResultEvent, []wstypes.QueueStateEvent) {
+// newItemID mints one canonical client item id.
+func newItemID() string { return uuid.NewString() }
+
+// readAdmission answers one mutating frame's queue_result, collecting
+// the queue snapshots passed on the way. A rejected frame must change
+// no queue state, so allowQueueState fails the read on any snapshot.
+func readAdmission(t *testing.T, conn *coderws.Conn, itemID string, allowQueueState bool) (wstypes.QueueResultEvent, []wstypes.QueueStateEvent) {
 	t.Helper()
 	var snapshots []wstypes.QueueStateEvent
 	for {
@@ -171,34 +171,76 @@ func readAdmission(t *testing.T, conn *coderws.Conn, requestID string, allowQueu
 		switch ev.Type {
 		case wstypes.EventTypeQueueState:
 			if !allowQueueState {
-				t.Fatalf("rejected prompt %s changed queue state: %+v", requestID, ev.Data)
+				t.Fatalf("rejected item %s changed queue state: %+v", itemID, ev.Data)
 			}
 			snapshots = append(snapshots, payload[wstypes.QueueStateEvent](t, ev))
 		case wstypes.EventTypeQueueResult:
 			res := payload[wstypes.QueueResultEvent](t, ev)
-			if res.RequestID == requestID {
+			if res.ItemID == itemID {
 				return res, snapshots
 			}
 		}
 	}
 }
 
-// sendPrompt submits one prompt on a synchronized connection and
-// returns the admitted item's id. A nil model follows default routing.
-func sendPrompt(t *testing.T, conn *coderws.Conn, agentID, requestID, content string, model map[string]string) string {
+// queueItemIn looks for one entry in the collected queue snapshots.
+func queueItemIn(snapshots []wstypes.QueueStateEvent, itemID string, want func(wstypes.QueueItem) bool) (wstypes.QueueItem, wstypes.QueueStateEvent, bool) {
+	for _, snapshot := range snapshots {
+		for _, item := range snapshot.Items {
+			if item.ID == itemID && want(item) {
+				return item, snapshot, true
+			}
+		}
+	}
+	return wstypes.QueueItem{}, wstypes.QueueStateEvent{}, false
+}
+
+// waitQueueItem drains queue snapshots until the named entry satisfies
+// want and returns it with the snapshot that carried it.
+func waitQueueItem(t *testing.T, conn *coderws.Conn, itemID string, want func(wstypes.QueueItem) bool) (wstypes.QueueItem, wstypes.QueueStateEvent) {
 	t.Helper()
-	data := map[string]any{"request_id": requestID, "content": content}
+	for {
+		ev := readEvent(t, conn)
+		if ev.Type != wstypes.EventTypeQueueState {
+			continue
+		}
+		snapshot := payload[wstypes.QueueStateEvent](t, ev)
+		for _, item := range snapshot.Items {
+			if item.ID == itemID && want(item) {
+				return item, snapshot
+			}
+		}
+	}
+}
+
+// expectQueueItem returns the named entry from the snapshots already
+// collected or waits for a later queue snapshot carrying it.
+func expectQueueItem(t *testing.T, conn *coderws.Conn, snapshots []wstypes.QueueStateEvent, itemID string, want func(wstypes.QueueItem) bool) (wstypes.QueueItem, wstypes.QueueStateEvent) {
+	t.Helper()
+	if item, snapshot, ok := queueItemIn(snapshots, itemID, want); ok {
+		return item, snapshot
+	}
+	return waitQueueItem(t, conn, itemID, want)
+}
+
+// sendPrompt submits one prompt on a synchronized connection under a
+// fresh client-minted UUID and returns that item id. A nil model follows
+// default routing.
+func sendPrompt(t *testing.T, conn *coderws.Conn, agentID, label, content string, model map[string]string) string {
+	t.Helper()
+	itemID := newItemID()
+	data := map[string]any{"item_id": itemID, "content": content}
 	if model != nil {
 		data["model"] = model
 	}
 	writeFrame(t, conn, map[string]any{
 		"type": "prompt", "agent_id": agentID, "data": data,
 	})
-	res, _ := readAdmission(t, conn, requestID, true)
-	if !res.Accepted || res.ItemID == "" {
-		t.Fatalf("prompt %s was not admitted: %+v", requestID, res)
+	res, _ := readAdmission(t, conn, itemID, true)
+	if !res.Accepted || res.ItemID != itemID {
+		t.Fatalf("prompt %s was not admitted under %s: %+v", label, itemID, res)
 	}
-	return res.ItemID
+	return itemID
 }
 
 // driveRun submits one prompt on a synchronized connection — the
@@ -511,10 +553,10 @@ func readErrorEvent(t *testing.T, conn *coderws.Conn) wstypes.ErrorEvent {
 	}
 }
 
-// With no model resolver bound, the run fails at message level. The
+// With no model resolver bound, prep fails at message level. The
 // failure precedes the durable start, so no row can carry it: the
-// transient error frame is the report, and the item settles failed — a
-// restart must not resurrect a prompt the lane can never serve.
+// transient error frame is the report, and the entry stays accepted and
+// paused in the queue.
 func TestPromptWithoutResolverEmitsError(t *testing.T) {
 	s := newJournalStack(t, "_superagent")
 	// The real thread seam is bound so the missing resolver is the one
@@ -533,7 +575,17 @@ func TestPromptWithoutResolverEmitsError(t *testing.T) {
 		t.Fatalf("error frame should name the missing resolver, got %q", errEv.Message)
 	}
 
-	// Nothing was written to the thread; the item is settled failed.
+	item, snapshot := waitQueueItem(t, conn, itemID, func(it wstypes.QueueItem) bool {
+		return it.Status == "paused"
+	})
+	if item.PauseReason != "model failed" {
+		t.Fatalf("pause reason = %q, want model failed", item.PauseReason)
+	}
+	if snapshot.Held {
+		t.Fatal("a failure never sets the hold")
+	}
+
+	// Nothing was written to the thread; the item stays accepted.
 	var rows int
 	if err := g.sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = '_superagent'`).Scan(&rows); err != nil {
@@ -547,14 +599,14 @@ func TestPromptWithoutResolverEmitsError(t *testing.T) {
 		`SELECT state FROM queue_items WHERE id = ?`, itemID).Scan(&state); err != nil {
 		t.Fatalf("read item state: %v", err)
 	}
-	if state != "failed" {
-		t.Fatalf("item state = %q, want failed", state)
+	if state != "accepted" {
+		t.Fatalf("item state = %q, want accepted", state)
 	}
 }
 
 // The thread source is required, like the resolver: with no
-// GetAgentThread bound there is no working context to run on, the item
-// settles failed with no row written, and the cause rides the wire.
+// GetAgentThread bound there is no working context to run on, the entry
+// stays accepted and paused, and the cause rides the wire.
 func TestPromptWithoutThreadSourceFailsRun(t *testing.T) {
 	// The real resolver is bound so the thread source is the one missing
 	// seam; no provider is registered and the run fails before the model.
@@ -572,6 +624,15 @@ func TestPromptWithoutThreadSourceFailsRun(t *testing.T) {
 	if !strings.Contains(errEv.Message, "no thread source configured") {
 		t.Fatalf("error frame should name the missing thread source, got %q", errEv.Message)
 	}
+	item, snapshot := waitQueueItem(t, conn, itemID, func(it wstypes.QueueItem) bool {
+		return it.Status == "paused"
+	})
+	if item.PauseReason != "model failed" {
+		t.Fatalf("pause reason = %q, want model failed", item.PauseReason)
+	}
+	if snapshot.Held {
+		t.Fatal("a failure never sets the hold")
+	}
 	var rows int
 	if err := g.sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = '_superagent'`).Scan(&rows); err != nil {
@@ -585,8 +646,8 @@ func TestPromptWithoutThreadSourceFailsRun(t *testing.T) {
 		`SELECT state FROM queue_items WHERE id = ?`, itemID).Scan(&state); err != nil {
 		t.Fatalf("read item state: %v", err)
 	}
-	if state != "failed" {
-		t.Fatalf("item state = %q, want failed", state)
+	if state != "accepted" {
+		t.Fatalf("item state = %q, want accepted", state)
 	}
 }
 
@@ -615,8 +676,16 @@ func TestPromptResolverErrorReachesWire(t *testing.T) {
 	}
 
 	// The failure precedes the durable start: nothing was written to the
-	// thread and the item is settled failed — a restart must not
-	// resurrect a prompt the lane can never serve.
+	// thread and the item stays accepted and paused in the queue.
+	item, snapshot := waitQueueItem(t, conn, itemID, func(it wstypes.QueueItem) bool {
+		return it.Status == "paused"
+	})
+	if item.PauseReason != "model failed" {
+		t.Fatalf("pause reason = %q, want model failed", item.PauseReason)
+	}
+	if snapshot.Held {
+		t.Fatal("a failure never sets the hold")
+	}
 	var rows int
 	if err := g.sqlDB.QueryRow(
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = '_superagent'`).Scan(&rows); err != nil {
@@ -630,8 +699,358 @@ func TestPromptResolverErrorReachesWire(t *testing.T) {
 		`SELECT state FROM queue_items WHERE id = ?`, itemID).Scan(&state); err != nil {
 		t.Fatalf("read item state: %v", err)
 	}
-	if state != "failed" {
-		t.Fatalf("item state = %q, want failed", state)
+	if state != "accepted" {
+		t.Fatalf("item state = %q, want accepted", state)
+	}
+}
+
+// Client-minted item ids are canonical UUIDs: a malformed id is
+// rejected and changes nothing, and a duplicate id cannot admit a
+// second item.
+func TestPromptRequiresCanonicalItemID(t *testing.T) {
+	s := newJournalStack(t, "_superagent")
+	g := dialGatewayOver(t, s, &gateway.Config{})
+	conn := g.dial(t)
+	syncConn(t, conn, "_superagent")
+
+	writeFrame(t, conn, map[string]any{
+		"type": "prompt", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": "not-a-uuid", "content": "hello"},
+	})
+	res, _ := readAdmission(t, conn, "not-a-uuid", false)
+	if res.Accepted || res.ItemID != "not-a-uuid" || res.Error != "item_id must be a UUID" {
+		t.Fatalf("bad item_id = %+v, want rejection echoing the received id", res)
+	}
+	var count int
+	if err := g.sqlDB.QueryRow(`SELECT COUNT(*) FROM queue_items WHERE id = 'not-a-uuid'`).Scan(&count); err != nil {
+		t.Fatalf("count queue items: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("bad item_id wrote %d queue rows, want 0", count)
+	}
+
+	itemID := newItemID()
+	write := func(content string) {
+		t.Helper()
+		writeFrame(t, conn, map[string]any{
+			"type": "prompt", "agent_id": "_superagent",
+			"data": map[string]any{"item_id": itemID, "content": content},
+		})
+	}
+	write("first")
+	res, _ = readAdmission(t, conn, itemID, true)
+	if !res.Accepted || res.ItemID != itemID {
+		t.Fatalf("first admission = %+v, want accepted under %s", res, itemID)
+	}
+	write("second")
+	res, snapshots := readAdmission(t, conn, itemID, true)
+	if res.Accepted || res.Error != "item id is already in use" || res.ItemID != itemID {
+		t.Fatalf("duplicate item_id = %+v, want duplicate rejection", res)
+	}
+	for _, snapshot := range snapshots {
+		for _, item := range snapshot.Items {
+			if item.ID == itemID && item.Content == "second" {
+				t.Fatalf("duplicate id replaced the first item: %+v", item)
+			}
+		}
+	}
+	if err := g.sqlDB.QueryRow(`SELECT COUNT(*) FROM queue_items WHERE id = ?`, itemID).Scan(&count); err != nil {
+		t.Fatalf("count duplicate rows: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("duplicate admission wrote %d rows, want 1", count)
+	}
+	var content string
+	if err := g.sqlDB.QueryRow(`SELECT content FROM queue_items WHERE id = ?`, itemID).Scan(&content); err != nil {
+		t.Fatalf("read accepted content: %v", err)
+	}
+	if content != "first" {
+		t.Fatalf("accepted content = %q, want first", content)
+	}
+}
+
+// A duplicate item id that is no longer in this agent's pending list
+// still fails through the durable primary key, with the clean user-facing
+// rejection rather than the raw SQLite constraint text.
+func TestPromptRejectsDurableDuplicateIDCleanly(t *testing.T) {
+	s := newJournalStack(t, "_superagent", "other-agent")
+	itemID := newItemID()
+	if _, err := s.runs.AcceptItem(context.Background(), "other-agent", itemID,
+		"existing", wstypes.QueueItemKindPrompt, nil); err != nil {
+		t.Fatalf("seed other-agent item: %v", err)
+	}
+	g := dialGatewayOver(t, s, &gateway.Config{})
+	conn := g.dial(t)
+	syncConn(t, conn, "_superagent")
+
+	writeFrame(t, conn, map[string]any{
+		"type": "prompt", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": itemID, "content": "duplicate"},
+	})
+	res, _ := readAdmission(t, conn, itemID, false)
+	if res.Accepted || res.ItemID != itemID || res.Error != "item id is already in use" {
+		t.Fatalf("durable duplicate = %+v, want clean duplicate rejection", res)
+	}
+	var count int
+	var content string
+	if err := g.sqlDB.QueryRow(`SELECT COUNT(*) FROM queue_items WHERE id = ?`, itemID).Scan(&count); err != nil {
+		t.Fatalf("count queue items: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("duplicate admission wrote %d rows, want 1", count)
+	}
+	if err := g.sqlDB.QueryRow(`SELECT content FROM queue_items WHERE id = ?`, itemID).Scan(&content); err != nil {
+		t.Fatalf("read existing item: %v", err)
+	}
+	if content != "existing" {
+		t.Fatalf("existing item content = %q, want existing", content)
+	}
+}
+
+// Edit frames and Send now address one item id: edit_begin pauses a
+// queued entry, edit_update validates and reclassifies it in place, and
+// send_now moves it to the front without carrying a model.
+func TestEditFramesAndSendNowWire(t *testing.T) {
+	model := newScriptedModel(t, testprovider.Gate("hold"))
+	s := newJournalStack(t, "_superagent")
+	entry := registerGatewayProvider(t, s.api, model.URL())
+	g := dialGatewayOver(t, s, &gateway.Config{
+		ResolveModel:   s.runs.ResolveModel,
+		GetAgentThread: s.runs.GetAgentThread,
+	})
+	conn := g.dial(t)
+	syncConn(t, conn, "_superagent")
+	modelMap := map[string]string{"id": entry.ID, "provider_id": entry.ProviderID}
+
+	// A parks in the model so B stays queued while the edit frames land.
+	aID := sendPrompt(t, conn, "_superagent", "a", "slow", modelMap)
+	deadline := time.Now().Add(5 * time.Second)
+	for model.ModelCallCount() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the blocking run never reached the model")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	bID := sendPrompt(t, conn, "_superagent", "b", "edit me", modelMap)
+
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_begin", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": bID},
+	})
+	res, snapshots := readAdmission(t, conn, bID, true)
+	if !res.Accepted || res.ItemID != bID {
+		t.Fatalf("edit_begin = %+v, want accepted under %s", res, bID)
+	}
+	item, snap, ordered := queueItemIn(snapshots, bID, func(it wstypes.QueueItem) bool {
+		return it.Status == "paused"
+	})
+	if !ordered {
+		t.Fatalf("edit_begin queue_result arrived before its paused queue_state snapshot: %+v", snapshots)
+	}
+	if item.PauseReason != "editing" {
+		t.Fatalf("pause reason = %q, want editing", item.PauseReason)
+	}
+	if item.Model == nil || item.Model.ID != entry.ID || item.Model.ProviderID != entry.ProviderID {
+		t.Fatalf("paused item model = %+v, want the admitted selection", item.Model)
+	}
+	if snap.Held {
+		t.Fatal("edit_begin must not set the hold")
+	}
+
+	// Send now on a paused entry is rejected without state change.
+	writeFrame(t, conn, map[string]any{
+		"type": "send_now", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": bID},
+	})
+	res, _ = readAdmission(t, conn, bID, false)
+	if res.Accepted || res.Error != "item is not queued" || res.ItemID != bID {
+		t.Fatalf("send_now on paused entry = %+v, want item is not queued", res)
+	}
+
+	// Empty content and bad command arguments are rejected by the same
+	// prompt validation as a prompt; the entry stays paused editing.
+	for _, tc := range []struct{ content, want string }{
+		{"", "prompt is empty"},
+		{"/shake extra", "/shake takes no arguments; submit /shake alone"},
+	} {
+		writeFrame(t, conn, map[string]any{
+			"type": "edit_update", "agent_id": "_superagent",
+			"data": map[string]any{"item_id": bID, "content": tc.content, "model": nil},
+		})
+		res, _ = readAdmission(t, conn, bID, false)
+		if res.Accepted || res.Error != tc.want || res.ItemID != bID {
+			t.Fatalf("edit_update %q = %+v, want %q", tc.content, res, tc.want)
+		}
+	}
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_begin", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": bID},
+	})
+	res, snapshots = readAdmission(t, conn, bID, true)
+	if !res.Accepted {
+		t.Fatalf("edit_begin after rejected updates = %+v, want accepted no-op", res)
+	}
+	item, _ = expectQueueItem(t, conn, snapshots, bID, func(it wstypes.QueueItem) bool {
+		return it.Status == "paused"
+	})
+	if item.PauseReason != "editing" {
+		t.Fatalf("rejected edit_update changed the pause reason to %q", item.PauseReason)
+	}
+
+	// A non-null model edit persists on the accepted item before the
+	// final default-routing command edit overwrites it.
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_update", "agent_id": "_superagent",
+		"data": map[string]any{
+			"item_id": bID, "content": "edited prompt",
+			"model": map[string]any{"id": "edited-model", "provider_id": "p-edit"},
+		},
+	})
+	res, snapshots = readAdmission(t, conn, bID, true)
+	if !res.Accepted || res.ItemID != bID {
+		t.Fatalf("edit_update model = %+v, want accepted", res)
+	}
+	item, _ = expectQueueItem(t, conn, snapshots, bID, func(it wstypes.QueueItem) bool {
+		return it.Status == "queued"
+	})
+	if item.Content != "edited prompt" || item.Kind != wstypes.QueueItemKindPrompt ||
+		item.Model == nil || item.Model.ID != "edited-model" || item.Model.ProviderID != "p-edit" {
+		t.Fatalf("model edit queued item = %+v, want edited prompt with edited model", item)
+	}
+	var editedModelJSON sql.NullString
+	if err := g.sqlDB.QueryRow(
+		`SELECT model FROM queue_items WHERE id = ?`, bID,
+	).Scan(&editedModelJSON); err != nil {
+		t.Fatalf("read edited model: %v", err)
+	}
+	if !editedModelJSON.Valid || !strings.Contains(editedModelJSON.String, `"edited-model"`) ||
+		!strings.Contains(editedModelJSON.String, `"p-edit"`) {
+		t.Fatalf("edited durable model = %+v, want edited-model/p-edit", editedModelJSON)
+	}
+
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_begin", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": bID},
+	})
+	res, _ = readAdmission(t, conn, bID, true)
+	if !res.Accepted {
+		t.Fatalf("edit_begin before command edit = %+v, want accepted", res)
+	}
+
+	// A valid edit reclassifies the entry as a command and clears the
+	// model to default routing.
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_update", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": bID, "content": "/shake", "model": nil},
+	})
+	res, snapshots = readAdmission(t, conn, bID, true)
+	if !res.Accepted || res.ItemID != bID {
+		t.Fatalf("edit_update /shake = %+v, want accepted", res)
+	}
+	item, _ = expectQueueItem(t, conn, snapshots, bID, func(it wstypes.QueueItem) bool {
+		return it.Status == "queued"
+	})
+	if item.Content != "/shake" || item.Kind != wstypes.QueueItemKindShake || item.Model != nil {
+		t.Fatalf("edited queued item = %+v, want /shake command with null model", item)
+	}
+
+	// Send now moves the edited entry, interrupts A, and runs it.
+	writeFrame(t, conn, map[string]any{
+		"type": "send_now", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": bID},
+	})
+	res, _ = readAdmission(t, conn, bID, true)
+	if !res.Accepted || res.ItemID != bID {
+		t.Fatalf("send_now = %+v, want accepted under %s", res, bID)
+	}
+	model.OpenGate("hold")
+	aTerm := readTerminal(t, conn, aID)
+	if aTerm.Outcome != apitypes.ItemStopped {
+		t.Fatalf("interrupted run outcome = %q, want stopped", aTerm.Outcome)
+	}
+	bTerm := readTerminal(t, conn, bID)
+	if bTerm.Outcome != apitypes.ItemCompleted || bTerm.ItemKind != wstypes.QueueItemKindShake {
+		t.Fatalf("edited command outcome = %q kind %q, want completed shake", bTerm.Outcome, bTerm.ItemKind)
+	}
+
+	var content, kind, state string
+	var modelJSON sql.NullString
+	if err := g.sqlDB.QueryRow(
+		`SELECT content, kind, model, state FROM queue_items WHERE id = ?`, bID,
+	).Scan(&content, &kind, &modelJSON, &state); err != nil {
+		t.Fatalf("read edited item: %v", err)
+	}
+	if content != "/shake" || kind != wstypes.QueueItemKindShake || modelJSON.Valid || state != "completed" {
+		t.Fatalf("edited item row = content %q kind %q model %+v state %q", content, kind, modelJSON, state)
+	}
+}
+
+// failingUpdateJournal makes the durable edit update fail like a sick
+// store; every other journal operation delegates to the real service.
+type failingUpdateJournal struct {
+	*backend.RunService
+	err error
+}
+
+func (j *failingUpdateJournal) UpdateAcceptedItem(context.Context, string, string, string, string, *apitypes.ModelEntry) error {
+	return j.err
+}
+
+// edit_update maps an unexpected journal failure to a stable
+// user-facing rejection instead of leaking storage diagnostics, and
+// leaves the paused entry and its stored row unchanged.
+func TestEditUpdateHidesStorageFailure(t *testing.T) {
+	s := newJournalStack(t, "_superagent")
+	g := dialGatewayOver(t, s, &gateway.Config{
+		// No resolver: the prompt pauses before its start, leaving a
+		// paused entry the edit frames can target.
+		GetAgentThread: s.runs.GetAgentThread,
+		Journal: &failingUpdateJournal{
+			RunService: s.runs,
+			err:        errors.New("sql: database is locked (detail: secret-table)"),
+		},
+	})
+	conn := g.dial(t)
+	syncConn(t, conn, "_superagent")
+
+	itemID := sendPrompt(t, conn, "_superagent", "r1", "hello", nil)
+	if errEv := readErrorEvent(t, conn); errEv.RunID != itemID {
+		t.Fatalf("error frame run id = %q, want %q", errEv.RunID, itemID)
+	}
+	_, _ = waitQueueItem(t, conn, itemID, func(it wstypes.QueueItem) bool {
+		return it.Status == "paused"
+	})
+
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_begin", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": itemID},
+	})
+	res, _ := readAdmission(t, conn, itemID, true)
+	if !res.Accepted || res.ItemID != itemID {
+		t.Fatalf("edit_begin = %+v, want accepted under %s", res, itemID)
+	}
+
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_update", "agent_id": "_superagent",
+		"data": map[string]any{"item_id": itemID, "content": "edited", "model": nil},
+	})
+	res, _ = readAdmission(t, conn, itemID, false)
+	if res.Accepted || res.ItemID != itemID {
+		t.Fatalf("edit_update = %+v, want rejection under %s", res, itemID)
+	}
+	if res.Error != "could not save the edit; try again" {
+		t.Fatalf("edit_update error = %q, want stable user-facing rejection", res.Error)
+	}
+	if strings.Contains(res.Error, "database") || strings.Contains(res.Error, "secret") {
+		t.Fatalf("edit_update leaked storage detail: %q", res.Error)
+	}
+
+	var content string
+	if err := g.sqlDB.QueryRow(`SELECT content FROM queue_items WHERE id = ?`, itemID).Scan(&content); err != nil {
+		t.Fatalf("read item content: %v", err)
+	}
+	if content != "hello" {
+		t.Fatalf("failed edit changed stored content to %q, want hello", content)
 	}
 }
 
@@ -654,7 +1073,7 @@ func TestSyncReadyReportsIdleLane(t *testing.T) {
 	if lane.Model != "" {
 		t.Errorf("idle lane should report no model, got %q", lane.Model)
 	}
-	if len(ready.Queue.Items) != 0 || ready.Queue.Active != nil || ready.Queue.Next != nil || ready.Queue.Paused {
+	if len(ready.Queue.Items) != 0 || ready.Queue.Held {
 		t.Errorf("ready queue should be empty: %+v", ready.Queue)
 	}
 }
@@ -670,15 +1089,40 @@ func TestSyncBindsAgentLikePrompt(t *testing.T) {
 
 	// A prompt for agent B on the same socket is dropped; then a prompt
 	// for the bound agent is admitted. The first queue_result to arrive
-	// must answer the bound prompt — the cross-agent frame is never
-	// answered.
+	// must answer the bound prompt — cross-agent frames, valid or
+	// malformed, are never answered and never close the socket.
+	foreignID, invalidPromptID, invalidUpdateID := newItemID(), newItemID(), newItemID()
+	boundID := newItemID()
+	foreign := map[string]bool{
+		foreignID:       true,
+		invalidPromptID: true,
+		invalidUpdateID: true,
+		"bad-send-now":  true,
+		"bad-edit":      true,
+	}
 	writeFrame(t, conn, map[string]any{
 		"type": "prompt", "agent_id": "agent-b",
-		"data": map[string]any{"request_id": "r1", "content": "hi"},
+		"data": map[string]any{"item_id": foreignID, "content": "hi"},
+	})
+	writeFrame(t, conn, map[string]any{
+		"type": "prompt", "agent_id": "agent-b",
+		"data": map[string]any{"item_id": invalidPromptID, "content": "   "},
+	})
+	writeFrame(t, conn, map[string]any{
+		"type": "send_now", "agent_id": "agent-b",
+		"data": map[string]any{"item_id": "bad-send-now"},
+	})
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_begin", "agent_id": "agent-b",
+		"data": map[string]any{"item_id": "bad-edit"},
+	})
+	writeFrame(t, conn, map[string]any{
+		"type": "edit_update", "agent_id": "agent-b",
+		"data": map[string]any{"item_id": invalidUpdateID, "content": "   "},
 	})
 	writeFrame(t, conn, map[string]any{
 		"type": "prompt", "agent_id": "agent-a",
-		"data": map[string]any{"request_id": "r2", "content": "hi"},
+		"data": map[string]any{"item_id": boundID, "content": "hi"},
 	})
 	for {
 		ev := readEvent(t, conn)
@@ -686,10 +1130,10 @@ func TestSyncBindsAgentLikePrompt(t *testing.T) {
 			continue
 		}
 		res := payload[wstypes.QueueResultEvent](t, ev)
-		if res.RequestID == "r1" {
-			t.Fatal("cross-agent prompt must not be answered")
+		if foreign[res.ItemID] {
+			t.Fatalf("cross-agent frame must not be answered: %+v", res)
 		}
-		if res.RequestID != "r2" {
+		if res.ItemID != boundID {
 			continue
 		}
 		if !res.Accepted {
@@ -760,57 +1204,39 @@ func TestPromptContentValidated(t *testing.T) {
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
-	write := func(requestID, content string) {
+	write := func(itemID, content string) {
 		t.Helper()
 		writeFrame(t, conn, map[string]any{
 			"type": "prompt", "agent_id": "_superagent",
-			"data": map[string]any{"request_id": requestID, "content": content},
+			"data": map[string]any{"item_id": itemID, "content": content},
 		})
 	}
 
-	write("ws", "   ")
-	if res, _ := readAdmission(t, conn, "ws", false); res.Accepted {
+	wsID := newItemID()
+	write(wsID, "   ")
+	if res, _ := readAdmission(t, conn, wsID, false); res.Accepted {
 		t.Fatalf("whitespace prompt must be rejected, got %+v", res)
 	} else if res.Error == "" {
 		t.Fatal("rejection must carry a reason")
 	}
 
-	write("long", strings.Repeat("x", 64<<10+1))
-	if res, _ := readAdmission(t, conn, "long", false); res.Accepted {
+	longID := newItemID()
+	write(longID, strings.Repeat("x", 64<<10+1))
+	if res, _ := readAdmission(t, conn, longID, false); res.Accepted {
 		t.Fatalf("over-length prompt must be rejected, got %+v", res)
 	}
 
-	write("trim", "  hi  ")
-	res, snapshots := readAdmission(t, conn, "trim", true)
-	if !res.Accepted || res.ItemID == "" {
-		t.Fatalf("trimmable prompt must be accepted, got %+v", res)
+	trimID := newItemID()
+	write(trimID, "  hi  ")
+	res, snapshots := readAdmission(t, conn, trimID, true)
+	if !res.Accepted || res.ItemID != trimID {
+		t.Fatalf("trimmable prompt must be accepted under %s, got %+v", trimID, res)
 	}
-	// The admitted item may surface in a snapshot on either side of the
-	// reply or only as the active item once claimed; matching by the
-	// trimmed content proves admission trimmed it.
-	itemNamed := func(snapshot wstypes.QueueStateEvent) bool {
-		if snapshot.Active != nil && snapshot.Active.Content == "hi" {
-			return true
-		}
-		for _, item := range snapshot.Items {
-			if item.Content == "hi" {
-				return true
-			}
-		}
-		return false
-	}
-	for {
-		for _, snapshot := range snapshots {
-			if itemNamed(snapshot) {
-				return
-			}
-		}
-		snapshots = nil
-		ev := readEvent(t, conn)
-		if ev.Type != wstypes.EventTypeQueueState {
-			continue
-		}
-		snapshots = append(snapshots, payload[wstypes.QueueStateEvent](t, ev))
+	item, _ := expectQueueItem(t, conn, snapshots, trimID, func(it wstypes.QueueItem) bool {
+		return it.Content == "hi"
+	})
+	if item.Content != "hi" {
+		t.Fatalf("admitted content = %q, want trimmed hi", item.Content)
 	}
 }
 
@@ -879,32 +1305,28 @@ func TestSyncHandshakeMidRunJoinsPrefix(t *testing.T) {
 	}
 
 	// The caught-up step ends the handshake with the runtime snapshot:
-	// the queue's active item names its execution thread and persisted
-	// user row, and the prefix carries the streamed text and the
-	// sequence it ends at.
+	// no pending work, and the prefix carries the streamed text, the
+	// persisted prompt row identity, and its content.
 	readyEv := syncAnswer(t, conn2, "_superagent", snap.Cursor)
 	if readyEv.Type != wstypes.EventTypeSyncReady {
 		t.Fatalf("caught-up cursor must answer sync_ready, got %v", readyEv.Type)
 	}
 	ready := payload[wstypes.SyncReadyEvent](t, readyEv)
-	if ready.Queue.Active == nil {
-		t.Fatal("ready queue must name the running item")
-	}
-	active := ready.Queue.Active
-	if active.ID != itemID || active.Kind != wstypes.QueueItemKindPrompt {
-		t.Fatalf("ready active item = %+v, want the running prompt %s", active, itemID)
-	}
-	if active.UserMessageID != page.Items[0].ID {
-		t.Fatalf("ready active user row %q is not the row the snapshot showed (%q)", active.UserMessageID, page.Items[0].ID)
-	}
-	if len(ready.Queue.Items) != 0 || ready.Queue.Paused {
-		t.Fatalf("ready queue should hold only the running item: %+v", ready.Queue)
+	if len(ready.Queue.Items) != 0 || ready.Queue.Held {
+		t.Fatalf("ready queue should hold no waiting entries: %+v", ready.Queue)
 	}
 	if ready.Prefix == nil {
 		t.Fatal("mid-run ready must carry the in-flight prefix")
 	}
 	if ready.Prefix.ItemID != itemID || ready.Prefix.Text != "par " || ready.Prefix.LastSeq != 1 {
 		t.Fatalf("ready prefix = %+v, want the streamed prefix of %s", ready.Prefix, itemID)
+	}
+	if ready.Prefix.UserMessageID != page.Items[0].ID {
+		t.Fatalf("ready prefix user row %q is not the row the snapshot showed (%q)",
+			ready.Prefix.UserMessageID, page.Items[0].ID)
+	}
+	if ready.Prefix.Content != "hello" {
+		t.Fatalf("ready prefix content = %q, want hello", ready.Prefix.Content)
 	}
 	if !ready.Lane.Working {
 		t.Fatalf("ready lane must report the active run: %+v", ready.Lane)
@@ -1102,19 +1524,18 @@ func TestCommandAdmission(t *testing.T) {
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 
-	write := func(requestID, content string) {
+	write := func(content string) string {
 		t.Helper()
+		itemID := newItemID()
 		writeFrame(t, conn, map[string]any{
 			"type": "prompt", "agent_id": "_superagent",
-			"data": map[string]any{"request_id": requestID, "content": content},
+			"data": map[string]any{"item_id": itemID, "content": content},
 		})
+		return itemID
 	}
 	// kindOf reports the kind of the item carrying content in one queue
-	// snapshot: it is either still pending or already claimed.
+	// snapshot's waiting list.
 	kindOf := func(snapshot wstypes.QueueStateEvent, content string) (string, bool) {
-		if snapshot.Active != nil && snapshot.Active.Content == content {
-			return snapshot.Active.Kind, true
-		}
 		for _, item := range snapshot.Items {
 			if item.Content == content {
 				return item.Kind, true
@@ -1124,11 +1545,12 @@ func TestCommandAdmission(t *testing.T) {
 	}
 	// admittedKind admits one prompt and reads its snapshot kind.
 	// Every item carries one — there is no zero-value spelling.
-	admittedKind := func(requestID, content string) string {
+	admittedKind := func(content string) string {
 		t.Helper()
-		res, snapshots := readAdmission(t, conn, requestID, true)
-		if !res.Accepted {
-			t.Fatalf("prompt %s must be accepted, got %+v", requestID, res)
+		itemID := write(content)
+		res, snapshots := readAdmission(t, conn, itemID, true)
+		if !res.Accepted || res.ItemID != itemID {
+			t.Fatalf("prompt %q must be accepted under %s, got %+v", content, itemID, res)
 		}
 		for {
 			for _, snapshot := range snapshots {
@@ -1152,13 +1574,13 @@ func TestCommandAdmission(t *testing.T) {
 
 	// Arguments — after a space or a newline — reject the command: it
 	// is a bare switch, never a switch with a prompt.
-	for _, tc := range []struct{ requestID, content, want string }{
-		{"args", "/new now", "/new takes no arguments; submit /new alone"},
-		{"reset", "/reset extra", "/reset takes no arguments; submit /reset alone"},
-		{"newline", "/new\nnow", "/new takes no arguments; submit /new alone"},
+	for _, tc := range []struct{ content, want string }{
+		{"/new now", "/new takes no arguments; submit /new alone"},
+		{"/reset extra", "/reset takes no arguments; submit /reset alone"},
+		{"/new\nnow", "/new takes no arguments; submit /new alone"},
 	} {
-		write(tc.requestID, tc.content)
-		res, _ := readAdmission(t, conn, tc.requestID, false)
+		itemID := write(tc.content)
+		res, _ := readAdmission(t, conn, itemID, false)
 		if res.Accepted {
 			t.Fatalf("%q must be rejected, got %+v", tc.content, res)
 		}
@@ -1169,43 +1591,33 @@ func TestCommandAdmission(t *testing.T) {
 
 	// /shake and /compact carry the same no-argument contract, spelled
 	// with their own names in the rejection.
-	write("shake-args", "/shake now")
-	if res, _ := readAdmission(t, conn, "shake-args", false); res.Accepted ||
+	shakeArgs := write("/shake now")
+	if res, _ := readAdmission(t, conn, shakeArgs, false); res.Accepted ||
 		res.Error != "/shake takes no arguments; submit /shake alone" {
 		t.Fatalf("/shake now = %+v, want its own command-argument rejection", res)
 	}
-	write("compact-args", "/compact now")
-	if res, _ := readAdmission(t, conn, "compact-args", false); res.Accepted ||
+	compactArgs := write("/compact now")
+	if res, _ := readAdmission(t, conn, compactArgs, false); res.Accepted ||
 		res.Error != "/compact takes no arguments; submit /compact alone" {
 		t.Fatalf("/compact now = %+v, want its own command-argument rejection", res)
 	}
 
 	// Only the exact spellings are commands: unknown slash text, a
 	// case variant, a longer word, and embedded text are prompts.
-	for requestID, content := range map[string]string{
-		"near":     "/n",
-		"case":     "/New",
-		"longer":   "/newer",
-		"embedded": "hi I want /new",
-		"near-c":   "/compaction",
-	} {
-		write(requestID, content)
-		if kind := admittedKind(requestID, content); kind != wstypes.QueueItemKindPrompt {
+	for _, content := range []string{"/n", "/New", "/newer", "hi I want /new", "/compaction"} {
+		if kind := admittedKind(content); kind != wstypes.QueueItemKindPrompt {
 			t.Fatalf("%q kind = %q, want prompt", content, kind)
 		}
 	}
 
 	// The exact spelling admits as a command item.
-	write("new", "/new")
-	if kind := admittedKind("new", "/new"); kind != wstypes.QueueItemKindNewThread {
+	if kind := admittedKind("/new"); kind != wstypes.QueueItemKindNewThread {
 		t.Fatalf("/new kind = %q, want new_thread", kind)
 	}
-	write("shake", "/shake")
-	if kind := admittedKind("shake", "/shake"); kind != wstypes.QueueItemKindShake {
+	if kind := admittedKind("/shake"); kind != wstypes.QueueItemKindShake {
 		t.Fatalf("/shake kind = %q, want shake", kind)
 	}
-	write("compact", "/compact")
-	if kind := admittedKind("compact", "/compact"); kind != wstypes.QueueItemKindCompact {
+	if kind := admittedKind("/compact"); kind != wstypes.QueueItemKindCompact {
 		t.Fatalf("/compact kind = %q, want compact", kind)
 	}
 }
@@ -1388,11 +1800,12 @@ func TestMutationsBeforeSyncRejected(t *testing.T) {
 	g := dialJournalGateway(t, nil, "_superagent")
 	conn := g.dial(t)
 
+	promptID := newItemID()
 	writeFrame(t, conn, map[string]any{
 		"type": "prompt", "agent_id": "_superagent",
-		"data": map[string]any{"request_id": "r1", "content": "hi"},
+		"data": map[string]any{"item_id": promptID, "content": "hi"},
 	})
-	res, _ := readAdmission(t, conn, "r1", false)
+	res, _ := readAdmission(t, conn, promptID, false)
 	if res.Accepted {
 		t.Fatalf("prompt before sync_ready must be rejected, got %+v", res)
 	}
@@ -1400,11 +1813,12 @@ func TestMutationsBeforeSyncRejected(t *testing.T) {
 		t.Fatalf("rejection reason = %q, want the not-synchronized message", res.Error)
 	}
 
+	sendID := newItemID()
 	writeFrame(t, conn, map[string]any{
 		"type": "send_now", "agent_id": "_superagent",
-		"data": map[string]any{"request_id": "r2", "item_id": "item-x"},
+		"data": map[string]any{"item_id": sendID},
 	})
-	res, _ = readAdmission(t, conn, "r2", false)
+	res, _ = readAdmission(t, conn, sendID, false)
 	if res.Accepted || res.Error != "not synchronized; retry once the connection is live" {
 		t.Fatalf("send_now before sync_ready must be rejected, got %+v", res)
 	}

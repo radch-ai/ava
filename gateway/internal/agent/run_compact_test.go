@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -394,7 +395,7 @@ func TestCompactLaneOverflowAfterReductionFails(t *testing.T) {
 
 // User text is never reducible: a source range that stays over window
 // after the in-memory reduction fails through the one shared path,
-// keeps the thread, and pauses the queue behind it.
+// keeps the thread, and pauses the same-model queued prompt behind it.
 func TestCompactLaneStillOversizedFails(t *testing.T) {
 	b := contextStack(t, "agent-compactover")
 	sess := windowedSession(t, 600)
@@ -426,7 +427,7 @@ func TestCompactLaneStillOversizedFails(t *testing.T) {
 	require.True(t, found, "the durable failure row must carry the one failure message")
 	states := itemStates(t, sqlDB, "agent-compactover")
 	require.Equal(t, apitypes.ItemFailed, states[compactID])
-	require.Equal(t, "accepted", states[behind], "the pause gate holds the queued prompt")
+	require.Equal(t, "accepted", states[behind], "the queued same-model prompt remains accepted in the journal")
 }
 
 // A model nobody sized never reaches the provider: resolution fails by
@@ -503,8 +504,8 @@ func TestCompactLaneModelFailureFails(t *testing.T) {
 	require.Equal(t, "accepted", states[behind])
 }
 
-// An activation failure keeps the old thread and arms the pause gate —
-// the committed rotation is all-or-nothing.
+// An activation failure keeps the old thread and pauses same-model queued
+// entries — the committed rotation is all-or-nothing.
 func TestCompactLaneActivationFailureFails(t *testing.T) {
 	b := contextStack(t, "agent-compactfail")
 	sess := windowedSession(t, 128<<10, testprovider.CompletedResponse("resp-1", "a summary"))
@@ -673,12 +674,87 @@ func TestCompactLaneCancelDuringSummaryIsQuietStop(t *testing.T) {
 	mgr.Interrupt("agent-compactstop")
 	mockLLM.OpenGate("summary")
 
+	terminal, _ := drainToTerminal(t, c, compactID)
+	require.Equal(t, apitypes.ItemStopped, terminal.Outcome)
 	final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Active == nil && len(p.Items) == 0 && !p.Paused
+		return len(p.Items) == 0 && !p.Held
 	})
-	require.False(t, final.Paused, "a stop is not a failure")
+	require.False(t, final.Held, "a stop is not a failure")
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-compactstop"))
 	require.Equal(t, apitypes.ItemStopped, itemStates(t, sqlDB, "agent-compactstop")[compactID])
+}
+
+// Stop and Send now during post-start preparation seams settle as a quiet
+// stop, not a failure: the compact item stops and queued work is not
+// stamped paused.
+func TestCompactLaneStopOrSendNowDuringResolveAfterStartIsQuietStop(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		agentID string
+		sendNow bool
+	}{
+		{name: "stop", agentID: "agent-compactresolve-stop"},
+		{name: "send_now", agentID: "agent-compactresolve-send", sendNow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := contextStack(t, tc.agentID)
+			sess := windowedSession(t, 128<<10, testprovider.CompletedResponse("resp-after", "after"))
+			entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+			sqlDB, svc := b.sqlDB, b.runs
+			seedConversation(t, sqlDB, tc.agentID, []seedRun{
+				{runID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
+			})
+			reached := make(chan struct{})
+			var calls atomic.Int32
+			resolver := func(ctx context.Context, model *apitypes.ModelEntry) (backend.ResolvedModel, error) {
+				if calls.Add(1) == 1 {
+					close(reached)
+					<-ctx.Done()
+					return backend.ResolvedModel{}, ctx.Err()
+				}
+				return svc.ResolveModel(ctx, model)
+			}
+			mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+				ResolveModel:   resolver,
+				Tools:          svc.AgentTools,
+				GetAgentThread: svc.GetAgentThread,
+				ActiveThreadID: svc.ActiveThreadID,
+			}, &journalHook{LifecycleJournal: svc})
+
+			c, sc := wsPair(t)
+			compactID, err := admitItem(t, mgr, tc.agentID, "conn-1", sc, "/compact", &entry, wstypes.QueueItemKindCompact)
+			require.NoError(t, err)
+			select {
+			case <-reached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the compact run never reached model resolution")
+			}
+			behind, err := admitItem(t, mgr, tc.agentID, "conn-1", sc, "behind", &entry, "")
+			require.NoError(t, err)
+
+			if tc.sendNow {
+				require.NoError(t, mgr.SendNow(tc.agentID, behind))
+			} else {
+				mgr.Interrupt(tc.agentID)
+			}
+
+			terminal, _ := drainToTerminal(t, c, compactID)
+			require.Equal(t, apitypes.ItemStopped, terminal.Outcome)
+			require.Equal(t, apitypes.ItemStopped, itemStates(t, sqlDB, tc.agentID)[compactID])
+
+			if tc.sendNow {
+				behindTerminal, _ := drainToTerminal(t, c, behind)
+				require.Equal(t, apitypes.ItemCompleted, behindTerminal.Outcome)
+				return
+			}
+			snapshot := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+				return len(p.Items) == 1 && p.Items[0].ID == behind
+			})
+			require.Equal(t, "queued", snapshot.Items[0].Status)
+			require.Empty(t, snapshot.Items[0].PauseReason)
+			require.True(t, snapshot.Held)
+		})
+	}
 }
 
 // Across a cold restart the committed compaction is the stored truth:
@@ -945,11 +1021,18 @@ func TestCompactLaneStartPersistFailureUsesCompactionFailed(t *testing.T) {
 	seedConversation(t, sqlDB, "agent-compactstartfail", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "plain"},
 	})
-	hook := &journalHook{}
+	var logs bytes.Buffer
+	hook := &journalHook{LifecycleJournal: b.runs}
 	hook.startItem = func(context.Context, string, string, *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
 		return nil, nil, errors.New("persist exploded")
 	}
-	mgr := laneCompactManager(t, b.runs, hook)
+	mgr := agent.NewUserAgentManager(zerolog.New(&logs), &agent.UserAgentManagerOptions{
+		ResolveModel:   b.runs.ResolveModel,
+		Tools:          b.runs.AgentTools,
+		GetAgentThread: b.runs.GetAgentThread,
+		ActiveThreadID: b.runs.ActiveThreadID,
+		Journal:        hook,
+	})
 
 	c, sc := wsPair(t)
 	compactID, err := admitItem(t, mgr, "agent-compactstartfail", "conn-1", sc, "/compact", &entry, wstypes.QueueItemKindCompact)
@@ -966,6 +1049,8 @@ func TestCompactLaneStartPersistFailureUsesCompactionFailed(t *testing.T) {
 		p := eventPayload[wstypes.ErrorEvent](t, ev)
 		require.Equal(t, compactID, p.RunID)
 		require.Equal(t, "Compaction failed", p.Message)
+		require.Contains(t, logs.String(), "persist exploded",
+			"the underlying start failure must reach the scrub log")
 		return
 	}
 }

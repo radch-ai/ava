@@ -17,6 +17,8 @@
 import type { ModelSelection } from '#lib/models'
 import {
 	type ConnectedEvent,
+	type EditBeginMessage,
+	type EditUpdateMessage,
 	type Envelope,
 	type ErrorEvent,
 	EventTypeConnected,
@@ -72,6 +74,8 @@ type DecodedEvent = AgentSocketEvent | InternalEvent
 type ClientMessage =
 	| (Envelope & { type: 'prompt'; data: PromptMessage })
 	| (Envelope & { type: 'send_now'; data: SendNowMessage })
+	| (Envelope & { type: 'edit_begin'; data: EditBeginMessage })
+	| (Envelope & { type: 'edit_update'; data: EditUpdateMessage })
 	| (Envelope & { type: 'sync'; data: SyncMessage })
 	| (Envelope & { type: 'interrupt' })
 
@@ -87,10 +91,10 @@ export type AgentSocketState =
 	| 'live'
 	| 'failed'
 
-/** One queue operation's outcome, correlated by request id. */
+/** One queue operation's outcome, correlated by item id. */
 export interface QueueOperation {
 	accepted: boolean
-	/** The admitted or targeted item's stable id, when known. */
+	/** The targeted item's id, when known. */
 	itemId?: string
 	/** User-facing rejection reason; empty when accepted. */
 	error?: string
@@ -104,15 +108,25 @@ export interface QueueOperation {
 /** The handle a conversation surface owns: send frames, drop the
  * connection. Reconnects happen inside. */
 export interface AgentSocket {
-	/** Enqueues a prompt; resolves when the gateway answers. */
+	/** Enqueues a prompt under a fresh client-minted UUID; resolves when
+	 * the gateway answers. A caller that needs to track the pending row
+	 * may pass its minted id explicitly. */
 	sendPrompt(
+		content: string,
+		selection: ModelSelection,
+		itemId?: string
+	): Promise<QueueOperation>
+	/** Moves one queued item to the front and interrupts the active run;
+	 * the item is addressed by id alone. Resolves on the answer. */
+	sendNow(itemId: string): Promise<QueueOperation>
+	/** Pauses one queued or paused item for editing. */
+	editBegin(itemId: string): Promise<QueueOperation>
+	/** Replaces one paused item's content, kind, and model in place. */
+	editUpdate(
+		itemId: string,
 		content: string,
 		selection: ModelSelection
 	): Promise<QueueOperation>
-	/** Promotes one pending item to run next; the selection rides the
-	 * frame so a paused queue can rebind its failed-model entries.
-	 * Resolves on the answer. */
-	sendNow(itemId: string, selection: ModelSelection): Promise<QueueOperation>
 	/** Cancels the active run; the lane broadcasts its end. */
 	sendInterrupt(): void
 	close(): void
@@ -213,19 +227,19 @@ export function createAgentSocket(
 		onState?.(next)
 	}
 
-	function settleOp(requestId: string, result: QueueOperation) {
-		const op = pendingOps.get(requestId)
+	function settleOp(itemId: string, result: QueueOperation) {
+		const op = pendingOps.get(itemId)
 		if (!op) {
 			return
 		}
-		pendingOps.delete(requestId)
+		pendingOps.delete(itemId)
 		clearTimeout(op.timer)
 		op.settle(result)
 	}
 
 	function settleUnconfirmed(detail: string) {
-		for (const [requestId, op] of pendingOps) {
-			pendingOps.delete(requestId)
+		for (const [itemId, op] of pendingOps) {
+			pendingOps.delete(itemId)
 			clearTimeout(op.timer)
 			op.settle({ accepted: false, error: detail, unconfirmed: true })
 		}
@@ -315,7 +329,7 @@ export function createAgentSocket(
 					return
 				}
 				if (event.type === 'queue_result') {
-					settleOp(event.data.request_id ?? '', {
+					settleOp(event.data.item_id ?? '', {
 						accepted: event.data.accepted,
 						itemId: event.data.item_id || undefined,
 						error: event.data.error || undefined
@@ -402,9 +416,11 @@ export function createAgentSocket(
 	}
 
 	/** Mutations require a live connection; they are never buffered,
-	 * and a socket closed by us never reopens. */
+	 * and a socket closed by us never reopens. Pending ops are keyed by
+	 * the client-minted or queue item id their queue_result echoes. */
 	function submitMutation(
-		build: (requestId: string) => ClientMessage
+		itemId: string,
+		build: (itemId: string) => ClientMessage
 	): Promise<QueueOperation> {
 		if (closedByUs || !socket || socket.readyState !== WebSocket.OPEN) {
 			return Promise.reject(new Error('not connected'))
@@ -414,17 +430,23 @@ export function createAgentSocket(
 			// conversation it would act on, so nothing is sent.
 			return Promise.reject(new Error('not synchronized'))
 		}
-		const requestId = crypto.randomUUID()
+		if (pendingOps.has(itemId)) {
+			// Replies carry only the item id, so two in-flight mutations for
+			// one item could not be told apart.
+			return Promise.reject(
+				new Error('a mutation for this item is already in flight')
+			)
+		}
 		const { promise, resolve } = Promise.withResolvers<QueueOperation>()
 		const timer = setTimeout(() => {
-			settleOp(requestId, {
+			settleOp(itemId, {
 				accepted: false,
 				error: 'unconfirmed: the gateway did not answer in time',
 				unconfirmed: true
 			})
 		}, ACK_TIMEOUT_MS)
-		pendingOps.set(requestId, { settle: resolve, timer })
-		socket.send(JSON.stringify(build(requestId)))
+		pendingOps.set(itemId, { settle: resolve, timer })
+		socket.send(JSON.stringify(build(itemId)))
 		return promise
 	}
 
@@ -440,31 +462,49 @@ export function createAgentSocket(
 	ensureConnected()
 
 	return {
-		sendPrompt(content: string, selection: ModelSelection) {
-			return submitMutation((requestId) => ({
+		sendPrompt(
+			content: string,
+			selection: ModelSelection,
+			itemId = crypto.randomUUID()
+		) {
+			return submitMutation(itemId, (itemId) => ({
 				type: 'prompt',
 				agent_id: agentId,
 				data: {
-					request_id: requestId,
+					item_id: itemId,
 					content,
-					// ws frames use provider_id casing
+					// ws frames use provider_id casing; null = default routing
 					model: selection
 						? { id: selection.id, provider_id: selection.providerId }
-						: undefined
+						: null
 				}
 			}))
 		},
-		sendNow(itemId: string, selection: ModelSelection) {
-			return submitMutation((requestId) => ({
+		sendNow(itemId: string) {
+			return submitMutation(itemId, (itemId) => ({
 				type: 'send_now',
 				agent_id: agentId,
+				data: { item_id: itemId }
+			}))
+		},
+		editBegin(itemId: string) {
+			return submitMutation(itemId, (itemId) => ({
+				type: 'edit_begin',
+				agent_id: agentId,
+				data: { item_id: itemId }
+			}))
+		},
+		editUpdate(itemId: string, content: string, selection: ModelSelection) {
+			return submitMutation(itemId, (itemId) => ({
+				type: 'edit_update',
+				agent_id: agentId,
 				data: {
-					request_id: requestId,
 					item_id: itemId,
-					// ws frames use provider_id casing
+					content,
+					// ws frames use provider_id casing; null = default routing
 					model: selection
 						? { id: selection.id, provider_id: selection.providerId }
-						: undefined
+						: null
 				}
 			}))
 		},

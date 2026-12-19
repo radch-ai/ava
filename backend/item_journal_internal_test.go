@@ -134,6 +134,9 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 	if n := countThreadRows(t, sqlDB, "answer"); n < 5 {
 		t.Errorf("answer rows = %d, want retention to keep every conversation row", n)
 	}
+	if _, err := runs.AcceptItem(ctx, agent, "item-0", "reused", "prompt", nil); !errors.Is(err, errItemDuplicate) {
+		t.Fatalf("reusing retired item id error = %v, want %v", err, errItemDuplicate)
+	}
 
 	// The unresolved item is protected: its acceptance event aged out,
 	// its bookkeeping did not, and recovery still cancels it.
@@ -157,6 +160,57 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 	}
 	if state != apitypes.ItemCancelled {
 		t.Errorf("orphan state after recovery = %q, want cancelled", state)
+	}
+}
+
+// An ambiguous commit that applied the edit is recognized from the
+// stored accepted row instead of being reported as a rejection.
+func TestReconcileAcceptedUpdateCommitError(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	_, _, runs, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32), DefaultToolLimits(), "", nil, OAuthConfig{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
+		ID: "research", Name: "Research", Icon: "globe",
+		SoulPersonality: "curious", SoulIdentity: "verifies claims",
+		OperatingInstructions: "cite everything", ToolsContext: "",
+	})
+	ctx := context.Background()
+	const agent, item = "research", "edited"
+	if _, err := runs.AcceptItem(ctx, agent, item, "before", "prompt", nil); err != nil {
+		t.Fatalf("accept: %v", err)
+	}
+	model := &apitypes.ModelEntry{ID: "m2", ProviderID: "p2"}
+	if err := runs.UpdateAcceptedItem(ctx, agent, item, "after", "new_thread", model); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	encoded, err := json.Marshal(model)
+	if err != nil {
+		t.Fatalf("marshal model: %v", err)
+	}
+	modelJSON := sql.NullString{String: string(encoded), Valid: true}
+	commitErr := errors.New("commit failed after apply")
+
+	if err := runs.reconcileAcceptedUpdate(ctx, agent, item, "after", "new_thread", modelJSON, commitErr); err != nil {
+		t.Fatalf("reconcile applied edit = %v, want success", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := runs.reconcileAcceptedUpdate(canceled, agent, item, "after", "new_thread", modelJSON, commitErr); !errors.Is(err, commitErr) {
+		t.Fatalf("reconcile canceled readback = %v, want commit error", err)
+	}
+	if err := runs.reconcileAcceptedUpdate(ctx, agent, item, "before", "new_thread", modelJSON, commitErr); !errors.Is(err, commitErr) {
+		t.Fatalf("reconcile mismatched edit = %v, want commit error", err)
+	}
+	if err := runs.reconcileAcceptedUpdate(ctx, agent, item, "after", "prompt", modelJSON, commitErr); !errors.Is(err, commitErr) {
+		t.Fatalf("reconcile mismatched kind = %v, want commit error", err)
+	}
+	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
+		t.Fatalf("start item: %v", err)
+	}
+	if err := runs.reconcileAcceptedUpdate(ctx, agent, item, "after", "new_thread", modelJSON, commitErr); !errors.Is(err, commitErr) {
+		t.Fatalf("reconcile started edit = %v, want commit error", err)
 	}
 }
 

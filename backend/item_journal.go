@@ -32,6 +32,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/threadpage"
 )
@@ -78,6 +79,7 @@ var (
 var (
 	errItemNotAccepted   = errors.New("item is not accepted")
 	errItemNotStarted    = errors.New("item is not started")
+	errItemDuplicate     = errors.New("item id is already in use")
 	errInvocationNotOpen = errors.New("tool invocation is not open")
 )
 
@@ -503,6 +505,17 @@ func (s *RunService) AcceptItem(ctx context.Context, agentID, itemID, content, k
 
 	batch, err := journalTx(ctx, s, agentID, "accept item",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
+			inUse, err := qtx.ItemIDInThreadUse(ctx, db.ItemIDInThreadUseParams{
+				AgentID: agentID,
+				RunID:   itemID,
+				ID:      itemID,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("check item id in thread: %w", err)
+			}
+			if inUse {
+				return nil, errItemDuplicate
+			}
 			if err := qtx.InsertQueueItem(ctx, db.InsertQueueItemParams{
 				ID:         itemID,
 				AgentID:    agentID,
@@ -522,7 +535,70 @@ func (s *RunService) AcceptItem(ctx context.Context, agentID, itemID, content, k
 				CreatedAt: threadpage.ISOTime(stamp),
 			}})
 		})
+	if errors.Is(err, errItemDuplicate) || (err != nil && api.IsUniqueConstraint(err)) {
+		return nil, errItemDuplicate
+	}
 	return batch, err
+}
+
+// UpdateAcceptedItem replaces an accepted item's content, kind, and model
+// before its start. It emits no lifecycle event: the edited prompt is
+// observed by StartItem and its committed user row.
+func (s *RunService) UpdateAcceptedItem(ctx context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) error {
+	switch kind {
+	case itemKindPrompt, itemKindNewThread, itemKindShake, itemKindCompact:
+	default:
+		return fmt.Errorf("update accepted item: unknown kind %q", kind)
+	}
+	var modelJSON sql.NullString
+	if model != nil {
+		encoded, err := json.Marshal(model)
+		if err != nil {
+			return fmt.Errorf("update accepted item: marshal model: %w", err)
+		}
+		modelJSON = sql.NullString{String: string(encoded), Valid: true}
+	}
+
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("update accepted item: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	n, err := s.queries.WithTx(tx).UpdateAcceptedQueueItem(ctx, db.UpdateAcceptedQueueItemParams{
+		Content: content,
+		Kind:    kind,
+		Model:   modelJSON,
+		AgentID: agentID,
+		ID:      itemID,
+	})
+	if err != nil {
+		return fmt.Errorf("update accepted item: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("update accepted item: %s: %w", itemID, errItemNotAccepted)
+	}
+	if err := s.commitTx(tx); err != nil {
+		return s.reconcileAcceptedUpdate(ctx, agentID, itemID, content, kind, modelJSON, err)
+	}
+	return nil
+}
+
+// reconcileAcceptedUpdate resolves an ambiguous commit for the edit
+// path: an applied update is recorded as success when the stored row
+// already carries the requested accepted content, kind, and model;
+// otherwise the original commit error stands. The readback uses the
+// caller's context so a draining shutdown is not held past its timeout.
+func (s *RunService) reconcileAcceptedUpdate(ctx context.Context, agentID, itemID, content, kind string, modelJSON sql.NullString, commitErr error) error {
+	item, err := s.queries.GetQueueItem(ctx, db.GetQueueItemParams{
+		AgentID: agentID,
+		ID:      itemID,
+	})
+	if err == nil && item.State == "accepted" && item.Content == content && item.Kind == kind && item.Model == modelJSON {
+		return nil
+	}
+	return fmt.Errorf("update accepted item: %w", commitErr)
 }
 
 // StartItem moves an accepted item to execution: the execution thread is
@@ -607,53 +683,6 @@ func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind
 			return batch, nil
 		})
 	return start, batch, err
-}
-
-// FailUnstartedItem settles an item that never reached its durable
-// start — a prompt whose model could not be resolved or whose provider
-// protocol does not match the thread's binding. The item reaches exactly
-// one failed outcome and one item_finished event, with no thread row and
-// no binding change: nothing was written, so nothing may appear in the
-// history. Only an accepted row is settled; a raced or already-started
-// item fails without a write.
-func (s *RunService) FailUnstartedItem(ctx context.Context, agentID, itemID, reason string) (*JournalBatch, error) {
-	batch, err := journalTx(ctx, s, agentID, "fail unstarted item",
-		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
-			item, err := qtx.GetQueueItem(ctx, db.GetQueueItemParams{AgentID: agentID, ID: itemID})
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, errItemNotAccepted
-			} else if err != nil {
-				return nil, err
-			}
-			if n, err := qtx.FailAcceptedQueueItem(ctx, db.FailAcceptedQueueItemParams{
-				FinishedMs: sql.NullInt64{Int64: stamp, Valid: true},
-				Reason:     sql.NullString{String: reason, Valid: reason != ""},
-				AgentID:    agentID,
-				ID:         itemID,
-			}); err != nil {
-				return nil, err
-			} else if n != 1 {
-				return nil, fmt.Errorf("%s: %w", itemID, errItemNotAccepted)
-			}
-			var model *apitypes.ModelEntry
-			if item.Model.Valid {
-				var entry apitypes.ModelEntry
-				if err := json.Unmarshal([]byte(item.Model.String), &entry); err == nil {
-					model = &entry
-				}
-			}
-			return s.appendEvents(ctx, qtx, agentID, itemID, head, stamp, []apitypes.LifecycleEvent{{
-				Kind:      apitypes.LifecycleItemFinished,
-				ItemID:    itemID,
-				ItemKind:  item.Kind,
-				Content:   item.Content,
-				Model:     model,
-				Outcome:   apitypes.ItemFailed,
-				Reason:    reason,
-				CreatedAt: threadpage.ISOTime(stamp),
-			}})
-		})
-	return batch, err
 }
 
 // RecordToolStarted records one invocation's intent, keyed by the
@@ -1150,10 +1179,11 @@ func (s *RunService) RotateThreadCompacted(ctx context.Context, agentID, tagItem
 			if summary == "" {
 				return nil, errors.New("rotate thread compacted: empty summary")
 			}
-			// The tag names the prompt the checker measured — still
-			// accepted, because the rotation runs before its claim.
-			// Enforced, not assumed: every sibling mutation re-reads
-			// its item, and the journal's FK proves only existence.
+			// The tag names the claim's preparing prompt — still
+			// accepted, because the rotation runs during prep before
+			// its start. Enforced, not assumed: every sibling mutation
+			// re-reads its item, and the journal's FK proves only
+			// existence.
 			item, err := qtx.GetQueueItem(ctx, db.GetQueueItemParams{AgentID: agentID, ID: tagItemID})
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, errItemNotAccepted

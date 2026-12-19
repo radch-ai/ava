@@ -218,7 +218,7 @@ func TestMidLoopBelowThresholdNoRotation(t *testing.T) {
 	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
 	require.NotContains(t, kinds, apitypes.LifecycleConversationRefresh)
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-mlbelow"))
-	require.Equal(t, int32(1), reads.Load(), "the handoff carries the checker's single read; the checkpoint adds none")
+	require.Equal(t, int32(1), reads.Load(), "the prompt prep's single read; the checkpoint adds none")
 }
 
 // 2. Reported usage at exactly 80% of the window triggers.
@@ -623,13 +623,14 @@ func TestMidLoopStopDuringSummarizeCancels(t *testing.T) {
 	require.Equal(t, apitypes.ItemStopped, terminal.Outcome)
 	require.NotContains(t, kinds, apitypes.LifecycleConversationRefresh)
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-mlstop1"))
-	// Waiting work means the stop arms the pause gate: the queued
-	// prompt does not run on its own.
+	// Waiting work means the stop sets the hold: the queued prompt
+	// stays queued and does not run on its own.
 	require.Equal(t, "accepted", itemStates(t, sqlDB, "agent-mlstop1")[behind])
 	final := queueStateUntil(t, c, func(q wstypes.QueueStateEvent) bool {
-		return q.Active == nil && len(q.Items) == 1
+		return len(q.Items) == 1 && q.Items[0].ID == behind
 	})
-	require.True(t, final.Paused, "a stop with waiting work pauses the queue")
+	require.True(t, final.Held, "a stop with waiting work sets the hold")
+	require.Equal(t, "queued", final.Items[0].Status)
 }
 
 // 10. A stop after the rotation committed keeps the transition: the
@@ -745,12 +746,14 @@ func TestMidLoopReconnectAfterRotation(t *testing.T) {
 
 	c2, sc2 := wsPair(t)
 	ready := readSyncReady(t, mgr, "agent-mljoin", "conn-2", sc2, c2)
-	require.NotNil(t, ready.Queue.Active)
-	require.Equal(t, prompt, ready.Queue.Active.ID)
-	require.Empty(t, ready.Queue.Active.UserMessageID,
-		"the live tail must not re-insert the user row the projection already places")
+	require.Empty(t, ready.Queue.Items)
+	require.False(t, ready.Queue.Held)
 	require.NotNil(t, ready.Prefix)
 	require.Equal(t, prompt, ready.Prefix.ItemID)
+	require.Empty(t, ready.Prefix.UserMessageID,
+		"the live tail must not re-insert the user row the projection already places")
+	require.Empty(t, ready.Prefix.Content,
+		"the live tail must not re-insert the prompt after rotation")
 
 	llm.OpenGate("second")
 	terminal, _ := drainToTerminal(t, c1, prompt)
@@ -799,12 +802,14 @@ func TestMidLoopReconnectAfterRollingRotation(t *testing.T) {
 
 	c2, sc2 := wsPair(t)
 	ready := readSyncReady(t, mgr, "agent-mljoinroll", "conn-2", sc2, c2)
-	require.NotNil(t, ready.Queue.Active)
-	require.Equal(t, prompt, ready.Queue.Active.ID)
-	require.Empty(t, ready.Queue.Active.UserMessageID,
-		"the live tail must not re-insert the user row the earlier segment already shows")
+	require.Empty(t, ready.Queue.Items)
+	require.False(t, ready.Queue.Held)
 	require.NotNil(t, ready.Prefix)
 	require.Equal(t, prompt, ready.Prefix.ItemID)
+	require.Empty(t, ready.Prefix.UserMessageID,
+		"the live tail must not re-insert the user row the earlier segment already shows")
+	require.Empty(t, ready.Prefix.Content,
+		"the live tail must not re-insert the prompt after rotation")
 
 	llm.OpenGate("post")
 	terminal, _ := drainToTerminal(t, c1, prompt)

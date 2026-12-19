@@ -1,8 +1,8 @@
 // GET /api/catalog/server - one registry entry's full display
 // metadata: the page-facing sibling of the install template. Both
 // resolve through the registry's exact-name lookup; this one only
-// carries published display facts, never tools or connection
-// instructions.
+// carries display facts — a featured entry's title may be the curated
+// one — never tools or connection instructions.
 package catalog
 
 import (
@@ -52,7 +52,7 @@ func (s *Service) Metadata(ctx context.Context, name string) (apitypes.CatalogSe
 	if err != nil {
 		return apitypes.CatalogServerDetail{}, err
 	}
-	return detailOf(entry), nil
+	return s.namedDetail(entry), nil
 }
 
 // resolveDetailEntry returns one entry's cached registry facts, sharing
@@ -88,12 +88,21 @@ func (s *Service) cachedEntry(key string) (registryEntry, bool) {
 	return registryEntry{}, false
 }
 
+// namedDetail is detailOf under the entry's display title: a featured
+// entry that published no title is named by its curated one, so the page
+// header, the sign-in target name and the stored catalog title agree with
+// the card.
+func (s *Service) namedDetail(entry registryEntry) apitypes.CatalogServerDetail {
+	entry.Server.Title = s.displayTitle(entry.Server.Name, entry.Server.Title)
+	return detailOf(entry)
+}
+
 // detailWithCapability composes the response: the authored Featured
 // value when the identity is curated; otherwise a fresh probe of the
 // selected HTTP endpoint; explicit false when the entry has no
 // installable HTTP endpoint. Inconclusive stays omitted.
 func (s *Service) detailWithCapability(ctx context.Context, entry registryEntry) apitypes.CatalogServerDetail {
-	detail := detailOf(entry)
+	detail := s.namedDetail(entry)
 	if authored, ok := s.featuredByName[detail.Name]; ok {
 		if authored.OAuthSupported != nil {
 			supported := *authored.OAuthSupported

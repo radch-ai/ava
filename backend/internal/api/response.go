@@ -49,19 +49,23 @@ func Log(logger zerolog.Logger, h Handler) http.HandlerFunc {
 	}
 }
 
-// sqliteConstraintUnique is the SQLITE_CONSTRAINT extended code for a
-// UNIQUE violation.
-const sqliteConstraintUnique = 2067
+// SQLite extended constraint codes for writes that would give two rows
+// the same unique key or primary key value.
+const (
+	sqliteConstraintUnique     = 2067
+	sqliteConstraintPrimaryKey = 1555
+)
 
-// IsUniqueConstraint reports whether err is a UNIQUE constraint
-// violation — the database's answer to a write that would give two rows
-// the same value.
+// IsUniqueConstraint reports whether err is a UNIQUE or PRIMARY KEY
+// constraint violation — the database's answer to a write that would
+// give two rows the same value.
 func IsUniqueConstraint(err error) bool {
 	var sqliteErr *sqlite.Error
 	if !errors.As(err, &sqliteErr) {
 		return false
 	}
-	return sqliteErr.Code() == sqliteConstraintUnique
+	code := sqliteErr.Code()
+	return code == sqliteConstraintUnique || code == sqliteConstraintPrimaryKey
 }
 
 // ServerIDPtr maps a nullable server_id column to its wire pointer.

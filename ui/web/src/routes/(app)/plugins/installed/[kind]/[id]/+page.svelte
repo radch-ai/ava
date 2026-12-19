@@ -32,6 +32,7 @@
 	import DescriptionSection from '../../../detail/DescriptionSection.svelte'
 	import DetailShell from '../../../detail/DetailShell.svelte'
 	import InfoGrid from '../../../detail/InfoGrid.svelte'
+	import InstructionsSection from '../../../detail/InstructionsSection.svelte'
 	import PluginHeader from '../../../detail/PluginHeader.svelte'
 	import ToolsSection from '../../../detail/ToolsSection.svelte'
 	import McpServerDialog from '../../../McpServerDialog.svelte'
@@ -415,6 +416,7 @@
 				disabled them.
 			</p>
 		</section>
+		<InstructionsSection instructions={mcpServer.instructions} />
 	{/if}
 	<ToolsSection
 		count={rows.length}

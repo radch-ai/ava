@@ -259,8 +259,8 @@ func TestShakeLaneQueueContinues(t *testing.T) {
 	require.Len(t, llm.recorded(), 1, "only the prompt calls the model")
 }
 
-// A failed shake is a message-level failure: the queue pauses behind
-// it exactly like a failed /new.
+// A failed shake is a message-level failure: the queued prompt on the
+// same default model is stamped paused, while the lane hold stays clear.
 func TestShakeLaneFailurePauses(t *testing.T) {
 	b := contextStack(t, "agent-shakef")
 	svc := b.runs
@@ -277,9 +277,12 @@ func TestShakeLaneFailurePauses(t *testing.T) {
 
 	failure := readRunError(t, c)
 	require.Equal(t, errSink.Error(), failure.Message)
-	paused := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool { return p.Paused })
-	require.Len(t, paused.Items, 1)
+	paused := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
+		return len(p.Items) == 1 && p.Items[0].Status == "paused"
+	})
+	require.False(t, paused.Held)
 	require.Equal(t, promptID, paused.Items[0].ID)
+	require.Equal(t, "model failed", paused.Items[0].PauseReason)
 }
 
 // A stop that lands before the elision commits leaves nothing elided and
@@ -307,9 +310,9 @@ func TestShakeLaneCancelBeforeCommitIsQuietStop(t *testing.T) {
 	mgr.Interrupt("agent-shakec")
 
 	final := queueStateUntil(t, c, func(p wstypes.QueueStateEvent) bool {
-		return p.Active == nil && len(p.Items) == 0 && !p.Paused
+		return len(p.Items) == 0 && !p.Held
 	})
-	require.False(t, final.Paused, "a stop is not a failure")
+	require.False(t, final.Held, "a stop is not a failure")
 	require.Equal(t, map[string]int{"row-big": 0, "row-tail": 0}, toolStates(t, sqlDB, "agent-shakec"))
 	require.Equal(t, apitypes.ItemStopped, itemStates(t, sqlDB, "agent-shakec")[itemID])
 }

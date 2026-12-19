@@ -4,7 +4,8 @@ import {
 	createSeedData,
 	GITHUB_SERVER_ID,
 	LOCAL_NOTES_SERVER_ID,
-	NOTES_SERVER_ID
+	NOTES_SERVER_ID,
+	NOTES_SERVER_INSTRUCTIONS
 } from '#lib/mocks/data'
 import { createHandlers } from '#lib/mocks/handlers'
 import type { ModelEntry } from '#lib/models'
@@ -1332,6 +1333,20 @@ describe('mock API MCP policy', () => {
 		>
 		expect(tool).not.toHaveProperty('definitionJson')
 		expect(tool).toHaveProperty('enabled')
+	})
+
+	it('answers a server with its stored instructions, without the key when it has none', async () => {
+		const read = async (id: string) =>
+			(
+				(await (await fetch(`${BASE}/mcp/servers/${id}`)).json()) as {
+					server: Record<string, unknown>
+				}
+			).server
+
+		expect((await read(NOTES_SERVER_ID)).instructions).toBe(
+			NOTES_SERVER_INSTRUCTIONS
+		)
+		expect(await read(GITHUB_SERVER_ID)).not.toHaveProperty('instructions')
 	})
 
 	it('masks userinfo in every rendered endpoint, like the backend', async () => {
