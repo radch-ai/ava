@@ -204,6 +204,7 @@ func serverView(row db.McpServer, toolCount int64) (apitypes.McpServer, error) {
 		ToolCount:           toolCount,
 		CatalogState:        row.CatalogState,
 		InheritEnv:          row.InheritEnv != 0,
+		Instructions:        row.Instructions,
 		AuthMode:            row.AuthMode,
 		AllowPrivateNetwork: row.AllowPrivateNetwork != 0,
 		AllowPlaintext:      row.AllowPlaintext != 0,

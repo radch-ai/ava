@@ -446,6 +446,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		allowPrivateNetwork: row.allowPrivateNetwork,
 		allowPlaintext: row.allowPlaintext,
 		...(row.lastError ? { lastError: row.lastError } : {}),
+		...(row.instructions ? { instructions: row.instructions } : {}),
 		...(row.catalog ? { catalog: row.catalog } : {})
 	})
 
