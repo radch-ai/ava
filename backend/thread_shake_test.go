@@ -302,11 +302,28 @@ func TestShakeCommitsOneTerminalEvent(t *testing.T) {
 	}
 }
 
-// The operation refuses anything but a started shake item.
+// The operation refuses anything but a started shake item, and a
+// refusal leaves nothing behind: the elisions its transaction made are
+// rolled back and reported as none.
 func TestShakeRejectsWrongItem(t *testing.T) {
-	runs, _ := journalService(t)
+	runs, sqlDB := journalService(t)
 	ctx := context.Background()
 	const agent = "research"
+
+	// An oversized tool result in an older run: a refused shake would
+	// elide it, did the rejection not roll the transaction back. The
+	// seeded rows are backdated an hour, so the prompt row below is the
+	// newest whatever the clock does and the seeded run is never the
+	// protected one.
+	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
+		userDraft("t1 prompt", "t1"),
+		groupDraft(t, "t1", "", callDecl("c1", "fetch")),
+		toolDraft(t, "t1", "c1", "fetch", `{}`, strings.Repeat("x", 3000), nil),
+	})
+	if _, err := sqlDB.Exec(`UPDATE thread_messages SET created_at = created_at - 3600000
+		WHERE agent_id = ? AND run_id = 't1'`, agent); err != nil {
+		t.Fatalf("backdate the seeded rows: %v", err)
+	}
 
 	if _, err := runs.AcceptItem(ctx, agent, "p1", "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept prompt: %v", err)
@@ -322,9 +339,25 @@ func TestShakeRejectsWrongItem(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "s1", "", "shake", nil); err != nil {
 		t.Fatalf("accept shake: %v", err)
 	}
-	if _, _, err := runs.ShakeThreadContext(ctx, agent, "s1"); err == nil ||
-		!strings.Contains(err.Error(), "item is not started") {
-		t.Errorf("unstarted shake error = %v, want the start guard", err)
+	// The newest row belongs to the prompt's run: the seeded result sits
+	// in an older run than the protected exchange.
+	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages
+		WHERE agent_id = ? AND run_id = 't1'
+		  AND created_at >= (SELECT MAX(created_at) FROM thread_messages WHERE agent_id = ? AND run_id <> 't1')`,
+		agent, agent); n != 0 {
+		t.Fatalf("seeded rows at or after the newest journal row = %d, want the seeded run older", n)
+	}
+	const elidable = `SELECT COUNT(*) FROM thread_messages
+		WHERE function_tool_result_call_id IS NOT NULL AND elided = 0 AND octet_length(payload) >= 2048`
+	if n := countRows(t, sqlDB, elidable); n != 1 {
+		t.Fatalf("elidable rows before the refused shake = %d, want the seeded one", n)
+	}
+	if n, _, err := runs.ShakeThreadContext(ctx, agent, "s1"); err == nil ||
+		!strings.Contains(err.Error(), "item is not started") || n != 0 {
+		t.Errorf("unstarted shake = %d rows, %v; want the start guard and nothing elided", n, err)
+	}
+	if n := countRows(t, sqlDB, elidable); n != 1 {
+		t.Fatalf("elidable rows after the refused shake = %d, want 1: the elision rolled back", n)
 	}
 }
 

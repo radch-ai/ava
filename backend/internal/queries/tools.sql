@@ -32,8 +32,10 @@ UPDATE tools SET enabled = ? WHERE id = ?;
 
 -- name: SetToolReviewedDigest :execrows
 -- Mark the tool's current definition viewed: the review baseline
--- becomes exactly what is stored now, atomically. Zero rows = unknown
-UPDATE tools SET reviewed_digest = definition_digest WHERE id = ?;
+-- becomes exactly what is stored now, atomically, and only on the
+-- server in the path: zero rows = unknown tool, another server's tool,
+-- or pruned.
+UPDATE tools SET reviewed_digest = definition_digest WHERE id = ? AND server_id = ?;
 
 -- name: AddAgentDisabledTool :exec
 -- The agent opts out of one globally enabled tool.

@@ -88,14 +88,26 @@ function paginate<T extends CursorItem>(
 }
 
 /**
- * Apply the row rule the backend enforces: cronExpression is carried
- * only while the frequency is 'custom'; any other frequency clears it.
+ * The backend's rowFields: a cronExpression belongs to the custom
+ * frequency alone; any other pairing is refused.
  */
-function normalizeCronJob(job: CronJob): CronJob {
-	return {
-		...job,
-		cronExpression: job.frequency === 'custom' ? job.cronExpression : undefined
-	}
+function cronExpressionRefused(job: CronJob): boolean {
+	return job.frequency !== 'custom' && job.cronExpression != null
+}
+
+/**
+ * The backend's entryToDB: a model entry names both of its strings or
+ * neither; exactly one is half a model and the backend refuses it.
+ */
+function halfAModel(model: unknown): boolean {
+	if (model === null || model === undefined || typeof model !== 'object')
+		return false
+	const id = 'id' in model && typeof model.id === 'string' && model.id !== ''
+	const providerId =
+		'providerId' in model &&
+		typeof model.providerId === 'string' &&
+		model.providerId !== ''
+	return id !== providerId
 }
 
 /**
@@ -889,6 +901,12 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
+			if (halfAModel(heartbeat.model)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'model needs both id and providerId' },
+					{ status: 400 }
+				)
+			}
 			// The backend stores its four columns and drops every other
 			// key; an absent field lands as its zero value.
 			store.heartbeats.set(id, {
@@ -901,9 +919,9 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		}),
 
 		// Cron jobs: per-row endpoints, fetched lazily — the list only
-		// loads when the Cron Jobs panel opens. cronExpression survives
-		// only while the frequency is 'custom', the same row rule the
-		// backend enforces.
+		// loads when the Cron Jobs panel opens. A cronExpression is
+		// carried only while the frequency is 'custom'; any other
+		// pairing answers 400, the same row rule the backend enforces.
 		http.get('*/api/agent/:id/cron-jobs', ({ params }) => {
 			const id = String(params.id)
 			if (!store.configurations.has(id)) {
@@ -925,7 +943,19 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					{ status: 404 }
 				)
 			}
-			const stored = normalizeCronJob({ ...body, id: crypto.randomUUID() })
+			if (cronExpressionRefused(body)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'cronExpression applies only to frequency "custom"' },
+					{ status: 400 }
+				)
+			}
+			if (halfAModel(body.model)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'model needs both id and providerId' },
+					{ status: 400 }
+				)
+			}
+			const stored = { ...body, id: crypto.randomUUID() }
 			const jobs = store.cronJobs.get(id) ?? []
 			store.cronJobs.set(id, [...jobs, stored])
 			return HttpResponse.json(stored, { status: 201 })
@@ -945,7 +975,19 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 						{ status: 404 }
 					)
 				}
-				const stored = normalizeCronJob({ ...job, id: jobId })
+				if (cronExpressionRefused(job)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'cronExpression applies only to frequency "custom"' },
+						{ status: 400 }
+					)
+				}
+				if (halfAModel(job.model)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'model needs both id and providerId' },
+						{ status: 400 }
+					)
+				}
+				const stored = { ...job, id: jobId }
 				store.cronJobs.set(
 					id,
 					jobs.map((existing) => (existing.id === jobId ? stored : existing))

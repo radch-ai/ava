@@ -102,22 +102,40 @@ func doWithCatalog(t *testing.T, sqlDB *sql.DB, resolver CatalogResolver, method
 }
 
 // doWithResolver is the one route table these tests exercise; every
-// variant above delegates here.
+// variant above delegates here, and the handler error is discarded.
 func doWithResolver(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec, _ := serveRoutes(t, sqlDB, manager, canceler, resolver, method, target, body)
+	return rec
+}
+
+// serveRoutes is the route table plus the handler's returned error —
+// the value the router hands to api.Log.
+func serveRoutes(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) (*httptest.ResponseRecorder, error) {
 	t.Helper()
 	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
 	throttle := api.NewThrottle(time.Nanosecond)
 	mux := http.NewServeMux()
-	mux.Handle("GET /mcp/servers/{id}", api.Log(zerolog.Nop(), Get(queries)))
-	mux.Handle("POST /mcp/servers", api.Log(zerolog.Nop(), Create(manager, sqlDB, queries, vaultStore, resolver)))
-	mux.Handle("PATCH /mcp/servers/{id}", api.Log(zerolog.Nop(), Update(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil)))
-	mux.Handle("DELETE /mcp/servers/{id}", api.Log(zerolog.Nop(), Delete(throttle, manager, queries, vaultStore, nil, nil)))
-	mux.Handle("POST /mcp/servers/{id}/refresh", api.Log(zerolog.Nop(), Refresh(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil)))
-	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition", api.Log(zerolog.Nop(), ToolDefinition(queries)))
-	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed", api.Log(zerolog.Nop(), ToolDefinitionViewed(throttle, queries)))
+	var got error
+	mount := func(pattern string, h api.Handler) {
+		mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = h(w, r) }))
+	}
+	mount("GET /mcp/servers/{id}", Get(queries))
+	mount("POST /mcp/servers", Create(manager, sqlDB, queries, vaultStore, resolver))
+	mount("PATCH /mcp/servers/{id}", Update(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil))
+	mount("DELETE /mcp/servers/{id}", Delete(throttle, manager, queries, vaultStore, nil, nil))
+	mount("POST /mcp/servers/{id}/refresh", Refresh(throttle, manager, sqlDB, queries, vaultStore, canceler, zerolog.Nop(), nil))
+	mount("GET /mcp/servers/{id}/tools/{toolId}/definition", ToolDefinition(queries))
+	mount("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed", ToolDefinitionViewed(throttle, queries))
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
-	return rec
+	return rec, got
+}
+
+// doErr is serveRoutes for a request expected to fail.
+func doErr(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, method, target, body string) (*httptest.ResponseRecorder, error) {
+	t.Helper()
+	return serveRoutes(t, sqlDB, manager, nil, stubCatalog{err: errNoCatalogStub}, method, target, body)
 }
 
 func body(rec *httptest.ResponseRecorder) string { return strings.TrimSpace(rec.Body.String()) }
@@ -1113,6 +1131,108 @@ func TestDeleteCascadesEverything(t *testing.T) {
 	}
 }
 
+// A failed row delete is a 500, never the empty 200 a bare error
+// return leaves on the wire.
+func TestDeleteAnswersARowDeleteFault(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	created := createServer(t, sqlDB, "Kept", mcptest.Start(t), "")
+	mustExec(t, sqlDB, `CREATE TRIGGER fail_delete BEFORE DELETE ON mcp_servers
+		BEGIN SELECT RAISE(ABORT, 'row delete down'); END;`)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+
+	rec, err := doErr(t, sqlDB, manager, http.MethodDelete, "/mcp/servers/"+created.Server.ID, "")
+	if rec.Code != http.StatusInternalServerError || body(rec) != `{"message":"Internal server error"}` {
+		t.Fatalf("delete = %d %s, want 500 with the contract body", rec.Code, body(rec))
+	}
+	if err == nil || !strings.Contains(err.Error(), "row delete down") {
+		t.Fatalf("handler error = %v, want the store fault for the log", err)
+	}
+	if row, err := db.New(sqlDB).GetMcpServer(t.Context(), created.Server.ID); err != nil || row.ID != created.Server.ID {
+		t.Fatalf("row after the refused delete = %+v, %v", row, err)
+	}
+}
+
+// The delete commits; a revoke record that cannot be written degrades
+// the trail to a logged error, never the answer.
+func TestDeleteReturnsAFailedRevokeRecord(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	created := createServer(t, sqlDB, "Audited", mcptest.Start(t), "")
+	mustExec(t, sqlDB, `CREATE TRIGGER fail_audit BEFORE INSERT ON tool_audit_events
+		BEGIN SELECT RAISE(ABORT, 'audit down'); END;`)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+
+	rec, err := doErr(t, sqlDB, manager, http.MethodDelete, "/mcp/servers/"+created.Server.ID, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete = %d %s, want 200", rec.Code, body(rec))
+	}
+	if err == nil || !strings.Contains(err.Error(), "audit down") {
+		t.Fatalf("handler error = %v, want the audit fault for the log", err)
+	}
+	if _, err := db.New(sqlDB).GetMcpServer(t.Context(), created.Server.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("row after delete: %v, want gone", err)
+	}
+}
+
+// An install undone after its approval records reports a revoke record
+// it could not write.
+func TestRollbackInstallReportsAFailedRevokeRecord(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	created := createServer(t, sqlDB, "Rolled", mcptest.Start(t), "")
+	mustExec(t, sqlDB, `CREATE TRIGGER fail_audit BEFORE INSERT ON tool_audit_events
+		BEGIN SELECT RAISE(ABORT, 'audit down'); END;`)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+
+	err := rollbackInstall(t.Context(), db.New(sqlDB), newTestStore(t, sqlDB), manager, created.Server.ID)
+	if err == nil || !strings.Contains(err.Error(), "audit down") {
+		t.Fatalf("rollback error = %v, want the failed revoke record", err)
+	}
+	if _, err := db.New(sqlDB).GetMcpServer(t.Context(), created.Server.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("row after rollback: %v, want gone", err)
+	}
+}
+
+// The removal snapshot decides which in-flight calls a publish
+// cancels; a listing that cannot be read stops the request instead
+// of publishing with nothing to cancel.
+func TestRefreshAnswersAToolListingFault(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	created := createServer(t, sqlDB, "Listed", mcptest.Start(t), "")
+	for _, table := range []string{"agent_disabled_tools", "tools"} {
+		mustExec(t, sqlDB, `DROP TABLE `+table)
+	}
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+
+	rec, err := doErr(t, sqlDB, manager, http.MethodPost, "/mcp/servers/"+created.Server.ID+"/refresh", "")
+	if rec.Code != http.StatusInternalServerError || body(rec) != `{"message":"Internal server error"}` {
+		t.Fatalf("refresh = %d %s, want 500 with the contract body", rec.Code, body(rec))
+	}
+	if err == nil || !strings.Contains(err.Error(), "list tools") {
+		t.Fatalf("handler error = %v, want the listing fault for the log", err)
+	}
+}
+
+func TestEditAnswersAToolListingFault(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	created := createServerWith(t, sqlDB, manager, "Listed Edit", mcptest.Start(t))
+	for _, table := range []string{"agent_disabled_tools", "tools"} {
+		mustExec(t, sqlDB, `DROP TABLE `+table)
+	}
+
+	rec, err := doErr(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+created.Server.ID, `{"headers":{"X-Trace":"abc"}}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("edit = %d %s, want 500", rec.Code, body(rec))
+	}
+	if err == nil || !strings.Contains(err.Error(), "list tools") {
+		t.Fatalf("handler error = %v, want the listing fault for the log", err)
+	}
+}
+
 // Refresh re-discovers a healthy server; a dead one answers 502 and
 // records the cause in its diagnostics.
 func TestRefreshHealthyAndDead(t *testing.T) {
@@ -1283,6 +1403,16 @@ func TestToolDefinitionViewedClearsFlag(t *testing.T) {
 		t.Fatal("changed definition left the review baseline equal")
 	}
 
+	// A review under another server's path is fenced out by the write
+	// itself: 404, and the changed flag still stands.
+	other := createServer(t, sqlDB, "Other Helper", mcptest.Start(t), "")
+	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+other.Server.ID+"/tools/"+id+":echo/definition/viewed", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("mismatched server status = %d, want 404", rec.Code)
+	}
+	if fenced, err := queries.GetTool(ctx, id+":echo"); err != nil || fenced.ReviewedDigest != changed.ReviewedDigest {
+		t.Fatalf("a review under another server moved the baseline: %+v, %v", fenced.ReviewedDigest, err)
+	}
+
 	rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/tools/"+id+":echo/definition/viewed", "")
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("viewed status = %d body %s, want 204", rec.Code, body(rec))
@@ -1298,12 +1428,12 @@ func TestToolDefinitionViewedClearsFlag(t *testing.T) {
 		t.Fatal("viewing moved the global switch")
 	}
 
-	// Unknown tool and mismatched server both answer 404.
+	// Unknown tool and unknown server both answer 404.
 	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/"+id+"/tools/"+id+":ghost/definition/viewed", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown tool status = %d, want 404", rec.Code)
 	}
 	if rec := do(t, sqlDB, http.MethodPost, "/mcp/servers/other/tools/"+id+":echo/definition/viewed", ""); rec.Code != http.StatusNotFound {
-		t.Fatalf("mismatched server status = %d, want 404", rec.Code)
+		t.Fatalf("unknown server status = %d, want 404", rec.Code)
 	}
 }
 
@@ -1684,6 +1814,29 @@ func TestUpdateRowFailureRestoresSealedSecrets(t *testing.T) {
 	}
 	if headers := unsealedHeaders(t, sqlDB, id); headers["Authorization"] != "Bearer canary-value-xyz" || headers["X-Other"] != "" {
 		t.Fatalf("sealed headers = %v, want the stored values restored", headers)
+	}
+}
+
+// The review write carries the server fence itself: called with a
+// tool of another server it affects no row, whatever the handler
+// read beforehand.
+func TestToolReviewWriteIsFencedOnTheServer(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	created := createServer(t, sqlDB, "Owner", mcptest.Start(t), "")
+	other := createServer(t, sqlDB, "Other", mcptest.Start(t), "")
+	queries := db.New(sqlDB)
+
+	rows, err := queries.SetToolReviewedDigest(t.Context(), db.SetToolReviewedDigestParams{
+		ID: other.Server.ID + ":echo", ServerID: sql.NullString{String: created.Server.ID, Valid: true},
+	})
+	if err != nil || rows != 0 {
+		t.Fatalf("mismatched review = rows %d, err %v; want no row", rows, err)
+	}
+	rows, err = queries.SetToolReviewedDigest(t.Context(), db.SetToolReviewedDigestParams{
+		ID: other.Server.ID + ":echo", ServerID: sql.NullString{String: other.Server.ID, Valid: true},
+	})
+	if err != nil || rows != 1 {
+		t.Fatalf("own review = rows %d, err %v; want one row", rows, err)
 	}
 }
 
@@ -2895,6 +3048,32 @@ func TestEditPublishFaultAnswers500(t *testing.T) {
 	}
 	if !row.LastError.Valid || !strings.Contains(row.LastError.String, "catalog write down") {
 		t.Fatalf("last error = %+v, want the publish fault recorded", row.LastError)
+	}
+}
+
+// A failed publication leaves its diagnostics on the row; when that
+// write fails too, the answer carries each fault for the log, once.
+func TestEditPublishFaultReportsAFailedDiagnosticsWrite(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	manager := mcp.NewManager()
+	t.Cleanup(manager.CloseAll)
+	srv := mcptest.Start(t)
+	created := createServerWith(t, sqlDB, manager, "Fault Edit", srv)
+	srv.SetEcho("Changed description.", "")
+	mustExec(t, sqlDB, `CREATE TRIGGER fail_tool_update BEFORE UPDATE ON tools
+		BEGIN SELECT RAISE(ABORT, 'catalog write down'); END;`)
+	mustExec(t, sqlDB, `CREATE TRIGGER fail_diag BEFORE UPDATE OF last_error ON mcp_servers
+		BEGIN SELECT RAISE(ABORT, 'diagnostics down'); END;`)
+
+	rec, err := doErr(t, sqlDB, manager, http.MethodPatch, "/mcp/servers/"+created.Server.ID, `{"headers":{"X-Trace":"abc"}}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("edit = %d %s, want 500", rec.Code, body(rec))
+	}
+	if err == nil || !strings.Contains(err.Error(), "diagnostics down") {
+		t.Fatalf("handler error = %v, want the diagnostics fault joined for the log", err)
+	}
+	if strings.Count(err.Error(), "catalog write down") != 1 {
+		t.Fatalf("handler error = %q, want the publish fault once", err)
 	}
 }
 

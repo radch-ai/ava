@@ -81,6 +81,7 @@ func sealOAuthGrant(t *testing.T, sqlDB *sql.DB, as *oauthtest.Server, resource 
 	if n, err := queries.SetMcpServerAuth(ctx, db.SetMcpServerAuthParams{
 		AuthMode: mcp.AuthModeOAuth, OauthGeneration: generation, HeaderKeys: "[]",
 		ID: serverID, ExpectAuthMode: mcp.AuthModeManual,
+		ExpectUrl: sql.NullString{String: resource.URL, Valid: true},
 	}); err != nil || n != 1 {
 		t.Fatalf("set auth: rows=%d err=%v", n, err)
 	}

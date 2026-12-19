@@ -110,7 +110,10 @@ CREATE TABLE cron_jobs (
     provider_id     TEXT NULL DEFAULT NULL REFERENCES providers(id) ON DELETE SET NULL,
     prompt          TEXT NOT NULL,
     created_at      BIGINT NOT NULL
-        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
+    -- A schedule expression belongs to the custom cadence alone: every
+    -- other frequency is derived from time.
+    CHECK (cron_expression IS NULL OR frequency = 'custom')
 );
 
 CREATE TABLE default_model (

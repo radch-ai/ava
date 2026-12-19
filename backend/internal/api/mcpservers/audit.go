@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/radch-ai/ava/backend/internal/api"
@@ -57,17 +58,19 @@ func cancelRemovedTools(canceler api.Canceler, serverID string, before, kept map
 }
 
 // toolIDs snapshots one server's catalog ids before a publish, so a
-// removal can be detected afterwards.
-func toolIDs(ctx context.Context, queries *db.Queries, serverID string) map[string]struct{} {
+// removal can be detected afterwards. A listing the store cannot read
+// is an error: publishing without the snapshot would leave a removed
+// tool's calls running.
+func toolIDs(ctx context.Context, queries *db.Queries, serverID string) (map[string]struct{}, error) {
 	rows, err := queries.ListMcpServerTools(ctx, sql.NullString{String: serverID, Valid: true})
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list tools for %q: %w", serverID, err)
 	}
 	out := make(map[string]struct{}, len(rows))
 	for _, row := range rows {
 		out[row.ID] = struct{}{}
 	}
-	return out
+	return out, nil
 }
 
 // keptFromListing names the catalog ids a listing retains.

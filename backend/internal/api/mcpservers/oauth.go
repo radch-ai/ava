@@ -237,7 +237,10 @@ func (d OAuthDeps) Callback(w http.ResponseWriter, r *http.Request) error {
 	}
 	cb, err := d.Service.Resolve(ctx, q.Get("state"))
 	if err != nil {
-		return oauthFailurePage(w)
+		if errors.Is(err, mcpauth.ErrAttemptNotFound) {
+			return oauthFailurePage(w)
+		}
+		return oauthFaultPage(w, err)
 	}
 	// The return must arrive at the authority the attempt registered:
 	// a different alias cannot consume the attempt or its cookie.
@@ -255,14 +258,15 @@ func (d OAuthDeps) Callback(w http.ResponseWriter, r *http.Request) error {
 	// end ends the attempt and sends the browser back with a static
 	// reason; the provider's own text never reaches the location. The
 	// cleanup outlives the request but not forever: the response must
-	// not outlast the write deadline on a contended store.
+	// not outlast the write deadline on a contended store. A cleanup
+	// that fails is returned for the log, the browser is still sent back.
 	end := func(reason string, discard func(context.Context, *mcpauth.Callback) error) error {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = discard(cleanupCtx, cb)
+		discardErr := discard(cleanupCtx, cb)
 		cleanupCancel()
 		clear()
 		http.Redirect(w, r, mcpauth.ReturnURL(returnTo, reason, cb.Payload.Target.DisplayName()), http.StatusSeeOther)
-		return nil
+		return discardErr
 	}
 	// Pre-claim failures end only a ready attempt: a claimed one may
 	// belong to a callback that is mid-exchange.
@@ -288,7 +292,10 @@ func (d OAuthDeps) Callback(w http.ResponseWriter, r *http.Request) error {
 	// redirect to follow.
 	if err := d.Service.Claim(ctx, cb); err != nil {
 		clear()
-		return oauthFailurePage(w)
+		if errors.Is(err, mcpauth.ErrAttemptState) {
+			return oauthFailurePage(w)
+		}
+		return oauthFaultPage(w, err)
 	}
 	cred, err := d.Service.Exchange(ctx, cb, q.Get("code"), q.Get("iss"))
 	if err != nil {
@@ -621,6 +628,20 @@ func oauthFailurePage(w http.ResponseWriter) error {
 		`<h1>Sign-in could not be completed</h1>`+
 		`<p>This return request is not recognized or has expired. Close this tab and start again from ava.</p></body></html>`)
 	return err
+}
+
+// oauthFaultPage answers a return the store could not serve: static
+// text, no reflected input, no redirect. The fault goes back for the
+// log.
+func oauthFaultPage(w http.ResponseWriter, err error) error {
+	private(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	_, werr := io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign-in failed</title></head>`+
+		`<body style="font-family:system-ui,sans-serif;padding:2rem;max-width:40rem">`+
+		`<h1>Sign-in could not be completed</h1>`+
+		`<p>ava could not read its sign-in state. Close this tab and start again from ava.</p></body></html>`)
+	return errors.Join(werr, err)
 }
 
 // writeOAuthError maps a flow error to its answer; provider and

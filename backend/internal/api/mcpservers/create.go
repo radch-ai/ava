@@ -308,12 +308,11 @@ func rollbackInstall(ctx context.Context, queries *db.Queries, vaultStore *vault
 	manager.Close(id)
 	// The committed install recorded server_enabled: its rollback
 	// revokes that enablement — same shape as Delete — so the trail
-	// never shows a live server that no longer exists. Best effort,
-	// never masking the rollback's own failures.
-	_ = auditApproval(ctx, queries, id, "revoke", "server_deleted")
-	var rollback error
+	// never shows a live server that no longer exists. The revoke
+	// record's failure is reported with the other arms.
+	rollback := auditApproval(ctx, queries, id, "revoke", "server_deleted")
 	if _, err := queries.DeleteMcpServer(ctx, id); err != nil {
-		rollback = fmt.Errorf("rollback row: %w", err)
+		rollback = errors.Join(rollback, fmt.Errorf("rollback row: %w", err))
 	}
 	if err := vaultStore.Delete(ctx, vault.NameRuntime, mcpserver.EntryName(id)); err != nil && !errors.Is(err, vault.ErrNotFound) {
 		rollback = errors.Join(rollback, fmt.Errorf("rollback secrets: %w", err))

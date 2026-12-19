@@ -57,16 +57,10 @@ type AuthCutover struct {
 	Write func(ctx context.Context, queries *db.Queries) error
 }
 
-// apply performs the cutover through the caller's open transaction.
+// apply performs the cutover through the caller's open transaction. The
+// fence is the write's own: the UPDATE matches only a row still
+// carrying the auth and the endpoint the caller verified against.
 func (c *AuthCutover) apply(ctx context.Context, queries *db.Queries, serverID string) error {
-	row, err := queries.GetMcpServer(ctx, serverID)
-	if err != nil {
-		return fmt.Errorf("re-read server %q for auth cutover: %w", serverID, err)
-	}
-	if row.AuthMode != c.ExpectMode || row.OauthGeneration != c.ExpectGeneration ||
-		row.Url.String != c.ExpectEndpoint || row.Url.Valid != (c.ExpectEndpoint != "") {
-		return errStaleGeneration{serverID: serverID, reason: "configuration changed before the credential cutover"}
-	}
 	n, err := queries.SetMcpServerAuth(ctx, db.SetMcpServerAuthParams{
 		AuthMode:              c.Mode,
 		OauthGeneration:       c.Generation,
@@ -74,6 +68,7 @@ func (c *AuthCutover) apply(ctx context.Context, queries *db.Queries, serverID s
 		ID:                    serverID,
 		ExpectAuthMode:        c.ExpectMode,
 		ExpectOauthGeneration: c.ExpectGeneration,
+		ExpectUrl:             sql.NullString{String: c.ExpectEndpoint, Valid: c.ExpectEndpoint != ""},
 	})
 	if err != nil {
 		return fmt.Errorf("set auth for %q: %w", serverID, err)

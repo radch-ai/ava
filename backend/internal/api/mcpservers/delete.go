@@ -44,6 +44,7 @@ func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, v
 		}
 		// Row delete cascades the server's tools and their opt-outs.
 		if _, err := queries.DeleteMcpServer(r.Context(), id); err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return fmt.Errorf("delete mcp server %q: %w", id, err)
 		}
 
@@ -55,8 +56,8 @@ func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, v
 		if grants != nil {
 			grants.Retire(id)
 		}
-		_ = auditApproval(r.Context(), queries, id, "revoke", "server_deleted")
-		return api.WriteJSON(w, http.StatusOK,
-			apitypes.DeleteMcpServerResponse{Message: "MCP server deleted"})
+		auditErr := auditApproval(r.Context(), queries, id, "revoke", "server_deleted")
+		return errors.Join(api.WriteJSON(w, http.StatusOK,
+			apitypes.DeleteMcpServerResponse{Message: "MCP server deleted"}), auditErr)
 	}
 }

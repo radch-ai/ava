@@ -40,7 +40,11 @@ func Refresh(throttle *api.Throttle, manager *mcp.Manager, sqlDB *sql.DB, querie
 
 		// The expected survivors before the publish: only the tools that
 		// vanished have their in-flight calls canceled.
-		before := toolIDs(r.Context(), queries, id)
+		before, err := toolIDs(r.Context(), queries, id)
+		if err != nil {
+			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+			return err
+		}
 		discoverCtx, cancel := requestContext(r.Context())
 		listed, err := mcpserver.Discover(discoverCtx, sqlDB, queries, manager, vaultStore, logger, row, grants)
 		cancel()

@@ -137,14 +137,21 @@ func entryFromDB(model, providerID sql.NullString) *apitypes.ModelEntry {
 	return &apitypes.ModelEntry{ID: model.String, ProviderID: providerID.String}
 }
 
-// entryToDB writes the pair: nil or partial entries store NULL/NULL
-// (default routing); a concrete selection stores both columns.
-func entryToDB(entry *apitypes.ModelEntry) (sql.NullString, sql.NullString) {
-	if entry == nil || entry.ID == "" || entry.ProviderID == "" {
-		return sql.NullString{}, sql.NullString{}
+// errHalfAModel names a request that sets one of the pair's two
+// strings: the row stores a selection or default routing, never half.
+var errHalfAModel = errors.New("model needs both id and providerId")
+
+// entryToDB writes the pair: nil or an empty entry stores NULL/NULL
+// (default routing); a selection stores both columns.
+func entryToDB(entry *apitypes.ModelEntry) (sql.NullString, sql.NullString, error) {
+	if entry == nil || (entry.ID == "" && entry.ProviderID == "") {
+		return sql.NullString{}, sql.NullString{}, nil
+	}
+	if entry.ID == "" || entry.ProviderID == "" {
+		return sql.NullString{}, sql.NullString{}, errHalfAModel
 	}
 	return sql.NullString{String: entry.ID, Valid: true},
-		sql.NullString{String: entry.ProviderID, Valid: true}
+		sql.NullString{String: entry.ProviderID, Valid: true}, nil
 }
 
 // stringPtrNil reads a nullable text column into the bundle's pointer

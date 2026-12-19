@@ -29,15 +29,20 @@ func jobFromRow(row db.CronJob) apitypes.CronJob {
 	}
 }
 
-// rowFields applies the shared row rules to a wire job: the cron
-// expression is stored only for "custom" frequency.
-func rowFields(job apitypes.CronJob) (sql.NullString, sql.NullString, sql.NullString) {
+// rowFields applies the shared row rules to a wire job: the expression
+// is stored only for a custom frequency, and any other pairing is
+// refused; the model pair is stored as sent, half a pair refused.
+func rowFields(job apitypes.CronJob) (sql.NullString, sql.NullString, sql.NullString, error) {
+	if job.Frequency != apitypes.CronFrequencyCustom && job.CronExpression != nil {
+		return sql.NullString{}, sql.NullString{}, sql.NullString{},
+			errors.New(`cronExpression applies only to frequency "custom"`)
+	}
 	cronExpression := sql.NullString{}
-	if job.Frequency == apitypes.CronFrequencyCustom && job.CronExpression != nil {
+	if job.CronExpression != nil {
 		cronExpression = sql.NullString{String: *job.CronExpression, Valid: true}
 	}
-	model, providerID := entryToDB(job.Model)
-	return cronExpression, model, providerID
+	model, providerID, err := entryToDB(job.Model)
+	return cronExpression, model, providerID, err
 }
 
 // GetCronJobs answers the lazy list: the agent's jobs, oldest first.
@@ -77,7 +82,10 @@ func CreateCronJob(queries *db.Queries) api.Handler {
 		}
 
 		jobID := uuid.NewString()
-		cronExpression, model, providerID := rowFields(req)
+		cronExpression, model, providerID, err := rowFields(req)
+		if err != nil {
+			return api.WriteError(w, http.StatusBadRequest, err.Error())
+		}
 		if err := queries.CreateCronJob(r.Context(), db.CreateCronJobParams{
 			ID:             jobID,
 			AgentID:        id,
@@ -120,7 +128,10 @@ func UpdateCronJob(queries *db.Queries) api.Handler {
 			return fmt.Errorf("get cron job %q for %q: %w", jobID, id, err)
 		}
 
-		cronExpression, model, providerID := rowFields(req)
+		cronExpression, model, providerID, err := rowFields(req)
+		if err != nil {
+			return api.WriteError(w, http.StatusBadRequest, err.Error())
+		}
 		if err := queries.UpdateCronJob(r.Context(), db.UpdateCronJobParams{
 			Time:           req.Time,
 			Frequency:      string(req.Frequency),

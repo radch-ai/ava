@@ -283,6 +283,58 @@ describe('mock API handlers', () => {
 		expect(missing.status).toBe(404)
 	})
 
+	it('refuses half a model pair on create with 400', async () => {
+		const created = await send(
+			'POST',
+			'/agent/research/cron-jobs',
+			'{"time":"09:00","frequency":"daily","model":{"providerId":"p1"},"prompt":"hi"}'
+		)
+		expect(created.status).toBe(400)
+		expect(await created.json()).toEqual({
+			message: 'model needs both id and providerId'
+		})
+	})
+
+	it('refuses a cronExpression on a non-custom frequency with 400', async () => {
+		const created = await send(
+			'POST',
+			'/agent/research/cron-jobs',
+			'{"time":"09:00","frequency":"daily","cronExpression":"0 9 * * *","prompt":"hi"}'
+		)
+		expect(created.status).toBe(400)
+		expect(await created.json()).toEqual({
+			message: 'cronExpression applies only to frequency "custom"'
+		})
+	})
+
+	it('refuses the same two shapes on edit with 400', async () => {
+		const created = await send(
+			'POST',
+			'/agent/research/cron-jobs',
+			'{"time":"09:00","frequency":"custom","cronExpression":"0 9 * * *","model":null,"prompt":"hi"}'
+		)
+		expect(created.status).toBe(201)
+		const stored: { id: string } = await created.json()
+		const stale = await send(
+			'PATCH',
+			`/agent/research/cron-jobs/${stored.id}`,
+			'{"time":"10:00","frequency":"daily","cronExpression":"0 9 * * *","model":null,"prompt":"new"}'
+		)
+		expect(stale.status).toBe(400)
+		expect(await stale.json()).toEqual({
+			message: 'cronExpression applies only to frequency "custom"'
+		})
+		const half = await send(
+			'PATCH',
+			`/agent/research/cron-jobs/${stored.id}`,
+			'{"time":"10:00","frequency":"daily","model":{"id":"m1"},"prompt":"new"}'
+		)
+		expect(half.status).toBe(400)
+		expect(await half.json()).toEqual({
+			message: 'model needs both id and providerId'
+		})
+	})
+
 	it('serves per-row cron endpoints on their own lazy list', async () => {
 		// The list starts empty and is fetched on demand.
 		const empty = await fetch(`${BASE}/agent/_superagent/cron-jobs`)
@@ -1866,6 +1918,18 @@ describe('mock parity with the backend', () => {
 			enabled: false,
 			duration: '',
 			content: ''
+		})
+	})
+
+	it('refuses half a model pair with 400, like entryToDB', async () => {
+		const saved = await send(
+			'PATCH',
+			'/agent/research/heartbeat',
+			'{"model":{"id":"m1"}}'
+		)
+		expect(saved.status).toBe(400)
+		expect(await saved.json()).toEqual({
+			message: 'model needs both id and providerId'
 		})
 	})
 
