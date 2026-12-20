@@ -521,6 +521,30 @@ func TestToolRowPersistFailureFailsRun(t *testing.T) {
 	}, roles)
 }
 
+// A failing tool whose outcome row cannot be written fails the run on
+// the write: the error is not converted, and the model is not called
+// again.
+func TestToolErrorOutcomeWriteFailureFailsRun(t *testing.T) {
+	echo := &fakeTool{name: "echo_tool", err: errors.New("search backend down")}
+	llm := newContextMock(t,
+		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+		testprovider.TextStream("resp-2", "final_answer", "never reached"))
+	b := contextStack(t, "agent-capwrite")
+	entry := registerProvider(t, b, llm.sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+
+	hook := &journalHook{toolFinished: func(context.Context, string, string, string, string, *string) (*backend.JournalBatch, error) {
+		return nil, errSink
+	}}
+	mgr := contextManager(t, b.runs, llm, hook, echo)
+
+	c, sc := wsPair(t)
+	submitStackEntry(t, mgr, "agent-capwrite", "conn-1", sc, "search", &entry)
+
+	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
+	require.Contains(t, p.Message, "persist run message")
+	require.Len(t, llm.recordedRequests(t), 1, "the model is not called again")
+}
+
 // One run executes per agent at a time: A runs in T1, B and /new wait
 // behind it; Stop settles A stopped and holds them; Send now promotes
 // /new to the front, it commits the new thread, and B runs in the new

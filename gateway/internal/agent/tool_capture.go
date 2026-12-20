@@ -11,10 +11,18 @@ package agent
 // rows; this wrapper records only outcomes, pairing them by the model's
 // own call id. Both writes are required: a failed write returns out of
 // the invocation and fails the run at message level.
+//
+// A tool's error is the call's result: the wrapper records the failed
+// outcome, then hands the scrubbed cause to the model and the run goes
+// on. Only a call without an id, a failed journal write, or a Stop
+// still returns an error out of the invocation.
 
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
+	"strings"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
@@ -75,38 +83,84 @@ func (t *capturingTool) Info(context.Context) (*schema.ToolInfo, error) {
 }
 
 func (t *capturingTool) InvokableRun(ctx context.Context, args string, opts ...tool.Option) (string, error) {
-	// The model's own call id is metadata: repeated tool turns may reuse
-	// it, so the invocation gets a server-assigned identity of its own.
-	// A missing call id is still a malformed response.
+	ctx, invocationID, err := t.start(ctx, args)
+	if err != nil {
+		return "", err
+	}
+	result, invocationErr := t.invoke(ctx, args, opts...)
+	return t.settle(ctx, invocationID, result, invocationErr)
+}
+
+// start records the call before it runs and returns the invocation's
+// context and server-assigned identity. The model's own call id is
+// metadata: repeated tool turns may reuse it. A missing call id is a
+// malformed response; a journal that cannot hold the intent stops the
+// invocation before the tool runs.
+func (t *capturingTool) start(ctx context.Context, args string) (context.Context, string, error) {
 	callID := compose.GetToolCallID(ctx)
 	if callID == "" {
-		return "", errors.New("tool call has no id")
+		return ctx, "", errors.New("tool call has no id")
 	}
 	// The admission chain keys its audit rows on this id.
 	ctx = backend.WithToolCallID(ctx, callID)
-	// Every consumer sees a scrubbed copy of the arguments and the result;
-	// the dispatched arguments stay byte-identical.
-	displayArgs := t.scrubArgs(args)
 	invocationID := uuid.NewString()
-	// Recorded intent precedes the external effect: a journal that cannot
-	// hold it stops the invocation before the tool runs.
-	if err := t.rec.recordStart(invocationID, callID, t.info.Name, displayArgs); err != nil {
-		return "", err
+	// Every consumer sees a scrubbed copy of the arguments; the
+	// dispatched arguments stay byte-identical.
+	if err := t.rec.recordStart(invocationID, callID, t.info.Name, t.scrubArgs(args)); err != nil {
+		return ctx, "", err
 	}
-	result, err := t.inner.InvokableRun(ctx, args, opts...)
-	invocationErr := err
-	if err != nil {
-		// Named on the way out so the run's error event can say
-		// which tool failed without the runner's internal framing.
-		err = &toolError{name: t.info.Name, err: err}
-	}
-	// The required outcome write wins over the invocation's own error:
-	// the transcript must not lose the row. The returned error is not
-	// tool-attributed, so the run fails at message level.
+	return ctx, invocationID, nil
+}
+
+// panicPrefix opens the one-line cause a recovered panic becomes.
+const panicPrefix = "tool panicked: "
+
+// invoke runs the implementation. A panic inside it becomes the
+// invocation's error — the model reads one line, bounded at the
+// delivered ceiling, and the stack goes to the log — instead of
+// unwinding the run.
+func (t *capturingTool) invoke(ctx context.Context, args string, opts ...tool.Option) (result string, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			// Scrub first, then clip, so a cut never splits a secret.
+			line, _, _ := strings.Cut(t.cleanCopy(fmt.Sprint(v)), "\n")
+			cause := backend.DeliveredOutcome(panicPrefix + strings.TrimRight(line, "\r"))
+			result, err = "", errors.New(cause)
+			t.rec.lane.logger.Error().
+				Str("tool", t.info.Name).
+				Str("panic", cause).
+				Str("stack", t.cleanCopy(string(debug.Stack()))).
+				Str("agent_id", t.rec.lane.state.agentID).
+				Msg("tool panicked")
+		}
+	}()
+	return t.inner.InvokableRun(ctx, args, opts...)
+}
+
+// settle records the invocation's outcome and returns what the tool
+// node sees. The required outcome write wins over the invocation's own
+// error: its failure returns out of the invocation and the run fails at
+// message level. A tool error is then the call's result — the same
+// scrubbed rendering the outcome row stores — unless the run is being
+// stopped: a canceled context returns the error, and the run settles as
+// stopped.
+func (t *capturingTool) settle(ctx context.Context, invocationID, result string, invocationErr error) (string, error) {
 	if perr := t.rec.recordOutcome(invocationID, t.cleanCopy(result), invocationErr); perr != nil {
 		return result, perr
 	}
-	return result, err
+	if invocationErr == nil {
+		return result, nil
+	}
+	if ctx.Err() != nil {
+		return result, invocationErr
+	}
+	cause := t.rec.cleanCopy(cleanToolError(invocationErr))
+	t.rec.lane.logger.Warn().
+		Str("tool", t.info.Name).
+		Str("error", cause).
+		Str("agent_id", t.rec.lane.state.agentID).
+		Msg("tool call failed")
+	return cause, nil
 }
 
 // cleanCopy sanitizes one observable copy through the lane's scrubber.
@@ -114,11 +168,23 @@ func (t *capturingTool) cleanCopy(content string) string {
 	return t.scrub(content)
 }
 
-// toolError carries the name of a tool invocation failed in.
-type toolError struct {
-	name string
-	err  error
+// unknownToolHandler answers the tool node's calls to a tool the run
+// does not offer. The call is recorded as a failed invocation under
+// the name the model used, and the cause is its result, like any tool
+// error: nothing is dispatched.
+func (a *UserAgent) unknownToolHandler(rec *runRecorder) func(ctx context.Context, name, input string) (string, error) {
+	return func(ctx context.Context, name, args string) (string, error) {
+		// The model-authored name is scrubbed before it reaches the row, the
+		// log and the cause.
+		name = a.scrubCopy(name)
+		t := &capturingTool{
+			info: &schema.ToolInfo{Name: name}, rec: rec, scrub: a.scrubCopy, scrubArgs: a.scrubArguments,
+		}
+		ctx, invocationID, err := t.start(ctx, args)
+		if err != nil {
+			return "", err
+		}
+		cause := backend.DeliveredOutcome(fmt.Sprintf("unknown tool %q", name))
+		return t.settle(ctx, invocationID, "", errors.New(cause))
+	}
 }
-
-func (e *toolError) Error() string { return e.err.Error() }
-func (e *toolError) Unwrap() error { return e.err }

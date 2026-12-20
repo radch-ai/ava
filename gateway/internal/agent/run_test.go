@@ -75,9 +75,8 @@ func readUntilMessage(t *testing.T, c *websocket.Conn) (wstypes.Event, settledRu
 }
 
 // readUntilError drains frames until a run failure is reported: the
-// transient error frame (tool-attributed failures, unpersisted
-// outcomes), or a failed item's terminal event, whose error row
-// carries the message.
+// transient error frame (an outcome that could not be persisted), or
+// a failed item's terminal event, whose error row carries the message.
 func readUntilError(t *testing.T, c *websocket.Conn) wstypes.Event {
 	t.Helper()
 	for {
@@ -91,9 +90,7 @@ func readUntilError(t *testing.T, c *websocket.Conn) wstypes.Event {
 					continue
 				}
 				if lifecycle.Outcome != apitypes.ItemFailed || len(lifecycle.Rows) == 0 {
-					// A stop is not a failure; a tool-attributed
-					// failure carries its own row and keeps the
-					// transient bubble, which follows.
+					// A stop is not a failure.
 					continue
 				}
 				return wstypes.Event{

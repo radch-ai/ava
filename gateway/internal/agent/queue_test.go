@@ -216,7 +216,7 @@ func TestQueueFailureBoundaryExcludesLaterAdmissions(t *testing.T) {
 		_, _, err = journal.StartItem(context.Background(), s.agentID, a.id, nil)
 		require.NoError(t, err)
 		agent := &UserAgent{state: s, journal: journal, logger: zerolog.Nop()}
-		require.True(t, agent.failRun(context.Background(), a.id, "model failed", ""))
+		require.True(t, agent.failRun(context.Background(), a.id, "model failed"))
 
 		// Admitted after the failure committed but before finish runs:
 		// this entry must not be stamped.

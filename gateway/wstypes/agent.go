@@ -112,14 +112,12 @@ type MessageChunkEvent struct {
 }
 
 // ErrorEvent is the payload of a transient error event: why a run
-// failed when nothing durable could carry the failure. Tool is set when a
-// tool invocation failed the run — its own row already shows the
-// failure, so clients need not repeat it. Durable failures arrive as
-// lifecycle events carrying their stored rows; this frame never does.
+// failed when nothing durable could carry the failure. Durable failures
+// arrive as lifecycle events carrying their stored rows; this frame
+// never does.
 type ErrorEvent struct {
 	RunID   string `json:"run_id,omitempty"`
 	Message string `json:"message"`
-	Tool    string `json:"tool,omitempty"`
 }
 
 // SyncMessage is the payload of a sync frame: continue from the cursor the

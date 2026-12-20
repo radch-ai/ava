@@ -175,8 +175,8 @@ func (t *admittingTool) Info(context.Context) (*schema.ToolInfo, error) { return
 // InvokableRun runs the ordered chain. Authorization, budget and audit
 // failures become Ava's notice text — a normal tool result, so
 // the run survives: a safe policy denial is an outcome, not an
-// escalation prompt. A failed dispatch stays a Go error: the run fails
-// at message level, as before.
+// escalation prompt. A failed dispatch stays a Go error; the gateway
+// hands its cause to the model as the call's result.
 func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (string, error) {
 	a := t.admitter
 	timeout := ResolveTimeout(t.opts.Timeout)

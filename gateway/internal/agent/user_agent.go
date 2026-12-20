@@ -117,7 +117,6 @@ type runOutcome int
 const (
 	outcomeSucceeded runOutcome = iota
 	outcomeStopped
-	outcomeToolFailed
 	outcomeMessageFailed
 	// outcomeTerminalUnrecorded marks a started item whose terminal
 	// outcome could not be committed: the lane halts rather than let
@@ -510,7 +509,7 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 		olderPrefixCount:   len(replayed),
 	}
 	handlers := []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]{rec, mlc}
-	einoAgent, err := buildEinoAgent(claim.ctx, a.state.agentID, instruction, bridge, runTools, handlers)
+	einoAgent, err := buildEinoAgent(claim.ctx, a.state.agentID, instruction, bridge, runTools, a.unknownToolHandler(rec), handlers)
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build agent", err)
 	}
@@ -563,7 +562,7 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 		// A terminal row without its payload would replay as Ava-written
 		// text: fail the run instead of degrading the history.
 		a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("build terminal assistant row")
-		if a.failRun(emitCtx, msgID, "build terminal assistant row: "+err.Error(), "") {
+		if a.failRun(emitCtx, msgID, "build terminal assistant row: "+err.Error()) {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded
@@ -573,14 +572,14 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 
 // failEvent classifies one run error. A required-write failure wins
 // over the stop check: a write racing a user stop is still a message
-// failure. A stopped run settles quietly; anything else fails the
-// run (tool-attributed failures do not pause the queue).
+// failure. A stopped run settles quietly; anything else fails the run
+// and pauses the queue.
 func (a *UserAgent) failEvent(emitCtx context.Context, claim *runClaim, msgID string, err error, answer *strings.Builder, rec *runRecorder) runOutcome {
 	rec.close()
 	var rwe *requiredWriteError
 	if errors.As(err, &rwe) {
 		a.logger.Error().Str("error", a.scrubCopy(rwe.err.Error())).Str("agent_id", a.state.agentID).Msg("persist run message")
-		if a.failRun(emitCtx, msgID, "persist run message: "+rwe.err.Error(), "") {
+		if a.failRun(emitCtx, msgID, "persist run message: "+rwe.err.Error()) {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded
@@ -589,13 +588,7 @@ func (a *UserAgent) failEvent(emitCtx context.Context, claim *runClaim, msgID st
 		return a.finishInterrupted(emitCtx, msgID, answer)
 	}
 	a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("model query")
-	text, toolName := runError(err)
-	if a.failRun(emitCtx, msgID, text, toolName) {
-		// A tool-attributed failure already shows on its own row and
-		// must not pause the queue.
-		if toolName != "" {
-			return outcomeToolFailed
-		}
+	if a.failRun(emitCtx, msgID, runError(err)) {
 		return outcomeMessageFailed
 	}
 	return outcomeTerminalUnrecorded
@@ -635,7 +628,7 @@ func (a *UserAgent) setupFailure(emitCtx context.Context, claim *runClaim, msgID
 		return a.finishInterrupted(emitCtx, msgID, &strings.Builder{})
 	}
 	a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg(site)
-	if a.failRun(emitCtx, msgID, err.Error(), "") {
+	if a.failRun(emitCtx, msgID, err.Error()) {
 		return outcomeMessageFailed
 	}
 	return outcomeTerminalUnrecorded
@@ -663,7 +656,7 @@ func (a *UserAgent) prepareFailureWithMessage(emitCtx context.Context, claim *ru
 	}
 	a.logger.Error().Str("error", a.scrubCopy(cause.Error())).Str("agent_id", a.state.agentID).Msg(site)
 	a.state.markFailureBoundary()
-	a.emitError(emitCtx, a.scrubCopy(message), "", msgID)
+	a.emitError(emitCtx, a.scrubCopy(message), msgID)
 	return outcomeMessageFailed
 }
 
@@ -695,7 +688,7 @@ func (a *UserAgent) finishInterrupted(emitCtx context.Context, msgID string, ans
 	})
 	if err != nil {
 		a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("persist stopped item")
-		a.emitError(emitCtx, a.scrubCopy("persist run outcome: "+err.Error()), "", msgID)
+		a.emitError(emitCtx, a.scrubCopy("persist run outcome: "+err.Error()), msgID)
 		return outcomeTerminalUnrecorded
 	}
 	a.clearRunPrefix()
@@ -718,7 +711,7 @@ func (a *UserAgent) settleRun(emitCtx context.Context, msgID string, draft backe
 	})
 	if err != nil {
 		a.logger.Error().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("persist assistant message")
-		if a.failRun(emitCtx, msgID, "persist assistant message: "+err.Error(), "") {
+		if a.failRun(emitCtx, msgID, "persist assistant message: "+err.Error()) {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded

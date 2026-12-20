@@ -48,3 +48,12 @@ const (
 	CallFactNotRun            = tooladmission.CallFactNotRun
 	CallFactResultUnavailable = tooladmission.CallFactResultUnavailable
 )
+
+// MaxDeliveredBytes is the delivered-output ceiling every tool outcome
+// respects — a result or a failed call's cause alike.
+const MaxDeliveredBytes = tooladmission.MaxDeliveredBytes
+
+// DeliveredOutcome bounds one stored output for redelivery to the
+// model: the same ceiling, marker, and structured-overflow answer the
+// admission chain applies to a live tool's outcome.
+func DeliveredOutcome(s string) string { return tooladmission.DeliveredOutcome(s) }

@@ -110,7 +110,7 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 			return a.setupFailure(emitCtx, claim, msgID, "compact thread", cause)
 		}
 		a.logger.Error().Str("error", a.scrubCopy(cause.Error())).Str("agent_id", a.state.agentID).Msg("compact thread")
-		if a.failRun(emitCtx, msgID, compactionFailedMessage, "") {
+		if a.failRun(emitCtx, msgID, compactionFailedMessage) {
 			return outcomeMessageFailed
 		}
 		return outcomeTerminalUnrecorded

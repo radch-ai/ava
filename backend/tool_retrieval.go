@@ -5,8 +5,8 @@ package backend
 // catalog entry: AgentTools offers it beside the effective ids for
 // every agent, so no catalog or grant state can strand a placeholder.
 // Hand-rolled rather than eino's typed wrappers because they answer a
-// malformed argument with an error, which fails the whole run; here
-// every failure is the tool's own result text, so the model can
+// malformed argument with an error, which records a failed outcome;
+// here every failure is the tool's own result text, so the model can
 // correct its call and the outcome row still records why.
 
 import (

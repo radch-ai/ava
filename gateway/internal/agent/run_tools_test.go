@@ -2,12 +2,11 @@ package agent_test
 
 // Tool pins: the fetched set is what the run attaches — empty
 // attaches nothing — a tool turn rides the ReAct loop (call, result
-// fed back, streamed answer), and a failing tool errors the run
-// with the user row standing.
+// fed back, streamed answer), and a failing tool's cause is fed back
+// the same way: the run goes on.
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -29,8 +28,8 @@ import (
 	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// fakeTool is an invokable test tool: it answers a fixed result or
-// a fixed error and records the arguments it ran with.
+// fakeTool is an invokable test tool: it answers a fixed result and
+// error and records the arguments it ran with.
 type fakeTool struct {
 	name    string
 	result  string
@@ -58,10 +57,7 @@ func (t *fakeTool) InvokableRun(_ context.Context, args string, _ ...tool.Option
 	t.mu.Lock()
 	t.calls = append(t.calls, args)
 	t.mu.Unlock()
-	if t.err != nil {
-		return "", t.err
-	}
-	return t.result, nil
+	return t.result, t.err
 }
 
 func (t *fakeTool) ranWith() []string {
@@ -101,18 +97,6 @@ func stackRecorded(t *testing.T, sess *testprovidertest.Provider) []responsesReq
 		out = append(out, req)
 	}
 	return out
-}
-
-// toolTurnManager wires a lane to a registered provider with one fake
-// tool, and returns the store its rows land in with the selection a
-// prompt submits.
-func toolTurnManager(t *testing.T, echo *fakeTool, replies ...testprovider.Reply) (*agent.UserAgentManager, *sql.DB, apitypes.ModelEntry) {
-	t.Helper()
-	sess := testprovidertest.Session(t, replies...)
-	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
-	return mgr, b.sqlDB, entry
 }
 
 // A selected tool that cannot describe itself fails the run before
@@ -273,58 +257,75 @@ func TestEmptyFetchAttachesNoTools(t *testing.T) {
 	require.Empty(t, reqs[0].Tools, "empty fetch attaches nothing")
 	require.Empty(t, echo.ranWith())
 }
-func TestToolFailureErrorsRun(t *testing.T) {
-	echo := &fakeTool{name: "echo_tool", err: errors.New("search backend down")}
-	mgr, sqlDB, entry := toolTurnManager(t, echo,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "never reached"))
 
-	c, sc := wsPair(t)
-	itemID := submitStackEntry(t, mgr, "agent-toolfail", "conn-1", sc, "search for otters", &entry)
+// A failing tool is a result: its row is marked failed, the model
+// reads the cause in the same turn on either provider, and the run
+// completes with the model's answer — no error row.
+func TestToolFailureIsAResultAndRunCompletes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		protocol apitypes.ProviderProtocol
+		session  func(*testing.T) *testprovidertest.Provider
+		check    func(*testing.T, *testprovidertest.Provider)
+	}{
+		{
+			name:     "openai",
+			protocol: apitypes.ProviderProtocolOpenAI,
+			session: func(t *testing.T) *testprovidertest.Provider {
+				return testprovidertest.Session(t,
+					testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+					testprovider.TextStream("resp-2", "final_answer", "recovered"))
+			},
+			check: func(t *testing.T, sess *testprovidertest.Provider) {
+				reqs := stackRecorded(t, sess)
+				require.Len(t, reqs, 2, "model called twice: tool turn then answer turn")
+				require.Equal(t, []string{"search backend down"}, toolOutputTexts(t, reqs[1]))
+			},
+		},
+		{
+			name:     "anthropic",
+			protocol: apitypes.ProviderProtocolAnthropic,
+			session: func(t *testing.T) *testprovidertest.Provider {
+				return anthropicSession(t,
+					testprovider.ClaudeToolUseStream("resp-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
+					testprovider.ClaudeTextStream("resp-2", "recovered"))
+			},
+			check: func(t *testing.T, sess *testprovidertest.Provider) {
+				posts := stackRequests(t, sess, http.MethodPost, "/v1/messages")
+				require.Len(t, posts, 2)
+				require.Contains(t, posts[1].Body, "search backend down")
+				require.NotContains(t, posts[1].Body, `"is_error":true`, "no error flag on the wire")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			echo := &fakeTool{name: "echo_tool", err: errors.New("search backend down")}
+			sess := tc.session(t)
+			b := newStackBackend(t)
+			entry := registerProvider(t, b, sess, tc.protocol, "sk-test")
+			mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
-	// The whole report is durable: read until the item's failed
-	// outcome commits, and never accept a transient error frame for a
-	// tool-attributed failure.
-	var toolName string
-	for {
-		ev := readEvent(t, c)
-		require.NotEqual(t, wstypes.EventTypeError, ev.Type,
-			"a tool-attributed failure is durable, never a transient error frame")
-		if ev.Type != wstypes.EventTypeLifecycle {
-			continue
-		}
-		done := false
-		for _, lifecycle := range lifecycleBatch(t, ev) {
-			if lifecycle.Kind == apitypes.LifecycleToolFinished {
-				toolName = lifecycle.ToolName
-			}
-			done = done || (lifecycle.Kind == apitypes.LifecycleItemFinished &&
-				lifecycle.Outcome == apitypes.ItemFailed)
-		}
-		if done {
-			break
-		}
+			c, sc := wsPair(t)
+			itemID := submitStackEntry(t, mgr, "agent-toolfail", "conn-1", sc, "search for otters", &entry)
+			finished := readLifecycle(t, c, func(ev apitypes.LifecycleEvent) bool {
+				return ev.Kind == apitypes.LifecycleToolFinished
+			})
+			require.Equal(t, "echo_tool", finished.ToolName)
+			require.NotNil(t, finished.ToolError)
+			require.Equal(t, "search backend down", *finished.ToolError)
+			_, p := readUntilMessage(t, c)
+			require.Equal(t, "recovered", p.Content)
+
+			rows := storedRows(t, b.sqlDB, "agent-toolfail")
+			require.Len(t, rows, 4, describe(rows)) // user, call group, outcome, answer
+			require.Equal(t, itemID, rows[2].RunID)
+			require.Equal(t, "search backend down", rows[2].Message.Extra["ava_tool_error"])
+			require.Equal(t, apitypes.ThreadRoleAssistant, rows[3].Role)
+			require.Equal(t, "recovered", rows[3].Content)
+
+			tc.check(t, sess)
+		})
 	}
-	require.Equal(t, "echo_tool", toolName)
-
-	// A tool failure fails the whole run: the claim-written user row
-	// stands with the native assistant group and the failed
-	// invocation's outcome row — its error kept in the message's Extra
-	// marker — and no terminal assistant row joins them. The queue is
-	// not paused: a tool failure is not a message failure.
-	rows := storedRows(t, sqlDB, "agent-toolfail")
-	require.Len(t, rows, 3, describe(rows))
-	require.Equal(t, apitypes.ThreadRoleUser, rows[0].Role)
-	require.Equal(t, "search for otters", rows[0].Content)
-	require.Equal(t, apitypes.ThreadRoleAssistant, rows[1].Role, "the turn's assistant call group")
-	require.Equal(t, apitypes.ThreadRoleUser, rows[2].Role, "the outcome is a user-role row")
-	require.Equal(t, itemID, rows[2].RunID, "the outcome row names its run like every other row")
-	outcome := toolResultOf(rows[2])
-	require.NotNil(t, outcome)
-	require.Equal(t, "echo_tool", outcome.Name)
-	require.Equal(t, "call-1", outcome.CallID)
-	require.Equal(t, "search backend down", rows[2].Message.Extra["ava_tool_error"],
-		"the failed invocation's cause rides the Extra marker")
 }
 
 // A failed fetch fails the run outright — never a silent tool-less

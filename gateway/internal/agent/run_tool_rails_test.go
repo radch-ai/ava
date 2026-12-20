@@ -204,7 +204,7 @@ func TestFanOutScrubRedactsResult(t *testing.T) {
 }
 
 // A credential shape in a tool failure's message is redacted on its way
-// to the committed error.
+// to the committed error and to the model.
 func TestFanOutScrubRedactsToolError(t *testing.T) {
 	const raw = "ghp_0123456789abcdefghijKLMN"
 	failing := &fakeTool{name: "echo_tool", err: fmt.Errorf("upstream said %s", raw)}
@@ -224,4 +224,6 @@ func TestFanOutScrubRedactsToolError(t *testing.T) {
 	require.NotNil(t, finished.ToolError)
 	require.NotContains(t, *finished.ToolError, raw)
 	require.Contains(t, *finished.ToolError, "[REDACTED:github_token]")
+	require.Equal(t, []string{*finished.ToolError}, toolOutputTexts(t, stackRecorded(t, sess)[1]),
+		"the model reads the redacted cause")
 }

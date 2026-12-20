@@ -104,22 +104,20 @@ export function createLiveRuns() {
 				}
 				break
 			}
-			case 'error':
-				// A tool-attributed failure adds no bubble — the tool's own
-				// row shows it. The failed run's streamed text stands: the
-				// terminal event replaces it with the row the backend
-				// committed, so there is nothing to unpin here.
-				if (!event.data.tool) {
-					const runId = event.data.run_id ?? ''
-					if (runId) clearErrors(runId)
-					messages.push({
-						id: `local-${crypto.randomUUID()}`,
-						role: 'error',
-						content: event.data.message,
-						...(runId ? { runId } : {})
-					})
-				}
+			case 'error': {
+				// The failed run's streamed text stands: the terminal
+				// event replaces it with the row the backend committed, so
+				// there is nothing to unpin here.
+				const runId = event.data.run_id ?? ''
+				if (runId) clearErrors(runId)
+				messages.push({
+					id: `local-${crypto.randomUUID()}`,
+					role: 'error',
+					content: event.data.message,
+					...(runId ? { runId } : {})
+				})
 				break
+			}
 			case 'lane_status': {
 				// While the lane reports the model reasoning, a marker
 				// stands in for the answer row that does not exist yet;

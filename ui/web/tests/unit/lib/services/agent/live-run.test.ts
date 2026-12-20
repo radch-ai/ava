@@ -32,12 +32,11 @@ function laneStatus(
 
 function errorEvent(
 	message: string,
-	tool?: string,
 	ids?: { runId?: string }
 ): AgentSocketEvent {
 	return {
 		type: 'error',
-		data: { message, tool, run_id: ids?.runId }
+		data: { message, run_id: ids?.runId }
 	}
 }
 
@@ -79,9 +78,7 @@ describe('live runs', () => {
 		const live = createLiveRuns()
 		live.applyEvent(chunk('msg-1', 'partial '))
 		live.applyEvent(chunk('msg-1', 'answer'))
-		live.applyEvent(
-			errorEvent('model stream broke', undefined, { runId: 'msg-1' })
-		)
+		live.applyEvent(errorEvent('model stream broke', { runId: 'msg-1' }))
 
 		// The terminal event replaces the streamed copy with the row the
 		// backend committed, so the tail does not track a pending flag.
@@ -91,13 +88,6 @@ describe('live runs', () => {
 			content: 'partial answer'
 		})
 		expect(live.messages[1].role).toBe('error')
-	})
-
-	it('a tool-attributed error adds no bubble — the tool row shows it', () => {
-		const live = createLiveRuns()
-		live.applyEvent(errorEvent('no results found', 'duckduckgo_search'))
-
-		expect(live.messages.some((m) => m.role === 'error')).toBe(false)
 	})
 
 	it('a tool start creates a pending invocation row the finish completes', () => {
@@ -477,7 +467,7 @@ describe('live run settlement', () => {
 
 	it('settle drops a transient error owned by the settled run', () => {
 		const live = createLiveRuns()
-		live.applyEvent(errorEvent('model failed', undefined, { runId: 'q-1' }))
+		live.applyEvent(errorEvent('model failed', { runId: 'q-1' }))
 
 		live.settleRun('q-1', [])
 
@@ -542,7 +532,7 @@ describe('taking rows at a boundary', () => {
 	it('drops transient error rows — failures never freeze', () => {
 		const live = createLiveRuns()
 		live.applyEvent(chunk('msg-1', 'partial'))
-		live.applyEvent(errorEvent('model failed', undefined, { runId: 'q-1' }))
+		live.applyEvent(errorEvent('model failed', { runId: 'q-1' }))
 
 		const taken = live.takeRows()
 
