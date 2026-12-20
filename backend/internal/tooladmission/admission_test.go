@@ -912,8 +912,9 @@ func TestDeadlineExceeded(t *testing.T) {
 	}
 }
 
-// A genuine dispatch failure stays a Go error: the run fails at message
-// level rather than pretending the tool answered.
+// A genuine dispatch failure stays a Go error rather than pretending
+// the tool answered; the gateway hands its cause to the model as the
+// call's result.
 func TestDispatchFailureIsAnError(t *testing.T) {
 	h := newHarness(t, tooladmission.DefaultLimits())
 	fake := &fakeTool{run: func(context.Context, string) (string, error) {

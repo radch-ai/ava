@@ -286,6 +286,16 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 		return CallFactNotRun.Notice(CodeAuditUnavailable), nil
 	}
 
+	// A panic past this point leaves the remote outcome unknown: the
+	// row is closed before the panic goes on, so the trail never shows
+	// a call still admitted after it died.
+	defer func() {
+		if v := recover(); v != nil {
+			a.closeAudit(auditID, "error", "panicked")
+			panic(v)
+		}
+	}()
+
 	result, dispatchErr := t.inner.InvokableRun(ctx, argumentsInJSON, opts...)
 	if dispatchErr != nil {
 		// Cancellation and expiry are host decisions with a known shape;

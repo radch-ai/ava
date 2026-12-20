@@ -193,6 +193,35 @@ func TestRestartClosesOrphanAdmissions(t *testing.T) {
 	}
 }
 
+// A panic after the admission row is written leaves the remote outcome
+// unknown: the row is closed as panicked before the panic goes on, so
+// the trail never shows a call still admitted after it died.
+func TestPanicAfterAdmissionClosesAuditRow(t *testing.T) {
+	h := newHarness(t, tooladmission.DefaultLimits())
+	fake := &fakeTool{run: func(context.Context, string) (string, error) {
+		panic("index out of range")
+	}}
+
+	// The chain closes its row and re-panics; it never swallows the panic.
+	func() {
+		defer func() {
+			if v := recover(); v != "index out of range" {
+				t.Fatalf("recovered %v, want the tool's panic", v)
+			}
+		}()
+		_, _ = h.wrap(fake).InvokableRun(t.Context(), `{}`)
+	}()
+
+	events := h.auditEvents()
+	if len(events) != 1 {
+		t.Fatalf("audit rows = %d, want 1: %+v", len(events), events)
+	}
+	row := events[0]
+	if row.Decision != "error" || row.ReasonCode != "panicked" || row.State != "terminal" {
+		t.Fatalf("row = %s/%s/%s, want error/panicked/terminal", row.Decision, row.ReasonCode, row.State)
+	}
+}
+
 // Retention drops terminal records past the cutoff and keeps the
 // newest N of the rest; admitted records are never deleted.
 func TestAuditRetentionProtectsAdmissions(t *testing.T) {
