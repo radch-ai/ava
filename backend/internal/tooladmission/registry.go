@@ -17,10 +17,25 @@ type CancelRegistry struct {
 	calls map[uint64]entry
 }
 
-// entry is one registered invocation. agentID scopes agent-local
-// withdrawal to that agent's calls.
+// ownerKey identifies the settings owner of one invocation: exactly one
+// of agentID and subagentID is set. A comparable struct keeps the two
+// namespaces distinct without rewriting or allocating an id string, so
+// equal textual agent and subagent ids never share a window.
+type ownerKey struct {
+	agentID    string
+	subagentID string
+}
+
+// agentOwnerKey scopes a call to one agent.
+func agentOwnerKey(id string) ownerKey { return ownerKey{agentID: id} }
+
+// subagentOwnerKey scopes a call to one subagent configuration.
+func subagentOwnerKey(id string) ownerKey { return ownerKey{subagentID: id} }
+
+// entry is one registered invocation. owner scopes owner-local
+// withdrawal to that owner's calls.
 type entry struct {
-	agentID  string
+	owner    ownerKey
 	serverID string
 	toolID   string
 	cancel   context.CancelFunc
@@ -33,11 +48,11 @@ func NewCancelRegistry() *CancelRegistry {
 
 // Register records one in-flight call and returns its unregister hook.
 // Unregistering an unknown handle is a no-op, so a double defer is safe.
-func (r *CancelRegistry) Register(agentID, serverID, toolID string, cancel context.CancelFunc) (unregister func()) {
+func (r *CancelRegistry) Register(owner ownerKey, serverID, toolID string, cancel context.CancelFunc) (unregister func()) {
 	r.mu.Lock()
 	r.next++
 	handle := r.next
-	r.calls[handle] = entry{agentID: agentID, serverID: serverID, toolID: toolID, cancel: cancel}
+	r.calls[handle] = entry{owner: owner, serverID: serverID, toolID: toolID, cancel: cancel}
 	r.mu.Unlock()
 	return func() {
 		r.mu.Lock()
@@ -64,14 +79,31 @@ func (r *CancelRegistry) CancelTool(serverID, toolID string) int {
 // serverID of "" matches builtins, which have no server.
 func (r *CancelRegistry) CancelAgentServer(agentID, serverID string) int {
 	return r.cancelWhere(func(e entry) bool {
-		return e.agentID == agentID && e.serverID == serverID
+		return e.owner == agentOwnerKey(agentID) && e.serverID == serverID
 	})
 }
 
 // CancelAgentTool cancels one agent's live calls for one catalog tool.
 func (r *CancelRegistry) CancelAgentTool(agentID, serverID, toolID string) int {
 	return r.cancelWhere(func(e entry) bool {
-		return e.agentID == agentID && e.serverID == serverID && e.toolID == toolID
+		return e.owner == agentOwnerKey(agentID) && e.serverID == serverID && e.toolID == toolID
+	})
+}
+
+// CancelSubagentServer cancels one subagent's live calls against one
+// server: its own withdrawal must not touch another owner's work. A
+// serverID of "" matches builtins, which have no server.
+func (r *CancelRegistry) CancelSubagentServer(subagentID, serverID string) int {
+	return r.cancelWhere(func(e entry) bool {
+		return e.owner == subagentOwnerKey(subagentID) && e.serverID == serverID
+	})
+}
+
+// CancelSubagentTool cancels one subagent's live calls for one catalog
+// tool.
+func (r *CancelRegistry) CancelSubagentTool(subagentID, serverID, toolID string) int {
+	return r.cancelWhere(func(e entry) bool {
+		return e.owner == subagentOwnerKey(subagentID) && e.serverID == serverID && e.toolID == toolID
 	})
 }
 

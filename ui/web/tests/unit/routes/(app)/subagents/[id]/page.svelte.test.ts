@@ -11,8 +11,8 @@ import type {
 import SubagentPage from '#routes/subagents/[id]/+page.svelte'
 import { invalidate } from '$app/navigation'
 
-// The page talks to the subagent service only; the agent-tool modules are
-// mocked so the editor's module graph stays offline.
+// The page talks to the subagent service only, including the Tools
+// panel's own owner-bound operations.
 vi.mock('#lib/services/subagent', () => ({
 	createSubagent: vi.fn(),
 	deleteSubagent: vi.fn(),
@@ -20,18 +20,11 @@ vi.mock('#lib/services/subagent', () => ({
 	getSubagentAgents: vi.fn(),
 	getSubagentConfig: vi.fn(),
 	getSubagents: vi.fn(),
+	getSubagentTools: vi.fn(),
 	setAgentSubagentEnabled: vi.fn(),
+	toggleSubagentMcp: vi.fn(),
+	toggleSubagentTool: vi.fn(),
 	updateSubagentConfig: vi.fn()
-}))
-
-vi.mock('#lib/services/agent/config', () => ({
-	getAgentTools: vi.fn(),
-	toggleAgentMcp: vi.fn(),
-	toggleAgentTool: vi.fn(),
-	getCronJobs: vi.fn(),
-	createCronJob: vi.fn(),
-	updateCronJob: vi.fn(),
-	deleteCronJob: vi.fn()
 }))
 
 vi.mock('$app/navigation', () => ({
@@ -48,6 +41,8 @@ const identity: SubagentIdentity = {
 
 const config: SubagentConfigWithIdentity = {
 	...identity,
+	callingAgentDescription: 'Finds sources and returns cited findings',
+	model: null,
 	soul: { personality: 'Patient', identity: 'Research worker' },
 	operatingInstructions: 'Cite sources',
 	toolsContext: ''
@@ -113,12 +108,53 @@ describe('subagent detail page', () => {
 			.toHaveValue('Patient')
 	})
 
+	it('manages subagent-owned tools live, without a config PATCH', async () => {
+		const tool = {
+			id: 'duckduckgo_search',
+			name: 'DuckDuckGo Search',
+			description: 'Searches the web.',
+			globalEnabled: true,
+			locallyDisabled: false,
+			kind: 'builtin' as const
+		}
+		vi.mocked(subagentService.getSubagentTools).mockResolvedValue({
+			tools: [tool],
+			servers: []
+		})
+		vi.mocked(subagentService.toggleSubagentTool).mockResolvedValue({
+			tools: [{ ...tool, locallyDisabled: true }],
+			servers: []
+		})
+		renderPage()
+
+		await page.getByRole('button', { name: /^Tools$/ }).click()
+		const sw = page.getByRole('switch', {
+			name: 'Enable DuckDuckGo Search for this agent'
+		})
+		await expect.element(sw).toHaveAttribute('aria-checked', 'true')
+
+		await sw.click()
+		await vi.waitFor(() => {
+			expect(subagentService.toggleSubagentTool).toHaveBeenCalledWith(
+				'librarian',
+				'duckduckgo_search',
+				{ enabled: false }
+			)
+		})
+		// Live switch: never part of the configuration Save.
+		expect(subagentService.updateSubagentConfig).not.toHaveBeenCalled()
+	})
+
 	it('offers no Heartbeat, Cron Jobs, or User Context panels', async () => {
 		renderPage()
 
 		await expect
 			.element(page.getByRole('button', { name: /soul/i }))
 			.toBeVisible()
+		await expect
+			.element(page.getByRole('button', { name: /calling agents/i }))
+			.toBeVisible()
+		expect(page.getByRole('button', { name: /^model$/i }).query()).toBeNull()
 		expect(page.getByRole('button', { name: /heartbeat/i }).query()).toBeNull()
 		expect(page.getByRole('button', { name: /cron jobs/i }).query()).toBeNull()
 		expect(
@@ -160,6 +196,34 @@ describe('subagent detail page', () => {
 			expect(subagentService.updateSubagentConfig).toHaveBeenCalledWith(
 				'librarian',
 				{ name: 'Head Librarian' }
+			)
+		})
+	})
+
+	it('patches the calling-agent description and an explicitly cleared model', async () => {
+		vi.mocked(subagentService.updateSubagentConfig).mockResolvedValueOnce({
+			...config,
+			callingAgentDescription: 'New routing text',
+			model: { id: 'gpt-4', providerId: 'p-openai' }
+		})
+		renderPage({
+			config: {
+				...config,
+				model: { id: 'gpt-4', providerId: 'p-openai' }
+			}
+		})
+
+		await page.getByRole('button', { name: /calling agents/i }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('New routing text')
+		await page.getByLabelText(/use the calling agent's model/i).click()
+		await page.getByRole('button', { name: 'Save' }).click()
+
+		await vi.waitFor(() => {
+			expect(subagentService.updateSubagentConfig).toHaveBeenCalledWith(
+				'librarian',
+				{ callingAgentDescription: 'New routing text', model: null }
 			)
 		})
 	})
@@ -341,6 +405,8 @@ describe('subagent detail page', () => {
 			id: 'scribe',
 			name: 'Scribe',
 			icon: 'pencil',
+			callingAgentDescription: 'Transcribes meetings faithfully',
+			model: null,
 			soul: { personality: 'Terse', identity: 'Writer' },
 			operatingInstructions: 'Transcribe faithfully',
 			toolsContext: ''

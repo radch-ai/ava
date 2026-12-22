@@ -103,6 +103,9 @@ const (
 	itemKindNewThread = "new_thread"
 	itemKindShake     = "shake"
 	itemKindCompact   = "compact"
+	// ItemKindHost is the queue-item kind of a host-started run: the
+	// item carries pending subagent results in place of a prompt.
+	ItemKindHost = "host"
 )
 
 // threadKindNew is the threads.kind value a plain /new boundary writes;
@@ -172,6 +175,59 @@ func (s *RunService) commitTx(tx *sql.Tx) error {
 	return nil
 }
 
+// persistTx is one transaction on the shared writer lock: beginPersist
+// takes the lock and mints the stamp, commit commits, release rolls
+// back whatever is left and unlocks. Both writers use it — the agent
+// journal below and the subagent task sink (subagent_tasks.go) — so
+// every conversation row shares one stamp sequence and one watermark.
+type persistTx struct {
+	svc   *RunService
+	tx    *sql.Tx
+	qtx   *db.Queries
+	stamp int64
+}
+
+// beginPersist takes the writer lock and opens the transaction. The
+// caller pairs every begin with release.
+func (s *RunService) beginPersist(ctx context.Context, label string) (*persistTx, error) {
+	s.persistMu.Lock()
+	stamp := s.nextStamp()
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		s.persistMu.Unlock()
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
+	return &persistTx{svc: s, tx: tx, qtx: s.queries.WithTx(tx), stamp: stamp}, nil
+}
+
+// release rolls back an uncommitted transaction (a no-op after a
+// successful commit) and unlocks the writer.
+func (p *persistTx) release() {
+	_ = p.tx.Rollback()
+	p.svc.persistMu.Unlock()
+}
+
+// commit commits the transaction, resyncing the watermark when the
+// store applied a commit it nevertheless reported as failed.
+func (p *persistTx) commit() error { return p.svc.commitTx(p.tx) }
+
+// taskTx runs one subagent task transaction: the shared shell alone.
+// Task rows never append lifecycle events or touch an agent's journal
+// coordinates, so there is nothing to read back on an ambiguous
+// commit — the invocation fails and settlement is the caller's.
+// body performs the writes; an error abandons the transaction.
+func (s *RunService) taskTx(ctx context.Context, label string, body func(qtx *db.Queries, stamp int64) error) error {
+	p, err := s.beginPersist(ctx, label)
+	if err != nil {
+		return err
+	}
+	defer p.release()
+	if err := body(p.qtx, p.stamp); err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	return p.commit()
+}
+
 // journalTx runs one journaling transaction: it owns the writer lock,
 // the stamp, the transaction, rollback on error, the ambiguous-commit
 // readback, and retention accounting. body performs the domain writes
@@ -181,21 +237,17 @@ func (s *RunService) commitTx(tx *sql.Tx) error {
 // is harmless, because stamps must rise, not stay dense.
 func journalTx(ctx context.Context, s *RunService, agentID, label string,
 	body func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error)) (*JournalBatch, error) {
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-
-	stamp := s.nextStamp()
-	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	p, err := s.beginPersist(ctx, label)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", label, err)
+		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	qtx := s.queries.WithTx(tx)
+	defer p.release()
+	qtx := p.qtx
 	preHead, _, err := s.agentCoords(ctx, qtx, agentID)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
-	batch, err := body(qtx, stamp, preHead)
+	batch, err := body(qtx, p.stamp, preHead)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", label, err)
 	}
@@ -204,11 +256,12 @@ func journalTx(ctx context.Context, s *RunService, agentID, label string,
 		// transaction and the caller sees the no-op it asked for.
 		return nil, nil
 	}
-	if err := s.commitTx(tx); err != nil {
+	if err := p.commit(); err != nil {
 		// An ambiguous commit is re-read before classification: events
 		// past the pre-call head mean the transaction applied, so the
 		// result is rebuilt from the recorded state and reported as the
-		// success it became.
+		// success it became. The read runs under the writer lock this
+		// transaction still holds.
 		applied := s.readbackBatch(ctx, agentID, preHead)
 		if applied == nil {
 			return nil, fmt.Errorf("%s: %w", label, err)
@@ -220,20 +273,59 @@ func journalTx(ctx context.Context, s *RunService, agentID, label string,
 	return batch, nil
 }
 
+// writeHandOverRows writes the parent delivery rows and hands over the named
+// child task runs inside the caller's transaction: a failing hand-over fails
+// the whole write, so delivery and end states commit together or not at all.
+func (s *RunService) writeHandOverRows(ctx context.Context, qtx *db.Queries, owner threadOwner, threadID string,
+	stampMs int64, msgs []ThreadMessageDraft, tasks []SubagentTask) ([]apitypes.ThreadMessage, error) {
+	rows, err := s.insertRows(ctx, qtx, owner, threadID, stampMs, msgs)
+	if err != nil {
+		return nil, err
+	}
+	if len(tasks) > 0 {
+		if err := handOverTaskRuns(ctx, qtx, tasks); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
 // insertRows writes drafts into one thread inside the caller's
-// transaction: either every row becomes visible or none does. Empty ids
-// are minted here; a supplied id is the caller's claim about a stored row
-// and is used verbatim. Each row gets a strictly rising millisecond
-// timestamp from the batch's stamp, so a run's rows always sort in the
-// order they were written. The committed rows are returned in display
-// shape, the identity events carry.
+// transaction: either every row becomes visible or none does. The
+// owner names the thread's conversation owner (an agent or a subagent
+// task). Empty ids are minted here; a supplied id is the caller's
+// claim about a stored row and is used verbatim. Each row gets a
+// strictly rising millisecond timestamp from the batch's stamp, so a
+// run's rows always sort in the order they were written. The
+// committed rows are returned in display shape, the identity events
+// carry.
 //
 // Structure is the read path's contract, so validation rejects a draft
 // the replay or display projection would treat as corruption before any
 // write: a role the sink never stores, an assistant message with
 // unnamed or repeated calls, or a tool outcome whose call id no earlier
 // assistant row of the same run declared.
-func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, threadID string, stampMs int64, drafts []ThreadMessageDraft) ([]apitypes.ThreadMessage, error) {
+func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, owner threadOwner, threadID string, stampMs int64, drafts []ThreadMessageDraft) ([]apitypes.ThreadMessage, error) {
+	agentCol, taskCol := owner.cols()
+	// The subagent-result marker and the host flag are two halves of one
+	// row identity: a host row is a user message carrying the marker,
+	// and no other row carries it.
+	for i, m := range drafts {
+		marked := false
+		if m.Message != nil {
+			_, marked = m.Message.Extra[ExtraSubagentResult]
+		}
+		if m.IsHost {
+			if m.Message == nil || m.Message.Role != schema.AgenticRoleTypeUser {
+				return nil, fmt.Errorf("draft %d: host rows must be user messages", i)
+			}
+			if !marked {
+				return nil, fmt.Errorf("draft %d: host row without the subagent result marker", i)
+			}
+		} else if marked {
+			return nil, fmt.Errorf("draft %d: subagent result marker on a non-host row", i)
+		}
+	}
 	// The summary marker is the compaction seed's identity: a draft
 	// carrying it may land only in a compact-kind thread, so no other
 	// writer can forge the row that range detection and display banding
@@ -242,7 +334,7 @@ func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, t
 		if !m.IsSummary {
 			continue
 		}
-		meta, err := qtx.GetThreadMeta(ctx, db.GetThreadMetaParams{AgentID: agentID, ID: threadID})
+		meta, err := qtx.GetThreadMeta(ctx, db.GetThreadMetaParams{AgentID: agentCol, TaskID: taskCol, ID: threadID})
 		if err != nil {
 			return nil, fmt.Errorf("summary draft: resolve thread %s: %w", threadID, err)
 		}
@@ -300,7 +392,7 @@ func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, t
 		}
 		if resultBlocks == 1 {
 			if _, ok := runs[m.RunID]; !ok {
-				run, err := loadDraftRun(ctx, qtx, agentID, m.RunID)
+				run, err := loadDraftRun(ctx, qtx, owner, m.RunID)
 				if err != nil {
 					return nil, err
 				}
@@ -355,11 +447,13 @@ func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, agentID, t
 	for i, m := range drafts {
 		params := db.InsertThreadMessageParams{
 			ID:        ids[i],
-			AgentID:   agentID,
+			AgentID:   agentCol,
+			TaskID:    taskCol,
 			ThreadID:  threadID,
 			RunID:     m.RunID,
 			CreatedAt: stamps[i],
 			IsSummary: boolInt(m.IsSummary),
+			IsHost:    boolInt(m.IsHost),
 		}
 		if m.Message != nil {
 			raw, err := json.Marshal(m.Message)
@@ -401,8 +495,8 @@ type draftRun struct {
 // loadDraftRun loads one run's committed assistant messages and the
 // call ids they declare — the pairing a tool outcome validates against
 // and the call declarations its live display row resolves from.
-func loadDraftRun(ctx context.Context, qtx *db.Queries, agentID, runID string) (*draftRun, error) {
-	calls, err := loadRunCalls(ctx, qtx, agentID, runID)
+func loadDraftRun(ctx context.Context, qtx *db.Queries, owner threadOwner, runID string) (*draftRun, error) {
+	calls, err := loadRunCalls(ctx, qtx, owner, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -490,7 +584,7 @@ func (s *RunService) afterJournalCommit(ctx context.Context, agentID string, eve
 // exposes the item, so a crash here leaves a known item recovery cancels.
 func (s *RunService) AcceptItem(ctx context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) (*JournalBatch, error) {
 	switch kind {
-	case itemKindPrompt, itemKindNewThread, itemKindShake, itemKindCompact:
+	case itemKindPrompt, itemKindNewThread, itemKindShake, itemKindCompact, ItemKindHost:
 	default:
 		return nil, fmt.Errorf("accept item: unknown kind %q", kind)
 	}
@@ -506,7 +600,7 @@ func (s *RunService) AcceptItem(ctx context.Context, agentID, itemID, content, k
 	batch, err := journalTx(ctx, s, agentID, "accept item",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
 			inUse, err := qtx.ItemIDInThreadUse(ctx, db.ItemIDInThreadUseParams{
-				AgentID: agentID,
+				AgentID: agentOwner(agentID).agentCol(),
 				RunID:   itemID,
 				ID:      itemID,
 			})
@@ -539,6 +633,30 @@ func (s *RunService) AcceptItem(ctx context.Context, agentID, itemID, content, k
 		return nil, errItemDuplicate
 	}
 	return batch, err
+}
+
+// LatestPromptModel returns the concrete model selection recorded
+// when the newest prompt started for one agent (including a resolved
+// default), or nil when no prompt started with a recorded model.
+func (s *RunService) LatestPromptModel(ctx context.Context, agentID string) (*apitypes.ModelEntry, error) {
+	raw, err := s.queries.LatestStartedPromptModel(ctx, agentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read latest prompt model: %w", err)
+	}
+	if !raw.Valid || raw.String == "" {
+		return nil, nil
+	}
+	var entry apitypes.ModelEntry
+	if err := json.Unmarshal([]byte(raw.String), &entry); err != nil {
+		return nil, fmt.Errorf("decode latest prompt model: %w", err)
+	}
+	if entry.ID == "" || entry.ProviderID == "" {
+		return nil, nil
+	}
+	return &entry, nil
 }
 
 // UpdateAcceptedItem replaces an accepted item's content, kind, and model
@@ -601,6 +719,13 @@ func (s *RunService) reconcileAcceptedUpdate(ctx context.Context, agentID, itemI
 	return fmt.Errorf("update accepted item: %w", commitErr)
 }
 
+// hostStart is what a host-started item commits instead of a prompt row:
+// the subagent result messages and the task runs they hand over.
+type hostStart struct {
+	msgs  []ThreadMessageDraft
+	tasks []SubagentTask
+}
+
 // StartItem moves an accepted item to execution: the execution thread is
 // resolved, a prompt's user row commits with the transition, and
 // item_started is journaled. A command records the pre-switch thread and
@@ -608,8 +733,89 @@ func (s *RunService) reconcileAcceptedUpdate(ctx context.Context, agentID, itemI
 // on the thread in the same transaction: the SQL guard binds only an
 // unbound thread with no real history, so a raced or stale attempt
 // silently matches nothing. The caller publishes the batch before doing
-// model or tool work.
-func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol) (*ItemStart, *JournalBatch, error) {
+// model or tool work. A host item is refused here: it starts through
+// StartHostItem.
+func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol,
+	resolvedModel *apitypes.ModelEntry) (*ItemStart, *JournalBatch, error) {
+	return s.startItem(ctx, agentID, itemID, bind, nil, resolvedModel)
+}
+
+// StartHostItem moves an accepted host item to execution: its result
+// rows or plain user notices commit with the transition and the named
+// task runs are handed over in the same transaction. Only a host item
+// starts here.
+func (s *RunService) StartHostItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol,
+	msgs []ThreadMessageDraft, tasks []SubagentTask) (*ItemStart, *JournalBatch, error) {
+	if len(msgs) == 0 {
+		return nil, nil, errors.New("start host item: no host messages")
+	}
+	if err := validateHostDeliveryDrafts(msgs); err != nil {
+		return nil, nil, fmt.Errorf("start host item: %w", err)
+	}
+	return s.startItem(ctx, agentID, itemID, bind, &hostStart{msgs: msgs, tasks: tasks}, nil)
+}
+
+// validateHostDeliveryDrafts admits the two host-delivery row shapes:
+// host rows (whose user-role and marker identity insertRows checks) and
+// plain role-user notices.
+func validateHostDeliveryDrafts(msgs []ThreadMessageDraft) error {
+	for i, m := range msgs {
+		if m.IsHost {
+			continue
+		}
+		if m.Message == nil || m.Message.Role != schema.AgenticRoleTypeUser {
+			return fmt.Errorf("draft %d: host delivery rows must be user messages", i)
+		}
+	}
+	return nil
+}
+
+// CancelAcceptedHostItem settles an accepted host item that carries no
+// results — a wait took them after the item was admitted — so the item
+// is retired without ever running: cancelled, no rows, no transcript
+// notice (a host item has no user-visible row), and one
+// item_finished(cancelled) event. Another kind is refused.
+func (s *RunService) CancelAcceptedHostItem(ctx context.Context, agentID, itemID string) (*JournalBatch, error) {
+	const reason = "no subagent results to deliver"
+	batch, err := journalTx(ctx, s, agentID, "cancel accepted host item",
+		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
+			item, err := qtx.GetQueueItem(ctx, db.GetQueueItemParams{AgentID: agentID, ID: itemID})
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, errItemNotAccepted
+			} else if err != nil {
+				return nil, err
+			}
+			if item.Kind != ItemKindHost {
+				return nil, fmt.Errorf("cancel accepted host item: kind %q is not a host item", item.Kind)
+			}
+			n, err := qtx.CancelAcceptedQueueItem(ctx, db.CancelAcceptedQueueItemParams{
+				FinishedMs: sql.NullInt64{Int64: stamp, Valid: true},
+				Reason:     sql.NullString{String: reason, Valid: true},
+				AgentID:    agentID,
+				ID:         itemID,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				return nil, fmt.Errorf("%s: %w", itemID, errItemNotAccepted)
+			}
+			return s.appendEvents(ctx, qtx, agentID, itemID, head, stamp, []apitypes.LifecycleEvent{{
+				Kind:      apitypes.LifecycleItemFinished,
+				ItemID:    itemID,
+				ItemKind:  item.Kind,
+				Outcome:   apitypes.ItemCancelled,
+				Reason:    reason,
+				CreatedAt: threadpage.ISOTime(stamp),
+			}})
+		})
+	return batch, err
+}
+
+// startItem is the one start transaction behind both entries: the
+// caller's host non-nil selects the host-item path.
+func (s *RunService) startItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol,
+	host *hostStart, resolvedModel *apitypes.ModelEntry) (*ItemStart, *JournalBatch, error) {
 	var start *ItemStart
 	batch, err := journalTx(ctx, s, agentID, "start item",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
@@ -618,6 +824,12 @@ func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind
 				return nil, errItemNotAccepted
 			} else if err != nil {
 				return nil, err
+			}
+			if item.Kind == ItemKindHost && host == nil {
+				return nil, fmt.Errorf("start item: kind %q starts through StartHostItem", item.Kind)
+			}
+			if host != nil && item.Kind != ItemKindHost {
+				return nil, fmt.Errorf("start host item: kind %q is not a host item", item.Kind)
 			}
 			threadID, err := qtx.GetActiveThreadID(ctx, agentID)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -634,21 +846,46 @@ func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind
 				ThreadID:  threadID,
 				CreatedAt: threadpage.ISOTime(stamp),
 			}
+			// A prompt's start records the concrete model selection
+			// that ran, including a resolved default, so a later host
+			// run follows the same model even if the default changes.
+			startModel := item.Model
+			if item.Kind == itemKindPrompt {
+				if resolvedModel != nil && resolvedModel.ID != "" && resolvedModel.ProviderID != "" {
+					encoded, err := json.Marshal(resolvedModel)
+					if err != nil {
+						return nil, fmt.Errorf("marshal resolved prompt model: %w", err)
+					}
+					startModel = sql.NullString{String: string(encoded), Valid: true}
+				} else if !startModel.Valid {
+					def, err := qtx.GetDefaultModel(ctx)
+					if err == nil && def.Model != "" && def.ProviderID != "" {
+						encoded, merr := json.Marshal(&apitypes.ModelEntry{ID: def.Model, ProviderID: def.ProviderID})
+						if merr != nil {
+							return nil, fmt.Errorf("marshal default prompt model: %w", merr)
+						}
+						startModel = sql.NullString{String: string(encoded), Valid: true}
+					} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return nil, fmt.Errorf("read default model for prompt start: %w", err)
+					}
+				}
+			}
 			// The bind precedes the row it shares the transaction with: the
 			// guard reads the thread's pre-prompt history, so binding after
 			// the prompt row lands would always match nothing.
 			if bind != nil {
 				if _, err := qtx.BindThreadProtocol(ctx, db.BindThreadProtocolParams{
 					ProviderProtocol: sql.NullString{String: string(*bind), Valid: true},
-					AgentID:          agentID,
+					AgentID:          agentOwner(agentID).agentCol(),
 					ID:               threadID,
 				}); err != nil {
 					return nil, fmt.Errorf("bind thread protocol: %w", err)
 				}
 			}
-			if item.Kind == itemKindPrompt {
+			switch {
+			case item.Kind == itemKindPrompt:
 				userMsgID := uuid.NewString()
-				rows, err := s.insertRows(ctx, qtx, agentID, threadID, stamp, []ThreadMessageDraft{{
+				rows, err := s.insertRows(ctx, qtx, agentOwner(agentID), threadID, stamp, []ThreadMessageDraft{{
 					ID:    userMsgID,
 					RunID: itemID,
 					// The user's own words, verbatim and never scrubbed:
@@ -661,11 +898,18 @@ func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind
 				start.UserMessageID = userMsgID
 				event.UserMessageID = userMsgID
 				event.Rows = rows
+			case host != nil:
+				rows, err := s.writeHandOverRows(ctx, qtx, agentOwner(agentID), threadID, stamp, host.msgs, host.tasks)
+				if err != nil {
+					return nil, err
+				}
+				event.Rows = rows
 			}
 			if n, err := qtx.SetQueueItemStarted(ctx, db.SetQueueItemStartedParams{
 				ThreadID:      sql.NullString{String: threadID, Valid: true},
 				UserMessageID: sql.NullString{String: start.UserMessageID, Valid: start.UserMessageID != ""},
 				StartedMs:     sql.NullInt64{Int64: stamp, Valid: true},
+				Model:         startModel,
 				AgentID:       agentID,
 				ID:            itemID,
 			}); err != nil {
@@ -679,6 +923,9 @@ func (s *RunService) StartItem(ctx context.Context, agentID, itemID string, bind
 			}
 			if start.UserMessageID != "" {
 				s.lastPersistedMs = stamp
+			}
+			if host != nil && len(host.msgs) > 0 {
+				s.lastPersistedMs = stamp + int64(len(host.msgs)) - 1
 			}
 			return batch, nil
 		})
@@ -731,6 +978,19 @@ func (s *RunService) RecordToolStarted(ctx context.Context, agentID, itemID, inv
 // gateway hands over the raw strings; the call-anchored tool item is
 // derived from the stored message by threadpage.
 func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, invocationID, result string, errText *string) (*JournalBatch, error) {
+	return s.recordToolFinished(ctx, agentID, itemID, invocationID, result, errText, nil)
+}
+
+// RecordToolFinishedWithHandOver commits a wait outcome and the named
+// child runs' end states in one transaction: the result row and every
+// hand-over state commit together or not at all.
+func (s *RunService) RecordToolFinishedWithHandOver(ctx context.Context, agentID, itemID, invocationID, result string,
+	errText *string, tasks []SubagentTask) (*JournalBatch, error) {
+	return s.recordToolFinished(ctx, agentID, itemID, invocationID, result, errText, tasks)
+}
+
+func (s *RunService) recordToolFinished(ctx context.Context, agentID, itemID, invocationID, result string,
+	errText *string, tasks []SubagentTask) (*JournalBatch, error) {
 	batch, err := journalTx(ctx, s, agentID, "record tool finish",
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
 			invocation, err := qtx.GetToolInvocation(ctx, db.GetToolInvocationParams{
@@ -770,10 +1030,10 @@ func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, in
 			if errText != nil && *errText != "" {
 				outcome.Extra = map[string]any{ExtraToolError: *errText}
 			}
-			rows, err := s.insertRows(ctx, qtx, agentID, item.ThreadID.String, stamp, []ThreadMessageDraft{{
+			rows, err := s.writeHandOverRows(ctx, qtx, agentOwner(agentID), item.ThreadID.String, stamp, []ThreadMessageDraft{{
 				RunID:   itemID,
 				Message: outcome,
-			}})
+			}}, tasks)
 			if err != nil {
 				return nil, err
 			}
@@ -811,10 +1071,33 @@ func (s *RunService) RecordToolFinished(ctx context.Context, agentID, itemID, in
 // thread, journaling them as one message_committed event. The row
 // identities ride the event, so no second record describes the same row.
 func (s *RunService) AppendItemMessages(ctx context.Context, agentID, itemID string, msgs []ThreadMessageDraft) (*JournalBatch, error) {
+	return s.appendItemMessageRows(ctx, "append item messages", agentID, itemID, msgs, nil)
+}
+
+// AppendHostMessages commits one batch of host-written subagent result
+// rows or plain user notices into a started item's execution thread and
+// hands over the named task runs in the same transaction, journaling the
+// rows as one message_committed event.
+func (s *RunService) AppendHostMessages(ctx context.Context, agentID, itemID string, msgs []ThreadMessageDraft, tasks []SubagentTask) (*JournalBatch, error) {
 	if len(msgs) == 0 {
 		return nil, nil
 	}
-	batch, err := journalTx(ctx, s, agentID, "append item messages",
+	if err := validateHostDeliveryDrafts(msgs); err != nil {
+		return nil, fmt.Errorf("append host messages: %w", err)
+	}
+	return s.appendItemMessageRows(ctx, "append host messages", agentID, itemID, msgs, tasks)
+}
+
+// appendItemMessageRows is the one message_committed write behind both
+// appenders: the item's execution thread receives the rows, the named
+// task runs (host commits) are handed over in the same transaction, and
+// the row identities ride the event.
+func (s *RunService) appendItemMessageRows(ctx context.Context, label, agentID, itemID string,
+	msgs []ThreadMessageDraft, handOver []SubagentTask) (*JournalBatch, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	batch, err := journalTx(ctx, s, agentID, label,
 		func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
 			item, err := qtx.GetQueueItem(ctx, db.GetQueueItemParams{AgentID: agentID, ID: itemID})
 			if errors.Is(err, sql.ErrNoRows) {
@@ -825,7 +1108,7 @@ func (s *RunService) AppendItemMessages(ctx context.Context, agentID, itemID str
 			if item.State != "started" || !item.ThreadID.Valid {
 				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
-			rows, err := s.insertRows(ctx, qtx, agentID, item.ThreadID.String, stamp, msgs)
+			rows, err := s.writeHandOverRows(ctx, qtx, agentOwner(agentID), item.ThreadID.String, stamp, msgs, handOver)
 			if err != nil {
 				return nil, err
 			}
@@ -867,7 +1150,7 @@ func (s *RunService) FinishItem(ctx context.Context, agentID, itemID, outcome, r
 			if !item.ThreadID.Valid {
 				return nil, fmt.Errorf("%s: %w", itemID, errItemNotStarted)
 			}
-			rows, err := s.insertRows(ctx, qtx, agentID, item.ThreadID.String, stamp, msgs)
+			rows, err := s.insertRows(ctx, qtx, agentOwner(agentID), item.ThreadID.String, stamp, msgs)
 			if err != nil {
 				return nil, err
 			}
@@ -1011,6 +1294,44 @@ func (s *RunService) ExecuteThreadSwitch(ctx context.Context, agentID, itemID st
 	return activated, batch, nil
 }
 
+// seedCompactionSummary seeds a compaction successor's first rows for
+// either owner kind: the summary row with its marker, then ordered
+// references to the retained tail.
+func (s *RunService) seedCompactionSummary(ctx context.Context, qtx *db.Queries, owner threadOwner,
+	threadID, runID, summary string, retainedIDs []string, stamp int64) ([]apitypes.ThreadMessage, error) {
+	// The seed is one whole user message carrying the summary text —
+	// already scrubbed by the summarizer — and the summary marker the
+	// replay-side rules key on. The user role keeps a Messages request
+	// starting at a user turn.
+	seed := &schema.AgenticMessage{
+		Role:          schema.AgenticRoleTypeUser,
+		ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.UserInputText{Text: summary})},
+	}
+	seed.Extra = map[string]any{ExtraIsSummary: true}
+	rows, err := s.insertRows(ctx, qtx, owner, threadID, stamp, []ThreadMessageDraft{{
+		ID:        uuid.NewString(),
+		RunID:     runID,
+		Message:   seed,
+		IsSummary: true,
+	}})
+	if err != nil {
+		return nil, err
+	}
+	agentCol, taskCol := owner.cols()
+	for position, id := range retainedIDs {
+		if err := qtx.InsertThreadContextRef(ctx, db.InsertThreadContextRefParams{
+			AgentID:   agentCol,
+			TaskID:    taskCol,
+			ThreadID:  threadID,
+			Position:  int64(position),
+			MessageID: id,
+		}); err != nil {
+			return nil, fmt.Errorf("reference row %d: %w", position, err)
+		}
+	}
+	return rows, nil
+}
+
 // seedCompactionSuccessor is the rotation core the three compaction paths
 // share, inside the caller's journal transaction: create the compact-kind
 // successor linked to the active thread, seed the summary as its first
@@ -1033,33 +1354,9 @@ func (s *RunService) seedCompactionSuccessor(ctx context.Context, qtx *db.Querie
 	} else if err != nil {
 		return db.CreateThreadFromActiveRow{}, nil, "", err
 	}
-	// The seed is one whole user message carrying the summary text —
-	// already scrubbed by the summarizer — and the summary marker the
-	// replay-side rules key on. The user role keeps a Messages request
-	// starting at a user turn.
-	seed := &schema.AgenticMessage{
-		Role:          schema.AgenticRoleTypeUser,
-		ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.UserInputText{Text: summary})},
-	}
-	seed.Extra = map[string]any{ExtraIsSummary: true}
-	rows, err := s.insertRows(ctx, qtx, agentID, threadID, stamp, []ThreadMessageDraft{{
-		ID:        uuid.NewString(),
-		RunID:     runID,
-		Message:   seed,
-		IsSummary: true,
-	}})
+	rows, err := s.seedCompactionSummary(ctx, qtx, agentOwner(agentID), threadID, runID, summary, retainedIDs, stamp)
 	if err != nil {
 		return db.CreateThreadFromActiveRow{}, nil, "", err
-	}
-	for position, id := range retainedIDs {
-		if err := qtx.InsertThreadContextRef(ctx, db.InsertThreadContextRefParams{
-			AgentID:   agentID,
-			ThreadID:  threadID,
-			Position:  int64(position),
-			MessageID: id,
-		}); err != nil {
-			return db.CreateThreadFromActiveRow{}, nil, "", fmt.Errorf("reference row %d: %w", position, err)
-		}
 	}
 	// Automatic rotations inherit the predecessor's binding —
 	// compaction continues a thread, it is not a user-requested reset.
@@ -1067,9 +1364,9 @@ func (s *RunService) seedCompactionSuccessor(ctx context.Context, qtx *db.Querie
 	// binds to whatever protocol the user selects then.
 	if inheritBinding {
 		if _, err := qtx.CopyThreadBinding(ctx, db.CopyThreadBindingParams{
-			AgentID:   agentID,
+			AgentID:   agentOwner(agentID).agentCol(),
 			ID:        row.PreviousThreadID.String,
-			AgentID_2: agentID,
+			AgentID_2: agentOwner(agentID).agentCol(),
 			ID_2:      threadID,
 		}); err != nil {
 			return db.CreateThreadFromActiveRow{}, nil, "", fmt.Errorf("inherit thread binding: %w", err)
@@ -1193,7 +1490,7 @@ func (s *RunService) RotateThreadCompacted(ctx context.Context, agentID, tagItem
 			if item.State != "accepted" {
 				return nil, fmt.Errorf("%s: %w", tagItemID, errItemNotAccepted)
 			}
-			if item.Kind != itemKindPrompt {
+			if item.Kind != itemKindPrompt && item.Kind != ItemKindHost {
 				return nil, fmt.Errorf("rotate thread compacted: item %s has kind %q", tagItemID, item.Kind)
 			}
 			row, rows, threadID, err := s.seedCompactionSuccessor(ctx, qtx, agentID, tagItemID, summary, nil, true, stamp)
@@ -1208,7 +1505,7 @@ func (s *RunService) RotateThreadCompacted(ctx context.Context, agentID, tagItem
 			return s.appendEvents(ctx, qtx, agentID, tagItemID, head, stamp, []apitypes.LifecycleEvent{{
 				Kind:             apitypes.LifecycleThreadChanged,
 				ItemID:           tagItemID,
-				ItemKind:         "prompt",
+				ItemKind:         item.Kind,
 				ThreadID:         threadID,
 				PreviousThreadID: row.PreviousThreadID.String,
 				Divider:          &divider,
@@ -1276,7 +1573,7 @@ func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, su
 			} else if err != nil {
 				return nil, err
 			}
-			if item.Kind != itemKindPrompt {
+			if item.Kind != itemKindPrompt && item.Kind != ItemKindHost {
 				return nil, fmt.Errorf("rotate thread mid-run: item %s has kind %q", itemID, item.Kind)
 			}
 			if !item.ThreadID.Valid {
@@ -1308,59 +1605,14 @@ func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, su
 				return nil, fmt.Errorf("rotate thread mid-run: item %s has %d open invocations", itemID, open)
 			}
 			runRows, err := qtx.ListItemRunRows(ctx, db.ListItemRunRowsParams{
-				AgentID: agentID, ThreadID: source, RunID: itemID,
+				AgentID: agentOwner(agentID).agentCol(), TaskID: sql.NullString{}, ThreadID: source, RunID: itemID,
 			})
 			if err != nil {
 				return nil, err
 			}
-			retainFrom := 0
-			if retain == RetainLatestBatch {
-				// The trailing batch is the last assistant row whose
-				// payload declares calls plus everything after it — its
-				// outcomes in native order, parallel batch included.
-				retainFrom = -1
-				for i := len(runRows) - 1; i >= 0; i-- {
-					row := runRows[i]
-					if row.Error.Valid {
-						continue
-					}
-					msg, err := decodeMessage(row.ID, row.Payload.String)
-					if err != nil {
-						return nil, err
-					}
-					if msg.Role != schema.AgenticRoleTypeAssistant {
-						continue
-					}
-					calls, err := declaredCallIDs(msg)
-					if err != nil {
-						return nil, err
-					}
-					if len(calls) == 0 {
-						continue
-					}
-					retainFrom = i
-					break
-				}
-				if retainFrom < 0 {
-					return nil, fmt.Errorf("rotate thread mid-run: item %s has no complete assistant/tool batch to retain", itemID)
-				}
-				tools := 0
-				for _, row := range runRows[retainFrom+1:] {
-					if row.FunctionToolResultCallID.Valid {
-						tools++
-					}
-				}
-				if tools == 0 {
-					return nil, fmt.Errorf("rotate thread mid-run: item %s's latest batch has no tool outcomes", itemID)
-				}
-			}
-			if len(runRows[retainFrom:]) == 0 {
-				return nil, fmt.Errorf("rotate thread mid-run: item %s retained no rows", itemID)
-			}
-
-			ids := make([]string, len(runRows[retainFrom:]))
-			for i, src := range runRows[retainFrom:] {
-				ids[i] = src.ID
+			ids, err := retainedTail(runRows, retain, itemID)
+			if err != nil {
+				return nil, err
 			}
 			row, _, threadID, err := s.seedCompactionSuccessor(ctx, qtx, agentID, itemID, summary, ids, true, stamp)
 			if err != nil {
@@ -1387,7 +1639,7 @@ func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, su
 			ev := apitypes.LifecycleEvent{
 				Kind:             apitypes.LifecycleConversationRefresh,
 				ItemID:           itemID,
-				ItemKind:         "prompt",
+				ItemKind:         item.Kind,
 				ThreadID:         threadID,
 				PreviousThreadID: row.PreviousThreadID.String,
 				Page:             page,
@@ -1404,6 +1656,65 @@ func (s *RunService) RotateThreadMidRun(ctx context.Context, agentID, itemID, su
 		return nil, batch, err
 	}
 	return activated, batch, nil
+}
+
+// retainedTail selects the source rows a mid-run rotation carries into
+// its successor as ordered references: the whole run, or — rolling —
+// the trailing batch (the last assistant row whose payload declares
+// calls plus everything after it, its outcomes in native order,
+// parallel batch included). One selection for both lane kinds; itemID
+// names the run in errors.
+func retainedTail(runRows []db.ListItemRunRowsRow, retain MidRunRetainMode, itemID string) ([]string, error) {
+	retainFrom := 0
+	if retain == RetainLatestBatch {
+		// The trailing batch is the last assistant row whose
+		// payload declares calls plus everything after it — its
+		// outcomes in native order, parallel batch included.
+		retainFrom = -1
+		for i := len(runRows) - 1; i >= 0; i-- {
+			row := runRows[i]
+			if row.Error.Valid {
+				continue
+			}
+			msg, err := decodeMessage(row.ID, row.Payload.String)
+			if err != nil {
+				return nil, err
+			}
+			if msg.Role != schema.AgenticRoleTypeAssistant {
+				continue
+			}
+			calls, err := declaredCallIDs(msg)
+			if err != nil {
+				return nil, err
+			}
+			if len(calls) == 0 {
+				continue
+			}
+			retainFrom = i
+			break
+		}
+		if retainFrom < 0 {
+			return nil, fmt.Errorf("rotate thread mid-run: item %s has no complete assistant/tool batch to retain", itemID)
+		}
+		tools := 0
+		for _, row := range runRows[retainFrom+1:] {
+			if row.FunctionToolResultCallID.Valid {
+				tools++
+			}
+		}
+		if tools == 0 {
+			return nil, fmt.Errorf("rotate thread mid-run: item %s's latest batch has no tool outcomes", itemID)
+		}
+	}
+	if len(runRows[retainFrom:]) == 0 {
+		return nil, fmt.Errorf("rotate thread mid-run: item %s retained no rows", itemID)
+	}
+
+	ids := make([]string, len(runRows[retainFrom:]))
+	for i, src := range runRows[retainFrom:] {
+		ids[i] = src.ID
+	}
+	return ids, nil
 }
 
 // agentCoords reads one agent's journal coordinates on the caller's
@@ -1595,7 +1906,7 @@ func (s *RunService) SyncSnapshot(ctx context.Context, agentID string, pageLimit
 		if err := json.Unmarshal([]byte(cancelled[i]), &ev); err != nil {
 			return nil, fmt.Errorf("sync snapshot: decode cancelled notice: %w", err)
 		}
-		if ev.ItemID == "" {
+		if ev.ItemID == "" || ev.ItemKind == ItemKindHost {
 			continue
 		}
 		notice := apitypes.ThreadMessage{
@@ -1682,7 +1993,7 @@ func (s *RunService) recoverUnfinished(ctx context.Context) error {
 				func(qtx *db.Queries, stamp, head int64) (*JournalBatch, error) {
 					var rows []apitypes.ThreadMessage
 					if item.ThreadID.Valid {
-						inserted, err := s.insertRows(ctx, qtx, item.AgentID, item.ThreadID.String, stamp, []ThreadMessageDraft{{
+						inserted, err := s.insertRows(ctx, qtx, agentOwner(item.AgentID), item.ThreadID.String, stamp, []ThreadMessageDraft{{
 							RunID:     item.ID,
 							ErrorText: interruptedNotice,
 						}})

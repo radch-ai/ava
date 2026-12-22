@@ -29,6 +29,7 @@ func seedTeamPairs(t *testing.T) *db.Queries {
 	} {
 		testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 			ID: seed.id, Name: seed.name, Icon: seed.icon,
+			CallingAgentDescription: "Configuration seed",
 		})
 	}
 	return db.New(sqlDB)
@@ -154,6 +155,7 @@ func TestSetSubagentMembershipIsPairScoped(t *testing.T) {
 	} {
 		testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 			ID: subagent.id, Name: subagent.name, Icon: subagent.icon,
+			CallingAgentDescription: "Configuration seed",
 		})
 	}
 
@@ -295,7 +297,8 @@ func TestSetSubagentMembershipPreservesConfiguration(t *testing.T) {
 	})
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 		ID: "librarian", Name: "Librarian", Icon: "globe",
-		SoulPersonality: "patient", SoulIdentity: "keeps the shelves",
+		CallingAgentDescription: "Finds sources and returns cited findings",
+		SoulPersonality:         "patient", SoulIdentity: "keeps the shelves",
 		OperatingInstructions: "cite sources", ToolsContext: "library card",
 	})
 

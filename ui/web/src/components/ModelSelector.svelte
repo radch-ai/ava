@@ -12,15 +12,24 @@
 
 	let {
 		class: className,
+		id,
+		disabled = false,
 		value = $bindable(null),
 		modelGroups: providedGroups,
 		showDefault = true,
+		nullLabel = 'Default',
 		onChange
 	}: {
 		class?: string
+		/** Trigger id, so a surrounding label can target the combobox. */
+		id?: string
+		/** Grey the picker out without discarding its displayed value. */
+		disabled?: boolean
 		value?: ModelSelection
 		modelGroups?: ModelGroup[]
 		showDefault?: boolean
+		/** Text shown when the value is null. */
+		nullLabel?: string
 		/** For callers that derive the value from two fields (e.g.
 		 * heartbeat config) instead of binding a writable. */
 		onChange?: (selection: ModelSelection) => void
@@ -41,9 +50,10 @@
 
 	const allEntries = $derived(groups.flatMap((g) => g.models))
 
-	// Longest label for minimum width (include the default option)
+	// Longest label for minimum width (include the null option)
 	const minWidth = $derived.by(() => {
 		let longest = allEntries.reduce((max, m) => Math.max(m.id.length, max), 0)
+		longest = Math.max(longest, nullLabel.length)
 		if (showDefault) longest = Math.max(longest, 'Default'.length)
 		return `${longest + 2}ch`
 	})
@@ -66,7 +76,7 @@
 	}
 
 	let modelName = $derived.by(() => {
-		if (value === null) return 'Default'
+		if (value === null) return nullLabel
 		const selected: ModelEntry = value
 		const known = allEntries.find(
 			(m) => m.id === selected.id && m.providerId === selected.providerId
@@ -77,6 +87,8 @@
 
 <Select.Root type="single" value={selectValue} onValueChange={setFromKey}>
 	<Select.Trigger
+		{id}
+		{disabled}
 		class={cn(
 			'text-muted-foreground h-9 gap-1 border-0 px-2 text-sm',
 			className

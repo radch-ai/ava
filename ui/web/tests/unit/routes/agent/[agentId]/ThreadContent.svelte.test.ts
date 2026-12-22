@@ -17,6 +17,8 @@ interface ThreadItem {
 	}
 	runId?: string
 	isSummary?: boolean
+	isHost?: boolean
+	subagentResult?: { executionId: string; subagent: string; status: string }
 }
 
 const mockMessages: ThreadItem[] = [
@@ -601,6 +603,35 @@ describe('ThreadContent', () => {
 
 			await expect.element(page.getByText('same id row')).toBeVisible()
 			await expect.element(page.getByText('New session')).toBeVisible()
+		})
+	})
+
+	describe('Subagent report cards', () => {
+		it('renders a host report row as a card, not a user bubble', async () => {
+			render(ThreadContent, {
+				threadItems: [
+					{
+						id: 'report-1',
+						role: 'user',
+						isHost: true,
+						subagentResult: {
+							executionId: 'x',
+							subagent: 'Researcher',
+							status: 'completed'
+						},
+						content:
+							'[subagent result · Researcher · completed · execution x]\nProvider A wins'
+					}
+				]
+			})
+
+			await expect.element(page.getByText('Researcher')).toBeVisible()
+			await expect.element(page.getByText('Provider A wins')).toBeVisible()
+			const body = await page.getByText('Provider A wins').element()
+			const card = body.closest('[data-testid="subagent-report"]')
+			expect(card).not.toBeNull()
+			expect(document.body.textContent ?? '').not.toContain('[subagent result')
+			expect(card?.className ?? '').not.toContain('ml-auto')
 		})
 	})
 })

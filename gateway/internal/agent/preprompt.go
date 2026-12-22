@@ -12,10 +12,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/gateway/wstypes"
 	"github.com/radch-ai/ava/utils"
 )
 
@@ -48,6 +50,9 @@ type preparedPrompt struct {
 	// the run uses both for recall and tool registration.
 	memoryEnabled bool
 	memoryReady   bool
+	// subagents is the run's subagent entries (nil when none); the
+	// run binds them to its item before the model runs.
+	subagents *subagentToolset
 }
 
 // prePromptTokens measures the projected complete request. Per message,
@@ -98,7 +103,9 @@ func (a *UserAgent) loadThread(ctx context.Context) (backend.AgentThread, error)
 // persona fail-open, resolve tools, and run compaction or shake on the
 // claim's context. A stop returns the context error; every other seam
 // failure is returned for prepareFailure.
-func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*preparedPrompt, error) {
+// incoming is what the run appends in place of a prompt — a host item's
+// host-message rows; nil for an ordinary prompt.
+func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem, incoming []*schema.AgenticMessage) (*preparedPrompt, error) {
 	if a.journal == nil {
 		return nil, errors.New("no lifecycle journal configured")
 	}
@@ -109,7 +116,19 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 		return nil, errors.New("no thread source configured")
 	}
 
-	cfg, err := a.resolveModel(ctx, item.model)
+	model := item.model
+	if item.kind == wstypes.QueueItemKindHost && model == nil {
+		// A host run follows the active parent thread's latest started
+		// prompt; resolve it when the host item is claimed, not when the
+		// report was admitted, so prompt/thread changes before the run
+		// are observed.
+		entry, err := a.journal.LatestPromptModel(ctx, a.state.agentID)
+		if err != nil {
+			return nil, fmt.Errorf("resolve host item model: %w", err)
+		}
+		model = entry
+	}
+	cfg, err := a.resolveModel(ctx, model)
 	if err != nil {
 		return nil, err
 	}
@@ -145,20 +164,19 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 	// stage runs only while ready, and the memory tools are advertised
 	// while enabled. The run consumes this decision for both, so a mode
 	// change during a long pre-prompt compaction cannot split the two.
+	// Host items deliver subagent reports internally, not user prompts:
+	// they skip every memory surface, including the status read.
 	memoryEnabled, memoryReady := false, false
-	if a.memory != nil {
+	if item.kind != wstypes.QueueItemKindHost && a.memory != nil {
 		memoryEnabled, memoryReady = a.memory.MemoryStatus(ctx)
 	}
 
 	// Tools arrive through their own seam — permissions and global
 	// switches already applied, ready to wrap. The run's scrubber rides
 	// the same resolution, empty toolset included.
-	var resolved backend.RunTools
-	if a.tools != nil {
-		resolved, err = a.tools(ctx, a.state.agentID, triggerUser, memoryEnabled)
-		if err != nil {
-			return nil, err
-		}
+	resolved, subagents, err := a.resolveRunToolset(ctx, a.state.agentID, triggerUser, memoryEnabled)
+	if err != nil {
+		return nil, err
 	}
 	a.setRunScrubber(resolved.Scrubber, cfg.APIKey)
 	// The MCP section joins the instruction the pre-run measurement reads;
@@ -173,7 +191,7 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 			Msg("pre-prompt automations: no known context window; skipped")
 		return &preparedPrompt{
 			thread: thread, cfg: cfg, instruction: instruction, tools: resolved,
-			memoryEnabled: memoryEnabled, memoryReady: memoryReady,
+			memoryEnabled: memoryEnabled, memoryReady: memoryReady, subagents: subagents,
 		}, nil
 	}
 
@@ -182,7 +200,20 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 		if runStopped(ctx) {
 			return nil, ctx.Err()
 		}
-		whole, toolMass := prePromptTokens(instruction, resolved.Infos, replayed, item.content)
+		prompt := item.content
+		if item.kind == wstypes.QueueItemKindHost {
+			// A host item's input is its host rows, not the queue label.
+			prompt = ""
+		}
+		whole, toolMass := prePromptTokens(instruction, resolved.Infos, replayed, prompt)
+		if len(incoming) > 0 {
+			whole += estimateWireTokens("", nil, incoming)
+		}
+		if a.registry != nil {
+			// The before-model inbox hook appends pending reports and
+			// notices after prep, so the first-call budget must see them.
+			whole += a.registry.PendingReportTokens(a.state.agentID)
+		}
 		if compactionEligible(replayed) && whole*100 >= prePromptCompactThreshold*window {
 			// Compact decides first, unconditionally: no preceding
 			// shake — the summary discards what a shake would reclaim.
@@ -256,6 +287,6 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 	}
 	return &preparedPrompt{
 		thread: thread, cfg: cfg, instruction: instruction, tools: resolved,
-		memoryEnabled: memoryEnabled, memoryReady: memoryReady,
+		memoryEnabled: memoryEnabled, memoryReady: memoryReady, subagents: subagents,
 	}, nil
 }

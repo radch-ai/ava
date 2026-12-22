@@ -117,7 +117,7 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 		return outcomeTerminalUnrecorded
 	}
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
-		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil)
+		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil, nil)
 	}); err != nil {
 		return a.prepareFailureWithMessage(emitCtx, claim, msgID, "compact thread", compactionFailedMessage, err)
 	}
@@ -227,20 +227,25 @@ func (a *UserAgent) processCompact(claim *runClaim, emitCtx context.Context, msg
 // the cause is the stop itself, nothing worth reporting.
 var errSummaryStopped = errors.New("summarization stopped")
 
-// summarizeForCompaction is the shared summarization core: fit check,
-// in-memory reduction, one-shot Generate with stop-race, one reduced
-// overflow retry sized by the resolved window, scrub, and bounds. All
-// three callers — the manual /compact lane, the claim's prep and the
-// mid-loop checkpoint — run this; only their durable framing
-// differs. The provider key is added to the scrubber here, so every
-// caller gets it; scrub may be nil, and the pattern battery is the
-// fallback.
+// summarizeForCompaction is the user lane's entry to the shared
+// summarization core: the lane's own request key is a known value for
+// its error texts, like any run's.
 func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.ResolvedModel,
 	msgs []*schema.AgenticMessage, scrub *backend.Scrubber) (string, error) {
-	// The summarization's own request key is a known value for its
-	// error texts, like any run's.
 	a.setRunAPIKey(cfg.APIKey)
-	// The summary's scrubber knows that key whatever the caller
+	return summarize(ctx, cfg, msgs, scrub)
+}
+
+// summarize is the shared summarization core: fit check, in-memory
+// reduction, one-shot Generate with stop-race, one reduced overflow
+// retry sized by the resolved window, scrub, and bounds. Every caller
+// — the manual /compact lane, the claim's prep, the mid-loop checkpoint
+// and the child entry — runs this; only their durable framing differs.
+// The provider key is added to the scrubber here, so every caller gets
+// it; scrub may be nil, and the pattern battery is the fallback.
+func summarize(ctx context.Context, cfg backend.ResolvedModel,
+	msgs []*schema.AgenticMessage, scrub *backend.Scrubber) (string, error) {
+	// The summary's scrubber knows the request key whatever the caller
 	// resolved: a shorter known value inside the key would otherwise
 	// redact first and leave the rest of the key readable.
 	if scrub == nil {

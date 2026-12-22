@@ -53,12 +53,24 @@ WHERE agent_id = ? AND id = ? AND state = 'accepted';
 -- admitted it.
 SELECT * FROM queue_items WHERE agent_id = ? AND id = ?;
 
+-- name: LatestStartedPromptModel :one
+-- The newest prompt that actually started for an agent, whatever its
+-- thread or rotation state. Its resolved selection (NULL only when no
+-- model was recorded) lets host-delivered runs follow the parent thread
+-- instead of falling back to the global default. sql.ErrNoRows means
+-- no prompt has ever started.
+SELECT model FROM queue_items
+WHERE agent_id = ? AND kind = 'prompt' AND thread_id IS NOT NULL
+ORDER BY started_ms DESC, id DESC
+LIMIT 1;
+
 -- name: SetQueueItemStarted :execrows
 -- accepted -> started. The state predicate in the WHERE clause is the
 -- transition guard: zero rows means the item was not accepted (already
--- started or settled), which callers treat as a conflict.
+-- started or settled), which callers treat as a conflict. A prompt
+-- records its resolved model selection here for later host runs.
 UPDATE queue_items
-SET state = 'started', thread_id = ?, user_message_id = ?, started_ms = ?
+SET state = 'started', thread_id = ?, user_message_id = ?, started_ms = ?, model = ?
 WHERE agent_id = ? AND id = ? AND state = 'accepted';
 
 -- name: CancelAcceptedQueueItem :execrows
@@ -93,12 +105,24 @@ ORDER BY accepted_ms ASC, id ASC;
 
 -- name: DeleteOrphanTerminalItems :execrows
 -- Terminal items no retained journal row references: their bookkeeping
--- is no longer needed. Unresolved items are never deleted here.
+-- is no longer needed, except the newest started prompt. Host delivery
+-- resolves its model from that row after parent history may have been
+-- pruned. Unresolved items are never deleted here.
 DELETE FROM queue_items
 WHERE queue_items.agent_id = ? AND state NOT IN ('accepted', 'started')
   AND NOT EXISTS (
     SELECT 1 FROM lifecycle_journal j
     WHERE j.agent_id = queue_items.agent_id AND j.item_id = queue_items.id
+  )
+  AND NOT (
+    queue_items.kind = 'prompt' AND queue_items.thread_id IS NOT NULL
+    AND queue_items.id = (
+      SELECT q.id FROM queue_items q
+      WHERE q.agent_id = queue_items.agent_id
+        AND q.kind = 'prompt' AND q.thread_id IS NOT NULL
+      ORDER BY q.started_ms DESC, q.id DESC
+      LIMIT 1
+    )
   );
 
 -- name: InsertToolInvocation :exec

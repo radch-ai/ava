@@ -176,8 +176,10 @@ func (s *agentState) beginDrain() {
 // acceptance so no admission can pass a concurrent drain. The durable
 // acceptance commits before the item exists in the runtime queue: a
 // rejected admission writes nothing, and an accepted one is never
-// acknowledged before it is durable. An accepted admission clears the
-// stop hold (validation already passed).
+// acknowledged before it is durable. An accepted prompt admission
+// clears the stop hold (validation already passed); a host item — a
+// subagent report — runs under the hold and leaves it set, so a report
+// never resumes the prompts the user's Stop held.
 func (s *agentState) admit(itemID, content string, model *apitypes.ModelEntry, kind string, accept func(context.Context) (*backend.JournalBatch, error)) (*queuedItem, error) {
 	if s.drainingNow() {
 		return nil, errQueueDraining
@@ -237,7 +239,9 @@ func (s *agentState) admit(itemID, content string, model *apitypes.ModelEntry, k
 		seq:     s.admissionSeq,
 	}
 	s.pending = append(s.pending, item)
-	s.held = false
+	if kind != wstypes.QueueItemKindHost {
+		s.held = false
+	}
 	snapshot := s.snapshotLocked()
 	s.mu.Unlock()
 
@@ -323,6 +327,24 @@ func (s *agentState) startItem(mutate func() (*backend.ItemStart, *backend.Journ
 	return nil
 }
 
+// dropActive removes the active entry from the waiting list without a
+// durable start: an accepted item settled before execution (a host item
+// with nothing to deliver) is no longer waiting.
+func (s *agentState) dropActive() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil {
+		return
+	}
+	itemID := s.active.id
+	for i, it := range s.pending {
+		if it.id == itemID {
+			s.pending = append(s.pending[:i], s.pending[i+1:]...)
+			break
+		}
+	}
+}
+
 // claim takes the first queued entry to execute. It becomes preparing
 // in memory (the item stays accepted in the journal), is omitted from
 // the snapshot, and runs with a fresh context so an interrupt can land
@@ -345,10 +367,16 @@ func (s *agentState) claimWith(onClaim func()) *runClaim {
 	}
 	var item *queuedItem
 	for _, it := range s.pending {
-		if it.status == statusQueued {
-			item = it
-			break
+		if it.status != statusQueued {
+			continue
 		}
+		// A stop hold gates prompts only: a host item (a subagent
+		// report) still runs under it.
+		if s.held && it.kind != wstypes.QueueItemKindHost {
+			continue
+		}
+		item = it
+		break
 	}
 	if item == nil {
 		s.mu.Unlock()
@@ -766,14 +794,15 @@ func (s *agentState) stateSnapshot() wstypes.QueueStateEvent {
 }
 
 // runnableLocked reports whether claim() would hand out an item right
-// now: not draining, not halted, no active run, not held, and at least
-// one queued entry. Caller holds s.mu.
+// now: not draining, not halted, no active run, and at least one
+// queued entry claimable under the stop hold (a held lane claims only
+// host items). Caller holds s.mu.
 func (s *agentState) runnableLocked() bool {
-	if s.drainingNow() || s.halted || s.active != nil || s.held {
+	if s.drainingNow() || s.halted || s.active != nil {
 		return false
 	}
 	for _, it := range s.pending {
-		if it.status == statusQueued {
+		if it.status == statusQueued && (!s.held || it.kind == wstypes.QueueItemKindHost) {
 			return true
 		}
 	}

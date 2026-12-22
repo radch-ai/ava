@@ -784,7 +784,8 @@ type failingStart struct {
 	err error
 }
 
-func (f *failingStart) StartItem(_ context.Context, _, _ string, _ *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
+func (f *failingStart) StartItem(_ context.Context, _, _ string, _ *apitypes.ProviderProtocol,
+	_ *apitypes.ModelEntry) (*backend.ItemStart, *backend.JournalBatch, error) {
 	return nil, nil, f.err
 }
 

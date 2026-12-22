@@ -8,11 +8,12 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: InsertThread :exec
 -- One conversation boundary; created_at is DB-stamped. The owning
--- agent row must already exist (immediate FK). previous_thread_id
--- names the formerly active thread; NULL on the eagerly created
--- initial thread. kind labels the boundary's divider: 'new' for a
--- plain /new, 'compact' for a compaction successor.
-INSERT INTO threads (id, agent_id, previous_thread_id, kind) VALUES (?, ?, ?, ?);
+-- row -- an agent (agent_id) or a subagent task (task_id), exactly
+-- one -- must already exist (immediate FK). previous_thread_id
+-- names the formerly active thread; NULL on the initial thread.
+-- kind labels the boundary's divider: 'new' for a plain /new,
+-- 'compact' for a compaction successor.
+INSERT INTO threads (id, agent_id, task_id, previous_thread_id, kind) VALUES (?, ?, ?, ?, ?);
 
 -- name: CreateThreadFromActive :one
 -- One conversation boundary linked to the agent's current active
@@ -28,10 +29,11 @@ RETURNING previous_thread_id, created_at;
 
 -- name: GetThreadMeta :one
 -- Display-navigation read: predecessor + creation time of one
--- thread. sql.ErrNoRows means the thread does not exist for this
--- agent.
+-- thread, scoped to its owner (agent_id or task_id; the other is
+-- NULL). sql.ErrNoRows means the thread does not exist for this
+-- owner.
 SELECT previous_thread_id, created_at, kind FROM threads
-WHERE agent_id = ? AND id = ?;
+WHERE (agent_id = sqlc.arg(agent_id) OR task_id = sqlc.arg(task_id)) AND id = sqlc.arg(id);
 
 -- name: GetActiveThreadMeta :one
 -- Pointer resolve that also carries the predecessor + created_at;

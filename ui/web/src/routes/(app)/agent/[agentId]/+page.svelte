@@ -15,6 +15,8 @@
 	import type { PageData } from './$types'
 	import AgentShell from './AgentShell.svelte'
 	import QueueList from './QueueList.svelte'
+	import StopDrawer from './StopDrawer.svelte'
+	import SubagentsPill from './SubagentsPill.svelte'
 	import TextArea from './TextArea.svelte'
 
 	let { data }: { data: PageData } = $props()
@@ -292,6 +294,21 @@
 	queueRows={conversation.queueLen()}
 >
 	<div class="mx-auto w-full md:max-w-[calc(var(--content-max-width)+2rem)]">
+		{#if conversation.stopDrawerOpen &&
+			conversation.runningSubagents.length > 0}
+			<StopDrawer
+				names={conversation.runningSubagents.map((run) => run.subagentName)}
+				onStopThem={() => conversation.stopAllSubagents()}
+			/>
+		{/if}
+		{#if conversation.runningSubagents.length > 0}
+			<div class="mb-2 flex justify-end">
+				<SubagentsPill
+					runs={conversation.runningSubagents}
+					onStop={(executionId) => conversation.stopSubagent(executionId)}
+				/>
+			</div>
+		{/if}
 		<!-- The queue renders only with waiting work: an empty queue
 		hides the whole block, giving the thread its space back. -->
 		{#if conversation.queueItems.length > 0}

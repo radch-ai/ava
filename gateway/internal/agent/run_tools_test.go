@@ -29,12 +29,17 @@ import (
 )
 
 // fakeTool is an invokable test tool: it answers a fixed result and
-// error and records the arguments it ran with.
+// error and records the arguments it ran with. started, when set,
+// receives one signal as a call begins; hold, when set, keeps a call
+// in flight until closed even if its context is cancelled.
 type fakeTool struct {
 	name    string
 	result  string
 	err     error
 	infoErr error
+
+	started chan struct{}
+	hold    chan struct{}
 
 	mu    sync.Mutex
 	calls []string
@@ -57,6 +62,15 @@ func (t *fakeTool) InvokableRun(_ context.Context, args string, _ ...tool.Option
 	t.mu.Lock()
 	t.calls = append(t.calls, args)
 	t.mu.Unlock()
+	if t.started != nil {
+		select {
+		case t.started <- struct{}{}:
+		default:
+		}
+	}
+	if t.hold != nil {
+		<-t.hold
+	}
 	return t.result, t.err
 }
 

@@ -13,12 +13,14 @@ import type { QueueItem } from '#lib/types/gen/wstypes.gen'
 
 const captured = vi.hoisted(() => ({
 	onEvent: [] as ((event: AgentSocketEvent) => void)[],
+	onState: [] as ((state: AgentSocketState) => void)[],
 	get: vi.fn(),
 	sendPrompt: vi.fn(),
 	sendNow: vi.fn(),
 	editBegin: vi.fn(),
 	editUpdate: vi.fn(),
 	sendInterrupt: vi.fn(),
+	sendStopSubagent: vi.fn(),
 	close: vi.fn()
 }))
 
@@ -30,12 +32,14 @@ vi.mock('#lib/services/agent/ws', () => ({
 			_onState: (state: AgentSocketState) => void
 		) => {
 			captured.onEvent.push(onEvent)
+			captured.onState.push(_onState)
 			return {
 				sendPrompt: captured.sendPrompt,
 				sendNow: captured.sendNow,
 				editBegin: captured.editBegin,
 				editUpdate: captured.editUpdate,
 				sendInterrupt: captured.sendInterrupt,
+				sendStopSubagent: captured.sendStopSubagent,
 				close: captured.close
 			}
 		}
@@ -1365,5 +1369,172 @@ describe('transient failure retry', () => {
 
 		expect(store.threadItems.some((m) => m.role === 'error')).toBe(false)
 		expect(store.threadItems.map((m) => m.id)).toEqual(['m-1', 'd-1', 'u-1'])
+	})
+})
+
+describe('createConversation running subagents', () => {
+	const started = {
+		type: 'subagent_task_started' as const,
+		data: {
+			execution_id: 'exec-1',
+			subagent_id: 'researcher',
+			subagent_name: 'Researcher',
+			initial_prompt: 'compare providers',
+			model: 'child-model'
+		}
+	}
+
+	it('tracks running subagents from task events', () => {
+		const store = createConversation('a', { thread: page('t-1', [], null) })
+		captured.onEvent.at(-1)?.(started)
+		captured.onEvent.at(-1)?.(started)
+		expect(store.runningSubagents).toEqual([
+			{
+				executionId: 'exec-1',
+				subagentId: 'researcher',
+				subagentName: 'Researcher',
+				initialPrompt: 'compare providers',
+				model: 'child-model'
+			}
+		])
+		captured.onEvent.at(-1)?.({
+			type: 'subagent_task_ended',
+			data: { execution_id: 'exec-1' }
+		})
+		expect(store.runningSubagents).toEqual([])
+	})
+
+	it('closes the Stop drawer when the last running subagent ends', () => {
+		const store = createConversation('a', { thread: page('t-1', [], null) })
+		captured.onEvent.at(-1)?.(started)
+		store.interrupt()
+		expect(store.stopDrawerOpen).toBe(true)
+
+		captured.onEvent.at(-1)?.({
+			type: 'subagent_task_ended',
+			data: { execution_id: 'exec-1' }
+		})
+		expect(store.stopDrawerOpen).toBe(false)
+
+		captured.onEvent.at(-1)?.({
+			type: 'subagent_task_started',
+			data: { ...started.data, execution_id: 'exec-2' }
+		})
+		expect(
+			store.stopDrawerOpen,
+			'a new child does not revive the old drawer'
+		).toBe(false)
+		store.dispose()
+	})
+
+	it('clears running subagents when the socket is not live', () => {
+		const store = createConversation('a', { thread: page('t-1', [], null) })
+		captured.onEvent.at(-1)?.(started)
+		store.interrupt()
+		expect(store.stopDrawerOpen).toBe(true)
+		captured.onState.at(-1)?.('reconnecting')
+		expect(store.runningSubagents).toEqual([])
+		expect(store.stopDrawerOpen).toBe(false)
+		store.dispose()
+	})
+
+	it('stops one subagent', () => {
+		captured.sendStopSubagent.mockReset()
+		const store = createConversation('a', { thread: page('t-1', [], null) })
+		store.stopSubagent('exec-1')
+		expect(captured.sendStopSubagent).toHaveBeenCalledWith('exec-1')
+	})
+
+	it('hides host items from the queue list', () => {
+		const store = createConversation('a', { thread: page('t-1', [], null) })
+		captured.onEvent.at(-1)?.({
+			type: 'queue_state',
+			data: {
+				items: [
+					{
+						id: 'q-host',
+						content: 'subagent results: Researcher',
+						kind: 'host',
+						status: 'queued'
+					},
+					{ id: 'q-1', content: 'fix parser', kind: 'prompt', status: 'queued' }
+				],
+				held: false
+			}
+		})
+		expect(store.queueItems.map((it) => it.id)).toEqual(['q-1'])
+	})
+
+	it('opens the Stop drawer only while subagents run', () => {
+		captured.sendStopSubagent.mockReset()
+		const store = createConversation('a', { thread: page('t-1', [], null) })
+		store.interrupt()
+		expect(store.stopDrawerOpen).toBe(false)
+
+		captured.onEvent.at(-1)?.(started)
+		captured.onEvent.at(-1)?.({
+			type: 'subagent_task_started',
+			data: {
+				...started.data,
+				execution_id: 'exec-2',
+				subagent_name: 'Librarian'
+			}
+		})
+		store.interrupt()
+		expect(store.stopDrawerOpen).toBe(true)
+		store.stopAllSubagents()
+		expect(captured.sendStopSubagent.mock.calls).toEqual([
+			['exec-1'],
+			['exec-2']
+		])
+		expect(store.stopDrawerOpen).toBe(false)
+		store.dispose()
+	})
+
+	it('mints no cancelled notice for a host item, while prompts keep theirs', () => {
+		const store = createConversation('a', {
+			thread: page('t-1', [item('m-1', 'existing')], null)
+		})
+		captured.onEvent.at(-1)?.({
+			type: 'lifecycle',
+			data: {
+				cursor: 'v1:h:20',
+				events: [
+					{
+						kind: 'item_finished',
+						itemId: 'q-host',
+						itemKind: 'host',
+						outcome: 'cancelled',
+						reason: 'no subagent results to deliver',
+						pos: 20,
+						batchEnd: true
+					}
+				]
+			}
+		})
+		expect(store.threadItems.map((m) => m.content)).toEqual(['existing'])
+		captured.onEvent.at(-1)?.({
+			type: 'lifecycle',
+			data: {
+				cursor: 'v1:h:21',
+				events: [
+					{
+						kind: 'item_finished',
+						itemId: 'q-1',
+						itemKind: 'prompt',
+						outcome: 'cancelled',
+						reason: 'service_restart',
+						content: 'queued words',
+						pos: 21,
+						batchEnd: true
+					}
+				]
+			}
+		})
+		expect(store.threadItems.map((m) => m.content)).toEqual([
+			'existing',
+			'cancelled (service_restart): queued words'
+		])
+		store.dispose()
 	})
 })

@@ -2,7 +2,22 @@
 // management sidebar, in-page creation, edition persistence, and delete.
 // A unique display name keeps repeated runs valid against the real
 // backend (which has no seeded subagents).
+import type { Response } from '@playwright/test'
+import { createAgentViaUi, openToolsPanel } from '../fixtures/ui'
 import { expect, test } from '../setup/fixtures'
+
+async function createdSubagentId(response: Response): Promise<string> {
+	const body: unknown = await response.json()
+	if (
+		body &&
+		typeof body === 'object' &&
+		'id' in body &&
+		typeof body.id === 'string'
+	) {
+		return body.id
+	}
+	throw new Error('subagent create response carried no id')
+}
 
 test.describe('subagent management', () => {
 	test('manages a subagent end to end', async ({ page }) => {
@@ -43,6 +58,10 @@ test.describe('subagent management', () => {
 				response.url().endsWith('/api/subagent') &&
 				response.request().method() === 'POST'
 		)
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Finds sources and returns cited findings')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 		const { id } = (await (await created).json()) as { id: string }
 
@@ -131,8 +150,7 @@ test.describe('subagent management', () => {
 		await expect(page).toHaveURL(/\/plugins\/catalog$/)
 		await expect(expand.first()).toBeVisible()
 
-		// Switch straight to subagents: it must stay collapsed. The old
-		// per-view restore re-expanded it here.
+		// Switch straight to subagents: it must stay collapsed.
 		await page.locator('a[href="/subagents"]').click()
 		await expect(page).toHaveURL(/\/subagents$/)
 		await expect(expand.first()).toBeVisible()
@@ -156,6 +174,10 @@ test.describe('subagent management', () => {
 		await page.goto('/subagents/new')
 
 		await page.getByLabel(/name/i).fill('   ')
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Researches topics')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 
 		await expect(page).toHaveURL(/\/subagents\/new$/)
@@ -167,14 +189,187 @@ test.describe('subagent management', () => {
 
 		await page.goto('/subagents/new')
 		await page.getByLabel(/name/i).fill(name)
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Researches topics')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 		await expect(page).toHaveURL(/\/subagents\/[0-9a-f-]{36}$/)
 
 		await page.goto('/subagents/new')
 		await page.getByLabel(/name/i).fill(name)
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Researches topics')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 
 		await expect(page).toHaveURL(/\/subagents\/new$/)
 		await expect(page.getByText(/already exists/i)).toBeVisible()
+	})
+
+	test('subagent tool settings are owner-local and live', async ({ page }) => {
+		const name = `Tools Subagent ${Date.now()}`
+
+		// Create the subagent through the UI; the server mints its id.
+		await page.goto('/subagents/new')
+		await page.getByLabel('Name', { exact: true }).fill(name)
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Finds sources and returns cited findings')
+		const created = page.waitForResponse(
+			(response) =>
+				response.url().endsWith('/api/subagent') &&
+				response.request().method() === 'POST'
+		)
+		await page.getByRole('button', { name: 'Create Subagent' }).click()
+		const { id } = (await (await created).json()) as { id: string }
+		await expect(page).toHaveURL(new RegExp(`/subagents/${id}$`))
+
+		// The Tools panel is live: one switch writes its own preference
+		// with no Save, and the builtin starts inherited.
+		await page.getByRole('button', { name: 'Tools', exact: true }).click()
+		const sw = page.getByRole('switch', {
+			name: 'Enable DuckDuckGo Search for this agent'
+		})
+		await expect(sw).toHaveAttribute('aria-checked', 'true')
+		const saved = page.waitForResponse(
+			(response) =>
+				response.request().method() === 'PATCH' &&
+				response.url().includes(`/api/subagent/${id}/tools/`)
+		)
+		await sw.click()
+		await saved
+		await expect(sw).toHaveAttribute('aria-checked', 'false')
+
+		// Reload proves persistence without any configuration Save.
+		await page.reload()
+		await page.getByRole('button', { name: 'Tools', exact: true }).click()
+		await expect(
+			page.getByRole('switch', {
+				name: 'Enable DuckDuckGo Search for this agent'
+			})
+		).toHaveAttribute('aria-checked', 'false')
+
+		// Membership is independent of tool preferences.
+		await page.getByRole('switch', { name: `Use Ava in ${name}` }).click()
+		await expect(
+			page.getByRole('switch', { name: `Use Ava in ${name}` })
+		).toBeChecked()
+		await expect(
+			page.getByRole('switch', {
+				name: 'Enable DuckDuckGo Search for this agent'
+			})
+		).toHaveAttribute('aria-checked', 'false')
+
+		// Same display name, different owner kind: the agent still
+		// inherits the builtin, so the subagent's opt-out never crossed
+		// the boundary.
+		await createAgentViaUi(page, name)
+		const sheet = await openToolsPanel(page)
+		await expect(
+			sheet.getByRole('switch', {
+				name: 'Enable DuckDuckGo Search for this agent'
+			})
+		).toHaveAttribute('aria-checked', 'true')
+	})
+
+	test('configures a model override, clears it back to inherit, and guards unsaved edits', async ({
+		page
+	}) => {
+		const name = `Model Subagent ${Date.now()}`
+
+		// A new subagent inherits the calling agent's model: the box is
+		// checked and the picker is disabled.
+		await page.goto('/subagents/new')
+		await page.getByLabel('Name', { exact: true }).fill(name)
+		const modelsLoaded = page.waitForResponse('**/api/models')
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await modelsLoaded
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Researches topics')
+		const inherit = page.getByLabel(/Use the calling agent's model/i)
+		const picker = page.getByRole('combobox')
+		await expect(inherit).toBeChecked()
+		await expect(picker).toBeDisabled()
+
+		// Unchecking enables the picker but restores no selection: Save
+		// blocks with the validation message until a model is chosen.
+		await inherit.click()
+		await expect(inherit).not.toBeChecked()
+		await expect(picker).toBeEnabled()
+		await page.getByRole('button', { name: 'Create Subagent' }).click()
+		await expect(
+			page.getByText(/select a model, or use the calling agent/i)
+		).toBeVisible()
+		await expect(page).toHaveURL(/\/subagents\/new$/)
+
+		await picker.click()
+		const options = page.getByRole('option')
+		await options
+			.first()
+			.waitFor({ state: 'visible', timeout: 2000 })
+			.catch(() => {})
+		test.skip(
+			(await options.count()) === 0,
+			'Requires a provider with at least one configured model'
+		)
+		const picked = (await options.first().textContent())?.trim() ?? ''
+		expect(picked).not.toBe('')
+		await options.first().click()
+		await expect(picker).toHaveText(picked)
+
+		const created = page.waitForResponse(
+			(response) =>
+				response.url().endsWith('/api/subagent') &&
+				response.request().method() === 'POST'
+		)
+		await page.getByRole('button', { name: 'Create Subagent' }).click()
+		const response = await created
+		expect(response.status()).toBe(201)
+		const id = await createdSubagentId(response)
+		await expect(page).toHaveURL(new RegExp(`/subagents/${id}$`))
+
+		// The override persisted: unchecked box, enabled picker showing the
+		// chosen model, also after a reload.
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await expect(inherit).not.toBeChecked()
+		await expect(picker).toBeEnabled()
+		await expect(picker).toHaveText(picked)
+		await page.reload()
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await expect(inherit).not.toBeChecked()
+		await expect(picker).toHaveText(picked)
+
+		// An unsaved edit trips the guard: Cancel opens the discard dialog
+		// and Keep Editing stays on the page with the edit intact.
+		await inherit.click()
+		await expect(inherit).toBeChecked()
+		await expect(picker).toBeDisabled()
+		await page.getByRole('button', { name: 'Cancel' }).click()
+		const discard = page.getByRole('alertdialog')
+		await expect(discard).toBeVisible()
+		await expect(discard).toContainText('Discard unsaved changes?')
+		await page.getByRole('button', { name: 'Keep Editing' }).click()
+		await expect(discard).toHaveCount(0)
+		await expect(inherit).toBeChecked()
+
+		// Save sends the cleared override as null and the inherited label
+		// survives a reload.
+		const saved = page.waitForResponse(
+			(response) =>
+				response.url().includes(`/api/subagent/${id}/config`) &&
+				response.request().method() === 'PATCH'
+		)
+		await page.getByRole('button', { name: 'Save' }).click()
+		const savedResponse = await saved
+		expect(savedResponse.status()).toBe(200)
+		await page.reload()
+		await page.getByRole('button', { name: 'Calling agents' }).click()
+		await expect(inherit).toBeChecked()
+		await expect(picker).toBeDisabled()
+		await expect(picker).toHaveText('Select model')
 	})
 })

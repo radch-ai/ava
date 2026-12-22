@@ -10,7 +10,9 @@ package agent
 // The run recorder (run_recorder.go) owns the assistant call group
 // rows; this wrapper records only outcomes, pairing them by the model's
 // own call id. Both writes are required: a failed write returns out of
-// the invocation and fails the run at message level.
+// the invocation and fails the run at message level. The wrapper is
+// owner-independent: the user lane and the child entry wrap their tools
+// through the same function, each over its own recorder and scrubber.
 //
 // A tool's error is the call's result: the wrapper records the failed
 // outcome, then hands the scrubbed cause to the model and the run goes
@@ -32,28 +34,29 @@ import (
 	"github.com/radch-ai/ava/backend"
 )
 
-// wrapTools rides every resolved implementation on the capture
-// wrapper, once per run — the fetch already applied permissions and
-// global switches, and resolved the metadata beside them: no Info
-// re-reads here. A selected tool that cannot describe itself fails the
-// run: a tool the model was promised must never vanish silently.
-func (a *UserAgent) wrapTools(rec *runRecorder, resolved backend.RunTools) ([]tool.BaseTool, error) {
-	if len(resolved.Impls) == 0 {
+// wrapTools rides every resolved implementation on the capture wrapper,
+// once per run — the fetch already applied permissions and global
+// switches, and resolved the metadata beside them: no Info re-reads
+// here. A selected tool that cannot describe itself fails the run: a
+// tool the model was promised must never vanish silently.
+func wrapTools(rec *runRecorder, impls []tool.InvokableTool, infos []*schema.ToolInfo,
+	scrub func(string) string, scrubArgs func(string) string) ([]tool.BaseTool, error) {
+	if len(impls) == 0 {
 		return nil, nil
 	}
-	if len(resolved.Infos) != len(resolved.Impls) {
+	if len(infos) != len(impls) {
 		// backend.RunTools crosses the module boundary as two parallel
 		// slices; a mismatched pair would panic mid-run below.
 		return nil, errors.New("tool resolution: impl/info length mismatch")
 	}
-	wrapped := make([]tool.BaseTool, 0, len(resolved.Impls))
-	for i, impl := range resolved.Impls {
-		info := resolved.Infos[i]
+	wrapped := make([]tool.BaseTool, 0, len(impls))
+	for i, impl := range impls {
+		info := infos[i]
 		if info == nil || info.Name == "" {
 			return nil, errors.New("tool metadata: missing name")
 		}
 		wrapped = append(wrapped, &capturingTool{
-			inner: impl, info: info, rec: rec, scrub: a.scrubCopy, scrubArgs: a.scrubArguments,
+			inner: impl, info: info, rec: rec, scrub: scrub, scrubArgs: scrubArgs,
 		})
 	}
 	return wrapped, nil
@@ -71,7 +74,7 @@ type capturingTool struct {
 	info  *schema.ToolInfo
 	rec   *runRecorder
 	// scrub sanitizes every observable copy — arguments, result, error
-	// text — with the agent's known secrets.
+	// text — with the owner's known secrets.
 	scrub func(string) string
 	// scrubArgs sanitizes the JSON argument copy through the
 	// structured walk, which also decodes escaped spellings.
@@ -101,12 +104,17 @@ func (t *capturingTool) start(ctx context.Context, args string) (context.Context
 	if callID == "" {
 		return ctx, "", errors.New("tool call has no id")
 	}
-	// The admission chain keys its audit rows on this id.
-	ctx = backend.WithToolCallID(ctx, callID)
+	// The admission chain keys its audit rows on this id; work started
+	// inside the invocation links to the invocation identity.
 	invocationID := uuid.NewString()
-	// Every consumer sees a scrubbed copy of the arguments; the
-	// dispatched arguments stay byte-identical.
-	if err := t.rec.recordStart(invocationID, callID, t.info.Name, t.scrubArgs(args)); err != nil {
+	ctx = backend.WithToolCallID(ctx, callID)
+	ctx = backend.WithToolInvocationID(ctx, invocationID)
+	// Every consumer sees a scrubbed copy of the arguments and the result;
+	// the dispatched arguments stay byte-identical.
+	displayArgs := t.scrubArgs(args)
+	// Recorded intent precedes the external effect: a journal that cannot
+	// hold it stops the invocation before the tool runs.
+	if err := t.rec.recordStart(invocationID, callID, t.info.Name, displayArgs); err != nil {
 		return ctx, "", err
 	}
 	return ctx, invocationID, nil
@@ -126,11 +134,11 @@ func (t *capturingTool) invoke(ctx context.Context, args string, opts ...tool.Op
 			line, _, _ := strings.Cut(t.cleanCopy(fmt.Sprint(v)), "\n")
 			cause := backend.DeliveredOutcome(panicPrefix + strings.TrimRight(line, "\r"))
 			result, err = "", errors.New(cause)
-			t.rec.lane.logger.Error().
+			t.rec.logger.Error().
 				Str("tool", t.info.Name).
 				Str("panic", cause).
 				Str("stack", t.cleanCopy(string(debug.Stack()))).
-				Str("agent_id", t.rec.lane.state.agentID).
+				Str("agent_id", t.rec.agentID).
 				Msg("tool panicked")
 		}
 	}()
@@ -155,15 +163,15 @@ func (t *capturingTool) settle(ctx context.Context, invocationID, result string,
 		return result, invocationErr
 	}
 	cause := t.rec.cleanCopy(cleanToolError(invocationErr))
-	t.rec.lane.logger.Warn().
+	t.rec.logger.Warn().
 		Str("tool", t.info.Name).
 		Str("error", cause).
-		Str("agent_id", t.rec.lane.state.agentID).
+		Str("agent_id", t.rec.agentID).
 		Msg("tool call failed")
 	return cause, nil
 }
 
-// cleanCopy sanitizes one observable copy through the lane's scrubber.
+// cleanCopy sanitizes one observable copy through the run's scrubber.
 func (t *capturingTool) cleanCopy(content string) string {
 	return t.scrub(content)
 }
@@ -172,13 +180,13 @@ func (t *capturingTool) cleanCopy(content string) string {
 // does not offer. The call is recorded as a failed invocation under
 // the name the model used, and the cause is its result, like any tool
 // error: nothing is dispatched.
-func (a *UserAgent) unknownToolHandler(rec *runRecorder) func(ctx context.Context, name, input string) (string, error) {
+func unknownToolHandler(rec *runRecorder) func(ctx context.Context, name, input string) (string, error) {
 	return func(ctx context.Context, name, args string) (string, error) {
 		// The model-authored name is scrubbed before it reaches the row, the
 		// log and the cause.
-		name = a.scrubCopy(name)
+		name = rec.scrub(name)
 		t := &capturingTool{
-			info: &schema.ToolInfo{Name: name}, rec: rec, scrub: a.scrubCopy, scrubArgs: a.scrubArguments,
+			info: &schema.ToolInfo{Name: name}, rec: rec, scrub: rec.scrub, scrubArgs: rec.scrubArgs,
 		}
 		ctx, invocationID, err := t.start(ctx, args)
 		if err != nil {

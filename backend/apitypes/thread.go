@@ -27,6 +27,14 @@ type ThreadTool struct {
 	Error  *string         `json:"error,omitempty"`
 }
 
+// ThreadSubagentResult is the host-written result marker's wire shape:
+// the child task a report row names.
+type ThreadSubagentResult struct {
+	ExecutionID string `json:"executionId"`
+	Subagent    string `json:"subagent"`
+	Status      string `json:"status"`
+}
+
 // ThreadMessage is one message in the agent's conversation. A
 // divider's ID is its thread id — a different namespace from message
 // ids, so display keys never collide.
@@ -39,6 +47,11 @@ type ThreadMessage struct {
 	// clients collapse it behind its boundary instead of rendering
 	// the summary as prose.
 	IsSummary bool `json:"isSummary,omitempty"`
+	// IsHost marks a host-written row (a subagent result); clients
+	// render it as a card, never as a user bubble.
+	IsHost bool `json:"isHost,omitempty"`
+	// SubagentResult is set when IsHost: the task the report row names.
+	SubagentResult *ThreadSubagentResult `json:"subagentResult,omitempty"`
 	// RunID is the queue item id of the run that wrote a tool row; tool
 	// events and stored pages share it so repeated provider call ids
 	// resolve to the item's owning run.

@@ -31,7 +31,7 @@ func runCompaction(t *testing.T, runs *backend.RunService, agentID, itemID, summ
 	if _, err := runs.AcceptItem(ctx, agentID, itemID, "", "compact", nil); err != nil {
 		t.Fatalf("accept compact: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agentID, itemID, nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agentID, itemID, nil, nil); err != nil {
 		t.Fatalf("start compact: %v", err)
 	}
 	return runs.ExecuteCompaction(ctx, agentID, itemID, summary)
@@ -144,7 +144,7 @@ func TestExecuteCompactionRejectsWrongItem(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "shake-1", nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "shake-1", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.ExecuteCompaction(ctx, agent, "shake-1", "summary"); err == nil {
@@ -169,7 +169,7 @@ func TestExecuteCompactionEmptySummaryRejected(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "compact-1", nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "compact-1", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.ExecuteCompaction(ctx, agent, "compact-1", ""); err == nil {
@@ -392,7 +392,7 @@ func TestRotateThreadCompactedSeedsAndSwaps(t *testing.T) {
 	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "cmd-1", summary); err == nil {
 		t.Error("compact-kind tag succeeded")
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "prompt-1", nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "prompt-1", nil, nil); err != nil {
 		t.Fatalf("start prompt item: %v", err)
 	}
 	if _, _, err := runs.RotateThreadCompacted(ctx, agent, "prompt-1", summary); err == nil {
@@ -468,7 +468,7 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 		if _, err := runs.AcceptItem(ctx, agent, item, "run it", "prompt", nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
+		if _, _, err := runs.StartItem(ctx, agent, item, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{
@@ -510,4 +510,34 @@ func TestCompactionRotationsSettleDistinctLifecycles(t *testing.T) {
 			t.Errorf("tool outcome = %q, want the full referenced payload", got)
 		}
 	})
+}
+
+// A host-started run is a parent run too: its item rotates the thread
+// like a prompt item and the event carries the host kind.
+func TestRotateThreadCompactedAcceptsHostItem(t *testing.T) {
+	runs, sqlDB := journalService(t)
+	ctx := context.Background()
+	const agent = "research"
+	seedRows(t, sqlDB, agent, []backend.ThreadMessageDraft{userDraft("t1 prompt", "t1")})
+	if _, err := runs.AcceptItem(ctx, agent, "host-1", "subagent results: Researcher", "host", nil); err != nil {
+		t.Fatalf("accept host item: %v", err)
+	}
+	activated, batch, err := runs.RotateThreadCompacted(ctx, agent, "host-1", "host summary")
+	if err != nil {
+		t.Fatalf("rotate host item: %v", err)
+	}
+	if activated == nil || activated.ID == "" {
+		t.Fatal("no successor thread")
+	}
+	if len(batch.Events) != 1 {
+		t.Fatalf("batch events = %d, want the single thread_changed", len(batch.Events))
+	}
+	changed := batch.Events[0]
+	if changed.Kind != apitypes.LifecycleThreadChanged || changed.ItemID != "host-1" ||
+		changed.ItemKind != "host" || changed.ThreadID != activated.ID {
+		t.Errorf("thread_changed = %+v, want the host item's successor link", changed)
+	}
+	if got := itemState(t, sqlDB, agent, "host-1"); got != "accepted" {
+		t.Errorf("host item state = %q, want accepted (no settle)", got)
+	}
 }

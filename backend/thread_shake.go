@@ -67,7 +67,7 @@ func (s *RunService) ShakeThreadContext(ctx context.Context, agentID, itemID str
 			// rows it carries; an empty thread has nothing to protect.
 			protected := ""
 			if latest, err := qtx.GetThreadNewestRun(ctx, db.GetThreadNewestRunParams{
-				AgentID: agentID, ThreadID: threadID,
+				AgentID: agentOwner(agentID).agentCol(), ThreadID: threadID,
 			}); err == nil {
 				protected = latest
 			} else if !errors.Is(err, sql.ErrNoRows) {
@@ -119,7 +119,7 @@ func (s *RunService) ShakeAgentContext(ctx context.Context, agentID string) (int
 			}
 			protected := ""
 			if latest, err := qtx.GetThreadNewestRun(ctx, db.GetThreadNewestRunParams{
-				AgentID: agentID, ThreadID: threadID,
+				AgentID: agentOwner(agentID).agentCol(), ThreadID: threadID,
 			}); err == nil {
 				protected = latest
 			} else if !errors.Is(err, sql.ErrNoRows) {
@@ -146,7 +146,7 @@ func (s *RunService) ShakeAgentContext(ctx context.Context, agentID string) (int
 // row state.
 func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries, agentID, threadID, protectRunID string) (int, error) {
 	rows, err := qtx.ListShakeCandidateRows(ctx, db.ListShakeCandidateRowsParams{
-		AgentID:  agentID,
+		AgentID:  agentOwner(agentID).agentCol(),
 		ThreadID: threadID,
 		MinBytes: ShakeMinResultBytes,
 	})
@@ -179,7 +179,7 @@ func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries
 			continue
 		}
 		n, err := qtx.MarkThreadRowElided(ctx, db.MarkThreadRowElidedParams{
-			AgentID: agentID,
+			AgentID: agentOwner(agentID).agentCol(),
 			ID:      row.ID,
 		})
 		if err != nil {
@@ -200,7 +200,7 @@ func (s *RunService) elideOversizedToolRows(ctx context.Context, qtx *db.Queries
 // reads as unknown.
 func (s *RunService) ReadToolOutput(ctx context.Context, agentID, reference string) (string, error) {
 	payload, err := s.queries.GetThreadToolRow(ctx, db.GetThreadToolRowParams{
-		AgentID: agentID,
+		AgentID: agentOwner(agentID).agentCol(),
 		ID:      reference,
 	})
 	if errors.Is(err, sql.ErrNoRows) {

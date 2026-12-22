@@ -11,3 +11,9 @@ export {
 	getSubagentAgents,
 	setAgentSubagentEnabled
 } from './membership'
+
+export {
+	getSubagentTools,
+	toggleSubagentMcp,
+	toggleSubagentTool
+} from './tools'

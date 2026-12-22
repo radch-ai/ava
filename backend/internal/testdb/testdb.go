@@ -87,7 +87,8 @@ func SeedAgent(t *testing.T, sqlDB *sql.DB, arg db.CreateAgentParams) {
 	}
 	if err := q.InsertThread(context.Background(), db.InsertThreadParams{
 		ID:               threadID,
-		AgentID:          arg.ID,
+		AgentID:          sql.NullString{String: arg.ID, Valid: true},
+		TaskID:           sql.NullString{},
 		PreviousThreadID: sql.NullString{},
 		Kind:             "new",
 	}); err != nil {

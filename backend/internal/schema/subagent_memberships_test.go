@@ -19,6 +19,7 @@ func seedMembershipParents(t *testing.T, sqlDB *sql.DB) {
 	})
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 		ID: "librarian", Name: "Librarian", Icon: "globe",
+		CallingAgentDescription: "Finds sources and returns cited findings",
 	})
 }
 

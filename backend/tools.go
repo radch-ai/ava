@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 
@@ -26,11 +27,18 @@ import (
 // no memory tools and reads no memory setup; true registers them
 // unconditionally — an enabled mode keeps its tools even when the live
 // recall is unavailable.
-// RunTools carries the whole resolution: the admitted invokables, each
-// tool's metadata, and the scrubber for every observable copy of the
-// run's traffic (the agent's servers' known values plus the pattern
-// battery). One resolution pass per run — the gateway never re-reads
-// metadata or credentials.
+//
+// RunTools answers a run's tool set for either owner kind — an agent
+// (AgentTools) or a subagent configuration (SubagentTools): the
+// effective ids, global switches, opt-outs and MCP gates applied,
+// matched against the registry's executables, each wrapped in the
+// admission chain, with the internal read_tool_output beside an
+// agent's set, so it never resolves to zero tools. An error fails the
+// run. RunTools carries the whole resolution: the admitted invokables,
+// each tool's metadata, and the scrubber for every observable copy of
+// the run's traffic (the owner's servers' known values plus the
+// pattern battery). One resolution pass per run — the gateway never
+// re-reads metadata or credentials.
 type RunTools struct {
 	Impls    []tool.InvokableTool
 	Infos    []*schema.ToolInfo
@@ -55,21 +63,68 @@ type RunServer struct {
 // reaching into the backend's internals.
 type Scrubber = tooladmission.Scrubber
 
+// resolvedTool is one effective catalog row before admission: enough to
+// find its executable and its server's connection.
+type resolvedTool struct {
+	ID       string
+	ServerID sql.NullString
+}
+
+// AgentTools answers an agent's per-run tool set.
 func (s *RunService) AgentTools(ctx context.Context, agentID, trigger string, memoryEnabled bool) (RunTools, error) {
-	rows, err := s.queries.ResolveAgentToolsDetailed(ctx, agentID)
+	detailed, err := s.queries.ResolveAgentToolsDetailed(ctx, agentID)
 	if err != nil {
 		return RunTools{}, fmt.Errorf("resolve tools for %q: %w", agentID, err)
 	}
+	rows := make([]resolvedTool, len(detailed))
+	for i, row := range detailed {
+		rows[i] = resolvedTool{ID: row.ID, ServerID: row.ServerID}
+	}
+	return s.resolveTools(ctx, agentID, rows, func(catalogID string) tooladmission.Options {
+		return tooladmission.Options{AgentID: agentID, CatalogID: catalogID}
+	}, &readToolOutputTool{svc: s, agentID: agentID}, trigger, memoryEnabled)
+}
 
+// SubagentTools answers a subagent configuration's tool set: the same
+// resolution under the subagent owner — its own opt-outs and MCP
+// gates, and admission keyed to the subagent (audit and revocation
+// never reach a same-named agent). No caller's settings are read,
+// inherited, or combined here. The internal read_tool_output has no
+// producer on a task's thread (only an agent's thread is ever shaken),
+// so a child set advertises no restore path.
+func (s *RunService) SubagentTools(ctx context.Context, subagentID string) (RunTools, error) {
+	detailed, err := s.queries.ResolveSubagentToolsDetailed(ctx, subagentID)
+	if err != nil {
+		return RunTools{}, fmt.Errorf("resolve tools for subagent %q: %w", subagentID, err)
+	}
+	rows := make([]resolvedTool, len(detailed))
+	for i, row := range detailed {
+		rows[i] = resolvedTool{ID: row.ID, ServerID: row.ServerID}
+	}
+	return s.resolveTools(ctx, "", rows, func(catalogID string) tooladmission.Options {
+		return tooladmission.Options{SubagentID: subagentID, CatalogID: catalogID}
+	}, nil, "", false)
+}
+
+// resolveTools assembles a run's tool set from effective rows: the
+// registry's executables wrapped in the admission chain (newOptions
+// binds each to its settings owner), the optional internal read tool
+// beside them, and one scrubber for every observable copy. A resolved
+// row without an executable is an intersection miss, not a failure: the
+// registry returns what it can actually run.
+func (s *RunService) resolveTools(ctx context.Context, agentID string, rows []resolvedTool,
+	newOptions func(catalogID string) tooladmission.Options, internal *readToolOutputTool,
+	trigger string, memoryEnabled bool) (RunTools, error) {
 	impls := make([]tool.InvokableTool, 0, len(rows)+1)
 	infos := make([]*schema.ToolInfo, 0, len(rows)+1)
-	// read_tool_output is internal, never catalog-managed: it rides
-	// beside the effective ids so a shaken context always keeps its
-	// restore path, even when the catalog resolves nothing. Its scrubber
-	// is set once the run's known values are collected below.
-	internal := &readToolOutputTool{svc: s, agentID: agentID}
-	impls = append(impls, internal)
-	infos = append(infos, readToolOutputInfo)
+	// read_tool_output is internal, never catalog-managed: for an agent
+	// it rides beside the effective ids so a shaken context always keeps
+	// its restore path, even when the catalog resolves nothing. Its
+	// scrubber is set once the run's known values are collected below.
+	if internal != nil {
+		impls = append(impls, internal)
+		infos = append(infos, readToolOutputInfo)
+	}
 
 	// Conversation memory is internal too: registered only while the
 	// lane's assembly lookup says memory is enabled, never a catalog
@@ -91,9 +146,6 @@ func (s *RunService) AgentTools(ctx context.Context, agentID, trigger string, me
 	var values []string
 	var watched []*security.SecretSet
 	for _, row := range rows {
-		// A resolved row without an executable behind it is an
-		// intersection miss, not a failure: the registry returns what it
-		// can actually run.
 		impl, ok := s.registry.Invokable(row.ID)
 		if !ok {
 			continue
@@ -102,10 +154,7 @@ func (s *RunService) AgentTools(ctx context.Context, agentID, trigger string, me
 		if err != nil {
 			return RunTools{}, fmt.Errorf("tool metadata for %q: %w", row.ID, err)
 		}
-		opts := tooladmission.Options{
-			AgentID:   agentID,
-			CatalogID: row.ID,
-		}
+		opts := newOptions(row.ID)
 		if row.ServerID.Valid && row.ServerID.String != "" {
 			serverID := row.ServerID.String
 			meta, err := s.serverMeta(ctx, serverID, metas)
@@ -148,7 +197,9 @@ func (s *RunService) AgentTools(ctx context.Context, agentID, trigger string, me
 	}
 	scrubber := security.NewScrubber(values)
 	scrubber.Watch(watched...)
-	internal.scrub = scrubber
+	if internal != nil {
+		internal.scrub = scrubber
+	}
 	return RunTools{Impls: impls, Infos: infos, Scrubber: scrubber, Servers: servers}, nil
 }
 
@@ -205,6 +256,19 @@ func (s *RunService) CancelAgentServerTools(agentID, serverID string) int {
 // catalog tool.
 func (s *RunService) CancelAgentToolCalls(agentID, serverID, toolID string) int {
 	return s.admitter.Registry().CancelAgentTool(agentID, serverID, toolID)
+}
+
+// CancelSubagentServerTools cancels one subagent's in-flight calls
+// against one server: a subagent-local withdrawal must not touch an
+// agent with the same textual id. A serverID of "" matches builtins.
+func (s *RunService) CancelSubagentServerTools(subagentID, serverID string) int {
+	return s.admitter.Registry().CancelSubagentServer(subagentID, serverID)
+}
+
+// CancelSubagentToolCalls cancels one subagent's in-flight calls for
+// one catalog tool.
+func (s *RunService) CancelSubagentToolCalls(subagentID, serverID, toolID string) int {
+	return s.admitter.Registry().CancelSubagentTool(subagentID, serverID, toolID)
 }
 
 // CloseTools tears down the MCP client manager and the audit retention

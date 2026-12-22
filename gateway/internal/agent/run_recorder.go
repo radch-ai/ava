@@ -7,6 +7,12 @@ package agent
 // writes are required — a failure returns into the graph and stops it,
 // surfacing as a message-level run failure.
 //
+// The recorder is owner-independent: it writes through a runSink and
+// knows nothing of the conversation's owner. The user lane and the
+// child entry (subagent_child.go) supply their own sinks; the hook
+// logic, validation, and registry here are the one implementation both
+// run.
+//
 // All state here is run-local: the recorder is built per run and
 // captured by that run's tool wrappers. Closing it at run end keeps
 // an abandoned parallel invocation from writing a late row into the
@@ -21,6 +27,7 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
+	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
@@ -36,6 +43,20 @@ type requiredWriteError struct{ err error }
 func (e *requiredWriteError) Error() string { return e.err.Error() }
 func (e *requiredWriteError) Unwrap() error { return e.err }
 
+// runSink is the durable half one recording run writes through. Both
+// entrypoints supply an implementation — the user lane (run_sink.go)
+// commits into the agent journal inside its publication boundary, the
+// child entry into its private task — and the recorder knows nothing
+// about the owner beyond this contract. committed, when set, runs after
+// the rows are durable and before the write becomes observable to
+// anyone else: the recorder updates its registry there, so no observer
+// ever sees a write the registry does not yet name.
+type runSink interface {
+	AppendRunMessages(ctx context.Context, runID string, msgs []backend.ThreadMessageDraft, committed func()) error
+	RecordToolStarted(ctx context.Context, runID, invocationID, callID, name, args string, committed func()) error
+	RecordToolFinished(ctx context.Context, runID, invocationID, result string, errText *string, tasks []backend.SubagentTask, committed func()) error
+}
+
 // invState is one invocation of the active run as the prefix snapshot
 // reports it: the recorded intent plus, once it finishes, its outcome.
 // The map key is the invocation id, so the state need not repeat it.
@@ -46,7 +67,7 @@ type invState struct {
 	result    string
 	errText   string
 	pending   bool
-	committed bool // outcome row is durable; the journal carries it now
+	committed bool // outcome row is durable; the sink carries it now
 }
 
 // runRecorder records one run's replay structure through the
@@ -55,17 +76,37 @@ type invState struct {
 type runRecorder struct {
 	*adk.TypedBaseChatModelAgentMiddleware[*schema.AgenticMessage]
 
-	runID   string
+	runID string
+	sink  runSink
+	// emitCtx carries the required writes: it outlives the run's own
+	// cancel, so a stopped run still records its last outcome.
 	emitCtx context.Context
-	lane    *UserAgent
+	// logger and agentID label the recorder's own log lines (tool panics,
+	// failed calls); the recorder is owner-independent, so the entrypoint
+	// that built it hands both in.
+	logger  zerolog.Logger
+	agentID string
 	// scrub sanitizes the copies this recorder persists.
 	scrub func(string) string
+	// scrubArgs sanitizes a JSON argument copy through the structured
+	// walk, which also decodes escaped spellings.
+	scrubArgs func(string) string
+	// hasSecret reports whether a marshaled message still carries a
+	// high-confidence credential in a field that must stay unchanged.
+	hasSecret func(string) bool
+	// outcomeTasks, when set, names the ended child runs a wait
+	// invocation collected; they ride the same outcome transaction.
+	outcomeTasks func(invocationID string) []backend.SubagentTask
+	// afterOutcome, when set, runs inside the outcome commit boundary
+	// after an invocation's outcome row is durable; the wait tool's
+	// completion hook hangs here.
+	afterOutcome func(invocationID string)
 	// protocol is the run's provider protocol: it decides how a
 	// reasoning block's text is treated. A thread replays only to its
 	// bound protocol, so the writer's protocol is the reader's.
 	protocol apitypes.ProviderProtocol
 
-	// writeMu serializes the closed-check and the journal sink across
+	// writeMu serializes the closed-check and the sink across
 	// persist/recordStart/recordOutcome and close: a late callback
 	// either finishes its write before close lands or refuses after —
 	// never a durable row after the run's window. It is a separate
@@ -83,17 +124,26 @@ type runRecorder struct {
 	order       []string
 }
 
-// newRunRecorder builds one run's recorder. The lane owns the agent
-// identity and the journal the backend attributes rows through; the
-// item's execution thread was resolved when the item started.
-func newRunRecorder(lane *UserAgent, runID string, emitCtx context.Context) *runRecorder {
+// newRunRecorder builds one run's recorder over a sink: runID names the
+// run's rows for the sink, emitCtx carries the required writes, scrub
+// sanitizes every persisted copy, scrubArgs the JSON arguments, and
+// hasSecret guards opaque fields; protocol decides how signed reasoning
+// text is treated; logger and agentID label the recorder's own log lines.
+func newRunRecorder(sink runSink, runID string, emitCtx context.Context, scrub func(string) string,
+	scrubArgs func(string) string, hasSecret func(string) bool, protocol apitypes.ProviderProtocol,
+	logger zerolog.Logger, agentID string) *runRecorder {
 	return &runRecorder{
 		TypedBaseChatModelAgentMiddleware: &adk.TypedBaseChatModelAgentMiddleware[*schema.AgenticMessage]{},
 		runID:                             runID,
 		emitCtx:                           emitCtx,
-		lane:                              lane,
+		sink:                              sink,
+		logger:                            logger,
+		agentID:                           agentID,
 		invocations:                       make(map[string]*invState),
-		scrub:                             lane.scrubCopy,
+		scrub:                             scrub,
+		scrubArgs:                         scrubArgs,
+		hasSecret:                         hasSecret,
+		protocol:                          protocol,
 	}
 }
 
@@ -186,7 +236,7 @@ func (r *runRecorder) storedCopy(msg *schema.AgenticMessage) (*schema.AgenticMes
 		case b.FunctionToolCall != nil:
 			// JSON-aware: valid arguments decode in the structured
 			// walk, and the malformed fallback decodes escapes too.
-			b.FunctionToolCall.Arguments = r.lane.scrubArguments(b.FunctionToolCall.Arguments)
+			b.FunctionToolCall.Arguments = r.scrubArgs(b.FunctionToolCall.Arguments)
 		case b.FunctionToolResult != nil:
 			for _, c := range b.FunctionToolResult.Content {
 				if c != nil && c.Text != nil {
@@ -201,7 +251,7 @@ func (r *runRecorder) storedCopy(msg *schema.AgenticMessage) (*schema.AgenticMes
 			// and a detected secret must fail the write instead. The
 			// protocol the run wrote through decides.
 			if r.protocol == apitypes.ProviderProtocolAnthropic && b.Reasoning.Signature != "" {
-				if r.lane.hasSecret(b.Reasoning.Text) {
+				if r.hasSecret(b.Reasoning.Text) {
 					return nil, fmt.Errorf("scrub would alter signed thinking text (signature %q…)", firstRunes(b.Reasoning.Signature))
 				}
 				continue
@@ -224,7 +274,7 @@ func (r *runRecorder) storedCopy(msg *schema.AgenticMessage) (*schema.AgenticMes
 	if err != nil {
 		return nil, fmt.Errorf("marshal stored message: %w", err)
 	}
-	if r.lane.hasSecret(string(stored)) {
+	if r.hasSecret(string(stored)) {
 		return nil, errors.New("stored message carries a secret in a field that must stay unchanged")
 	}
 	return &copy, nil
@@ -240,56 +290,39 @@ func firstRunes(s string) string {
 	return s
 }
 
-// cleanCopy sanitizes one persisted copy through the lane's scrubber.
+// cleanCopy sanitizes one persisted copy through the run's scrubber.
 func (r *runRecorder) cleanCopy(content string) string {
 	return r.scrub(content)
 }
 
-// persist writes one required batch and publishes the event that carries
-// it. A closed recorder refuses: the run is over, and a late row would
-// land after the next run's prompt.
+// persist writes one required batch through the sink. A closed recorder
+// refuses: the run is over, and a late row would land after the next
+// run's prompt.
 func (r *runRecorder) persist(msgs []backend.ThreadMessageDraft) error {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	if r.isClosed() {
 		return nil
 	}
-	_, err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-		batch, err := r.lane.journal.AppendItemMessages(r.emitCtx, r.lane.state.agentID, r.runID, msgs)
-		if err != nil {
-			return nil, err
-		}
-		// The committed rows ride the journal from here: drop their
-		// text from the replay prefix inside the same publication
-		// boundary, so a mid-run snapshot never repeats what replay
-		// already delivers.
-		r.lane.dropCommittedPrefix()
-		return batch, nil
-	})
-	if err != nil {
+	if err := r.sink.AppendRunMessages(r.emitCtx, r.runID, msgs, nil); err != nil {
 		return &requiredWriteError{err: err}
 	}
 	return nil
 }
 
-// recordStart records one invocation's intent before it runs, publishes
-// the event that carries it, and registers the invocation for the prefix
-// snapshot. A required-write error reaches the wrapper, which then never
-// invokes the tool: intent the journal cannot record must not run.
+// recordStart records one invocation's intent before it runs and
+// registers the invocation for the prefix snapshot. A required-write
+// error reaches the wrapper, which then never invokes the tool: intent
+// the sink cannot record must not run.
 func (r *runRecorder) recordStart(invocationID, callID, name, args string) error {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
 	if r.isClosed() {
 		return nil
 	}
-	_, err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-		batch, err := r.lane.journal.RecordToolStarted(r.emitCtx, r.lane.state.agentID, r.runID,
-			invocationID, callID, name, args)
-		if err != nil {
-			return nil, err
-		}
-		// Registration rides the publication boundary: a prefix cut
-		// taken after the frame went out always names this call.
+	err := r.sink.RecordToolStarted(r.emitCtx, r.runID, invocationID, callID, name, args, func() {
+		// Registration rides the commit boundary: a prefix cut taken
+		// after the write went out always names this call.
 		r.mu.Lock()
 		r.invocations[invocationID] = &invState{
 			callID:  callID,
@@ -299,7 +332,6 @@ func (r *runRecorder) recordStart(invocationID, callID, name, args string) error
 		}
 		r.order = append(r.order, invocationID)
 		r.mu.Unlock()
-		return batch, nil
 	})
 	if err != nil {
 		return &requiredWriteError{err: err}
@@ -307,10 +339,9 @@ func (r *runRecorder) recordStart(invocationID, callID, name, args string) error
 	return nil
 }
 
-// recordOutcome commits the invocation's outcome row and publishes the
-// event that carries it. It returns a required-write error when the
-// write fails — the wrapper passes it out of the invocation so the run
-// fails at message level.
+// recordOutcome commits the invocation's outcome row. It returns a
+// required-write error when the write fails — the wrapper passes it out
+// of the invocation so the run fails at message level.
 func (r *runRecorder) recordOutcome(invocationID, result string, invocationErr error) error {
 	r.writeMu.Lock()
 	defer r.writeMu.Unlock()
@@ -340,22 +371,22 @@ func (r *runRecorder) recordOutcome(invocationID, result string, invocationErr e
 	if errText != "" {
 		errRef = &errText
 	}
-	_, err := r.lane.state.commitAndPublish(func() (*backend.JournalBatch, error) {
-		batch, err := r.lane.journal.RecordToolFinished(r.emitCtx, r.lane.state.agentID, r.runID,
-			invocationID, result, errRef)
-		if err != nil {
-			return nil, err
-		}
-		// The committed outcome rides the journal as a tool row: mark
-		// the invocation inside the publication boundary so a prefix
-		// cut racing the publish cannot still report it as snapshot
-		// state.
+	var tasks []backend.SubagentTask
+	if r.outcomeTasks != nil {
+		tasks = r.outcomeTasks(invocationID)
+	}
+	err := r.sink.RecordToolFinished(r.emitCtx, r.runID, invocationID, result, errRef, tasks, func() {
+		// The committed outcome rides the sink as a tool row: mark the
+		// invocation inside the commit boundary so a prefix cut racing
+		// the write cannot still report it as snapshot state.
 		r.mu.Lock()
 		if inv, ok := r.invocations[invocationID]; ok {
 			inv.committed = true
 		}
 		r.mu.Unlock()
-		return batch, nil
+		if r.afterOutcome != nil {
+			r.afterOutcome(invocationID)
+		}
 	})
 	if err != nil {
 		return &requiredWriteError{err: err}

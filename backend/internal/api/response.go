@@ -87,3 +87,12 @@ type Canceler interface {
 	CancelAgentServerTools(agentID, serverID string) int
 	CancelAgentToolCalls(agentID, serverID, toolID string) int
 }
+
+// SubagentCanceler stops a subagent owner's in-flight tool calls when
+// that subagent's own preferences change. Owner-local withdrawal must
+// never reach an agent with the same textual id. Cancellation is
+// best-effort; the remote outcome stays unknown and nothing is retried.
+type SubagentCanceler interface {
+	CancelSubagentServerTools(subagentID, serverID string) int
+	CancelSubagentToolCalls(subagentID, serverID, toolID string) int
+}

@@ -269,6 +269,15 @@ func (j *lazyJournal) seedAgent(agentID string) error {
 		_ = tx.Rollback()
 		return err
 	}
+	// Every subagent a fixture seeded is enabled for the new agent: the
+	// task save path reads the membership on every write.
+	if _, err := tx.Exec(
+		`INSERT OR IGNORE INTO agent_subagent_memberships (agent_id, subagent_id, enabled)
+		 SELECT ?, id, 1 FROM subagents`,
+		agentID); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -287,11 +296,12 @@ type journalHook struct {
 	shakeAgent     func(ctx context.Context, agentID string) (int, error)
 }
 
-func (h *journalHook) StartItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
+func (h *journalHook) StartItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol,
+	resolvedModel *apitypes.ModelEntry) (*backend.ItemStart, *backend.JournalBatch, error) {
 	if h.startItem != nil {
 		return h.startItem(ctx, agentID, itemID, bind)
 	}
-	return h.LifecycleJournal.StartItem(ctx, agentID, itemID, bind)
+	return h.LifecycleJournal.StartItem(ctx, agentID, itemID, bind, resolvedModel)
 }
 
 func (h *journalHook) AppendItemMessages(ctx context.Context, agentID, itemID string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
@@ -313,6 +323,14 @@ func (h *journalHook) RecordToolFinished(ctx context.Context, agentID, itemID, i
 		return h.toolFinished(ctx, agentID, itemID, invocationID, result, errText)
 	}
 	return h.LifecycleJournal.RecordToolFinished(ctx, agentID, itemID, invocationID, result, errText)
+}
+
+func (h *journalHook) RecordToolFinishedWithHandOver(ctx context.Context, agentID, itemID, invocationID, result string,
+	errText *string, tasks []backend.SubagentTask) (*backend.JournalBatch, error) {
+	if h.toolFinished != nil {
+		return h.toolFinished(ctx, agentID, itemID, invocationID, result, errText)
+	}
+	return h.LifecycleJournal.RecordToolFinishedWithHandOver(ctx, agentID, itemID, invocationID, result, errText, tasks)
 }
 
 func (h *journalHook) ShakeThreadContext(ctx context.Context, agentID, itemID string) (int, *backend.JournalBatch, error) {

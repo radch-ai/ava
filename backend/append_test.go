@@ -30,7 +30,7 @@ func startedItem(t *testing.T, svc *backend.RunService, agentID, itemID, content
 	if _, err := svc.AcceptItem(ctx, agentID, itemID, content, "prompt", nil); err != nil {
 		t.Fatalf("accept %s: %v", itemID, err)
 	}
-	start, _, err := svc.StartItem(ctx, agentID, itemID, nil)
+	start, _, err := svc.StartItem(ctx, agentID, itemID, nil, nil)
 	if err != nil {
 		t.Fatalf("start %s: %v", itemID, err)
 	}

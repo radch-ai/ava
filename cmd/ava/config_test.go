@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/rs/zerolog"
+
+	"github.com/radch-ai/ava/gateway"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -89,5 +91,40 @@ func TestRegistryURL(t *testing.T) {
 	t.Setenv("AVA_MCP_REGISTRY_URL", "http://127.0.0.1:3519/")
 	if got := loadConfig(zerolog.Nop()).RegistryURL; got != "http://127.0.0.1:3519" {
 		t.Errorf("RegistryURL = %q, want the override without its trailing slash", got)
+	}
+}
+
+// AVA_SUBAGENT_CONCURRENCY binds the per-agent cap on live subagent
+// tasks: unset takes the gateway default, a positive value overrides
+// it, and a non-positive value takes the shared positive-limit fatal
+// path.
+func TestLoadConfigReadsSubagentConcurrency(t *testing.T) {
+	master := bytes.Repeat([]byte{0x42}, 32)
+	t.Setenv("AVA_DB", "/tmp/some-ava.db")
+	t.Setenv("AVA_SECRETS_MASTER_KEY", hex.EncodeToString(master))
+	t.Setenv("AVA_UI_TOKEN", "ui-token-xyz")
+	if prior, ok := os.LookupEnv("AVA_SUBAGENT_CONCURRENCY"); ok {
+		t.Cleanup(func() { _ = os.Setenv("AVA_SUBAGENT_CONCURRENCY", prior) })
+	}
+	if err := os.Unsetenv("AVA_SUBAGENT_CONCURRENCY"); err != nil {
+		t.Fatalf("unset: %v", err)
+	}
+	if got := loadConfig(zerolog.Nop()).SubagentConcurrency; got != gateway.DefaultSubagentConcurrency {
+		t.Errorf("default SubagentConcurrency = %d, want %d", got, gateway.DefaultSubagentConcurrency)
+	}
+	t.Setenv("AVA_SUBAGENT_CONCURRENCY", "3")
+	if got := loadConfig(zerolog.Nop()).SubagentConcurrency; got != 3 {
+		t.Errorf("SubagentConcurrency = %d, want 3", got)
+	}
+
+	// "0" is not a positive limit: loadPositiveEnvInt's fatal path answers.
+	t.Setenv("AVA_SUBAGENT_CONCURRENCY", "0")
+	prev := zerolog.FatalExitFunc
+	fatal := false
+	zerolog.FatalExitFunc = func() { fatal = true }
+	t.Cleanup(func() { zerolog.FatalExitFunc = prev })
+	_ = loadConfig(zerolog.New(&bytes.Buffer{}))
+	if !fatal {
+		t.Error("AVA_SUBAGENT_CONCURRENCY=0 did not take the positive-limit fatal path")
 	}
 }

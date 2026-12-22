@@ -59,16 +59,36 @@ type LifecycleJournal interface {
 	// UpdateAcceptedItem replaces accepted content/kind/model before start;
 	// no lifecycle event.
 	UpdateAcceptedItem(ctx context.Context, agentID, itemID, content, kind string, model *apitypes.ModelEntry) error
+	// LatestPromptModel returns the concrete model selection recorded
+	// when the newest prompt started for one agent (including a resolved
+	// default), or nil when none has started.
+	LatestPromptModel(ctx context.Context, agentID string) (*apitypes.ModelEntry, error)
 	// StartItem resolves the execution thread and commits a prompt's
 	// user row with the transition; a non-nil bind stores the resolved
-	// model's provider protocol on the thread in the same transaction.
-	StartItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error)
+	// model's provider protocol on the thread in the same transaction,
+	// and an optional resolved selection is recorded for host runs.
+	StartItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol,
+		resolvedModel *apitypes.ModelEntry) (*backend.ItemStart, *backend.JournalBatch, error)
 	// RecordToolStarted records an invocation's intent before it runs.
 	RecordToolStarted(ctx context.Context, agentID, itemID, invocationID, callID, name, args string) (*backend.JournalBatch, error)
 	// RecordToolFinished commits an invocation's outcome row.
 	RecordToolFinished(ctx context.Context, agentID, itemID, invocationID, result string, errText *string) (*backend.JournalBatch, error)
+	// RecordToolFinishedWithHandOver commits a wait outcome and the named
+	// child runs' end states in one transaction.
+	RecordToolFinishedWithHandOver(ctx context.Context, agentID, itemID, invocationID, result string, errText *string, tasks []backend.SubagentTask) (*backend.JournalBatch, error)
 	// AppendItemMessages commits a started item's nonterminal rows.
 	AppendItemMessages(ctx context.Context, agentID, itemID string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error)
+	// StartHostItem moves an accepted host item to execution: its
+	// subagent result rows commit with the transition and the named task
+	// runs are handed over in the same transaction.
+	StartHostItem(ctx context.Context, agentID, itemID string, bind *apitypes.ProviderProtocol, msgs []backend.ThreadMessageDraft, tasks []backend.SubagentTask) (*backend.ItemStart, *backend.JournalBatch, error)
+	// AppendHostMessages commits host-written subagent result rows into a
+	// started item's thread and hands over the named task runs in the
+	// same transaction.
+	AppendHostMessages(ctx context.Context, agentID, itemID string, msgs []backend.ThreadMessageDraft, tasks []backend.SubagentTask) (*backend.JournalBatch, error)
+	// CancelAcceptedHostItem settles an accepted host item that carries
+	// no results: cancelled, no rows, no transcript notice.
+	CancelAcceptedHostItem(ctx context.Context, agentID, itemID string) (*backend.JournalBatch, error)
 	// FinishItem settles the item with its one terminal outcome and any
 	// final rows.
 	FinishItem(ctx context.Context, agentID, itemID, outcome, reason string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error)
@@ -125,6 +145,18 @@ type AgentThreadSource = func(ctx context.Context, agentID, threadID string) (ba
 // adapter.
 type AgentToolsFunc = func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error)
 
+// AgentSubagentsSource lists the subagents an agent may call, as a
+// parent run advertises them. An alias of backend
+// RunService.EnabledSubagents, so the bound method value needs no
+// adapter.
+type AgentSubagentsSource = func(ctx context.Context, agentID string) ([]backend.SubagentRef, error)
+
+// SubagentRuntimeSource resolves one subagent's run inputs on its
+// first call in a parent run; inherited is that run's model
+// selection, used when the subagent stores no override. An alias of
+// backend RunService.SubagentRuntime.
+type SubagentRuntimeSource = func(ctx context.Context, subagentID string, inherited *apitypes.ModelEntry) (backend.SubagentRuntime, error)
+
 // runOutcome classifies a settled run for the queue: only
 // outcomeMessageFailed pauses automatic dispatch.
 type runOutcome int
@@ -164,7 +196,21 @@ type UserAgentOptions struct {
 	GetAgentThread AgentThreadSource
 	// Memory is the conversation-memory seam; nil means off.
 	Memory MemorySeam
-	Logger zerolog.Logger
+	// Subagents lists the subagents each run offers to its task tool;
+	// bound by the gateway at boot. nil offers none.
+	Subagents AgentSubagentsSource
+	// SubagentRuntime resolves a subagent's runtime on its first call in
+	// a run; required when Subagents is bound.
+	SubagentRuntime SubagentRuntimeSource
+	// Tasks is the child entry's durable half — the private task store;
+	// required when Subagents is bound. *backend.RunService satisfies it.
+	Tasks TaskStore
+	// Registry is the manager-owned liveness registry shared by every
+	// lane; required when Subagents is bound.
+	Registry *taskRegistry
+	// WaitCap bounds one wait call's block; zero selects DefaultWaitCap.
+	WaitCap time.Duration
+	Logger  zerolog.Logger
 }
 
 // UserAgent is one agent's disposable runtime worker: it executes
@@ -207,7 +253,12 @@ type UserAgent struct {
 	getAgentThread AgentThreadSource
 	journal        LifecycleJournal
 	// memory is the conversation-memory seam; nil means off.
-	memory MemorySeam
+	memory          MemorySeam
+	subagents       AgentSubagentsSource
+	subagentRuntime SubagentRuntimeSource
+	tasks           TaskStore
+	registry        *taskRegistry
+	waitCap         time.Duration
 	// runScrub is the live run's resolved scrubber (the agent's
 	// servers' known values plus the pattern battery); nil outside a
 	// run keeps the pattern battery alone. Guarded by mu.
@@ -223,59 +274,57 @@ type UserAgent struct {
 // root ends any run still in progress.
 func newUserAgent(opts UserAgentOptions) *UserAgent {
 	a := &UserAgent{
-		state:          opts.State,
-		logger:         opts.Logger,
-		resolveModel:   opts.ResolveModel,
-		getAgentConfig: opts.GetAgentConfig,
-		tools:          opts.Tools,
-		activeThreadID: opts.ActiveThreadID,
-		getAgentThread: opts.GetAgentThread,
-		journal:        opts.Journal,
-		memory:         opts.Memory,
-		onExit:         opts.OnExit,
+		state:           opts.State,
+		logger:          opts.Logger,
+		resolveModel:    opts.ResolveModel,
+		getAgentConfig:  opts.GetAgentConfig,
+		tools:           opts.Tools,
+		activeThreadID:  opts.ActiveThreadID,
+		getAgentThread:  opts.GetAgentThread,
+		journal:         opts.Journal,
+		memory:          opts.Memory,
+		subagents:       opts.Subagents,
+		subagentRuntime: opts.SubagentRuntime,
+		tasks:           opts.Tasks,
+		registry:        opts.Registry,
+		waitCap:         opts.WaitCap,
+		onExit:          opts.OnExit,
 	}
 
 	go a.loop()
 	return a
 }
 
-// scrubCopy sanitizes one observable copy of tool-call content: the
-// live run's resolved scrubber (the agent's servers' known values
-// plus the pattern battery) when tools resolved, the pattern battery
-// alone otherwise, then the run's provider key by exact value. Never
-// fails the run.
+// scrubCopy sanitizes one observable copy of tool-call content through
+// the shared run-scrubber trio: the live run's resolved scrubber (the
+// agent's servers' known values plus the pattern battery) when tools
+// resolved, the pattern battery alone otherwise — already extended with
+// the run's provider key by setRunScrubber — then the key redacted
+// exactly. Never fails the run.
 func (a *UserAgent) scrubCopy(content string) string {
-	if content == "" {
-		return content
-	}
 	scrub, key := a.scrubber()
-	var sanitized string
-	if scrub == nil {
-		sanitized = fanOutScrubber(content)
-	} else {
-		sanitized, _ = scrub.ScrubString(content)
-	}
-	return redactExact(sanitized, key)
+	return runScrubber{scrubber: scrub, key: key}.copy(content)
 }
 
 // scrubArguments sanitizes one JSON tool-argument string on its way to
-// storage or the wire: the structured walk decodes escaped spellings a
-// flat scan cannot see (`\u0063anary`), and anything that is not
-// exactly one JSON value takes the escape-aware flat path. Dispatched
-// arguments stay byte-identical; only the observable copies change.
+// storage or the wire through the shared trio: the structured walk
+// decodes escaped spellings a flat scan cannot see (`\u0063anary`), and
+// anything that is not exactly one JSON value takes the escape-aware
+// flat path. Dispatched arguments stay byte-identical; only the
+// observable copies change.
 func (a *UserAgent) scrubArguments(raw string) string {
-	if raw == "" {
-		return raw
-	}
 	scrub, key := a.scrubber()
-	if scrub == nil {
-		scrub = backend.NewPatternScrubber()
-	}
-	if out, _, ok := scrub.ScrubJSON(raw); ok {
-		return redactExact(out, key)
-	}
-	sanitized, _ := scrub.ScrubEscaped(raw)
-	return redactExact(sanitized, key)
+	return runScrubber{scrubber: scrub, key: key}.arguments(raw)
+}
+
+// hasSecret reports whether a marshaled message still carries a
+// high-confidence credential in a field that must stay unchanged. The
+// run's scrubber knows the provider key (see scrubber), so JSON text is
+// inspected per string and an escaped spelling counts; short known
+// values are ignored here while still redacted from text.
+func (a *UserAgent) hasSecret(content string) bool {
+	scrub, key := a.scrubber()
+	return runScrubber{scrubber: scrub, key: key}.hasSecret(content)
 }
 
 // minOpaqueSecretRunes is the shortest known value a write guard treats
@@ -284,26 +333,70 @@ func (a *UserAgent) scrubArguments(raw string) string {
 // by coincidence; they are still redacted from ordinary text.
 const minOpaqueSecretRunes = 16
 
-// hasSecret reports whether a marshaled message still carries a
-// high-confidence credential in a field that must stay unchanged. The
-// run's scrubber knows the provider key (see scrubber), so JSON text is
-// inspected per string and an escaped spelling counts; short known
-// values are ignored here while still redacted from text.
-func (a *UserAgent) hasSecret(content string) bool {
+// runScrubber is one run's observable-copy sanitizer trio, shared by
+// the user lane and the child entry: the owner's resolved scrubber (its
+// servers' known values plus the pattern battery), extended with the
+// run's provider key, then the key redacted exactly. The user lane
+// wraps its stored (key-extended) scrubber snapshot per call; the child
+// entry builds one from its resolved runtime.
+type runScrubber struct {
+	scrubber *backend.Scrubber
+	key      string
+}
+
+func newRunScrubber(scrubber *backend.Scrubber, key string) runScrubber {
+	if key != "" {
+		if scrubber == nil {
+			scrubber = backend.NewPatternScrubber()
+		}
+		scrubber = scrubber.PlusKnown(key)
+	}
+	return runScrubber{scrubber: scrubber, key: key}
+}
+
+func (s runScrubber) copy(content string) string {
+	if content == "" {
+		return content
+	}
+	var sanitized string
+	if s.scrubber == nil {
+		sanitized = fanOutScrubber(content)
+	} else {
+		sanitized, _ = s.scrubber.ScrubString(content)
+	}
+	return redactExact(sanitized, s.key)
+}
+
+func (s runScrubber) arguments(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	structured := s.scrubber
+	if structured == nil {
+		structured = backend.NewPatternScrubber()
+	}
+	if out, _, ok := structured.ScrubJSON(raw); ok {
+		return redactExact(out, s.key)
+	}
+	sanitized, _ := structured.ScrubEscaped(raw)
+	return redactExact(sanitized, s.key)
+}
+
+func (s runScrubber) hasSecret(content string) bool {
 	if content == "" {
 		return false
 	}
-	scrub, _ := a.scrubber()
-	if scrub == nil {
-		scrub = backend.NewPatternScrubber()
+	structured := s.scrubber
+	if structured == nil {
+		structured = backend.NewPatternScrubber()
 	}
 	dec := json.NewDecoder(strings.NewReader(content))
 	dec.UseNumber()
 	var tree any
 	if err := dec.Decode(&tree); err != nil {
-		return len(scrub.HighConfidenceFindingsIn(content, minOpaqueSecretRunes)) > 0
+		return len(structured.HighConfidenceFindingsIn(content, minOpaqueSecretRunes)) > 0
 	}
-	return len(scrub.HighConfidenceFindingsIn(tree, minOpaqueSecretRunes)) > 0
+	return len(structured.HighConfidenceFindingsIn(tree, minOpaqueSecretRunes)) > 0
 }
 
 // scrubber returns the run's scrubber and provider key as one
@@ -459,16 +552,54 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 		return a.processCompact(claim, emitCtx, msgID)
 	}
 
+	// The run is active before prep: prep can call the model (prompt
+	// compaction) and a subagent report landing meanwhile must stay in
+	// the inbox for this run's first before-model hook, never open the
+	// idle wake. Deferred cleanup restores the inbox wake on every exit.
+	if a.registry != nil {
+		a.registry.RunPreparing(a.state.agentID, msgID)
+		defer a.registry.RunEnded(a.state.agentID, msgID)
+	}
+
+	// A host item is the host-started run that delivers pending subagent
+	// results: it carries the reports in place of a prompt, and its start
+	// commits the host rows and the task runs' hand-over together. The
+	// reports are claimed before prep so every failure between here and
+	// the committed start returns them to the inbox; an item that carries
+	// nothing — a wait took its only report after admission — is retired
+	// quietly, with no model call and no error.
+	host := claim.item.kind == wstypes.QueueItemKindHost
+	var hostChildren []*liveChild
+	var hostNotices []backend.HostNotice
+	var hostDrafts []backend.ThreadMessageDraft
+	var hostMessages []*schema.AgenticMessage
+	if host {
+		hostChildren, hostNotices = a.registry.TakeHostItem(msgID)
+		if len(hostChildren) == 0 && len(hostNotices) == 0 {
+			return a.settleHostItem(emitCtx, claim, msgID, nil, nil, nil)
+		}
+		hostDrafts = append(backend.HostResultDrafts(msgID, resultsOf(hostChildren)), backend.HostNoticeDrafts(msgID, hostNotices)...)
+		hostMessages = make([]*schema.AgenticMessage, 0, len(hostDrafts))
+		for _, draft := range hostDrafts {
+			hostMessages = append(hostMessages, draft.Message)
+		}
+	}
 	// Prep runs under the claim: resolve, load and check the thread,
 	// fetch persona and tools, and run any compaction or shake. Every
 	// seam failure here precedes the durable start; the entry stays in
 	// the queue and is marked paused by finish, with a quiet stop when
 	// the claim context was cancelled.
-	prepared, err := a.preparePrompt(claim.ctx, claim.item)
+	prepared, err := a.preparePrompt(claim.ctx, claim.item, hostMessages)
 	if err != nil {
+		if host {
+			return a.settleHostItem(emitCtx, claim, msgID, hostChildren, hostNotices, err)
+		}
 		return a.prepareFailure(emitCtx, claim, msgID, "prepare prompt", err)
 	}
 	if runStopped(claim.ctx) {
+		if host {
+			return a.settleHostItem(emitCtx, claim, msgID, hostChildren, hostNotices, claim.ctx.Err())
+		}
 		return a.prepareFailure(emitCtx, claim, msgID, "prepare prompt", claim.ctx.Err())
 	}
 	// Starting is the first durable step: the execution thread resolves,
@@ -480,8 +611,15 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	// agent serializes prompts in-process.
 	bind := promptBind(prepared.thread, prepared.cfg)
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
-		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, bind)
+		if host {
+			return a.journal.StartHostItem(claim.ctx, a.state.agentID, msgID, bind, hostDrafts, tasksOf(hostChildren))
+		}
+		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, bind,
+			&apitypes.ModelEntry{ID: prepared.cfg.Model, ProviderID: prepared.cfg.ProviderID})
 	}); err != nil {
+		if host {
+			return a.settleHostItem(emitCtx, claim, msgID, hostChildren, hostNotices, fmt.Errorf("persist item start: %w", err))
+		}
 		return a.prepareFailure(emitCtx, claim, msgID, "start item", fmt.Errorf("persist item start: %w", err))
 	}
 	// The one automatic recall for this Eino run: after any pre-prompt
@@ -490,14 +628,27 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	// projector attaches it to outgoing requests. Prep's records
 	// exclude the prompt itself.
 	memoryBlock := a.recallStage(claim.ctx, prepared.memoryReady, claim.item.content, prepared.thread.Messages)
+	if host {
+		// The host rows and the runs' states committed in the same write:
+		// the reports are no longer pending in the registry.
+		for _, child := range hostChildren {
+			a.registry.Delivered(child)
+		}
+	}
 	// The model's input is the pre-prompt history — a call left without
 	// a result carried with Ava's record, never invented as an outcome,
 	// never rerun — plus the incoming prompt exactly once: its row
 	// committed just now, so appending it here is the same single
-	// appearance the stored row carries.
+	// appearance the stored row carries. A host run appends its host
+	// rows instead of a prompt.
 	replayed := replayView(prepared.thread.Messages)
-	runInput := replayed
-	runInput = append(runInput, schema.UserAgenticMessage(claim.item.content))
+	runInput := make([]*schema.AgenticMessage, 0, len(replayed)+len(hostMessages)+1)
+	runInput = append(runInput, replayed...)
+	if host {
+		runInput = append(runInput, hostMessages...)
+	} else {
+		runInput = append(runInput, schema.UserAgenticMessage(claim.item.content))
+	}
 	bridge, err := createModel(claim.ctx, prepared.cfg)
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build model", err)
@@ -507,15 +658,40 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	// hook writes call groups, the tool wrapper writes outcomes. Its
 	// window closes on every exit from here — a setup failure must not
 	// leave the recorder accepting rows after the run is over.
-	rec := newRunRecorder(a, msgID, emitCtx)
-	rec.protocol = prepared.cfg.ProviderProtocol
+	rec := newRunRecorder(laneRunSink{lane: a}, msgID, emitCtx,
+		a.scrubCopy, a.scrubArguments, a.hasSecret, prepared.cfg.ProviderProtocol,
+		a.logger, a.state.agentID)
+	if a.registry != nil {
+		// A wait call's outcome transaction carries the runs it took;
+		// the post-commit hook only marks them delivered.
+		rec.outcomeTasks = func(invocationID string) []backend.SubagentTask {
+			return a.registry.AwaitedTasks(invocationID)
+		}
+		rec.afterOutcome = func(invocationID string) {
+			a.registry.OutcomeCommitted(a.state.agentID, invocationID)
+		}
+	}
 	a.setRecorder(rec)
 	defer rec.close()
 	resolved := prepared.tools
+	toolset := prepared.subagents
+	// The run's subagent entries name this item and its model from here
+	// on: every task they start links to the one invocation that
+	// started it, and a subagent without an override inherits the
+	// model this run actually resolved.
+	if toolset != nil {
+		toolset.bind(backend.SubagentTaskParent{AgentID: a.state.agentID, ItemID: msgID},
+			&apitypes.ModelEntry{ID: prepared.cfg.Model, ProviderID: prepared.cfg.ProviderID})
+	}
+	if a.registry != nil {
+		// The run was active through prep; the durable start clears the
+		// idle-wake retry bound for this run.
+		a.registry.RunStarted(a.state.agentID)
+	}
 	var runTools []tool.BaseTool
 	if len(resolved.Impls) > 0 {
 		var err error
-		if runTools, err = a.wrapTools(rec, resolved); err != nil {
+		if runTools, err = wrapTools(rec, resolved.Impls, resolved.Infos, a.scrubCopy, a.scrubArguments); err != nil {
 			return a.setupFailure(emitCtx, claim, msgID, "wrap tools", err)
 		}
 	}
@@ -527,14 +703,33 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	// empty threads included: a first run that crosses the threshold
 	// compacts through the rolling fallback. The run's tool infos ride
 	// the same resolution — no refetch at any checkpoint.
+	// The lane logger is shared across agents; the checkpoint names the
+	// owner on every line it logs.
 	mlc := &midLoopCompactor{
-		lane: a, itemID: msgID, cfg: prepared.cfg, emitCtx: emitCtx,
+		host:   laneCompactionHost{lane: a},
+		logger: a.logger.With().Str("agent_id", a.state.agentID).Logger(),
+		itemID: msgID, cfg: prepared.cfg, writeCtx: emitCtx,
 		instruction: instruction, toolInfos: resolved.Infos, scrub: resolved.Scrubber,
 		olderMessages:      replayed,
 		olderIsSummaryOnly: len(replayed) == 1 && summarySeed(replayed[0]),
 		olderPrefixCount:   len(replayed),
+		pendingTokens: func() int {
+			if a.registry == nil {
+				return 0
+			}
+			return a.registry.PendingReportTokens(a.state.agentID)
+		},
 	}
+	// The recorder and the compactor register first; the inbox drains
+	// last, so host-written reports are the final state before the model
+	// call — after the current tool batch.
 	handlers := []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]{rec, mlc}
+	if a.registry != nil {
+		handlers = append(handlers, &subagentInbox{
+			reg: a.registry, agentID: a.state.agentID, runID: msgID,
+			sink: laneRunSink{lane: a}, logger: a.logger,
+		})
+	}
 	// The projector rides last: the compaction checkpoint sees the
 	// unwrapped state, and only the outgoing request carries the block.
 	handlers = append(handlers, &memoryProjector{
@@ -543,7 +738,7 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 		instruction: instruction,
 		toolInfos:   resolved.Infos,
 	})
-	einoAgent, err := buildEinoAgent(claim.ctx, a.state.agentID, instruction, bridge, runTools, a.unknownToolHandler(rec), handlers)
+	einoAgent, err := buildEinoAgent(claim.ctx, a.state.agentID, instruction, bridge, runTools, unknownToolHandler(rec), handlers)
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build agent", err)
 	}
@@ -601,7 +796,7 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 		}
 		return outcomeTerminalUnrecorded
 	}
-	return a.settleRun(emitCtx, msgID, draft)
+	return a.settleRun(emitCtx, msgID, draft, host)
 }
 
 // failEvent classifies one run error. A required-write failure wins
@@ -694,6 +889,43 @@ func (a *UserAgent) prepareFailureWithMessage(emitCtx context.Context, claim *ru
 	return outcomeMessageFailed
 }
 
+// settleHostItem retires a host item that never ran — it carries no
+// results, or its prep or start failed — without a model call, a
+// transcript row, or a visible error: the reports, when it had any, go
+// back to the agent's inbox, the accepted item is cancelled, and the
+// waiting entry leaves the queue. A stop during prep leaves the item
+// queued, the quiet-stop path every item takes.
+func (a *UserAgent) settleHostItem(emitCtx context.Context, claim *runClaim, msgID string,
+	children []*liveChild, notices []backend.HostNotice, cause error) runOutcome {
+	if cause != nil {
+		a.logger.Warn().Str("error", a.scrubCopy(cause.Error())).Str("agent_id", a.state.agentID).Msg("host item did not start")
+	}
+	if children != nil || notices != nil {
+		a.registry.RestoreInbox(a.state.agentID, children, notices)
+	}
+	if runStopped(claim.ctx) {
+		a.clearRunPrefix()
+		return outcomeStopped
+	}
+	_, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+		if a.journal == nil {
+			return nil, errors.New("no lifecycle journal configured")
+		}
+		batch, err := a.journal.CancelAcceptedHostItem(emitCtx, a.state.agentID, msgID)
+		if err != nil {
+			return nil, err
+		}
+		a.state.dropActive()
+		return batch, nil
+	})
+	if err != nil {
+		a.logger.Warn().Str("error", a.scrubCopy(err.Error())).Str("agent_id", a.state.agentID).Msg("cancel host item")
+		a.state.dropActive()
+	}
+	a.clearRunPrefix()
+	return outcomeSucceeded
+}
+
 // runStopped separates a user stop from a real failure: the run's
 // context has exactly one cancel source (the queue's interrupt), so a
 // canceled context alone identifies a stop.
@@ -734,7 +966,7 @@ func (a *UserAgent) finishInterrupted(emitCtx context.Context, msgID string, ans
 // feed evidence of a recorded outcome rather than a claim. A failed
 // persist settles the item as failed through failRun; when even that
 // cannot commit, the outcome is unrecorded and the lane must halt.
-func (a *UserAgent) settleRun(emitCtx context.Context, msgID string, draft backend.ThreadMessageDraft) runOutcome {
+func (a *UserAgent) settleRun(emitCtx context.Context, msgID string, draft backend.ThreadMessageDraft, host bool) runOutcome {
 	// The draft is already the scrubbed stored copy — the settlement
 	// sink never scrubs a second time. Only the run identity lands
 	// here; settlement owns the row's role by construction.
@@ -754,8 +986,9 @@ func (a *UserAgent) settleRun(emitCtx context.Context, msgID string, draft backe
 	// run never reaches this point, so nothing is retained for it. The
 	// committed item_finished thread id is the document. A failed enqueue
 	// is logged and never surfaces — the reply already stands, and the
-	// queue is the only thing lost.
-	if a.memory != nil {
+	// queue is the only thing lost. Host items deliver subagent reports,
+	// not user statements, so they never retain.
+	if a.memory != nil && !host {
 		documentID, ok := finishedThreadID(batch)
 		if !ok {
 			a.logger.Warn().Str("agent_id", a.state.agentID).

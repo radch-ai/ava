@@ -37,6 +37,7 @@ type fakeItem struct {
 	state         string
 	threadID      string
 	userMessageID string
+	seq           int64
 }
 
 type fakeInvocation struct {
@@ -46,13 +47,15 @@ type fakeInvocation struct {
 }
 
 type fakeJournal struct {
-	mu      sync.Mutex
-	history string
-	heads   map[string]int64
-	events  map[string][]apitypes.LifecycleEvent
-	items   map[string]*fakeItem
-	starts  map[string]fakeInvocation
-	writes  []fakeWrite
+	mu        sync.Mutex
+	history   string
+	heads     map[string]int64
+	events    map[string][]apitypes.LifecycleEvent
+	items     map[string]*fakeItem
+	starts    map[string]fakeInvocation
+	writes    []fakeWrite
+	handOvers [][]backend.SubagentTask
+	nextSeq   int64
 
 	// Failure injection, per operation.
 	failAccept   error
@@ -97,7 +100,9 @@ func (f *fakeJournal) AcceptItem(_ context.Context, agentID, itemID, content, ki
 	}
 	f.items[fakeKey(agentID, itemID)] = &fakeItem{
 		agentID: agentID, id: itemID, kind: kind, content: content, model: model, state: "accepted",
+		seq: f.nextSeq,
 	}
+	f.nextSeq++
 	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
 		Kind: apitypes.LifecycleItemAccepted, ItemID: itemID, ItemKind: kind, Content: content,
 	}), nil
@@ -116,7 +121,26 @@ func (f *fakeJournal) UpdateAcceptedItem(_ context.Context, agentID, itemID, con
 	return nil
 }
 
-func (f *fakeJournal) StartItem(_ context.Context, agentID, itemID string, _ *apitypes.ProviderProtocol) (*backend.ItemStart, *backend.JournalBatch, error) {
+func (f *fakeJournal) LatestPromptModel(_ context.Context, agentID string) (*apitypes.ModelEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var latest *fakeItem
+	for _, item := range f.items {
+		if item.agentID != agentID || item.kind != "prompt" || item.threadID == "" {
+			continue
+		}
+		if latest == nil || item.seq > latest.seq {
+			latest = item
+		}
+	}
+	if latest == nil {
+		return nil, nil
+	}
+	return latest.model, nil
+}
+
+func (f *fakeJournal) StartItem(_ context.Context, agentID, itemID string, _ *apitypes.ProviderProtocol,
+	resolvedModel *apitypes.ModelEntry) (*backend.ItemStart, *backend.JournalBatch, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failStart != nil {
@@ -128,6 +152,9 @@ func (f *fakeJournal) StartItem(_ context.Context, agentID, itemID string, _ *ap
 	}
 	item.state = "started"
 	item.threadID = "thread-" + agentID
+	if item.kind == "prompt" && resolvedModel != nil {
+		item.model = resolvedModel
+	}
 	ev := apitypes.LifecycleEvent{
 		Kind: apitypes.LifecycleItemStarted, ItemID: itemID, ItemKind: item.kind, ThreadID: item.threadID,
 	}
@@ -155,6 +182,19 @@ func (f *fakeJournal) RecordToolStarted(_ context.Context, agentID, itemID, invo
 		Kind: apitypes.LifecycleToolStarted, ItemID: itemID,
 		InvocationID: invocationID, CallID: callID, ToolName: name, ToolArgs: args,
 	}), nil
+}
+
+func (f *fakeJournal) RecordToolFinishedWithHandOver(ctx context.Context, agentID, itemID, invocationID, result string, errText *string, tasks []backend.SubagentTask) (*backend.JournalBatch, error) {
+	f.mu.Lock()
+	f.handOvers = append(f.handOvers, append([]backend.SubagentTask(nil), tasks...))
+	f.mu.Unlock()
+	return f.RecordToolFinished(ctx, agentID, itemID, invocationID, result, errText)
+}
+
+func (f *fakeJournal) handOverFinishes() [][]backend.SubagentTask {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]backend.SubagentTask(nil), f.handOvers...)
 }
 
 func (f *fakeJournal) RecordToolFinished(_ context.Context, agentID, itemID, invocationID, result string, errText *string) (*backend.JournalBatch, error) {
@@ -200,6 +240,47 @@ func (f *fakeJournal) RecordToolFinished(_ context.Context, agentID, itemID, inv
 		InvocationID: invocationID, CallID: start.callID, ToolName: start.name,
 		ToolResult: result, ToolError: errText,
 		Rows: []apitypes.ThreadMessage{row},
+	}), nil
+}
+
+func (f *fakeJournal) StartHostItem(_ context.Context, agentID, itemID string, _ *apitypes.ProviderProtocol,
+	msgs []backend.ThreadMessageDraft, _ []backend.SubagentTask) (*backend.ItemStart, *backend.JournalBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failStart != nil {
+		return nil, nil, f.failStart
+	}
+	item := f.items[fakeKey(agentID, itemID)]
+	if item == nil || item.state != "accepted" {
+		return nil, nil, errors.New("item is not accepted")
+	}
+	item.state = "started"
+	item.threadID = "thread-" + agentID
+	rows := fakeDraftRows(msgs)
+	return &backend.ItemStart{}, f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
+		Kind: apitypes.LifecycleItemStarted, ItemID: itemID, ItemKind: item.kind, ThreadID: item.threadID, Rows: rows,
+	}), nil
+}
+
+func (f *fakeJournal) AppendHostMessages(ctx context.Context, agentID, itemID string,
+	msgs []backend.ThreadMessageDraft, _ []backend.SubagentTask) (*backend.JournalBatch, error) {
+	return f.AppendItemMessages(ctx, agentID, itemID, msgs)
+}
+
+func (f *fakeJournal) CancelAcceptedHostItem(_ context.Context, agentID, itemID string) (*backend.JournalBatch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	item := f.items[fakeKey(agentID, itemID)]
+	if item == nil || item.state != "accepted" {
+		return nil, errors.New("item is not accepted")
+	}
+	if item.kind != "host" {
+		return nil, errors.New("item is not a host item")
+	}
+	item.state = "cancelled"
+	return f.appendLocked(agentID, itemID, apitypes.LifecycleEvent{
+		Kind: apitypes.LifecycleItemFinished, ItemID: itemID, ItemKind: item.kind,
+		Outcome: apitypes.ItemCancelled, Reason: "no subagent results to deliver",
 	}), nil
 }
 

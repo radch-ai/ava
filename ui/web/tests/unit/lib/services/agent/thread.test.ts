@@ -282,5 +282,65 @@ describe('agent/thread service', () => {
 				)
 			).toThrow('Invalid message: malformed message structure')
 		})
+
+		it('keeps the host flag and subagent result of a report row', () => {
+			const parsed = parseAgentThread(
+				createThread({
+					items: [
+						createThreadMessage({
+							role: 'user',
+							content:
+								'[subagent result · Researcher · completed · execution x]\nProvider A wins',
+							isHost: true,
+							subagentResult: {
+								executionId: 'x',
+								subagent: 'Researcher',
+								status: 'completed'
+							}
+						})
+					]
+				})
+			)
+
+			expect(parsed.items[0].isHost).toBe(true)
+			expect(parsed.items[0].subagentResult).toEqual({
+				executionId: 'x',
+				subagent: 'Researcher',
+				status: 'completed'
+			})
+		})
+
+		it('rejects a non-boolean host flag', () => {
+			expect(() =>
+				parseAgentThread(
+					createThread({
+						items: [
+							createThreadMessage({
+								isHost: 'yes' as unknown as boolean
+							})
+						]
+					})
+				)
+			).toThrow('Invalid message: malformed message structure')
+		})
+
+		it('rejects a subagent result with a non-string field', () => {
+			expect(() =>
+				parseAgentThread(
+					createThread({
+						items: [
+							createThreadMessage({
+								isHost: true,
+								subagentResult: {
+									executionId: 'x',
+									subagent: 'Researcher',
+									status: 7
+								} as never
+							})
+						]
+					})
+				)
+			).toThrow('Invalid message: malformed message structure')
+		})
 	})
 })

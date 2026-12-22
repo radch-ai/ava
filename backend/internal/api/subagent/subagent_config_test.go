@@ -43,7 +43,8 @@ func seedLibrarian(t *testing.T) *db.Queries {
 	sqlDB := testdb.Open(t, true)
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 		ID: "librarian", Name: "Librarian", Icon: "globe",
-		SoulPersonality: "patient", SoulIdentity: "keeps the shelves in order",
+		CallingAgentDescription: "Finds sources and returns cited findings",
+		SoulPersonality:         "patient", SoulIdentity: "keeps the shelves in order",
 		OperatingInstructions: "cite sources", ToolsContext: "library card",
 	})
 	return db.New(sqlDB)
@@ -70,7 +71,9 @@ func TestGetSubagentConfig(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	want := `{"id":"librarian","name":"Librarian","icon":"globe","soul":{"personality":"patient","identity":"keeps the shelves in order"},"operatingInstructions":"cite sources","toolsContext":"library card"}`
+	// The stored selection is always stated: an inherited model is an
+	// explicit null, never an omitted field.
+	want := `{"id":"librarian","name":"Librarian","icon":"globe","callingAgentDescription":"Finds sources and returns cited findings","soul":{"personality":"patient","identity":"keeps the shelves in order"},"operatingInstructions":"cite sources","toolsContext":"library card","model":null}`
 	if got := strings.TrimSpace(rec.Body.String()); got != want {
 		t.Errorf("body =\n%s\nwant\n%s", got, want)
 	}
@@ -98,7 +101,7 @@ func TestUpdateSubagentConfigEachField(t *testing.T) {
 
 	rec, err := serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
 		http.MethodPatch, "/subagent/librarian/config",
-		`{"name":"Head Librarian","icon":"pencil","soul":{"personality":"stern","identity":"guards the stacks"},"operatingInstructions":"never lend","toolsContext":""}`)
+		`{"name":"Head Librarian","icon":"pencil","callingAgentDescription":"Runs the stacks","soul":{"personality":"stern","identity":"guards the stacks"},"operatingInstructions":"never lend","toolsContext":""}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +111,7 @@ func TestUpdateSubagentConfigEachField(t *testing.T) {
 
 	row := storedConfig(t, queries)
 	if row.Name != "Head Librarian" || row.Icon != "pencil" ||
+		row.CallingAgentDescription != "Runs the stacks" ||
 		row.SoulPersonality != "stern" || row.SoulIdentity != "guards the stacks" ||
 		row.OperatingInstructions != "never lend" || row.ToolsContext != "" {
 		t.Errorf("stored row = %+v, want every field patched", row)
@@ -115,8 +119,10 @@ func TestUpdateSubagentConfigEachField(t *testing.T) {
 	// The response is the same bundle GET serves.
 	for _, want := range []string{
 		`"id":"librarian"`, `"name":"Head Librarian"`, `"icon":"pencil"`,
+		`"callingAgentDescription":"Runs the stacks"`,
 		`"soul":{"personality":"stern","identity":"guards the stacks"}`,
 		`"operatingInstructions":"never lend"`, `"toolsContext":""`,
+		`"model":null`,
 	} {
 		if !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("body missing %s:\n%s", want, rec.Body.String())
@@ -139,6 +145,7 @@ func TestUpdateSubagentConfigPartialPatch(t *testing.T) {
 
 	row := storedConfig(t, queries)
 	if row.Name != "Librarian" || row.Icon != "globe" ||
+		row.CallingAgentDescription != "Finds sources and returns cited findings" ||
 		row.SoulPersonality != "patient" || row.SoulIdentity != "keeps the shelves in order" ||
 		row.OperatingInstructions != "shush" || row.ToolsContext != "library card" {
 		t.Errorf("stored row = %+v, want only operating_instructions changed", row)
@@ -222,8 +229,8 @@ func TestUpdateSubagentConfigBlankName(t *testing.T) {
 func TestUpdateSubagentConfigRenameToTakenName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	for _, p := range []db.CreateSubagentParams{
-		{ID: "librarian", Name: "Librarian", Icon: "globe", ToolsContext: "card"},
-		{ID: "archivist", Name: "Archivist", Icon: "globe", ToolsContext: "card"},
+		{ID: "librarian", Name: "Librarian", Icon: "globe", CallingAgentDescription: "Configuration seed", ToolsContext: "card"},
+		{ID: "archivist", Name: "Archivist", Icon: "globe", CallingAgentDescription: "Configuration seed", ToolsContext: "card"},
 	} {
 		testdb.SeedSubagent(t, sqlDB, p)
 	}
@@ -320,7 +327,8 @@ func TestUpdateSubagentConfigTailReadFailure(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 		ID: "librarian", Name: "Librarian", Icon: "globe",
-		SoulPersonality: "patient", SoulIdentity: "keeps the shelves in order",
+		CallingAgentDescription: "Finds sources and returns cited findings",
+		SoulPersonality:         "patient", SoulIdentity: "keeps the shelves in order",
 		OperatingInstructions: "cite sources", ToolsContext: "library card",
 	})
 	queries := db.New(&tailFailDB{DB: sqlDB})
@@ -359,5 +367,152 @@ func TestUpdateSubagentConfigInvisibleName(t *testing.T) {
 	}
 	if row := storedConfig(t, queries); row.Name != "Librarian" {
 		t.Errorf("stored name = %q, want the patch rejected", row.Name)
+	}
+}
+
+// seedConfigProvider inserts one provider row the model selection can
+// name, through the store layer the handler uses.
+func seedConfigProvider(t *testing.T, queries *db.Queries, id string) {
+	t.Helper()
+	if err := queries.CreateProvider(t.Context(), db.CreateProviderParams{
+		ID: id, Name: "OpenAI", BaseUrl: "https://api.openai.com",
+		Protocol: "openai", Models: "[]",
+	}); err != nil {
+		t.Fatalf("seed provider %q: %v", id, err)
+	}
+}
+
+// The model override is a stored pair: setting it survives a patch that
+// omits model, and an explicit null clears it back to inheritance.
+func TestUpdateSubagentConfigModelOverridePreservedAndCleared(t *testing.T) {
+	queries := seedLibrarian(t)
+	seedConfigProvider(t, queries, "p-openai")
+
+	rec, err := serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
+		http.MethodPatch, "/subagent/librarian/config",
+		`{"model":{"id":"gpt-5","providerId":"p-openai"}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if row := storedConfig(t, queries); row.Model.String != "gpt-5" || row.ProviderID.String != "p-openai" {
+		t.Errorf("model pair = %q/%q, want gpt-5/p-openai", row.Model.String, row.ProviderID.String)
+	}
+	if !strings.Contains(rec.Body.String(), `"model":{"id":"gpt-5","providerId":"p-openai"}`) {
+		t.Errorf("body missing stored model: %s", rec.Body.String())
+	}
+
+	// An unrelated patch leaves the stored selection alone.
+	rec, err = serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
+		http.MethodPatch, "/subagent/librarian/config",
+		`{"callingAgentDescription":"Still finds sources"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("callingAgentDescription patch status = %d, want 200", rec.Code)
+	}
+	row := storedConfig(t, queries)
+	if row.CallingAgentDescription != "Still finds sources" {
+		t.Errorf("callingAgentDescription = %q, want the patched text", row.CallingAgentDescription)
+	}
+	if row.Model.String != "gpt-5" || row.ProviderID.String != "p-openai" {
+		t.Errorf("omitted model cleared the pair: %+v/%+v", row.Model, row.ProviderID)
+	}
+
+	// An explicit null clears both columns; the response states it.
+	rec, err = serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
+		http.MethodPatch, "/subagent/librarian/config", `{"model":null}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear status = %d, want 200", rec.Code)
+	}
+	row = storedConfig(t, queries)
+	if row.Model.Valid || row.ProviderID.Valid {
+		t.Errorf("cleared pair = %+v/%+v, want NULLs", row.Model, row.ProviderID)
+	}
+	if !strings.Contains(rec.Body.String(), `"model":null`) {
+		t.Errorf("body missing cleared model: %s", rec.Body.String())
+	}
+}
+
+// A blank calling-agent description is a client error and must not
+// persist a simultaneous change to another field.
+func TestUpdateSubagentConfigCallingAgentDescriptionRequired(t *testing.T) {
+	queries := seedLibrarian(t)
+
+	rec, err := serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
+		http.MethodPatch, "/subagent/librarian/config",
+		`{"callingAgentDescription":"   ","operatingInstructions":"shush"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"message":"Calling agent description is required"}` {
+		t.Errorf("body = %s, want the description error", got)
+	}
+	row := storedConfig(t, queries)
+	if row.CallingAgentDescription != "Finds sources and returns cited findings" || row.OperatingInstructions != "cite sources" {
+		t.Errorf("stored row = %+v, want no partial save", row)
+	}
+}
+
+// A multi-line or control-bearing description is rejected on update and
+// leaves the stored row unchanged.
+func TestUpdateSubagentConfigCallingAgentDescriptionSingleLine(t *testing.T) {
+	for _, body := range []string{
+		`{"callingAgentDescription":"one\ntwo","operatingInstructions":"shush"}`,
+		`{"callingAgentDescription":"one\ttwo"}`,
+		`{"callingAgentDescription":"one\u2028two"}`,
+		`{"callingAgentDescription":"one\u200btwo"}`,
+	} {
+		queries := seedLibrarian(t)
+		rec, err := serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
+			http.MethodPatch, "/subagent/librarian/config", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("PATCH %s status = %d, want 400", body, rec.Code)
+		}
+		if got := strings.TrimSpace(rec.Body.String()); got != `{"message":"Calling agent description cannot contain control or invisible characters"}` {
+			t.Errorf("PATCH %s body = %s, want the single-line error", body, got)
+		}
+		row := storedConfig(t, queries)
+		if row.CallingAgentDescription != "Finds sources and returns cited findings" || row.OperatingInstructions != "cite sources" {
+			t.Errorf("PATCH %s stored row = %+v, want unchanged", body, row)
+		}
+	}
+}
+
+// Malformed objective selections and unknown providers are client
+// errors, not stored values.
+func TestUpdateSubagentConfigInvalidModelSelection(t *testing.T) {
+	queries := seedLibrarian(t)
+	seedConfigProvider(t, queries, "p-openai")
+
+	for _, body := range []string{
+		`{"model":{"id":"","providerId":"p-openai"}}`,
+		`{"model":{"id":"gpt-5"}}`,
+		`{"model":"gpt-5"}`,
+		`{"model":{"id":"gpt-5","providerId":"gone"}}`,
+	} {
+		rec, err := serve(t, "PATCH /subagent/{id}/config", UpdateSubagentConfig(queries),
+			http.MethodPatch, "/subagent/librarian/config", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("PATCH %s status = %d, want 400", body, rec.Code)
+		}
+	}
+	if row := storedConfig(t, queries); row.Model.Valid || row.ProviderID.Valid {
+		t.Errorf("invalid selections persisted: %+v/%+v", row.Model, row.ProviderID)
 	}
 }

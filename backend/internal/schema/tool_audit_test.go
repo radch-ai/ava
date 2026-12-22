@@ -45,3 +45,27 @@ VALUES (1, 'admission', 'research', 'ddg', 'admit', 'ok', 'admitted')`)
 		t.Fatalf("valid admission row rejected: %v", err)
 	}
 }
+
+// One owner subject per row: an event names its agent or its subagent,
+// never both, so an equal textual id stays unambiguous.
+func TestAuditOwnerSubjectExclusive(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	_, err := sqlDB.ExecContext(t.Context(), `
+INSERT INTO tool_audit_events (occurred_at, event, agent_id, subagent_id, decision, reason_code, state)
+VALUES (1, 'approval_change', 'research', 'research', 'approve', 'locally_enabled', 'terminal')`)
+	if err == nil {
+		t.Fatal("row naming both subjects accepted, want CHECK rejection")
+	}
+}
+
+// The subagent-only shape stores cleanly: the exclusivity CHECK
+// constrains the pair, not legitimate subagent decisions.
+func TestAuditSubagentSubjectAccepted(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	_, err := sqlDB.ExecContext(t.Context(), `
+INSERT INTO tool_audit_events (occurred_at, event, subagent_id, tool_id, decision, reason_code, state)
+VALUES (1, 'approval_change', 'librarian', 'ddg', 'approve', 'locally_enabled', 'terminal')`)
+	if err != nil {
+		t.Fatalf("subagent decision row rejected: %v", err)
+	}
+}

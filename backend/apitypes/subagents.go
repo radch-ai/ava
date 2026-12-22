@@ -21,14 +21,23 @@ type SubagentIdentity struct {
 // SubagentEditableFields is every field the config endpoints carry
 // for editing: display identity (name, icon) plus the prompt texts.
 // Pointers mark what a PATCH carries — absent fields keep their
-// stored value — and this same type is the PATCH body. Agent-only
-// fields (userContext, heartbeat) are never carried here.
+// stored value. The model override is presence-decoded from the raw
+// body (absent vs explicit null); the rest of this type is the PATCH
+// body. Agent-only fields (userContext, heartbeat) are never carried
+// here.
 type SubagentEditableFields struct {
-	Name                  *string     `json:"name,omitempty"`
-	Icon                  *string     `json:"icon,omitempty"`
-	Soul                  *SoulConfig `json:"soul,omitempty"`
-	OperatingInstructions *string     `json:"operatingInstructions,omitempty"`
-	ToolsContext          *string     `json:"toolsContext,omitempty"`
+	Name *string `json:"name,omitempty"`
+	Icon *string `json:"icon,omitempty"`
+	// CallingAgentDescription is the caller-facing routing text: what
+	// the subagent does and when an agent should invoke it. Required.
+	CallingAgentDescription *string     `json:"callingAgentDescription,omitempty"`
+	Soul                    *SoulConfig `json:"soul,omitempty"`
+	OperatingInstructions   *string     `json:"operatingInstructions,omitempty"`
+	ToolsContext            *string     `json:"toolsContext,omitempty"`
+	// Model is the optional explicit override; nil means inherit the
+	// invoking agent's model. It carries no omitempty: a response always
+	// states the stored selection, including null.
+	Model *ModelEntry `json:"model"`
 }
 
 // SubagentConfig is the editable fields at the depth AgentConfig gives
@@ -51,11 +60,13 @@ type SubagentConfigWithIdentity struct {
 // config fields at one level; only the column fields persist — extras
 // are ignored.
 type CreateSubagentRequest struct {
-	Name                  string     `json:"name"`
-	Icon                  string     `json:"icon"`
-	Soul                  SoulConfig `json:"soul"`
-	OperatingInstructions string     `json:"operatingInstructions"`
-	ToolsContext          string     `json:"toolsContext"`
+	Name                    string      `json:"name"`
+	Icon                    string      `json:"icon"`
+	CallingAgentDescription string      `json:"callingAgentDescription"`
+	Soul                    SoulConfig  `json:"soul"`
+	OperatingInstructions   string      `json:"operatingInstructions"`
+	ToolsContext            string      `json:"toolsContext"`
+	Model                   *ModelEntry `json:"model"`
 }
 
 // CreateSubagentResponse is POST /api/subagent's 201 body: just the

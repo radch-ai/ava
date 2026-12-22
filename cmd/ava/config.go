@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/gateway"
 	"github.com/radch-ai/ava/utils"
 )
 
@@ -31,6 +32,8 @@ type config struct {
 	// metadata mapping); the provider callback is chosen per attempt
 	// from the page the user is on.
 	OAuth backend.OAuthConfig
+	// SubagentConcurrency caps live subagent tasks per agent.
+	SubagentConcurrency int
 }
 
 // loadConfig binds env vars onto the config — all env reading lives here.
@@ -72,6 +75,10 @@ func loadConfig(logger zerolog.Logger) config {
 		RegistryURL:     strings.TrimSuffix(utils.GetEnv("AVA_MCP_REGISTRY_URL", ""), "/"),
 		ModelCatalogURL: modelCatalogURL(),
 		OAuth:           loadOAuthConfig(logger),
+		// AVA_SUBAGENT_CONCURRENCY: most live subagent tasks one agent runs
+		// at once; a call above it is refused. Positive, like the other
+		// tool limits.
+		SubagentConcurrency: loadPositiveEnvInt(logger, "AVA_SUBAGENT_CONCURRENCY", gateway.DefaultSubagentConcurrency),
 	}
 }
 

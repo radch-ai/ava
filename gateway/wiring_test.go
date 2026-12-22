@@ -26,19 +26,28 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 		tools  = func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, nil
 		}
-		threadID                        = func(context.Context, string) (string, error) { return "", nil }
-		thread                          = func(context.Context, string, string) (backend.AgentThread, error) { return backend.AgentThread{}, nil }
-		journal  agent.LifecycleJournal = &backend.RunService{}
-		memory   agent.MemorySeam       = &backend.RunService{}
+		threadID  = func(context.Context, string) (string, error) { return "", nil }
+		thread    = func(context.Context, string, string) (backend.AgentThread, error) { return backend.AgentThread{}, nil }
+		subagents = func(context.Context, string) ([]backend.SubagentRef, error) { return nil, nil }
+		runtime   = func(context.Context, string, *apitypes.ModelEntry) (backend.SubagentRuntime, error) {
+			return backend.SubagentRuntime{}, nil
+		}
+		tasks   agent.TaskStore        = &backend.RunService{}
+		journal agent.LifecycleJournal = &backend.RunService{}
+		memory  agent.MemorySeam       = &backend.RunService{}
 	)
 	cfg := &Config{
-		ResolveModel:   resolve,
-		Journal:        journal,
-		GetAgentConfig: cfgSrc,
-		Tools:          tools,
-		ActiveThreadID: threadID,
-		GetAgentThread: thread,
-		Memory:         memory,
+		ResolveModel:        resolve,
+		Journal:             journal,
+		GetAgentConfig:      cfgSrc,
+		Tools:               tools,
+		ActiveThreadID:      threadID,
+		GetAgentThread:      thread,
+		Memory:              memory,
+		Subagents:           subagents,
+		SubagentRuntime:     runtime,
+		Tasks:               tasks,
+		SubagentConcurrency: 5,
 	}
 	opts := managerOptions(cfg)
 	funcs := []struct {
@@ -51,6 +60,8 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 		{"Tools", cfg.Tools, opts.Tools},
 		{"ActiveThreadID", cfg.ActiveThreadID, opts.ActiveThreadID},
 		{"GetAgentThread", cfg.GetAgentThread, opts.GetAgentThread},
+		{"Subagents", cfg.Subagents, opts.Subagents},
+		{"SubagentRuntime", cfg.SubagentRuntime, opts.SubagentRuntime},
 	}
 	for _, f := range funcs {
 		if reflect.ValueOf(f.want).Pointer() != reflect.ValueOf(f.got).Pointer() {
@@ -62,6 +73,12 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 	}
 	if opts.Memory != cfg.Memory {
 		t.Error("Memory was not forwarded to the manager options")
+	}
+	if opts.Tasks != cfg.Tasks {
+		t.Error("Tasks was not forwarded to the manager options")
+	}
+	if opts.SubagentConcurrency != cfg.SubagentConcurrency {
+		t.Errorf("SubagentConcurrency = %d, want %d forwarded from the config", opts.SubagentConcurrency, cfg.SubagentConcurrency)
 	}
 
 	// And New consumes the same literal: a gateway built from this

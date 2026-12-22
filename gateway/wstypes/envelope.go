@@ -19,6 +19,10 @@ const (
 	// EventTypeLaneStatus reports the lane's live state; it is runtime
 	// truth, never evidence a conversation outcome was recorded.
 	EventTypeLaneStatus EventType = "lane_status"
+	// EventTypeSubagentTaskStarted announces one live child turn: the
+	// running pill's data. EventTypeSubagentTaskEnded retires it.
+	EventTypeSubagentTaskStarted EventType = "subagent_task_started"
+	EventTypeSubagentTaskEnded   EventType = "subagent_task_ended"
 	// EventTypeSyncSnapshot answers a sync request with the authoritative
 	// baseline and its cursor.
 	EventTypeSyncSnapshot EventType = "sync_snapshot"
@@ -44,6 +48,9 @@ const (
 	EnvelopeTypeEditBegin  EnvelopeType = "edit_begin"
 	EnvelopeTypeEditUpdate EnvelopeType = "edit_update"
 	EnvelopeTypeInterrupt  EnvelopeType = "interrupt"
+	// EnvelopeTypeStopSubagentTask stops one running child turn of the
+	// bound agent; the parent's run is untouched.
+	EnvelopeTypeStopSubagentTask EnvelopeType = "stop_subagent_task"
 	// EnvelopeTypeSync starts (or continues) conversation
 	// synchronization for the frame's agent.
 	EnvelopeTypeSync EnvelopeType = "sync"

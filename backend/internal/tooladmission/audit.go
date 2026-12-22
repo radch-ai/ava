@@ -38,7 +38,7 @@ const (
 // failure here denies the call: no execution without a durable record.
 func (a *Admitter) insertAdmission(ctx context.Context, opts Options, callID string, scrub *security.Scrubber) (int64, error) {
 	id, err := a.queries.InsertAuditEvent(ctx,
-		auditParams(opts.AgentID, opts.ServerID, opts.CatalogID, callID, EventAdmission, "admit", "ok", stateAdmitted, scrub))
+		auditParams(opts.AgentID, opts.SubagentID, opts.ServerID, opts.CatalogID, callID, EventAdmission, "admit", "ok", stateAdmitted, scrub))
 	if err != nil {
 		return 0, err
 	}
@@ -159,11 +159,12 @@ func (a *Admitter) recoverAudit(ctx context.Context) error {
 // auditParams assembles the payload-free record shape every audit write
 // shares — admission, point-in-time events, and operator decisions:
 // bounded identifiers, one static code, a state.
-func auditParams(agent, server, tool, callID, event, decision, reason, state string, scrub *security.Scrubber) db.InsertAuditEventParams {
+func auditParams(agent, subagent, server, tool, callID, event, decision, reason, state string, scrub *security.Scrubber) db.InsertAuditEventParams {
 	return db.InsertAuditEventParams{
 		OccurredAt: time.Now().UnixMicro(),
 		Event:      event,
 		AgentID:    nullString(agent),
+		SubagentID: nullString(subagent),
 		ServerID:   nullString(server),
 		ToolID:     nullString(tool),
 		ToolCallID: nullString(auditCallID(callID, scrub)),
@@ -177,7 +178,7 @@ func auditParams(agent, server, tool, callID, event, decision, reason, state str
 // payload-free shape.
 func (a *Admitter) record(ctx context.Context, opts Options, callID, event, reason string, scrub *security.Scrubber) {
 	if _, err := a.queries.InsertAuditEvent(ctx,
-		auditParams(opts.AgentID, opts.ServerID, opts.CatalogID, callID, event, "deny", reason, stateTerminal, scrub)); err != nil {
+		auditParams(opts.AgentID, opts.SubagentID, opts.ServerID, opts.CatalogID, callID, event, "deny", reason, stateTerminal, scrub)); err != nil {
 		a.logger.Error().Err(err).Str("event", event).Msg("tool audit event failed")
 	}
 }
@@ -243,12 +244,15 @@ func (a *Admitter) StartPrune(interval time.Duration) (stop func()) {
 // Decision is one point-in-time record: identifiers, a static reason code
 // and, when meaningful, a bounded count. No payload fields exist to pass.
 type Decision struct {
-	Event    string
-	AgentID  string
-	ServerID string
-	ToolID   string
-	Outcome  string
-	Reason   string
+	Event string
+	// Exactly one of AgentID and SubagentID names the owning subject;
+	// a subagent event is never recorded in AgentID.
+	AgentID    string
+	SubagentID string
+	ServerID   string
+	ToolID     string
+	Outcome    string
+	Reason     string
 }
 
 // RecordDecision writes one point-in-time security decision the API
@@ -259,7 +263,7 @@ type Decision struct {
 // operator writes never pay the sweep inline.
 func RecordDecision(ctx context.Context, queries *db.Queries, decision Decision) error {
 	_, err := queries.InsertAuditEvent(ctx, auditParams(
-		decision.AgentID, decision.ServerID, decision.ToolID, "",
+		decision.AgentID, decision.SubagentID, decision.ServerID, decision.ToolID, "",
 		decision.Event, decision.Outcome, decision.Reason, stateTerminal, nil))
 	return err
 }

@@ -21,6 +21,8 @@ const identity: SubagentIdentity = {
 
 const config: SubagentConfigWithIdentity = {
 	...identity,
+	callingAgentDescription: 'Finds sources and returns cited findings',
+	model: null,
 	soul: { personality: 'Patient', identity: 'Research worker' },
 	operatingInstructions: 'Cite sources',
 	toolsContext: ''

@@ -124,16 +124,27 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 	apiHandler := authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute)
 
 	gw, err := gateway.New(&gateway.Config{
-		ResolveModel:   runSvc.ResolveModel,
-		Journal:        runSvc,
-		GetAgentConfig: runSvc.GetAgentConfig,
-		Tools:          runSvc.AgentTools,
-		ActiveThreadID: runSvc.ActiveThreadID,
-		GetAgentThread: runSvc.GetAgentThread,
-		Memory:         runSvc,
+		ResolveModel:        runSvc.ResolveModel,
+		Journal:             runSvc,
+		GetAgentConfig:      runSvc.GetAgentConfig,
+		Tools:               runSvc.AgentTools,
+		ActiveThreadID:      runSvc.ActiveThreadID,
+		GetAgentThread:      runSvc.GetAgentThread,
+		Memory:              runSvc,
+		Subagents:           runSvc.EnabledSubagents,
+		SubagentRuntime:     runSvc.SubagentRuntime,
+		Tasks:               runSvc,
+		SubagentConcurrency: cfg.SubagentConcurrency,
 	}, logger)
 	if err != nil {
 		return fmt.Errorf("gateway init: %w", err)
+	}
+	// The boot check's second branch: subagent results the previous
+	// process saved but never handed over ride host-started runs now.
+	// A failure is logged and serving continues — the rows stay running
+	// with finished_ms set and are delivered at the next restart.
+	if err := gw.DeliverPendingSubagentResults(context.Background()); err != nil {
+		logger.Error().Err(err).Msg("deliver pending subagent results")
 	}
 
 	if ui != nil {

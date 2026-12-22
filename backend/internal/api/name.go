@@ -13,6 +13,18 @@ import (
 // bodies and in every model-facing subagent list.
 const MaxNameRunes = 100
 
+// ContainsControlOrInvisible reports a control, format, or line/paragraph
+// separator character that would break a single-line model-facing text.
+func ContainsControlOrInvisible(text string) bool {
+	for _, r := range text {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckName applies the display-name rule. It returns the name trimmed
 // and in NFC, and a message when it breaks the rule — too long, or
 // carrying a control, format or line-separator character; "" means the
@@ -25,11 +37,8 @@ func CheckName(name string) (normalized, problem string) {
 	if utf8.RuneCountInString(normalized) > MaxNameRunes {
 		return normalized, fmt.Sprintf("Name is limited to %d characters", MaxNameRunes)
 	}
-	for _, r := range normalized {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
-			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
-			return normalized, "Name cannot contain control or invisible characters"
-		}
+	if ContainsControlOrInvisible(normalized) {
+		return normalized, "Name cannot contain control or invisible characters"
 	}
 	return normalized, ""
 }

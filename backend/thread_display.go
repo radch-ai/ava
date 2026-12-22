@@ -26,7 +26,7 @@ func displayRows(drafts []ThreadMessageDraft, ids []string, stamps []int64, runC
 	var rows []apitypes.ThreadMessage
 	for i, m := range drafts {
 		if m.Message == nil {
-			display, err := threadpage.DisplayRow(ids[i], m.RunID, nil, m.ErrorText, stamps[i], false)
+			display, err := threadpage.DisplayRow(ids[i], m.RunID, nil, m.ErrorText, stamps[i], false, false)
 			if err != nil {
 				return nil, fmt.Errorf("draft %d: %w", i, err)
 			}
@@ -49,7 +49,7 @@ func displayRows(drafts []ThreadMessageDraft, ids []string, stamps []int64, runC
 			rows = append(rows, threadpage.ToolItem(decl.ID, m.RunID, decl.CreatedAt, call, result, errText))
 			continue
 		}
-		display, err := threadpage.DisplayRow(ids[i], m.RunID, m.Message, "", stamps[i], m.IsSummary)
+		display, err := threadpage.DisplayRow(ids[i], m.RunID, m.Message, "", stamps[i], m.IsSummary, m.IsHost)
 		if err != nil {
 			return nil, fmt.Errorf("draft %d: %w", i, err)
 		}
@@ -67,12 +67,16 @@ type callSources struct {
 }
 
 // loadRunCalls loads one run's committed assistant messages — the call
-// declarations a tool outcome must find its id in. Scoped by run: ids
-// are item ids, unique per agent, and a mid-run rotation places one
-// run's rows across linked threads.
-func loadRunCalls(ctx context.Context, qtx *db.Queries, agentID, runID string) (*callSources, error) {
+// declarations a tool outcome must find its id in. Scoped by owner and
+// run: ids are item ids, unique per owner, and a mid-run rotation
+// places one run's rows across linked threads. The owner binds both
+// nullable owner columns, so a task's rows (NULL agent_id) resolve
+// like an agent's.
+func loadRunCalls(ctx context.Context, qtx *db.Queries, owner threadOwner, runID string) (*callSources, error) {
+	agentCol, taskCol := owner.cols()
 	rows, err := qtx.ListRunMessagePayloads(ctx, db.ListRunMessagePayloadsParams{
-		AgentID: agentID,
+		AgentID: agentCol,
+		TaskID:  taskCol,
 		RunID:   runID,
 	})
 	if err != nil {

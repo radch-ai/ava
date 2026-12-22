@@ -34,12 +34,49 @@ import (
 const (
 	ExtraToolError = threadpage.ExtraToolError
 	ExtraIsSummary = threadpage.ExtraIsSummary
+	// ExtraSubagentResult rides a host-written subagent result row.
+	ExtraSubagentResult = threadpage.ExtraSubagentResult
+	// ExtraParentInvocation rides a joined request's user row.
+	ExtraParentInvocation = threadpage.ExtraParentInvocation
+	// ExtraToolInvocation rides a subagent task tool-outcome row and names
+	// the invocation identity that produced it.
+	ExtraToolInvocation = "ava_tool_invocation"
 )
 
 // ErrUnknownAgent is the pointer resolve's answer for an agent that
 // does not exist — surfaced verbatim so callers can tell a missing
 // agent from a storage failure.
 var ErrUnknownAgent = errors.New("agent not found")
+
+// threadOwner names a conversation's owner: exactly one of an agent or
+// a subagent task. It is the one place the thread tables' nullable
+// owner columns are bound. Shared statements take both columns and
+// the unused owner is NULL, which never satisfies an equality
+// predicate; agent-only statements take the agent column alone, which
+// task rows (NULL agent_id) never match.
+type threadOwner struct {
+	agentID string
+	taskID  string
+}
+
+func agentOwner(agentID string) threadOwner { return threadOwner{agentID: agentID} }
+
+func taskOwner(taskID string) threadOwner { return threadOwner{taskID: taskID} }
+
+// cols renders the owner as the two owner columns of a shared
+// statement: the owner's column set, the other NULL.
+func (o threadOwner) cols() (agent, task sql.NullString) {
+	if o.taskID != "" {
+		return sql.NullString{}, sql.NullString{String: o.taskID, Valid: true}
+	}
+	return sql.NullString{String: o.agentID, Valid: true}, sql.NullString{}
+}
+
+// agentCol is the agent half alone, for an agent-only statement.
+func (o threadOwner) agentCol() sql.NullString {
+	agent, _ := o.cols()
+	return agent
+}
 
 // ThreadMessageDraft is a message queued for the thread. An empty ID
 // has the sink mint one; a supplied ID (terminal error rows, so the
@@ -55,6 +92,9 @@ type ThreadMessageDraft struct {
 	// IsSummary marks the seeded summary of a compaction successor;
 	// only the compaction rotations set it.
 	IsSummary bool
+	// IsHost marks a host-written subagent result row: the message must
+	// be a user message carrying Extra[ExtraSubagentResult].
+	IsHost bool
 }
 
 // AgentThread is one execution thread's replay answer: the thread's
@@ -92,7 +132,7 @@ func (s *RunService) ActiveThreadID(ctx context.Context, agentID string) (string
 // reassembled: what the model wrote is what the model reads back.
 func (s *RunService) GetAgentThread(ctx context.Context, agentID, threadID string) (AgentThread, error) {
 	proto, err := s.queries.GetThreadProviderProtocol(ctx, db.GetThreadProviderProtocolParams{
-		AgentID: agentID,
+		AgentID: agentOwner(agentID).agentCol(),
 		ID:      threadID,
 	})
 	if errors.Is(err, sql.ErrNoRows) {
@@ -107,7 +147,8 @@ func (s *RunService) GetAgentThread(ctx context.Context, agentID, threadID strin
 	}
 	rows, err := s.queries.ListActiveThreadRows(ctx, db.ListActiveThreadRowsParams{
 		ID:       agentID,
-		AgentID:  agentID,
+		AgentID:  agentOwner(agentID).agentCol(),
+		TaskID:   sql.NullString{},
 		ThreadID: threadID,
 	})
 	if err != nil {

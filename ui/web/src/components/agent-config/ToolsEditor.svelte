@@ -8,27 +8,37 @@
 		CollapsibleTrigger
 	} from '#components/ui/collapsible'
 	import { Switch } from '#components/ui/switch'
-	import {
-		getAgentTools,
-		toggleAgentMcp,
-		toggleAgentTool
-	} from '#lib/services/agent/config'
 	import { FIELD_CONFIGS } from '#lib/types/agent'
-	import type { AgentMcpPreference, AgentTool } from '#lib/types/tool'
+	import type {
+		AgentMcpPreference,
+		AgentTool,
+		ToolOwnerOperations
+	} from '#lib/types/tool'
 	import { errorMessage } from '#lib/utils/errors'
 	import { createToggleQueue } from '#lib/utils/toggle-queue.svelte'
 	import { resolve } from '$app/paths'
 	import ConfigTextField from './ConfigTextField.svelte'
 
-	// Undefined agentId = the agent is not created yet (the new-agent
-	// page): the list has nothing to fetch, only the placeholder.
+	// Undefined ownerId = the owner is not created yet (the creation
+	// pages): the list has nothing to fetch, only the placeholder.
+	// operations is the owner-bound transport: the panel renders the
+	// same listing, gates and live writes for an agent or a subagent.
 	interface Props {
-		agentId?: string
+		ownerId?: string
+		/** What the owner is called in the create-first placeholder */
+		ownerNoun?: string
+		operations: ToolOwnerOperations
 		value: string
 		onchange: (value: string) => void
 	}
 
-	let { agentId, value, onchange }: Props = $props()
+	let {
+		ownerId,
+		ownerNoun = 'agent',
+		operations,
+		value,
+		onchange
+	}: Props = $props()
 
 	// The tool list refetches on every panel open: global switches and
 	// server state change on the Plugins page, so a cache would need
@@ -40,7 +50,7 @@
 	let servers = $state<AgentMcpPreference[]>([])
 	let isLoading = $state(false)
 	let loadError = $state<string | null>(null)
-	let fetchAgent: string | undefined
+	let fetchOwner: string | undefined
 
 	// Where a global blocker is managed: the entity's own Plugins page —
 	// a server's page owns its switch and tools, a built-in's page owns
@@ -71,24 +81,25 @@
 	}
 
 	$effect(() => {
-		const id = agentId
-		fetchAgent = id
+		const id = ownerId
+		fetchOwner = id
 		tools = []
 		servers = []
 		loadError = null
 		if (!id) return
 		isLoading = true
-		getAgentTools(id)
+		operations
+			.getTools(id)
 			.then((listing) => {
-				if (fetchAgent !== id) return
+				if (fetchOwner !== id) return
 				adoptListing(listing.tools, listing.servers)
 			})
 			.catch((error: unknown) => {
-				if (fetchAgent !== id) return
+				if (fetchOwner !== id) return
 				loadError = errorMessage(error, 'Failed to load tools')
 			})
 			.finally(() => {
-				if (fetchAgent === id) isLoading = false
+				if (fetchOwner === id) isLoading = false
 			})
 	})
 
@@ -103,13 +114,13 @@
 
 	const queue = createToggleQueue<AgentTool>({
 		apply: async (tool, enabled) => {
-			if (!agentId) return !tool.locallyDisabled
-			const id = agentId
-			const listing = await toggleAgentTool(id, tool.id, { enabled })
+			if (!ownerId) return !tool.locallyDisabled
+			const id = ownerId
+			const listing = await operations.toggleTool(id, tool.id, { enabled })
 			const row = listing.tools.find((item) => item.id === tool.id) ?? tool
 			// The response is the refreshed listing: adopt it so every row —
 			// not just this one — matches the server's truth.
-			if (fetchAgent === id) adoptListing(listing.tools, listing.servers)
+			if (fetchOwner === id) adoptListing(listing.tools, listing.servers)
 			return !row.locallyDisabled
 		},
 		persisted: (tool) => saved.get(tool.id) ?? !tool.locallyDisabled,
@@ -128,10 +139,12 @@
 		server: AgentMcpPreference
 	}>({
 		apply: async ({ server }, enabled) => {
-			if (!agentId) return false
-			const id = agentId
-			const listing = await toggleAgentMcp(id, server.serverId, { enabled })
-			if (fetchAgent !== id) return enabled
+			if (!ownerId) return false
+			const id = ownerId
+			const listing = await operations.toggleMcp(id, server.serverId, {
+				enabled
+			})
+			if (fetchOwner !== id) return enabled
 			adoptListing(listing.tools, listing.servers)
 			const confirmed = listing.servers.find(
 				(gate) => gate.serverId === server.serverId
@@ -357,9 +370,9 @@
 <div class="space-y-6">
 	<ConfigTextField {value} config={FIELD_CONFIGS.toolsContext} {onchange} />
 
-	{#if agentId === undefined}
+	{#if ownerId === undefined}
 		<p class="text-muted-foreground text-sm">
-			Create the agent first, then manage tools
+			Create the {ownerNoun} first, then manage tools
 		</p>
 	{:else if isLoading}
 		<p class="text-muted-foreground text-sm">Loading tools…</p>

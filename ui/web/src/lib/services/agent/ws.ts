@@ -28,6 +28,8 @@ import {
 	EventTypeMessageChunk,
 	EventTypeQueueResult,
 	EventTypeQueueState,
+	EventTypeSubagentTaskEnded,
+	EventTypeSubagentTaskStarted,
 	EventTypeSyncBatch,
 	EventTypeSyncReady,
 	EventTypeSyncSnapshot,
@@ -38,6 +40,9 @@ import {
 	type QueueResultEvent,
 	type QueueStateEvent,
 	type SendNowMessage,
+	type StopSubagentTaskMessage,
+	type SubagentTaskEndedEvent,
+	type SubagentTaskStartedEvent,
 	type SyncMessage,
 	type SyncReadyEvent,
 	type SyncSnapshotEvent
@@ -58,6 +63,8 @@ export type AgentSocketEvent =
 	| { type: 'sync_batch'; data: LifecycleBatchEvent }
 	| { type: 'sync_ready'; data: SyncReadyEvent }
 	| { type: 'lifecycle'; data: LifecycleBatchEvent }
+	| { type: 'subagent_task_started'; data: SubagentTaskStartedEvent }
+	| { type: 'subagent_task_ended'; data: SubagentTaskEndedEvent }
 
 /** Frames the socket consumes itself: the connected greeting drives
  * the handshake, and queue acks settle their request-correlated
@@ -78,6 +85,10 @@ type ClientMessage =
 	| (Envelope & { type: 'edit_update'; data: EditUpdateMessage })
 	| (Envelope & { type: 'sync'; data: SyncMessage })
 	| (Envelope & { type: 'interrupt' })
+	| (Envelope & {
+			type: 'stop_subagent_task'
+			data: StopSubagentTaskMessage
+	  })
 
 /** Connection state the owning surface renders. `live` is declared by the
  * gateway's sync_ready, never by the TCP handshake: until then the socket
@@ -129,6 +140,9 @@ export interface AgentSocket {
 	): Promise<QueueOperation>
 	/** Cancels the active run; the lane broadcasts its end. */
 	sendInterrupt(): void
+	/** Stops one running child turn; its task row records the stop and
+	 * no report follows. */
+	sendStopSubagent(executionId: string): void
 	close(): void
 }
 
@@ -154,7 +168,9 @@ const KNOWN_TYPES: Record<string, true> = {
 	[EventTypeSyncSnapshot]: true,
 	[EventTypeSyncBatch]: true,
 	[EventTypeSyncReady]: true,
-	[EventTypeLifecycle]: true
+	[EventTypeLifecycle]: true,
+	[EventTypeSubagentTaskStarted]: true,
+	[EventTypeSubagentTaskEnded]: true
 }
 
 /** Frame types already reported as unknown: one debug line each, not one
@@ -513,6 +529,16 @@ export function createAgentSocket(
 				return
 			}
 			sendFrame({ type: 'interrupt', agent_id: agentId })
+		},
+		sendStopSubagent(executionId: string) {
+			if (state !== 'live') {
+				return
+			}
+			sendFrame({
+				type: 'stop_subagent_task',
+				agent_id: agentId,
+				data: { execution_id: executionId }
+			})
 		},
 
 		/** Terminal: a closed socket never reopens — the page owns a

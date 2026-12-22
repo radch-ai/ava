@@ -43,6 +43,7 @@ export type {
 	ThreadMessage,
 	ThreadPage,
 	ThreadRole,
+	ThreadSubagentResult,
 	ThreadTool
 } from '#lib/types/gen/apitypes.gen'
 
@@ -55,7 +56,10 @@ import type {
 	SubagentIdentity as GenSubagentIdentity,
 	SubagentWithMembership as GenSubagentWithMembership,
 	HeartbeatConfig,
+	ModelEntry,
 	SoulConfig,
+	SubagentEditableFields,
+	ThreadSubagentResult,
 	ThreadTool
 } from '#lib/types/gen/apitypes.gen'
 
@@ -78,6 +82,23 @@ export interface ThreadItem {
 	/** Marks a compaction successor's seeded summary row: rendered
 	 * collapsed behind its boundary, never as prose. */
 	isSummary?: boolean
+	/** Host-written rows: a subagent result message, rendered as a
+	 * card, never as a user bubble. */
+	isHost?: boolean
+	/** Host rows only: the child task the report row names. */
+	subagentResult?: ThreadSubagentResult
+}
+
+/**
+ * One running subagent task as the pill and the Stop drawer render it,
+ * mapped from the gateway's subagent_task_started event.
+ */
+export interface RunningSubagent {
+	executionId: string
+	subagentId: string
+	subagentName: string
+	initialPrompt: string
+	model: string
 }
 
 /**
@@ -162,9 +183,29 @@ export interface GetAgentSubagentsResponse {
 export type SubagentConfig = Required<
 	Pick<
 		GenSubagentConfigWithIdentity['SubagentConfig']['SubagentEditableFields'],
-		'soul' | 'operatingInstructions' | 'toolsContext'
+		| 'callingAgentDescription'
+		| 'soul'
+		| 'operatingInstructions'
+		| 'toolsContext'
 	>
->
+> & {
+	/** Stored explicit override; null inherits the invoking agent's
+	 * model. The wire always states it — tygo types the pointer as an
+	 * optional property, so the shape is narrowed here. */
+	model: ModelEntry | null
+}
+
+/**
+ * The PATCH body: every editable field is optional. model is widened to
+ * accept null (clear the override) — tygo drops the null from the
+ * generated pointer type.
+ */
+export type SubagentConfigPatch = Omit<
+	Partial<SubagentEditableFields>,
+	'model'
+> & {
+	model?: ModelEntry | null
+}
 
 /**
  * Identity (id, name, icon) plus every SubagentConfig field at one
@@ -186,6 +227,11 @@ export type AnyAgentConfig = Pick<AgentIdentity, 'name' | 'icon'> & {
 	soul: SoulConfig
 	operatingInstructions: string
 	toolsContext: string
+	/** Subagent-only caller-facing routing text ("When to call this subagent"). */
+	callingAgentDescription?: string
+	/** Subagent-only model override; null inherits the invoking
+	 * agent's model. */
+	model?: ModelEntry | null
 	/** Agent-only; absent on subagent configurations. */
 	userContext?: string
 	/** Agents with a heartbeat row; absent on subagents. */
@@ -244,6 +290,12 @@ export const FIELD_CONFIGS: Record<string, FieldConfig> = {
 		description: 'Icon for this agent',
 		placeholder: ''
 	},
+	callingAgentDescription: {
+		label: 'Calling agents',
+		description:
+			'Agents decide whether to call this subagent from the text below, and it runs on the model chosen here.',
+		placeholder: 'E.g., "Research unfamiliar topics and return cited findings."'
+	},
 	soul: {
 		label: 'Soul',
 		description: "Define the agent's personality and identity",
@@ -297,9 +349,11 @@ export const AGENT_FIELDS = [
 export const SUBAGENT_FIELDS = [
 	'name',
 	'icon',
+	'callingAgentDescription',
 	'soul',
 	'operatingInstructions',
-	'toolsContext'
+	'toolsContext',
+	'model'
 ] as const
 
 /**
@@ -371,9 +425,11 @@ export function createDefaultSubagentConfig(): SubagentConfig &
 	return {
 		name: '',
 		icon: getRandomIcon(),
+		callingAgentDescription: '',
 		soul: createDefaultSoulConfig(),
 		operatingInstructions: '',
-		toolsContext: ''
+		toolsContext: '',
+		model: null
 	}
 }
 

@@ -72,7 +72,8 @@ func CreateAgent(sqlDB *sql.DB, queries *db.Queries) api.Handler {
 		}
 		if err := qtx.InsertThread(r.Context(), db.InsertThreadParams{
 			ID:      threadID,
-			AgentID: id,
+			AgentID: sql.NullString{String: id, Valid: true},
+			TaskID:  sql.NullString{},
 			// The initial thread has no predecessor: it is the
 			// start of the agent's display chain.
 			PreviousThreadID: sql.NullString{},

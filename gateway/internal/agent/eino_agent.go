@@ -17,13 +17,15 @@ import (
 // useful work.
 const maxTurnsPerRun = 100
 
-// buildEinoAgent wraps the provider bridge in the typed agent runtime.
-// The instruction carries the agent's persona as the system prompt; an
-// empty one runs the submitted content alone. Non-empty tools arm
-// the ReAct loop; an empty list rides the plain answer path. A call to
-// a tool the run does not offer goes to unknownTool instead of failing
-// the run. Handlers ride the native model/tool lifecycle — the run
-// recorder's assistant-group capture runs before tool dispatch.
+// buildEinoAgent wraps the provider bridge in the typed agent runtime —
+// the one builder both entrypoints use: the user lane and the child
+// entry (subagent_child.go). The instruction carries the agent's persona
+// as the system prompt; an empty one runs the submitted content alone.
+// Non-empty tools arm the ReAct loop; an empty list rides the plain
+// answer path. A call to a tool the run does not offer goes to
+// unknownTool instead of failing the run. Handlers ride the native
+// model/tool lifecycle — the run recorder's assistant-group capture
+// runs before tool dispatch.
 func buildEinoAgent(ctx context.Context, agentID, instruction string, bridge model.BaseModel[*schema.AgenticMessage], tools []tool.BaseTool, unknownTool func(ctx context.Context, name, input string) (string, error), handlers []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]) (*adk.TypedChatModelAgent[*schema.AgenticMessage], error) {
 	if agentID == "" {
 		return nil, errors.New("agentID cannot be empty")
@@ -49,9 +51,9 @@ func buildEinoAgent(ctx context.Context, agentID, instruction string, bridge mod
 	})
 }
 
-// buildEinoRunner creates a run's runner with streaming on: the
-// answer arrives as an agentic message stream the lane relays chunk by
-// chunk.
+// buildEinoRunner creates a run's runner with streaming on: the answer
+// arrives as an agentic message stream — the lane relays it chunk by
+// chunk, the child entry materializes it at settlement.
 func buildEinoRunner(ctx context.Context, agent *adk.TypedChatModelAgent[*schema.AgenticMessage]) (*adk.TypedRunner[*schema.AgenticMessage], error) {
 	if agent == nil {
 		return nil, errors.New("agent cannot be nil")

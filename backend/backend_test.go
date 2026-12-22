@@ -157,6 +157,56 @@ func TestNewRejectsInvalidOAuthConfig(t *testing.T) {
 	}
 }
 
+// The subagent tool surface is mounted with its own owner adapter: a
+// live read/write answers for a subagent, and the agent route for the
+// same textual id stays a separate namespace.
+func TestSubagentToolRoutes(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	handler, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
+	if err != nil {
+		t.Fatalf("backend.New: %v", err)
+	}
+	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
+		ID: "librarian", Name: "Librarian", Icon: "globe",
+		CallingAgentDescription: "finds sources",
+		SoulPersonality:         "patient", SoulIdentity: "shelves",
+		OperatingInstructions: "cite", ToolsContext: "card",
+	})
+	tools, err := db.New(sqlDB).ListBuiltinToolRefs(t.Context())
+	if err != nil || len(tools) == 0 {
+		t.Fatalf("list tools: %v (%d rows)", err, len(tools))
+	}
+	toolID := tools[0].ID
+	githubID := testdb.SeedMcpServer(t, sqlDB, "github", "https://github.example/mcp")
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return rec
+	}
+
+	if rec := do(http.MethodGet, "/subagent/librarian/tools", ""); rec.Code != http.StatusOK {
+		t.Errorf("GET subagent tools = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPatch, "/subagent/librarian/tools/"+toolID, `{"enabled":false}`); rec.Code != http.StatusOK {
+		t.Errorf("PATCH subagent tool = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	// The write is durable on the same route, and the gate route is
+	// bound to the subagent adapter too.
+	if rec := do(http.MethodGet, "/subagent/librarian/tools", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"locallyDisabled":true`) {
+		t.Errorf("GET after PATCH = %d, want 200 carrying the opt-out: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPatch, "/subagent/librarian/mcp/"+githubID, `{"enabled":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"agentEnabled":true`) {
+		t.Errorf("PATCH subagent mcp gate = %d, want 200 with the gate on: %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodGet, "/subagent/ghost/tools", ""); rec.Code != http.StatusNotFound {
+		t.Errorf("GET ghost subagent tools = %d, want 404", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/agent/librarian/tools", ""); rec.Code != http.StatusNotFound {
+		t.Errorf("GET same-id agent tools = %d, want 404 (separate namespace)", rec.Code)
+	}
+}
+
 // Boot checks exactly one thing: the master key unwraps the stored
 // keyset. No envelope walk runs — a tampered entry fails its own read,
 // not the plane.

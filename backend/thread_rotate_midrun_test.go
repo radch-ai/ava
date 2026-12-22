@@ -25,7 +25,7 @@ func midRunItem(t *testing.T, runs *backend.RunService, agent, itemID string) {
 	if _, err := runs.AcceptItem(ctx, agent, itemID, "run the research", "prompt", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, itemID, nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, itemID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runs.AppendItemMessages(ctx, agent, itemID, []backend.ThreadMessageDraft{
@@ -280,7 +280,7 @@ func TestRotateThreadMidRunGuards(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "item-2", "plain", "prompt", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "item-2", nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "item-2", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.RotateThreadMidRun(ctx, agent, "item-2", "s", backend.RetainLatestBatch); err == nil {
@@ -291,7 +291,7 @@ func TestRotateThreadMidRunGuards(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "compact-1", "", "compact", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "compact-1", nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "compact-1", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := runs.RotateThreadMidRun(ctx, agent, "compact-1", "s", backend.RetainCurrentRun); err == nil {
@@ -350,5 +350,42 @@ func assertNothingRotated(t *testing.T, sqlDB *sql.DB, agent string) {
 	if n := countRows(t, sqlDB,
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND is_summary = 1`, agent); n != 0 {
 		t.Fatalf("summary rows = %d, want none", n)
+	}
+}
+
+// A host-started run is a parent run too: its item rotates mid-run and
+// the refresh event carries the host kind.
+func TestRotateThreadMidRunAcceptsHostItem(t *testing.T) {
+	runs, _ := journalService(t)
+	ctx := context.Background()
+	const agent, item = "research", "host-1"
+	if _, err := runs.AcceptItem(ctx, agent, item, "subagent results: Researcher", "host", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runs.StartHostItem(ctx, agent, item, nil, backend.HostResultDrafts(item, []backend.SubagentTaskResult{{
+		ExecutionID: "exec-1", RunNo: 1, Subagent: "Researcher", Status: "completed", Body: "report",
+	}}), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{
+		groupDraft(t, item, "turn one", callDecl("c1", "fetch")),
+		toolDraft(t, item, "c1", "fetch", `{}`, "one a", nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	successor, batch, err := runs.RotateThreadMidRun(ctx, agent, item, "host mid-run summary", backend.RetainLatestBatch)
+	if err != nil {
+		t.Fatalf("rotate host item mid-run: %v", err)
+	}
+	if successor == nil || successor.ID == "" {
+		t.Fatal("no successor thread")
+	}
+	if len(batch.Events) != 1 {
+		t.Fatalf("batch events = %d, want the single conversation_refresh", len(batch.Events))
+	}
+	ev := batch.Events[0]
+	if ev.Kind != apitypes.LifecycleConversationRefresh || ev.ItemID != item ||
+		ev.ItemKind != "host" || ev.ThreadID != successor.ID {
+		t.Errorf("conversation_refresh = %+v, want the host item's refresh", ev)
 	}
 }

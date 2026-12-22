@@ -2022,3 +2022,29 @@ func TestSyncReplayFailureAnswersAndCloses(t *testing.T) {
 		t.Fatal("the connection must close after a sync failure")
 	}
 }
+
+// TestStopSubagentTaskFrameKeepsTheSocketOpen: a synchronized socket's
+// stop_subagent_task frame for an unknown execution id — or a malformed
+// payload — is answered by nothing and closes nothing; the socket goes
+// on serving its own frames.
+func TestStopSubagentTaskFrameKeepsTheSocketOpen(t *testing.T) {
+	s := newJournalStack(t, "_superagent")
+	g := dialGatewayOver(t, s, &gateway.Config{GetAgentThread: s.runs.GetAgentThread})
+	conn := g.dial(t)
+	syncConn(t, conn, "_superagent")
+
+	writeFrame(t, conn, map[string]any{
+		"type": "stop_subagent_task", "agent_id": "_superagent",
+		"data": map[string]any{"execution_id": "nope"},
+	})
+	writeFrame(t, conn, map[string]any{
+		"type": "stop_subagent_task", "agent_id": "_superagent",
+		"data": map[string]any{"execution_id": 7},
+	})
+
+	itemID := sendPrompt(t, conn, "_superagent", "r1", "hello", nil)
+	errEv := readErrorEvent(t, conn)
+	if errEv.RunID != itemID {
+		t.Fatalf("error frame run id = %q, want the submitted item %q", errEv.RunID, itemID)
+	}
+}

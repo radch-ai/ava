@@ -44,6 +44,24 @@ type UserAgentManagerOptions struct {
 	GetAgentThread AgentThreadSource
 	// Memory is the conversation-memory seam; nil means off.
 	Memory MemorySeam
+	// Subagents lists the subagents each run offers to its task tool;
+	// bound by the gateway at boot. nil offers none.
+	Subagents AgentSubagentsSource
+	// SubagentRuntime resolves a subagent's runtime on its first call in
+	// a run; required when Subagents is bound.
+	SubagentRuntime SubagentRuntimeSource
+	// Tasks is the child entry's durable half; required when Subagents
+	// is bound.
+	Tasks TaskStore
+	// SubagentConcurrency caps live subagent children per agent;
+	// zero selects DefaultSubagentConcurrency.
+	SubagentConcurrency int
+	// SubagentWake is the idle window that collects reports into one
+	// host item; zero selects one second.
+	SubagentWake time.Duration
+	// SubagentWaitCap caps one wait call's block; zero selects
+	// DefaultWaitCap.
+	SubagentWaitCap time.Duration
 }
 
 // UserAgentManager manages per-agent queue states with thread-safe
@@ -57,14 +75,21 @@ type UserAgentManager struct {
 	// or claim can escape the manager-level drain.
 	draining bool
 
-	logger         zerolog.Logger
-	resolveModel   ModelResolver
-	getAgentConfig AgentConfigSource
-	tools          AgentToolsFunc
-	activeThreadID ActiveThreadIDSource
-	getAgentThread AgentThreadSource
-	journal        LifecycleJournal
-	memory         MemorySeam
+	logger          zerolog.Logger
+	resolveModel    ModelResolver
+	getAgentConfig  AgentConfigSource
+	tools           AgentToolsFunc
+	activeThreadID  ActiveThreadIDSource
+	getAgentThread  AgentThreadSource
+	journal         LifecycleJournal
+	memory          MemorySeam
+	subagents       AgentSubagentsSource
+	subagentRuntime SubagentRuntimeSource
+	tasks           TaskStore
+	// registry is the one source of subagent task liveness, shared by
+	// every lane of every agent; waitCap bounds one wait call.
+	registry *taskRegistry
+	waitCap  time.Duration
 
 	// runs counts claimed runs across every lane; Drain waits on it.
 	runs sync.WaitGroup
@@ -79,15 +104,35 @@ func NewUserAgentManager(logger zerolog.Logger, opts *UserAgentManagerOptions) *
 		logger: logger,
 		states: make(map[string]*agentState),
 	}
+	var concurrency int
+	var wake time.Duration
 	if opts != nil {
 		m.resolveModel = opts.ResolveModel
 		m.getAgentConfig = opts.GetAgentConfig
 		m.tools = opts.Tools
 		m.activeThreadID = opts.ActiveThreadID
+		m.subagents = opts.Subagents
+		m.subagentRuntime = opts.SubagentRuntime
+		m.tasks = opts.Tasks
 		m.getAgentThread = opts.GetAgentThread
 		m.journal = opts.Journal
 		m.memory = opts.Memory
+		concurrency = opts.SubagentConcurrency
+		wake = opts.SubagentWake
+		m.waitCap = opts.SubagentWaitCap
 	}
+	m.registry = newTaskRegistry(concurrency, RegistryHooks{
+		Wake: wake,
+		// The manager's Submit admission records the host item under the
+		// registry's item id.
+		Submit: func(agentID, itemID, label string) error {
+			return m.Submit(agentID, itemID, label, nil, wstypes.QueueItemKindHost)
+		},
+		Signal: func(agentID string, started bool, view SubagentTaskView) {
+			m.signalSubagentTask(agentID, started, view)
+		},
+	})
+	m.registry.logger = m.logger
 	m.rootCtx, m.rootCancel = context.WithCancel(context.Background())
 	return m
 }
@@ -132,16 +177,21 @@ func (m *UserAgentManager) ensureWorker(s *agentState) {
 // newWorker builds and starts a worker; caller holds workerMu.
 func (m *UserAgentManager) newWorker(s *agentState) *UserAgent {
 	return newUserAgent(UserAgentOptions{
-		State:          s,
-		ResolveModel:   m.resolveModel,
-		GetAgentConfig: m.getAgentConfig,
-		Tools:          m.tools,
-		ActiveThreadID: m.activeThreadID,
-		GetAgentThread: m.getAgentThread,
-		Journal:        m.journal,
-		Memory:         m.memory,
-		Logger:         m.logger,
-		OnExit:         func(w *UserAgent) { m.workerExited(s, w) },
+		State:           s,
+		ResolveModel:    m.resolveModel,
+		GetAgentConfig:  m.getAgentConfig,
+		Tools:           m.tools,
+		ActiveThreadID:  m.activeThreadID,
+		GetAgentThread:  m.getAgentThread,
+		Journal:         m.journal,
+		Memory:          m.memory,
+		Logger:          m.logger,
+		OnExit:          func(w *UserAgent) { m.workerExited(s, w) },
+		Subagents:       m.subagents,
+		SubagentRuntime: m.subagentRuntime,
+		Tasks:           m.tasks,
+		Registry:        m.registry,
+		WaitCap:         m.waitCap,
 	})
 }
 
@@ -303,9 +353,88 @@ func (m *UserAgentManager) HandOff(ctx context.Context, agentID, connID string, 
 			Prefix: prefix,
 		},
 	}
-	s.conns.AddWithBacklog(connID, conn, func() []any { return []any{ready} })
+	s.conns.AddWithBacklog(connID, conn, func() []any {
+		backlog := []any{ready}
+		// A socket syncing while children run gets one started event per
+		// running turn: the running pill survives a reload.
+		for _, child := range m.registry.Running(agentID) {
+			backlog = append(backlog, wstypes.Event{
+				Type:    wstypes.EventTypeSubagentTaskStarted,
+				AgentID: agentID,
+				Data:    subagentTaskStartedEvent(viewOf(child)),
+			})
+		}
+		return backlog
+	})
 	s.snapMu.Unlock()
 	return true, head, nil
+}
+
+// DeliverPendingSubagentResults is the boot check's second branch:
+// every subagent task run whose work ended but whose outcome was never
+// handed over is submitted to its parent agent as one host item, with
+// no idle window. Call it once after the manager is built; on error the
+// rows stay running (with finished_ms set) and the next restart tries
+// again.
+func (m *UserAgentManager) DeliverPendingSubagentResults(ctx context.Context) error {
+	if m.tasks == nil {
+		return nil
+	}
+	pending, err := m.tasks.PendingSubagentTaskResults(ctx)
+	if err != nil {
+		return err
+	}
+	order := make([]string, 0)
+	byAgent := make(map[string][]backend.SubagentTaskResult)
+	for _, result := range pending {
+		if _, seen := byAgent[result.ParentAgentID]; !seen {
+			order = append(order, result.ParentAgentID)
+		}
+		byAgent[result.ParentAgentID] = append(byAgent[result.ParentAgentID], result)
+	}
+	var firstErr error
+	for _, agentID := range order {
+		if err := m.registry.DeliverBoot(agentID, byAgent[agentID]); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// StopSubagentTask is the user's stop for one running child turn: the
+// turn ends as stopped with reason "stopped by user" and no report
+// follows. False when the task has no running turn.
+func (m *UserAgentManager) StopSubagentTask(agentID, executionID string) bool {
+	return m.registry.Stop(agentID, executionID, taskStoppedByUser)
+}
+
+// signalSubagentTask tells the agent's subscribers one child turn
+// started or ended; no state or no subscribers is a no-op.
+func (m *UserAgentManager) signalSubagentTask(agentID string, started bool, view SubagentTaskView) {
+	s, ok := m.peek(agentID)
+	if !ok {
+		return
+	}
+	ev := wstypes.Event{AgentID: agentID}
+	if started {
+		ev.Type = wstypes.EventTypeSubagentTaskStarted
+		ev.Data = subagentTaskStartedEvent(view)
+	} else {
+		ev.Type = wstypes.EventTypeSubagentTaskEnded
+		ev.Data = wstypes.SubagentTaskEndedEvent{ExecutionID: view.ExecutionID}
+	}
+	_ = s.conns.WriteJSON(context.Background(), ev)
+}
+
+// subagentTaskStartedEvent maps one registry view onto the wire event.
+func subagentTaskStartedEvent(view SubagentTaskView) wstypes.SubagentTaskStartedEvent {
+	return wstypes.SubagentTaskStartedEvent{
+		ExecutionID:   view.ExecutionID,
+		SubagentID:    view.SubagentID,
+		SubagentName:  view.SubagentName,
+		InitialPrompt: view.Prompt,
+		Model:         view.Model,
+	}
 }
 
 // peek returns the agent's queue state without creating one; false
@@ -358,9 +487,10 @@ func (m *UserAgentManager) Drain(timeout time.Duration) {
 	for _, s := range states {
 		s.interruptActive()
 	}
+	m.registry.BeginDrain()
 	// Wait for any admission already inside the publication boundary so
 	// it cannot commit after Drain returns, and for every interrupted
-	// run to settle, under the same bounded timeout.
+	// run and detached child to settle, under the same bounded timeout.
 	beginDrained := make(chan struct{})
 	go func() {
 		for _, s := range states {
@@ -371,6 +501,7 @@ func (m *UserAgentManager) Drain(timeout time.Duration) {
 	settled := make(chan struct{})
 	go func() {
 		m.runs.Wait()
+		m.registry.WaitChildren()
 		close(settled)
 	}()
 	timer := time.NewTimer(timeout)

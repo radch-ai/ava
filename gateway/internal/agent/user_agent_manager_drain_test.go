@@ -16,6 +16,7 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
+	"github.com/radch-ai/ava/utils/testprovider"
 	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
@@ -56,6 +57,30 @@ func TestDrainInterruptsAndSettlesRuns(t *testing.T) {
 	require.Equal(t, itemID, rows[1].RunID)
 
 	require.False(t, agent.LaneStatus(mgr, "agent-drain").Working)
+}
+
+// Drain cancels detached subagent children and waits for them to settle
+// before returning, so storage never closes under a live child turn.
+func TestDrainStopsAndWaitsForDetachedChildren(t *testing.T) {
+	child := newChildFixture()
+	st := newSubagentStack(t, child,
+		[]testprovider.Reply{
+			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiAnswer("started it"),
+		},
+		[]testprovider.Reply{parked()})
+	itemID, answer := st.run(t, "agent-drainchild", "conn-1", "go")
+	require.Equal(t, "started it", answer)
+	executionID := taskID(t, st, itemID)
+	waitForRequests(t, st.child, 1)
+
+	st.mgr.Drain(2 * time.Second)
+
+	require.Equal(t, "stopped|gateway shutting down", scalar(t, st.sqlDB,
+		`SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE execution_id = ?`, executionID),
+		"the child settled before Drain returned")
+	require.Zero(t, rowCount(t, st.sqlDB,
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND state = 'running'`, executionID))
 }
 
 // Drain ends the queue for good: a drained worker exits with the

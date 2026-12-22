@@ -97,6 +97,7 @@ func SetAgentSubagentEnabled(queries *db.Queries) api.Handler {
 }
 
 // maxAgentBodyBytes caps every write body the agent endpoints decode —
-// create, config, heartbeat, cron jobs, tools, the MCP gate and
-// membership — at the providers' 1 MiB.
+// create, config, heartbeat, cron jobs and membership — at the
+// providers' 1 MiB. The tool and MCP-gate toggles cap in the shared
+// owner flow (api/toolowner.go).
 const maxAgentBodyBytes = 1 << 20

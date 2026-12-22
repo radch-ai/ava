@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { ConfigEditor } from '#components/agent-config'
+	import { SubagentConfigEditor } from '#components/agent-config'
 	import AgentIcon from '#components/agent-icons/index.svelte'
 	import {
 		UnsavedChangesGuards,
@@ -10,8 +10,8 @@
 		getChangedFields,
 		SUBAGENT_FIELDS,
 		type SubagentConfig,
+		type SubagentConfigPatch,
 		type SubagentConfigWithIdentity,
-		type SubagentEditableFields,
 		type SubagentIdentity
 	} from '#lib/types/agent'
 	import { invalidate } from '$app/navigation'
@@ -46,9 +46,13 @@
 		// Only changed fields ride the patch: the backend keeps absent
 		// fields' stored values — no heartbeat or cron call anywhere.
 		const changed = new Set(getChangedFields(config, original, SUBAGENT_FIELDS))
-		const patch: SubagentEditableFields = {}
+		const patch: SubagentConfigPatch = {}
 		if (changed.has('name')) patch.name = name
 		if (changed.has('icon')) patch.icon = config.icon
+		if (changed.has('callingAgentDescription')) {
+			patch.callingAgentDescription = config.callingAgentDescription
+		}
+		if (changed.has('model')) patch.model = config.model
 		if (changed.has('soul')) patch.soul = config.soul
 		if (changed.has('operatingInstructions'))
 			patch.operatingInstructions = config.operatingInstructions
@@ -86,11 +90,9 @@
 	{#key data.identity.id}
 		<div class="flex min-h-0 flex-1 gap-6">
 			<div class="min-w-0 flex-1 overflow-auto rounded-lg border">
-				<ConfigEditor
+				<SubagentConfigEditor
+					subagentId={data.identity.id}
 					configuration={original}
-					fields={SUBAGENT_FIELDS}
-					toolsEditor={false}
-					namePlaceholder="Enter subagent name..."
 					onSave={handleSave}
 					onCancel={handleCancel}
 					bind:hasChanges

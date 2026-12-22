@@ -10,20 +10,11 @@ vi.mock('#lib/services/subagent', () => ({
 	createSubagent: vi.fn(),
 	getSubagentConfig: vi.fn(),
 	getSubagents: vi.fn(),
+	getSubagentTools: vi.fn(),
 	updateSubagentConfig: vi.fn(),
-	deleteSubagent: vi.fn()
-}))
-
-// The editor's Tools panel imports these modules; the subagent form never
-// fetches agent tools, so the mocks only keep module init quiet.
-vi.mock('#lib/services/agent/config', () => ({
-	getAgentTools: vi.fn(),
-	toggleAgentMcp: vi.fn(),
-	toggleAgentTool: vi.fn(),
-	getCronJobs: vi.fn(),
-	createCronJob: vi.fn(),
-	updateCronJob: vi.fn(),
-	deleteCronJob: vi.fn()
+	deleteSubagent: vi.fn(),
+	toggleSubagentMcp: vi.fn(),
+	toggleSubagentTool: vi.fn()
 }))
 
 vi.mock('$app/navigation', () => ({
@@ -69,6 +60,9 @@ describe('New Subagent page', () => {
 			.element(page.getByRole('button', { name: /^name$/i }))
 			.toBeVisible()
 		await expect
+			.element(page.getByRole('button', { name: /calling agents/i }))
+			.toBeVisible()
+		await expect
 			.element(page.getByRole('button', { name: /soul/i }))
 			.toBeVisible()
 		await expect
@@ -84,6 +78,16 @@ describe('New Subagent page', () => {
 		).toBeNull()
 	})
 
+	it('shows the create-first placeholder before the subagent exists', async () => {
+		render(NewSubagentPage)
+
+		await page.getByRole('button', { name: /^Tools$/ }).click()
+		await expect
+			.element(page.getByText('Create the subagent first, then manage tools'))
+			.toBeVisible()
+		expect(subagentService.getSubagentTools).not.toHaveBeenCalled()
+	})
+
 	it('creates the subagent and navigates to its detail page', async () => {
 		const mockCreate = vi.mocked(subagentService.createSubagent)
 		mockCreate.mockResolvedValueOnce({
@@ -92,11 +96,19 @@ describe('New Subagent page', () => {
 		render(NewSubagentPage)
 
 		await page.getByLabelText(/name/i).fill('Research Bot')
+		await page.getByRole('button', { name: /calling agents/i }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Researches topics')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 
 		// The whole configuration is posted; the server mints the id.
 		expect(mockCreate).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'Research Bot' })
+			expect.objectContaining({
+				name: 'Research Bot',
+				callingAgentDescription: 'Researches topics',
+				model: null
+			})
 		)
 		// No heartbeat field rides the payload: subagents have none.
 		expect(mockCreate.mock.calls[0][0]).not.toHaveProperty('heartbeat')
@@ -118,6 +130,10 @@ describe('New Subagent page', () => {
 		render(NewSubagentPage)
 
 		await page.getByLabelText(/name/i).fill('   ')
+		await page.getByRole('button', { name: /calling agents/i }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Researches topics')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 
 		expect(subagentService.createSubagent).toHaveBeenCalledWith(
@@ -136,6 +152,10 @@ describe('New Subagent page', () => {
 		render(NewSubagentPage)
 
 		await page.getByLabelText(/name/i).fill('Librarian')
+		await page.getByRole('button', { name: /calling agents/i }).click()
+		await page
+			.getByPlaceholder(/research unfamiliar topics/i)
+			.fill('Researches topics')
 		await page.getByRole('button', { name: 'Create Subagent' }).click()
 
 		await expect

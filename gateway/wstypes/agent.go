@@ -14,6 +14,7 @@ const (
 	QueueItemKindNewThread = "new_thread"
 	QueueItemKindShake     = "shake"
 	QueueItemKindCompact   = "compact"
+	QueueItemKindHost      = "host"
 )
 
 // ModelRef is a prompt's model selection: the model id plus the
@@ -180,4 +181,27 @@ type ToolInvocationState struct {
 type LifecycleBatchEvent struct {
 	Cursor string            `json:"cursor"`
 	Events []json.RawMessage `json:"events"`
+}
+
+// SubagentTaskStartedEvent is the running pill's data for one live child
+// turn: its execution id, subagent identity and name, the turn's
+// initial prompt, and the resolved model.
+type SubagentTaskStartedEvent struct {
+	ExecutionID   string `json:"execution_id"`
+	SubagentID    string `json:"subagent_id"`
+	SubagentName  string `json:"subagent_name"`
+	InitialPrompt string `json:"initial_prompt"`
+	Model         string `json:"model"`
+}
+
+// SubagentTaskEndedEvent retires one pill entry: the turn settled (a
+// report, a failure, or a stop).
+type SubagentTaskEndedEvent struct {
+	ExecutionID string `json:"execution_id"`
+}
+
+// StopSubagentTaskMessage is the payload of a stop_subagent_task frame:
+// stop one running child turn of the bound agent.
+type StopSubagentTaskMessage struct {
+	ExecutionID string `json:"execution_id"`
 }

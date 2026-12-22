@@ -29,23 +29,59 @@ CREATE TABLE IF NOT EXISTS agents (
         DEFERRABLE INITIALLY DEFERRED
 );
 
--- One row per conversation boundary; the agent's active pointer
--- names one of these. created_at is DB-stamped epoch millis -- the
--- conversation-record convention (0009/0010), not agents' micros.
--- threads.agent_id is immediate: unknown agents fail at the thread
--- insert. The composite unique key is the FK parent for the pointer,
--- for thread_messages, and for the predecessor link, so a message or
--- a predecessor can never name another agent's thread.
+-- Subagents: reusable, non-conversational worker configurations --
+-- identity plus the prompt-text fields, one typed column each.
+--   - no thread of its own (a task's thread is task-owned), heartbeat,
+--     cron jobs, or user_context: subagents are configurations, not
+--     conversational agents
+--   - ids are UUIDs minted at creation; names are unique ignoring case
+--   - calling_agent_description is the caller-facing routing text (what
+--     this subagent does and when to invoke it), separate from the
+--     child-facing prompt columns
+--   - model/provider_id are the optional explicit override; both
+--     NULL means inherit the invoking agent's model. The pair is
+--     stored as two columns (the heartbeat convention) and the CHECK
+--     keeps it all-or-nothing. No provider FK: deleting a provider
+--     must not silently turn a stored override into inheritance.
+--   - timestamps are BIGINT micros since epoch, stamped by the
+--     database on insert (the agents convention, 0001)
+CREATE TABLE IF NOT EXISTS subagents (
+    id                     TEXT NOT NULL PRIMARY KEY,
+    name                   TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    icon                   TEXT NOT NULL,
+    calling_agent_description TEXT NOT NULL,
+    soul_personality       TEXT NOT NULL,
+    soul_identity          TEXT NOT NULL,
+    operating_instructions TEXT NOT NULL,
+    tools_context          TEXT NOT NULL,
+    model                  TEXT,
+    provider_id            TEXT,
+    created_at             BIGINT NOT NULL
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)),
+    CHECK ((model IS NULL) = (provider_id IS NULL))
+);
+
+-- One row per conversation boundary, owned by exactly one conversation
+-- owner: an agent (agent_id) or a subagent task (task_id, the
+-- subagent_tasks header below) -- never both, never neither. The
+-- owner's active pointer names one of these. created_at is DB-stamped
+-- epoch millis -- the conversation-record convention (0009/0010), not
+-- agents' micros. The owner id is immediate: an unknown owner fails at
+-- the thread insert. Each owner's composite unique key is the FK
+-- parent for that owner's pointer, messages, and predecessor link, so
+-- a message or a predecessor can never name another owner's thread.
 --   - previous_thread_id names the thread this one replaced: the
---     display chain that turns /new into a divider. NULL on the
---     agent's initial thread.
+--     display chain that turns /new into a divider. NULL on an
+--     owner's initial thread.
 --   - agent deletion still cascades in one statement: the cascade
 --     follows the child FKs (agent -> threads, agent -> messages),
 --     so parent and predecessor vanish together and the self-FK's
 --     no-action default is never evaluated against a surviving row.
+--     Task deletion cascades the same way over task_id.
 CREATE TABLE IF NOT EXISTS threads (
     id                  TEXT NOT NULL,
-    agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    agent_id            TEXT REFERENCES agents(id) ON DELETE CASCADE,
+    task_id             TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
     created_at          BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     previous_thread_id  TEXT,
@@ -62,9 +98,91 @@ CREATE TABLE IF NOT EXISTS threads (
     kind              TEXT NOT NULL DEFAULT 'new'
         CHECK (kind IN ('new', 'compact')),
     PRIMARY KEY (id),
+    CHECK ((agent_id IS NULL) <> (task_id IS NULL)),
     UNIQUE (agent_id, id),
-    FOREIGN KEY (agent_id, previous_thread_id) REFERENCES threads(agent_id, id)
+    UNIQUE (task_id, id),
+    FOREIGN KEY (agent_id, previous_thread_id) REFERENCES threads(agent_id, id),
+    FOREIGN KEY (task_id, previous_thread_id) REFERENCES threads(task_id, id)
 );
+
+-- Subagent task execution: the durable bookkeeping of one child task
+-- -- its header, each child run, and each tool invocation. The task's
+-- conversation lives in thread_messages under the task owner
+-- (threads.task_id); these rows never enter the agent lifecycle
+-- journal or sync feed. The block lives here, not in 0014:
+-- threads.task_id references the header, and SQLite refuses DML on a
+-- child table while an FK parent is missing (the superagent seed in
+-- 0006 inserts threads).
+--   - execution_id is the stable parent-visible reference; thread_id
+--     names the task's current thread (deferred, like the agent
+--     pointer: header and first thread land in one transaction)
+--   - parent_item_id / parent_invocation_id are plain references on
+--     purpose: parent queue-item pruning must never cascade away a
+--     retained child conversation. parent_agent_id does cascade.
+--   - subagent_id cascades too: deleting either the calling agent or
+--     the subagent removes the task and its private conversation.
+--     Both parents are defined here so the full FK graph exists
+--     during earlier seeds and the populated down stack.
+CREATE TABLE IF NOT EXISTS subagent_tasks (
+    execution_id         TEXT NOT NULL PRIMARY KEY,
+    parent_agent_id      TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    parent_item_id       TEXT NOT NULL,
+    parent_invocation_id TEXT NOT NULL,
+    subagent_id          TEXT NOT NULL REFERENCES subagents(id) ON DELETE CASCADE,
+    thread_id            TEXT NOT NULL,
+    created_ms           INTEGER NOT NULL,
+    FOREIGN KEY (execution_id, thread_id) REFERENCES threads(task_id, id)
+        DEFERRABLE INITIALLY DEFERRED
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagent_tasks_subagent
+    ON subagent_tasks (subagent_id);
+
+-- One child turn on a task: the request the parent supplied, the
+-- parent call that asked for it, and, once the child has finished, the
+-- final report it wrote.
+CREATE TABLE IF NOT EXISTS subagent_task_runs (
+    execution_id  TEXT NOT NULL REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+    run_no        INTEGER NOT NULL CHECK (run_no > 0),
+    state         TEXT NOT NULL CHECK (state IN
+                   ('running', 'completed', 'failed', 'stopped', 'interrupted')),
+    request       TEXT NOT NULL,
+    -- Which parent call asked for this run. Plain references, like the
+    -- header's, so parent queue-item pruning cannot erase the child
+    -- conversation.
+    parent_item_id       TEXT NOT NULL,
+    parent_invocation_id TEXT NOT NULL,
+    final_report  TEXT,
+    started_ms    INTEGER NOT NULL,
+    finished_ms   INTEGER,
+    reason        TEXT,
+    PRIMARY KEY (execution_id, run_no)
+);
+
+-- Tool-call bookkeeping: the intent row precedes dispatch, the
+-- outcome precedes the next model request. 'finished' with no
+-- recorded result is an outcome nobody observed.
+CREATE TABLE IF NOT EXISTS subagent_task_tool_invocations (
+    execution_id  TEXT NOT NULL,
+    run_no        INTEGER NOT NULL,
+    invocation_id TEXT NOT NULL,
+    call_id       TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    args          TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('open', 'finished')),
+    started_ms    INTEGER NOT NULL,
+    PRIMARY KEY (execution_id, invocation_id),
+    FOREIGN KEY (execution_id, run_no)
+        REFERENCES subagent_task_runs(execution_id, run_no) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagent_task_tool_invocations_run
+    ON subagent_task_tool_invocations (execution_id, run_no);
+
+-- The inspection scan's intent stream: ListSubagentTaskIntents' exact
+-- predicate and keyset order.
+CREATE INDEX IF NOT EXISTS idx_subagent_task_tool_invocations_scan
+    ON subagent_task_tool_invocations (execution_id, started_ms, invocation_id);
 
 -- User-installed MCP servers: the parent entity of kind='mcp' catalog
 -- rows. Ids are UUIDs minted at creation and never change while the
@@ -239,14 +357,19 @@ CREATE TABLE IF NOT EXISTS tool_audit_events (
     event TEXT NOT NULL CHECK (event IN (
         'admission', 'outcome', 'approval_change',
         'plaintext_exception', 'denial', 'redaction')),
+    -- One owner subject per row: an agent event names agent_id, a
+    -- subagent event names subagent_id. A subagent is never recorded
+    -- in agent_id, so equal textual ids stay distinguishable.
     agent_id   TEXT,
+    subagent_id TEXT,
     server_id  TEXT,
     tool_id    TEXT,
     tool_call_id TEXT,
     decision    TEXT NOT NULL,
     reason_code TEXT NOT NULL,
     count       INTEGER,
-    state TEXT NOT NULL CHECK (state IN ('admitted', 'terminal'))
+    state TEXT NOT NULL CHECK (state IN ('admitted', 'terminal')),
+    CHECK (agent_id IS NULL OR subagent_id IS NULL)
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_audit_occurred ON tool_audit_events (occurred_at);

@@ -7,7 +7,12 @@
 
 import type { ThreadItem } from '#lib/types/agent'
 import type { LifecycleEvent } from '#lib/types/gen/apitypes.gen'
-import { type AgentThread, isThreadTool, parseAgentThread } from './thread'
+import {
+	type AgentThread,
+	isThreadSubagentResult,
+	isThreadTool,
+	parseAgentThread
+} from './thread'
 
 export type { LifecycleEvent }
 
@@ -160,6 +165,16 @@ export function parseLifecycleEvent(
 			}
 			const candidate = row as Partial<ThreadItem> & { tool?: unknown }
 			if ('runId' in candidate && typeof candidate.runId !== 'string') {
+				return undefined
+			}
+			if ('isHost' in candidate && typeof candidate.isHost !== 'boolean') {
+				return undefined
+			}
+			if (
+				'subagentResult' in candidate &&
+				candidate.subagentResult !== undefined &&
+				!isThreadSubagentResult(candidate.subagentResult)
+			) {
 				return undefined
 			}
 			if (candidate.role === 'tool' && !isThreadTool(candidate.tool)) {

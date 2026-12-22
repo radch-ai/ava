@@ -1,11 +1,17 @@
 <script lang="ts">
 	import {
+		getAgentTools,
+		toggleAgentMcp,
+		toggleAgentTool
+	} from '#lib/services/agent/config'
+	import {
 		AGENT_FIELDS,
 		type AgentConfig,
 		type AgentIdentity,
 		type ConfigFieldName,
 		FIELD_CONFIGS
 	} from '#lib/types/agent'
+	import type { ToolOwnerOperations } from '#lib/types/tool'
 	import ConfigEditor from './ConfigEditor.svelte'
 	import ConfigTextField from './ConfigTextField.svelte'
 	import CronJobEditor from './CronJobEditor.svelte'
@@ -44,6 +50,14 @@
 		hasChanges = $bindable(false)
 	}: Props = $props()
 
+	// Stable for this editor: an inline/reactive object would retrigger
+	// the Tools panel's fetch effect on every update.
+	const TOOL_OPERATIONS: ToolOwnerOperations = {
+		getTools: getAgentTools,
+		toggleTool: toggleAgentTool,
+		toggleMcp: toggleAgentMcp
+	}
+
 	// Cron jobs need a persisted agent id; creation cannot edit them.
 	const fields = $derived(
 		(agentId === undefined
@@ -53,7 +67,8 @@
 </script>
 
 <ConfigEditor
-	{agentId}
+	ownerId={agentId}
+	toolOperations={TOOL_OPERATIONS}
 	{configuration}
 	{fields}
 	namePlaceholder={FIELD_CONFIGS.name.placeholder}

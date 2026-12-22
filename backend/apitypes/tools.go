@@ -30,10 +30,11 @@ type AgentTool struct {
 	ServerID        *string `json:"serverId,omitempty"`
 }
 
-// AgentMcpPreference is one agent's parent gate over one MCP server
-// (agent_mcp_preferences). AgentEnabled=false means off, whether the row
-// is absent or stored disabled: the gate decides only whether the agent
-// uses that server's globally enabled tools. Name, ServerEnabled and
+// AgentMcpPreference is one owner's parent gate over one MCP server
+// (agent_mcp_preferences or subagent_mcp_preferences). AgentEnabled=false
+// means off, whether the row is absent or stored disabled: the gate
+// decides only whether the owner uses that server's globally enabled
+// tools. Name, ServerEnabled and
 // CatalogState carry the facts the editor renders its server rows and
 // global blockers from, so it explains availability without a second
 // fetch. No endpoint, credential or approval facts are exposed here.
@@ -45,9 +46,9 @@ type AgentMcpPreference struct {
 	CatalogState  string `json:"catalogState"`
 }
 
-// GetAgentToolsResponse is GET /api/agent/{id}/tools' body: the
-// catalog as the agent sees it plus the MCP gate state the editor's
-// server switches render from.
+// GetAgentToolsResponse is GET /api/agent/{id}/tools' (and the subagent
+// counterpart's) body: the catalog as that owner sees it plus the MCP
+// gate state the editor's server switches render from.
 type GetAgentToolsResponse struct {
 	Tools   []AgentTool          `json:"tools"`
 	Servers []AgentMcpPreference `json:"servers"`

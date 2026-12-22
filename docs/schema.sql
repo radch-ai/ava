@@ -332,7 +332,7 @@ CREATE TABLE providers (
 CREATE TABLE queue_items (
     id              TEXT NOT NULL,
     agent_id        TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-    kind            TEXT NOT NULL CHECK (kind IN ('prompt', 'new_thread', 'shake', 'compact')),
+    kind            TEXT NOT NULL CHECK (kind IN ('prompt', 'new_thread', 'shake', 'compact', 'host')),
     content         TEXT NOT NULL,
     model           TEXT,
     state           TEXT NOT NULL CHECK (state IN ('accepted', 'started', 'completed', 'failed', 'stopped', 'cancelled', 'interrupted')),
@@ -354,16 +354,103 @@ CREATE TABLE queue_items (
 
 CREATE INDEX idx_queue_items_unsettled ON queue_items (state, accepted_ms) WHERE state IN ('accepted', 'started');
 
+CREATE TABLE subagent_disabled_tools (
+    subagent_id TEXT NOT NULL REFERENCES subagents(id) ON DELETE CASCADE,
+    tool_id     TEXT NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
+    PRIMARY KEY (subagent_id, tool_id)
+);
+
+CREATE VIEW subagent_effective_tools AS
+SELECT t.id, t.server_id,
+       t.enabled AS tool_enabled,
+       CAST(COALESCE(s.enabled, 1) AS INTEGER) AS server_enabled,
+       CAST(COALESCE(s.catalog_state, 'active') AS TEXT) AS catalog_state,
+       CAST(CASE WHEN t.server_id IS NULL THEN 1 ELSE COALESCE(mp.enabled, 0) END AS INTEGER) AS gate_on,
+       EXISTS(SELECT 1 FROM subagent_disabled_tools d
+              WHERE d.subagent_id = a.id AND d.tool_id = t.id) AS locally_disabled,
+       a.id AS subagent_id
+FROM tools t
+CROSS JOIN subagents a
+LEFT JOIN mcp_servers s ON s.id = t.server_id
+LEFT JOIN subagent_mcp_preferences mp ON mp.server_id = t.server_id AND mp.subagent_id = a.id;
+
+CREATE TABLE subagent_mcp_preferences (
+    subagent_id TEXT NOT NULL REFERENCES subagents(id) ON DELETE CASCADE,
+    server_id   TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+    enabled     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (subagent_id, server_id)
+);
+
+CREATE INDEX idx_subagent_mcp_preferences_server
+    ON subagent_mcp_preferences (server_id);
+
+CREATE TABLE subagent_task_runs (
+    execution_id  TEXT NOT NULL REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+    run_no        INTEGER NOT NULL CHECK (run_no > 0),
+    state         TEXT NOT NULL CHECK (state IN
+                   ('running', 'completed', 'failed', 'stopped', 'interrupted')),
+    request       TEXT NOT NULL,
+    -- Which parent call asked for this run. Plain references, like the
+    -- header's, so parent queue-item pruning cannot erase the child
+    -- conversation.
+    parent_item_id       TEXT NOT NULL,
+    parent_invocation_id TEXT NOT NULL,
+    final_report  TEXT,
+    started_ms    INTEGER NOT NULL,
+    finished_ms   INTEGER,
+    reason        TEXT,
+    PRIMARY KEY (execution_id, run_no)
+);
+
+CREATE TABLE subagent_task_tool_invocations (
+    execution_id  TEXT NOT NULL,
+    run_no        INTEGER NOT NULL,
+    invocation_id TEXT NOT NULL,
+    call_id       TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    args          TEXT NOT NULL,
+    state         TEXT NOT NULL CHECK (state IN ('open', 'finished')),
+    started_ms    INTEGER NOT NULL,
+    PRIMARY KEY (execution_id, invocation_id),
+    FOREIGN KEY (execution_id, run_no)
+        REFERENCES subagent_task_runs(execution_id, run_no) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_subagent_task_tool_invocations_run
+    ON subagent_task_tool_invocations (execution_id, run_no);
+
+CREATE INDEX idx_subagent_task_tool_invocations_scan
+    ON subagent_task_tool_invocations (execution_id, started_ms, invocation_id);
+
+CREATE TABLE subagent_tasks (
+    execution_id         TEXT NOT NULL PRIMARY KEY,
+    parent_agent_id      TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    parent_item_id       TEXT NOT NULL,
+    parent_invocation_id TEXT NOT NULL,
+    subagent_id          TEXT NOT NULL REFERENCES subagents(id) ON DELETE CASCADE,
+    thread_id            TEXT NOT NULL,
+    created_ms           INTEGER NOT NULL,
+    FOREIGN KEY (execution_id, thread_id) REFERENCES threads(task_id, id)
+        DEFERRABLE INITIALLY DEFERRED
+);
+
+CREATE INDEX idx_subagent_tasks_subagent
+    ON subagent_tasks (subagent_id);
+
 CREATE TABLE subagents (
     id                     TEXT NOT NULL PRIMARY KEY,
     name                   TEXT NOT NULL UNIQUE COLLATE NOCASE,
     icon                   TEXT NOT NULL,
+    calling_agent_description TEXT NOT NULL,
     soul_personality       TEXT NOT NULL,
     soul_identity          TEXT NOT NULL,
     operating_instructions TEXT NOT NULL,
     tools_context          TEXT NOT NULL,
+    model                  TEXT,
+    provider_id            TEXT,
     created_at             BIGINT NOT NULL
-        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER))
+        DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000000 AS INTEGER)),
+    CHECK ((model IS NULL) = (provider_id IS NULL))
 );
 
 CREATE TABLE sync_history (
@@ -372,21 +459,28 @@ CREATE TABLE sync_history (
 );
 
 CREATE TABLE thread_context_refs (
-  agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+  agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
   thread_id TEXT NOT NULL,
   position INTEGER NOT NULL CHECK (position >= 0),
   message_id TEXT NOT NULL,
+  CHECK ((agent_id IS NULL) <> (task_id IS NULL)),
   PRIMARY KEY (thread_id, position),
   UNIQUE (thread_id, message_id),
   FOREIGN KEY (agent_id, thread_id) REFERENCES threads(agent_id, id) ON DELETE CASCADE,
-  FOREIGN KEY (agent_id, message_id) REFERENCES thread_messages(agent_id, id) ON DELETE CASCADE
+  FOREIGN KEY (task_id, thread_id) REFERENCES threads(task_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (agent_id, message_id) REFERENCES thread_messages(agent_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (task_id, message_id) REFERENCES thread_messages(task_id, id) ON DELETE CASCADE
 );
 
 CREATE INDEX idx_thread_context_refs_message ON thread_context_refs(agent_id, message_id);
 
+CREATE INDEX idx_thread_context_refs_task_message ON thread_context_refs(task_id, message_id);
+
 CREATE TABLE thread_messages (
     id         TEXT NOT NULL PRIMARY KEY,
-    agent_id   TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    agent_id   TEXT REFERENCES agents(id) ON DELETE CASCADE,
+    task_id    TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
     created_at BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     run_id     TEXT NOT NULL,
@@ -405,11 +499,17 @@ CREATE TABLE thread_messages (
     -- Marks a compaction thread's seeded summary row — the identity
     -- range detection and the successor projection's sort band key on.
     is_summary INTEGER NOT NULL DEFAULT 0 CHECK (is_summary IN (0,1)),
+    -- Marks a host-written row (a subagent result); the display
+    -- projection keys on it.
+    is_host INTEGER NOT NULL DEFAULT 0 CHECK (is_host IN (0,1)),
     -- Exactly one row kind: a message (payload) or a journal failure (error).
     CHECK ((payload IS NULL) != (error IS NULL)),
-    -- Composite ownership: a row can never name another agent's
-    -- thread. Cascade on agent deletion, like the direct FK above.
+    CHECK ((agent_id IS NULL) <> (task_id IS NULL)),
+    -- Composite ownership: a row can never name another owner's
+    -- thread. Cascade on owner deletion, like the direct FKs above.
     FOREIGN KEY (agent_id, thread_id) REFERENCES threads(agent_id, id)
+        ON DELETE CASCADE,
+    FOREIGN KEY (task_id, thread_id) REFERENCES threads(task_id, id)
         ON DELETE CASCADE
 );
 
@@ -419,6 +519,15 @@ CREATE UNIQUE INDEX idx_thread_messages_agent_row
 CREATE INDEX idx_thread_messages_run
     ON thread_messages (agent_id, run_id, created_at, id);
 
+CREATE INDEX idx_thread_messages_task_created
+    ON thread_messages (task_id, created_at, id);
+
+CREATE UNIQUE INDEX idx_thread_messages_task_row
+    ON thread_messages (task_id, id);
+
+CREATE INDEX idx_thread_messages_task_thread
+    ON thread_messages (task_id, thread_id, created_at, id);
+
 CREATE INDEX idx_thread_messages_thread
     ON thread_messages (agent_id, thread_id, created_at, id);
 
@@ -427,7 +536,8 @@ CREATE INDEX idx_thread_messages_tool_result
 
 CREATE TABLE threads (
     id                  TEXT NOT NULL,
-    agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+    agent_id            TEXT REFERENCES agents(id) ON DELETE CASCADE,
+    task_id             TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
     created_at          BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     previous_thread_id  TEXT,
@@ -444,8 +554,11 @@ CREATE TABLE threads (
     kind              TEXT NOT NULL DEFAULT 'new'
         CHECK (kind IN ('new', 'compact')),
     PRIMARY KEY (id),
+    CHECK ((agent_id IS NULL) <> (task_id IS NULL)),
     UNIQUE (agent_id, id),
-    FOREIGN KEY (agent_id, previous_thread_id) REFERENCES threads(agent_id, id)
+    UNIQUE (task_id, id),
+    FOREIGN KEY (agent_id, previous_thread_id) REFERENCES threads(agent_id, id),
+    FOREIGN KEY (task_id, previous_thread_id) REFERENCES threads(task_id, id)
 );
 
 CREATE TABLE tool_audit_events (
@@ -454,14 +567,19 @@ CREATE TABLE tool_audit_events (
     event TEXT NOT NULL CHECK (event IN (
         'admission', 'outcome', 'approval_change',
         'plaintext_exception', 'denial', 'redaction')),
+    -- One owner subject per row: an agent event names agent_id, a
+    -- subagent event names subagent_id. A subagent is never recorded
+    -- in agent_id, so equal textual ids stay distinguishable.
     agent_id   TEXT,
+    subagent_id TEXT,
     server_id  TEXT,
     tool_id    TEXT,
     tool_call_id TEXT,
     decision    TEXT NOT NULL,
     reason_code TEXT NOT NULL,
     count       INTEGER,
-    state TEXT NOT NULL CHECK (state IN ('admitted', 'terminal'))
+    state TEXT NOT NULL CHECK (state IN ('admitted', 'terminal')),
+    CHECK (agent_id IS NULL OR subagent_id IS NULL)
 );
 
 CREATE INDEX idx_tool_audit_agent ON tool_audit_events (agent_id, occurred_at);

@@ -2,8 +2,8 @@ import type {
 	CreateSubagentResponse,
 	GetSubagentsResponse,
 	SubagentConfig,
+	SubagentConfigPatch,
 	SubagentConfigWithIdentity,
-	SubagentEditableFields,
 	SubagentIdentity
 } from '#lib/types/agent'
 import { api } from '../api'
@@ -26,7 +26,7 @@ export async function getSubagentConfig(
 
 export async function updateSubagentConfig(
 	id: string,
-	patch: SubagentEditableFields
+	patch: SubagentConfigPatch
 ): Promise<SubagentConfigWithIdentity> {
 	return api
 		.patch(`subagent/${id}/config`, { json: patch })

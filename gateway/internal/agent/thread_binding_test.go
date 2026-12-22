@@ -205,7 +205,7 @@ func TestStartItemBindOnHistoriedThreadIsSilentNoOp(t *testing.T) {
 	_, err := svc.AcceptItem(context.Background(), "agent-bindevent", "p1", "hello", "prompt", nil)
 	require.NoError(t, err)
 	openai := apitypes.ProviderProtocolOpenAI
-	_, _, err = svc.StartItem(context.Background(), "agent-bindevent", "p1", &openai)
+	_, _, err = svc.StartItem(context.Background(), "agent-bindevent", "p1", &openai, nil)
 	require.NoError(t, err)
 	require.Equal(t, "openai", protocolOf(t, sqlDB, "agent-bindevent", "agent-bindevent-t1").String)
 
@@ -214,7 +214,7 @@ func TestStartItemBindOnHistoriedThreadIsSilentNoOp(t *testing.T) {
 	_, err = svc.AcceptItem(context.Background(), "agent-bindevent", "p2", "again", "prompt", nil)
 	require.NoError(t, err)
 	anthropic := apitypes.ProviderProtocolAnthropic
-	start, _, err := svc.StartItem(context.Background(), "agent-bindevent", "p2", &anthropic)
+	start, _, err := svc.StartItem(context.Background(), "agent-bindevent", "p2", &anthropic, nil)
 	require.NoError(t, err, "a stale bind is a silent skip, never a failure")
 	require.NotEmpty(t, start.UserMessageID, "the prompt still commits its user row")
 	require.Equal(t, "openai", protocolOf(t, sqlDB, "agent-bindevent", "agent-bindevent-t1").String,

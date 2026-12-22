@@ -20,21 +20,31 @@ import (
 	"github.com/cloudwego/eino/schema/claude"
 	"github.com/cloudwego/eino/schema/openai"
 	"github.com/rs/zerolog"
+	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 )
 
 func newTestRecorder(journal LifecycleJournal) *runRecorder {
-	// The recorder publishes through its lane's state and reads the
-	// lane's journal, so the harness carries a bare worker: no
-	// subscribers, no claim loop.
+	// The recorder writes through the user lane's sink, which commits
+	// through the lane's journal and state: the harness carries a bare
+	// worker — no subscribers, no claim loop.
 	lane := &UserAgent{
 		state:   newAgentState("agent-1", context.Background(), &sync.WaitGroup{}, zerolog.Nop()),
 		logger:  zerolog.Nop(),
 		journal: journal,
 	}
-	return newRunRecorder(lane, "run-1", context.Background())
+	return newRunRecorder(laneRunSink{lane: lane}, "run-1", context.Background(),
+		lane.scrubCopy, lane.scrubArguments, lane.hasSecret, apitypes.ProviderProtocolOpenAI,
+		lane.logger, lane.state.agentID)
+}
+
+// laneOf returns the bare worker behind the harness's sink, so a test
+// can arm the run scrubber and key the recorder reads through its
+// captured method values.
+func laneOf(rec *runRecorder) *UserAgent {
+	return rec.sink.(laneRunSink).lane
 }
 
 func assistantState(msgs ...*schema.AgenticMessage) *adk.TypedChatModelAgentState[*schema.AgenticMessage] {
@@ -219,6 +229,41 @@ func TestRunRecorderRefusesWritesAfterClose(t *testing.T) {
 	}
 }
 
+func TestRunRecorderOutcomeCarriesHandOverTasks(t *testing.T) {
+	t.Run("tasks ride the outcome write", func(t *testing.T) {
+		journal := newFakeJournal()
+		rec := newTestRecorder(journal)
+		tasks := []backend.SubagentTask{{ExecutionID: "exec-1", RunNo: 1}}
+		rec.outcomeTasks = func(invocationID string) []backend.SubagentTask {
+			require.Equal(t, "inv-1", invocationID)
+			return tasks
+		}
+		var after []string
+		rec.afterOutcome = func(invocationID string) { after = append(after, invocationID) }
+
+		require.NoError(t, rec.recordStart("inv-1", "call-1", "wait", `{}`))
+		require.NoError(t, rec.recordOutcome("inv-1", "done", nil))
+		require.Equal(t, [][]backend.SubagentTask{tasks}, journal.handOverFinishes())
+		require.Equal(t, []string{"inv-1"}, after)
+	})
+	t.Run("failing journal keeps the callback out", func(t *testing.T) {
+		journal := newFakeJournal()
+		rec := newTestRecorder(journal)
+		rec.outcomeTasks = func(string) []backend.SubagentTask {
+			return []backend.SubagentTask{{ExecutionID: "exec-1", RunNo: 1}}
+		}
+		afterCalls := 0
+		rec.afterOutcome = func(string) { afterCalls++ }
+
+		require.NoError(t, rec.recordStart("inv-1", "call-1", "wait", `{}`))
+		journal.failTool = errors.New("disk full")
+		err := rec.recordOutcome("inv-1", "done", nil)
+		var rwe *requiredWriteError
+		require.ErrorAs(t, err, &rwe)
+		require.Zero(t, afterCalls)
+	})
+}
+
 // A tool's intent commits before the external call and its outcome after;
 // the prefix snapshot reports only what is not yet durable — a committed
 // outcome rides the journal as a tool row, so the snapshot drops it
@@ -297,7 +342,7 @@ func TestFirstRunesKeepsRunes(t *testing.T) {
 func TestStoredCopySecretGuardIgnoresShortKnownValues(t *testing.T) {
 	rec := newTestRecorder(newFakeJournal())
 	rec.protocol = apitypes.ProviderProtocolAnthropic
-	rec.lane.setRunScrubber(backend.NewScrubber([]string{"1"}), "")
+	laneOf(rec).setRunScrubber(backend.NewScrubber([]string{"1"}), "")
 
 	msg := &schema.AgenticMessage{
 		Role: schema.AgenticRoleTypeAssistant,
@@ -318,13 +363,13 @@ func TestStoredCopySecretGuardIgnoresShortKnownValues(t *testing.T) {
 	// A long known value in the signature is a real opaque secret.
 	sigBlock := msg.ContentBlocks[0]
 	sigBlock.Reasoning.Signature = "sig-q83v1Q0x-long-1"
-	rec.lane.setRunScrubber(backend.NewScrubber([]string{"sig-q83v1Q0x-long-1"}), "")
+	laneOf(rec).setRunScrubber(backend.NewScrubber([]string{"sig-q83v1Q0x-long-1"}), "")
 	if _, err := rec.storedCopy(msg); err == nil || !strings.Contains(err.Error(), "must stay unchanged") {
 		t.Fatalf("long known value in the signature = %v, want the opaque-field refusal", err)
 	}
 
 	// A recognized shape in signed thinking passes the guard's bar.
-	rec.lane.setRunScrubber(backend.NewScrubber(nil), "sk_live_QX9SLYN1SZV7wxyz0")
+	laneOf(rec).setRunScrubber(backend.NewScrubber(nil), "sk_live_QX9SLYN1SZV7wxyz0")
 	sigBlock.Reasoning.Signature = "sk_live_QX9SLYN1SZV7wxyz0"
 	if _, err := rec.storedCopy(msg); err == nil || !strings.Contains(err.Error(), "must stay unchanged") {
 		t.Fatalf("provider key in the signature = %v, want the opaque-field refusal", err)
@@ -336,7 +381,7 @@ func TestStoredCopySecretGuardIgnoresShortKnownValues(t *testing.T) {
 func TestNilRunScrubberRedactsEscapedKeyFromArguments(t *testing.T) {
 	const key = "tenant-custom<key>&1"
 	rec := newTestRecorder(newFakeJournal())
-	rec.lane.runAPIKey = key
+	laneOf(rec).runAPIKey = key
 	msg := &schema.AgenticMessage{
 		Role: schema.AgenticRoleTypeAssistant,
 		ContentBlocks: []*schema.ContentBlock{
@@ -361,7 +406,7 @@ func TestStoredCopyGuardIgnoresMarkerSubstringKey(t *testing.T) {
 	const key = "REDACTED:secret]" // 16 runes
 	rec := newTestRecorder(newFakeJournal())
 	rec.protocol = apitypes.ProviderProtocolAnthropic
-	rec.lane.setRunScrubber(backend.NewPatternScrubber(), key)
+	laneOf(rec).setRunScrubber(backend.NewPatternScrubber(), key)
 	msg := &schema.AgenticMessage{
 		Role: schema.AgenticRoleTypeAssistant,
 		ContentBlocks: []*schema.ContentBlock{
@@ -382,7 +427,7 @@ func TestStoredCopyGuardIgnoresMarkerSubstringKey(t *testing.T) {
 // the escaped spelling of a known value: it must not reach storage.
 func TestStoredCopyScrubsEscapedSpellingInResultText(t *testing.T) {
 	rec := newTestRecorder(newFakeJournal())
-	rec.lane.setRunScrubber(backend.NewScrubber([]string{"tenant-custom<key>&1"}), "")
+	laneOf(rec).setRunScrubber(backend.NewScrubber([]string{"tenant-custom<key>&1"}), "")
 	msg := &schema.AgenticMessage{
 		Role: schema.AgenticRoleTypeAssistant,
 		ContentBlocks: []*schema.ContentBlock{
@@ -408,7 +453,7 @@ func TestStoredCopyScrubsEscapedSpellingInResultText(t *testing.T) {
 // run's key: the flat fallback decodes \uXXXX before matching.
 func TestStoredCopyScrubsEscapedSpellingInMalformedArguments(t *testing.T) {
 	rec := newTestRecorder(newFakeJournal())
-	rec.lane.setRunAPIKey("tenant-custom-key-7f2c9")
+	laneOf(rec).setRunAPIKey("tenant-custom-key-7f2c9")
 	msg := &schema.AgenticMessage{
 		Role: schema.AgenticRoleTypeAssistant,
 		ResponseMeta: &schema.AgenticResponseMeta{
@@ -438,8 +483,8 @@ func TestStoredCopySecretGuardProviderKey(t *testing.T) {
 	newRec := func(k string) *runRecorder {
 		rec := newTestRecorder(newFakeJournal())
 		rec.protocol = apitypes.ProviderProtocolAnthropic
-		rec.lane.setRunAPIKey(k)
-		rec.lane.setRunScrubber(nil, k)
+		laneOf(rec).setRunAPIKey(k)
+		laneOf(rec).setRunScrubber(nil, k)
 		return rec
 	}
 	msg := func(text, signature string) *schema.AgenticMessage {

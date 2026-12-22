@@ -83,6 +83,54 @@ ON CONFLICT(agent_id, server_id) DO UPDATE SET enabled = excluded.enabled;
 -- switches (absent server = off).
 SELECT * FROM agent_mcp_preferences WHERE agent_id = ? ORDER BY server_id;
 
+-- name: AddSubagentDisabledTool :exec
+-- The subagent opts out of one globally enabled tool.
+INSERT OR IGNORE INTO subagent_disabled_tools (subagent_id, tool_id) VALUES (?, ?);
+
+-- name: RemoveSubagentDisabledTool :exec
+-- The subagent inherits the tool again.
+DELETE FROM subagent_disabled_tools WHERE subagent_id = ? AND tool_id = ?;
+
+-- name: ListSubagentTools :many
+-- One row per installed tool as the subagent sees it: the global
+-- switch, and whether this subagent opted out.
+SELECT t.id, t.name, t.description, t.kind, t.server_id,
+       t.enabled AS globally_enabled,
+       EXISTS(SELECT 1 FROM subagent_disabled_tools d
+              WHERE d.subagent_id = ? AND d.tool_id = t.id) AS locally_disabled
+FROM tools t
+ORDER BY t.created_at, t.id;
+
+-- name: SetSubagentMcpEnabled :execrows
+-- Flip the subagent's parent gate, creating the row when absent. A
+-- pure state write: tools are never seeded or revoked.
+INSERT INTO subagent_mcp_preferences (subagent_id, server_id, enabled)
+VALUES (?, ?, ?)
+ON CONFLICT(subagent_id, server_id) DO UPDATE SET enabled = excluded.enabled;
+
+-- name: ListSubagentMcps :many
+-- Every parent gate row this subagent holds, for the editor's server
+-- switches (absent server = off).
+SELECT * FROM subagent_mcp_preferences WHERE subagent_id = ? ORDER BY server_id;
+
+-- name: ResolveSubagentToolsDetailed :many
+-- The subagent twin of ResolveAgentToolsDetailed: one subagent
+-- configuration's effective tool set, through the
+-- subagent_effective_tools view shared with AuthorizeSubagentToolCall.
+SELECT v.id, v.server_id FROM subagent_effective_tools v
+WHERE v.subagent_id = ? AND v.tool_enabled = 1 AND NOT v.locally_disabled
+  AND (v.server_id IS NULL OR (v.server_enabled = 1 AND v.catalog_state = 'active' AND v.gate_on = 1))
+ORDER BY v.id;
+
+-- name: AuthorizeSubagentToolCall :one
+-- The subagent twin of AuthorizeToolCall: the per-invocation fold
+-- against the subagent's gates and opt-outs. An unknown subagent or
+-- tool resolves to no rows.
+SELECT v.server_id, v.tool_enabled, v.server_enabled, v.catalog_state,
+       v.gate_on, v.locally_disabled
+FROM subagent_effective_tools v
+WHERE v.subagent_id = ? AND v.id = ?;
+
 -- name: AuthorizeToolCall :one
 -- The per-invocation authorization fold: the current global switches,
 -- the owning server's switch and catalog state, the agent's parent gate

@@ -19,7 +19,7 @@ import (
 func seedSubagent(t *testing.T, sqlDB *sql.DB, id, name, icon string) {
 	t.Helper()
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
-		ID: id, Name: name, Icon: icon,
+		ID: id, Name: name, Icon: icon, CallingAgentDescription: "Configuration seed",
 	})
 }
 

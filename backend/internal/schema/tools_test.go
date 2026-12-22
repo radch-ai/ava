@@ -154,3 +154,90 @@ func TestOptOutsCascadeOnToolDelete(t *testing.T) {
 		t.Errorf("opt-outs after tool delete = %d, want 0", n)
 	}
 }
+
+// seedSubagentAndBuiltin inserts one subagent configuration and one
+// built-in tool.
+func seedSubagentAndBuiltin(t *testing.T, sqlDB *sql.DB, toolID string) {
+	t.Helper()
+	if err := db.New(sqlDB).UpsertTool(t.Context(), db.UpsertToolParams{
+		ID: toolID, Name: toolID, Description: "",
+	}); err != nil {
+		t.Fatalf("seed tool: %v", err)
+	}
+	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
+		ID: "librarian", Name: "Librarian", Icon: "globe",
+		CallingAgentDescription: "finds sources",
+		SoulPersonality:         "patient", SoulIdentity: "shelves",
+		OperatingInstructions: "cite", ToolsContext: "card",
+	})
+}
+
+func countSubagentOptOuts(t *testing.T, sqlDB *sql.DB, subagentID string) int {
+	t.Helper()
+	var n int
+	if err := sqlDB.QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM subagent_disabled_tools WHERE subagent_id = ?`, subagentID).Scan(&n); err != nil {
+		t.Fatalf("count subagent opt-outs: %v", err)
+	}
+	return n
+}
+
+// Subagent opt-outs die with their owner.
+func TestSubagentOptOutsCascadeOnSubagentDelete(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	seedSubagentAndBuiltin(t, sqlDB, "ddg")
+	if err := db.New(sqlDB).AddSubagentDisabledTool(t.Context(), db.AddSubagentDisabledToolParams{
+		SubagentID: "librarian", ToolID: "ddg",
+	}); err != nil {
+		t.Fatalf("opt out: %v", err)
+	}
+
+	if _, err := sqlDB.ExecContext(t.Context(),
+		`DELETE FROM subagents WHERE id = 'librarian'`); err != nil {
+		t.Fatalf("delete subagent: %v", err)
+	}
+	if n := countSubagentOptOuts(t, sqlDB, "librarian"); n != 0 {
+		t.Errorf("opt-outs after subagent delete = %d, want 0", n)
+	}
+}
+
+// Subagent opt-outs die with their tool.
+func TestSubagentOptOutsCascadeOnToolDelete(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	seedSubagentAndBuiltin(t, sqlDB, "ddg")
+	if err := db.New(sqlDB).AddSubagentDisabledTool(t.Context(), db.AddSubagentDisabledToolParams{
+		SubagentID: "librarian", ToolID: "ddg",
+	}); err != nil {
+		t.Fatalf("opt out: %v", err)
+	}
+
+	if _, err := sqlDB.ExecContext(t.Context(),
+		`DELETE FROM tools WHERE id = 'ddg'`); err != nil {
+		t.Fatalf("delete tool: %v", err)
+	}
+	if n := countSubagentOptOuts(t, sqlDB, "librarian"); n != 0 {
+		t.Errorf("opt-outs after tool delete = %d, want 0", n)
+	}
+}
+
+// Subagent MCP gates die with their server.
+func TestSubagentGatesCascadeOnServerDelete(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	seedSubagentAndBuiltin(t, sqlDB, "ddg")
+	serverID := testdb.SeedMcpServer(t, sqlDB, "github", "https://github.example/mcp")
+	if _, err := db.New(sqlDB).SetSubagentMcpEnabled(t.Context(), db.SetSubagentMcpEnabledParams{
+		SubagentID: "librarian", ServerID: serverID, Enabled: 1,
+	}); err != nil {
+		t.Fatalf("gate: %v", err)
+	}
+
+	if _, err := sqlDB.ExecContext(t.Context(),
+		`DELETE FROM mcp_servers WHERE id = ?`, serverID); err != nil {
+		t.Fatalf("delete server: %v", err)
+	}
+	var n int
+	if err := sqlDB.QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM subagent_mcp_preferences`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("gate rows after server delete = %d, want 0 (err %v)", n, err)
+	}
+}

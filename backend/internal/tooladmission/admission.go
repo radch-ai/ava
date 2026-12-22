@@ -69,9 +69,14 @@ func DefaultLimits() Limits {
 // DefaultCallTimeout bounds one invocation when the server sets none.
 const DefaultCallTimeout = 30 * time.Second
 
-// Options is what one wrapped invocation knows about its tool.
+// Options is what one wrapped invocation knows about its tool and its
+// settings owner: exactly one of AgentID (an agent's run) and
+// SubagentID (a subagent configuration's child run). The owner scopes
+// authorization, audit, and revocation; a subagent never reads or
+// writes an agent's rows, even one with the same textual id.
 type Options struct {
 	AgentID      string
+	SubagentID   string
 	ServerID     string // "" for built-ins
 	CatalogID    string // "{id}:{remote}" or the built-in id
 	KnownSecrets []string
@@ -79,6 +84,14 @@ type Options struct {
 	// scrubber follows for the whole life of the wrapped tool.
 	SecretSets []*security.SecretSet
 	Timeout    time.Duration
+}
+
+// ownerKey scopes this invocation's cancellation to its settings owner.
+func (o Options) ownerKey() ownerKey {
+	if o.SubagentID != "" {
+		return subagentOwnerKey(o.SubagentID)
+	}
+	return agentOwnerKey(o.AgentID)
 }
 
 // Scrubber is the secret scrubber re-exported for backend's public
@@ -189,7 +202,7 @@ func (t *admittingTool) InvokableRun(ctx context.Context, argumentsInJSON string
 	// Registration is linearized with revocation. A withdrawal that
 	// lands after authorization must still reach this call, so the call is
 	// registered before the policy read and unregistered on every exit.
-	unregister := a.registry.Register(t.opts.AgentID, t.opts.ServerID, t.opts.CatalogID, cancel)
+	unregister := a.registry.Register(t.opts.ownerKey(), t.opts.ServerID, t.opts.CatalogID, cancel)
 	defer unregister()
 
 	// A pre-dispatch stage that fails with the call budget already
@@ -400,33 +413,59 @@ func callIDFrom(ctx context.Context) string {
 	return "unknown"
 }
 
-// authorize folds the per-invocation policy check: the current global
-// switches, the owning server's switch and catalog state, the agent's
-// parent gate and its explicit opt-out. A clean denial is a reason with
-// no error; a read that failed returns the error for the caller to
-// classify.
+// policyFold is the per-invocation authorization read: the current
+// global switches, the owning server's switch and catalog state, the
+// owner's parent gate, and its explicit opt-out. Both owner views
+// answer the same shape.
+type policyFold struct {
+	serverID        sql.NullString
+	toolEnabled     int64
+	serverEnabled   int64
+	catalogState    string
+	gateOn          int64
+	locallyDisabled bool
+}
+
+// authorize folds the per-invocation policy check for the invocation's
+// settings owner: the current global switches, the owning server's
+// switch and catalog state, the owner's parent gate and its explicit
+// opt-out. A clean denial is a reason with no error; a read that
+// failed returns the error for the caller to classify.
 func (a *Admitter) authorize(ctx context.Context, opts Options) (string, error) {
-	row, err := a.queries.AuthorizeToolCall(ctx, db.AuthorizeToolCallParams{
-		AgentID: opts.AgentID, ID: opts.CatalogID,
-	})
+	var fold policyFold
+	var err error
+	if opts.SubagentID != "" {
+		var row db.AuthorizeSubagentToolCallRow
+		row, err = a.queries.AuthorizeSubagentToolCall(ctx, db.AuthorizeSubagentToolCallParams{
+			SubagentID: opts.SubagentID, ID: opts.CatalogID,
+		})
+		fold = policyFold{row.ServerID, row.ToolEnabled, row.ServerEnabled, row.CatalogState, row.GateOn, row.LocallyDisabled}
+	} else {
+		var row db.AuthorizeToolCallRow
+		row, err = a.queries.AuthorizeToolCall(ctx, db.AuthorizeToolCallParams{
+			AgentID: opts.AgentID, ID: opts.CatalogID,
+		})
+		fold = policyFold{row.ServerID, row.ToolEnabled, row.ServerEnabled, row.CatalogState, row.GateOn, row.LocallyDisabled}
+	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// The policy view joins agents: an unknown agent or tool id
-			// resolves to no rows — a clean denial, not an unreadable policy.
+			// The policy views join their owner: an unknown owner or
+			// tool id resolves to no rows — a clean denial, not an
+			// unreadable policy.
 			return CodePolicyDenied, nil
 		}
 		return "", err
 	}
 	switch {
-	case row.ToolEnabled != 1:
+	case fold.toolEnabled != 1:
 		return CodePolicyDenied, nil
-	case row.ServerID.Valid && row.ServerEnabled != 1:
+	case fold.serverID.Valid && fold.serverEnabled != 1:
 		return CodePolicyDenied, nil
-	case row.ServerID.Valid && row.CatalogState != "active":
+	case fold.serverID.Valid && fold.catalogState != "active":
 		return CodePolicyDenied, nil
-	case row.GateOn != 1:
+	case fold.gateOn != 1:
 		return CodePolicyDenied, nil
-	case row.LocallyDisabled:
+	case fold.locallyDisabled:
 		return CodePolicyDenied, nil
 	}
 	return "", nil
@@ -496,11 +535,22 @@ func boundOutcome(s string) (bounded string, overflowed bool) {
 	if json.Valid([]byte(s)) {
 		return "", true
 	}
+	return BoundText(s), false
+}
+
+// BoundText bounds free text to the delivered-output ceiling with a
+// UTF-8-safe cut and the shared truncation marker. It never turns an
+// answer into a structured denial: the caller already knows the value
+// is text, not a protocol payload.
+func BoundText(s string) string {
+	if len(s) <= MaxDeliveredBytes {
+		return s
+	}
 	keep := MaxDeliveredBytes - len(truncationMarker)
 	for keep > 0 && !utf8.RuneStart(s[keep]) {
 		keep--
 	}
-	return s[:keep] + truncationMarker, false
+	return s[:keep] + truncationMarker
 }
 
 // DeliveredOutcome bounds one stored output for redelivery to the

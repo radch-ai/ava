@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
 	SubagentConfig,
+	SubagentConfigPatch,
 	SubagentConfigWithIdentity,
-	SubagentEditableFields,
 	SubagentIdentity
 } from '#lib/types/agent'
 
@@ -27,6 +27,8 @@ import {
 const librarian: SubagentConfig & Pick<SubagentIdentity, 'name' | 'icon'> = {
 	name: 'Librarian',
 	icon: 'globe',
+	callingAgentDescription: 'Finds sources and returns cited findings.',
+	model: null,
 	soul: { personality: 'Patient', identity: 'Research worker' },
 	operatingInstructions: 'Cite sources',
 	toolsContext: ''
@@ -83,7 +85,9 @@ describe('subagent/config service', () => {
 
 	describe('updateSubagentConfig', () => {
 		it('patches only the fields it carries', async () => {
-			const patch: SubagentEditableFields = { operatingInstructions: 'Shush' }
+			const patch: SubagentConfigPatch = {
+				operatingInstructions: 'Shush'
+			}
 			const detail = toDetail({ ...librarian, operatingInstructions: 'Shush' })
 			vi.mocked(api.patch).mockReturnValue({
 				json: async () => detail

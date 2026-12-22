@@ -72,7 +72,26 @@ type Config struct {
 	// Memory is the conversation-memory seam — bound to RunService by
 	// the binary at boot. Zero means memory is off.
 	Memory agent.MemorySeam
+	// Subagents lists the subagents each run offers to its task tool —
+	// bound to RunService.EnabledSubagents by the binary at boot. Zero
+	// offers none.
+	Subagents agent.AgentSubagentsSource
+	// SubagentRuntime resolves a subagent's runtime on its first call in
+	// a run — bound to RunService.SubagentRuntime by the binary at
+	// boot. Required when Subagents is bound.
+	SubagentRuntime agent.SubagentRuntimeSource
+	// Tasks is the child entry's durable half, the private task store —
+	// bound to the backend RunService by the binary at boot. Required
+	// when Subagents is bound.
+	Tasks agent.TaskStore
+	// SubagentConcurrency caps live subagent children per agent; zero
+	// selects DefaultSubagentConcurrency.
+	SubagentConcurrency int
 }
+
+// DefaultSubagentConcurrency is the per-agent cap on live subagent tasks
+// when no setting is configured.
+const DefaultSubagentConcurrency = agent.DefaultSubagentConcurrency
 
 // New builds the gateway. The gateway is a single WebSocket endpoint:
 // the caller owns the path it is mounted on, and Drain is the
@@ -98,14 +117,26 @@ func New(cfg *Config, logger zerolog.Logger) (*Gateway, error) {
 // identity.
 func managerOptions(cfg *Config) *agent.UserAgentManagerOptions {
 	return &agent.UserAgentManagerOptions{
-		ResolveModel:   cfg.ResolveModel,
-		Journal:        cfg.Journal,
-		GetAgentConfig: cfg.GetAgentConfig,
-		Tools:          cfg.Tools,
-		ActiveThreadID: cfg.ActiveThreadID,
-		GetAgentThread: cfg.GetAgentThread,
-		Memory:         cfg.Memory,
+		ResolveModel:        cfg.ResolveModel,
+		Journal:             cfg.Journal,
+		GetAgentConfig:      cfg.GetAgentConfig,
+		Tools:               cfg.Tools,
+		ActiveThreadID:      cfg.ActiveThreadID,
+		GetAgentThread:      cfg.GetAgentThread,
+		Memory:              cfg.Memory,
+		Subagents:           cfg.Subagents,
+		SubagentRuntime:     cfg.SubagentRuntime,
+		Tasks:               cfg.Tasks,
+		SubagentConcurrency: cfg.SubagentConcurrency,
 	}
+}
+
+// DeliverPendingSubagentResults delivers every subagent task result the
+// previous process saved but never handed over: one host item per parent
+// agent, submitted without an idle window. The binary calls it once
+// after New; a failure leaves the rows for the next restart.
+func (g *Gateway) DeliverPendingSubagentResults(ctx context.Context) error {
+	return g.mgr.DeliverPendingSubagentResults(ctx)
 }
 
 // Gateway is the mounted WebSocket endpoint plus its drain half.
@@ -564,6 +595,24 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 					continue
 				}
 				mgr.Interrupt(env.AgentID)
+			case wstypes.EnvelopeTypeStopSubagentTask:
+				// Same gates as interrupt: a peer that has not synchronized
+				// does not know the child it would stop, and a socket bound
+				// to one agent must not stop another agent's child.
+				if !synced {
+					logger.Warn().Str("agent_id", env.AgentID).Msg("stop_subagent_task before synchronization")
+					continue
+				}
+				if !bindAgent(&joinedAgent, env.AgentID) {
+					logger.Warn().Str("agent_id", env.AgentID).Msg("connection already bound to another agent")
+					continue
+				}
+				var msg wstypes.StopSubagentTaskMessage
+				if err := json.Unmarshal(env.Data, &msg); err != nil {
+					logger.Warn().Err(err).Msg("malformed stop_subagent_task message")
+					continue
+				}
+				mgr.StopSubagentTask(env.AgentID, msg.ExecutionID)
 			default:
 				logger.Debug().Str("type", string(env.Type)).Msg("unknown message type")
 			}

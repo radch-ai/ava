@@ -96,6 +96,13 @@ export interface MockStore {
 	 * enabled. Absent reads as off — presence is the whole meaning,
 	 * matching agent_mcp_preferences. */
 	agentMcpGates: Map<string, Map<string, boolean>>
+	/** Tool ids per subagent that it explicitly disabled — the same
+	 * inheritance rule as agents, in its own keyspace so an agent and a
+	 * subagent never share preferences. */
+	subagentDisabledTools: Map<string, Set<string>>
+	/** Per-subagent MCP gate per server, matching
+	 * subagent_mcp_preferences: absent reads as off. */
+	subagentMcpGates: Map<string, Map<string, boolean>>
 	/**
 	 * Threads per agent id, newest (active) last. Each holds its own
 	 * messages newest-first, like the server's page read, and the
@@ -162,6 +169,8 @@ const SUBAGENT_SEEDS: SubagentIdentity[] = [
 /** Subagent configuration seeds keyed by subagent id. */
 const SUBAGENT_CONFIGS: Record<string, SubagentConfig> = {
 	librarian: {
+		callingAgentDescription: 'Finds sources and returns cited findings.',
+		model: null,
 		soul: {
 			personality:
 				'Patient and precise — finds the source, quotes it, and never guesses.',
@@ -647,6 +656,19 @@ export function createSeedData(): MockStore {
 					messages: [
 						...all.slice(0, split),
 						{
+							id: 'msg-host-report',
+							role: 'user' as const,
+							content:
+								'[subagent result · Librarian · completed · execution 6f2c1d9a-3a5b-4c1e-9f7d-2b8e1a0c4d5e]\nFound three sources on weekly digests and cited the two that matter.',
+							isHost: true,
+							subagentResult: {
+								executionId: '6f2c1d9a-3a5b-4c1e-9f7d-2b8e1a0c4d5e',
+								subagent: 'Librarian',
+								status: 'completed'
+							},
+							createdAt: minutesAgo(12 * 5)
+						},
+						{
 							id: 'msg-summary',
 							role: 'assistant' as const,
 							content:
@@ -694,6 +716,15 @@ export function createSeedData(): MockStore {
 		agentMcpGates: new Map(
 			[...AGENT_SEEDS.map((agent) => agent.id)].map((id) => [
 				id,
+				new Map<string, boolean>()
+			])
+		),
+		subagentDisabledTools: new Map(
+			SUBAGENT_SEEDS.map((subagent) => [subagent.id, new Set<string>()])
+		),
+		subagentMcpGates: new Map(
+			SUBAGENT_SEEDS.map((subagent) => [
+				subagent.id,
 				new Map<string, boolean>()
 			])
 		),

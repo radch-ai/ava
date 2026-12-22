@@ -9,17 +9,34 @@ import type {
 import type { AgentConfigWithIdentity, AgentIdentity } from '#lib/types/agent'
 import AgentPageTestWrapper from './AgentPageTestWrapper.svelte'
 
+const capturedSockets = vi.hoisted(() => ({
+	onEvent: [] as ((event: { type: string; data: unknown }) => void)[],
+	onState: [] as ((state: string) => void)[]
+}))
+
 vi.mock('#lib/services/agent/ws', () => ({
 	// The conversation store owns its socket directly from this
-	// module; the fake keeps every test off the network.
-	createAgentSocket: vi.fn(() => ({
-		sendPrompt: vi.fn(),
-		sendNow: vi.fn(),
-		editBegin: vi.fn(),
-		editUpdate: vi.fn(),
-		sendInterrupt: vi.fn(),
-		close: vi.fn()
-	}))
+	// module; the fake keeps every test off the network and records
+	// the callbacks so a test can feed runtime events.
+	createAgentSocket: vi.fn(
+		(
+			_agentId: string,
+			onEvent: (event: { type: string; data: unknown }) => void,
+			onState: (state: string) => void
+		) => {
+			capturedSockets.onEvent.push(onEvent)
+			capturedSockets.onState.push(onState)
+			return {
+				sendPrompt: vi.fn(),
+				sendNow: vi.fn(),
+				editBegin: vi.fn(),
+				editUpdate: vi.fn(),
+				sendInterrupt: vi.fn(),
+				sendStopSubagent: vi.fn(),
+				close: vi.fn()
+			}
+		}
+	)
 }))
 
 vi.mock('#lib/services/agent', async (importOriginal) => {
@@ -386,6 +403,68 @@ describe('AgentPage', () => {
 			} finally {
 				localStorage.removeItem('ava.model.support')
 			}
+		})
+	})
+
+	describe('running subagents', () => {
+		it('shows the pill while a subagent runs and hides it when it ends', async () => {
+			render(AgentPageTestWrapper, { data: createPageData(support) })
+			const onEvent = capturedSockets.onEvent.at(-1)
+			onEvent?.({
+				type: 'subagent_task_started',
+				data: {
+					execution_id: 'exec-1',
+					subagent_id: 'researcher',
+					subagent_name: 'Researcher',
+					initial_prompt: 'compare providers',
+					model: 'child-model'
+				}
+			})
+			await expect
+				.element(page.getByRole('button', { name: '1 subagent' }))
+				.toBeVisible()
+			onEvent?.({
+				type: 'subagent_task_ended',
+				data: { execution_id: 'exec-1' }
+			})
+			await expect
+				.element(page.getByRole('button', { name: '1 subagent' }))
+				.not.toBeInTheDocument()
+		})
+
+		it('shows the Stop drawer after Stop while subagents run', async () => {
+			render(AgentPageTestWrapper, { data: createPageData(support) })
+			const onEvent = capturedSockets.onEvent.at(-1)
+			capturedSockets.onState.at(-1)?.('live')
+			onEvent?.({
+				type: 'lane_status',
+				data: {
+					active: true,
+					working: true,
+					compacting: false,
+					reasoning: false,
+					model: ''
+				}
+			})
+			onEvent?.({
+				type: 'subagent_task_started',
+				data: {
+					execution_id: 'exec-1',
+					subagent_id: 'researcher',
+					subagent_name: 'Researcher',
+					initial_prompt: 'compare providers',
+					model: 'child-model'
+				}
+			})
+			const stop = page.getByRole('button', { name: 'Stop', exact: true })
+			await expect.element(stop).toBeVisible()
+			await stop.click()
+			await expect
+				.element(page.getByText('Subagents still running: Researcher'))
+				.toBeVisible()
+			await expect
+				.element(page.getByRole('button', { name: 'Stop them' }))
+				.toBeVisible()
 		})
 	})
 })

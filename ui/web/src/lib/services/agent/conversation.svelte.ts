@@ -7,7 +7,7 @@
  */
 
 import type { ModelSelection } from '#lib/models'
-import type { ThreadItem } from '#lib/types/agent'
+import type { RunningSubagent, ThreadItem } from '#lib/types/agent'
 import type {
 	LaneStatus,
 	QueueItem,
@@ -28,6 +28,10 @@ import {
 	createAgentSocket,
 	type QueueOperation
 } from './ws'
+
+/** How long the Stop drawer stays out after Stop: long enough to
+ * notice and press Stop them, then it slides back. */
+const STOP_DRAWER_MS = 6000
 
 /** One thread's rows, oldest first; a divider row at the head names
  * the boundary the thread starts below, when it has one. */
@@ -81,6 +85,31 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	// edit_begin from the paused snapshot and cleared by an accepted or
 	// unconfirmed update, or when a snapshot shows it no longer paused.
 	let editingItemId = $state<string | null>(null)
+	// The running pill's live children, from subagent_task_started /
+	// subagent_task_ended events; after a reconnect the sync backlog
+	// re-sends what still runs.
+	let runningSubagents = $state<RunningSubagent[]>([])
+	// True while the Stop drawer is out: set by interrupt() when children
+	// are still running; closed by its timer, stop-all, or losing sync.
+	let stopDrawerOpen = $state(false)
+	let stopDrawerTimer: ReturnType<typeof setTimeout> | undefined
+
+	function closeStopDrawer() {
+		if (stopDrawerTimer !== undefined) {
+			clearTimeout(stopDrawerTimer)
+			stopDrawerTimer = undefined
+		}
+		stopDrawerOpen = false
+	}
+
+	function armStopDrawerTimer() {
+		if (stopDrawerTimer !== undefined) clearTimeout(stopDrawerTimer)
+		stopDrawerTimer = setTimeout(() => {
+			stopDrawerTimer = undefined
+			stopDrawerOpen = false
+		}, STOP_DRAWER_MS)
+	}
+
 	// Incremented only when an active edit session is lost externally
 	// (queued again, removed, or superseded); submit completion never
 	// bumps it so the page keeps text typed while the update was in flight.
@@ -117,7 +146,9 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	 * no longer paused; edit_begin snapshots precede their acknowledgement
 	 * on the same connection. */
 	function applyQueueState(q: QueueStateEvent) {
-		queueItems = q.items
+		// Host items are the gateway's host-started runs carrying subagent
+		// results: they are not user work, so the waiting list hides them.
+		queueItems = q.items.filter((it) => it.kind !== 'host')
 		queueHeld = q.held
 		reconcileEditing()
 	}
@@ -309,6 +340,9 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 			case 'item_finished': {
 				clearPendingTools(event.itemId)
 				if (event.outcome === 'cancelled') {
+					// A host item — a subagent report's carrier — is invisible
+					// to the user: its quiet retirement mints no notice.
+					if (event.itemKind === 'host') break
 					// A cancellation mints no transcript row, so the notice is
 					// display-only: it names the submission that never ran,
 					// lands in the newest displayed thread, and replays once
@@ -469,10 +503,37 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		socketState = next
 		if (next !== 'live') {
 			laneStatus = null
+			// The sync backlog restores what still runs once the handshake
+			// completes; until then nothing is known to be running.
+			runningSubagents = []
+			closeStopDrawer()
 		}
 	}
 
 	function handleSocketEvent(event: AgentSocketEvent) {
+		if (event.type === 'subagent_task_started') {
+			const run: RunningSubagent = {
+				executionId: event.data.execution_id,
+				subagentId: event.data.subagent_id,
+				subagentName: event.data.subagent_name,
+				initialPrompt: event.data.initial_prompt,
+				model: event.data.model
+			}
+			runningSubagents = [
+				...runningSubagents.filter((r) => r.executionId !== run.executionId),
+				run
+			]
+			return
+		}
+		if (event.type === 'subagent_task_ended') {
+			runningSubagents = runningSubagents.filter(
+				(r) => r.executionId !== event.data.execution_id
+			)
+			if (runningSubagents.length === 0) {
+				closeStopDrawer()
+			}
+			return
+		}
 		liveRuns.applyEvent(event)
 		if (event.type === 'queue_state') {
 			applyQueueState(event.data)
@@ -680,6 +741,12 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		get editLostVersion() {
 			return editLostVersion
 		},
+		get runningSubagents() {
+			return runningSubagents
+		},
+		get stopDrawerOpen() {
+			return stopDrawerOpen
+		},
 		queueLen,
 		loadMore,
 		sendPrompt,
@@ -688,10 +755,26 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		submitEdit,
 		interrupt() {
 			socket.sendInterrupt()
+			// Stop ends only the parent's run: while children keep running
+			// the drawer offers to stop them too, then slides back.
+			if (runningSubagents.length > 0) {
+				stopDrawerOpen = true
+				armStopDrawerTimer()
+			}
+		},
+		stopSubagent(executionId: string) {
+			socket.sendStopSubagent(executionId)
+		},
+		stopAllSubagents() {
+			for (const run of runningSubagents) {
+				socket.sendStopSubagent(run.executionId)
+			}
+			closeStopDrawer()
 		},
 		/** Terminal: closes the lane's socket. The projection needs no
 		 * reset — the owning surface drops the whole store. */
 		dispose() {
+			closeStopDrawer()
 			socket.close()
 		}
 	}

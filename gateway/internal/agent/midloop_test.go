@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -49,6 +50,54 @@ func mlStreamCalls(llm *mockLLM) int {
 		}
 	}
 	return n
+}
+
+// midLoopRequest is one model request as the test reads it back.
+type midLoopRequest struct {
+	roles []string
+	tools []string
+	first string // the first input item's text when its role is system
+}
+
+// streamingRequests snapshots every model request's roles, tools, and
+// its leading system text, so a test can prove the instruction survived
+// a rotation.
+func (s *mockLLM) streamingRequests(t *testing.T) []midLoopRequest {
+	t.Helper()
+	var out []midLoopRequest
+	for _, req := range s.recorded() {
+		entry := midLoopRequest{roles: make([]string, 0, len(req.Input))}
+		for _, in := range req.Input {
+			entry.roles = append(entry.roles, in.Role)
+		}
+		for _, tool := range req.Tools {
+			entry.tools = append(entry.tools, tool.Name)
+		}
+		if len(req.Input) > 0 && req.Input[0].Role == "system" && len(req.Input[0].Content) > 0 {
+			entry.first = contentText(t, req.Input[0].Content)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// requireInstructionOnRequests proves a lane's instruction survived
+// every rotation: each request carrying the lane's own tool must open
+// with the system prompt. tools filters the lane's requests;
+// instruction is the text that prompt must carry.
+func requireInstructionOnRequests(t *testing.T, llm *mockLLM, tool, instruction string) {
+	t.Helper()
+	matched := 0
+	for i, req := range llm.streamingRequests(t) {
+		if !slices.Contains(req.tools, tool) {
+			continue
+		}
+		require.NotEmpty(t, req.roles, "request %d has no messages", i)
+		require.Equal(t, "system", req.roles[0], "request %d lost its instruction: %v", i, req.roles)
+		require.Contains(t, req.first, instruction)
+		matched++
+	}
+	require.GreaterOrEqual(t, matched, 2, "the instruction must ride at least the pre- and post-rotation requests")
 }
 
 // --- reply builders: turns carry their tool calls and the reported

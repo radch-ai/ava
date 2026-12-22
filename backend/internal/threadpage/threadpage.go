@@ -73,6 +73,12 @@ const (
 	// and the marker is what replay-side consumers see, because they
 	// read whole messages only.
 	ExtraIsSummary = "ava_is_summary"
+	// ExtraSubagentResult rides a host-written subagent result row:
+	// its value is map{"execution_id", "subagent", "status"}.
+	ExtraSubagentResult = "ava_subagent_result"
+	// ExtraParentInvocation rides a joined request's user row in a
+	// task thread: its value is the parent tool invocation id.
+	ExtraParentInvocation = "ava_parent_invocation"
 )
 
 // ISOTime renders a stored ms epoch as the wire's ISO string.
@@ -216,8 +222,10 @@ func OutcomeDisplay(msg *schema.AgenticMessage) (callID, result, errText string,
 // and never a standalone display row. An assistant message emits its
 // visible text row (when non-empty) then one call-anchored tool item per
 // function_tool_call block in declared order. An assistant message with
-// neither text nor calls produces no row and consumes no page slot.
-func DisplayRow(id, runID string, msg *schema.AgenticMessage, errorText string, createdAt int64, isSummary bool) ([]apitypes.ThreadMessage, error) {
+// neither text nor calls produces no row and consumes no page slot. A
+// host-written user row keeps the stored text and carries the
+// subagent-result marker decoded from the message's Extra.
+func DisplayRow(id, runID string, msg *schema.AgenticMessage, errorText string, createdAt int64, isSummary, isHost bool) ([]apitypes.ThreadMessage, error) {
 	if msg == nil {
 		if errorText == "" {
 			return nil, errors.New("thread row carries neither message nor error text")
@@ -242,24 +250,53 @@ func DisplayRow(id, runID string, msg *schema.AgenticMessage, errorText string, 
 			CreatedAt: ISOTime(createdAt),
 			IsSummary: isSummary,
 		}
+		if isHost {
+			marker, ok := msg.Extra[ExtraSubagentResult]
+			if !ok {
+				return nil, fmt.Errorf("thread row %s: host row without the subagent result marker", id)
+			}
+			raw, err := json.Marshal(marker)
+			if err != nil {
+				return nil, fmt.Errorf("thread row %s: host marker: %w", id, err)
+			}
+			// The stored marker keeps snake_case keys; the wire shape
+			// carries camelCase, so decode through the stored shape.
+			var stored struct {
+				ExecutionID string `json:"execution_id"`
+				Subagent    string `json:"subagent"`
+				Status      string `json:"status"`
+			}
+			if err := json.Unmarshal(raw, &stored); err != nil {
+				return nil, fmt.Errorf("thread row %s: host marker: %w", id, err)
+			}
+			row.Role = apitypes.ThreadRoleUser
+			row.Content = UserText(msg)
+			row.IsHost = true
+			row.SubagentResult = &apitypes.ThreadSubagentResult{
+				ExecutionID: stored.ExecutionID,
+				Subagent:    stored.Subagent,
+				Status:      stored.Status,
+			}
+			return []apitypes.ThreadMessage{row}, nil
+		}
 		// A compaction summary is stored as a user-role continuation
 		// message (a Messages request must start at a user turn), but
 		// the display contract carries it as the assistant summary it
 		// replaces: the web client collapses that role.
 		if isSummary {
 			row.Role = apitypes.ThreadRoleAssistant
-			row.Content = userText(msg)
+			row.Content = UserText(msg)
 			if row.Content == "" {
 				return nil, nil
 			}
 			return []apitypes.ThreadMessage{row}, nil
 		}
 		row.Role = apitypes.ThreadRoleUser
-		row.Content = userText(msg)
+		row.Content = UserText(msg)
 		return []apitypes.ThreadMessage{row}, nil
 	case schema.AgenticRoleTypeAssistant:
 		rows := make([]apitypes.ThreadMessage, 0, len(msg.ContentBlocks))
-		if text := assistantText(msg); text != "" {
+		if text := AssistantText(msg); text != "" {
 			rows = append(rows, apitypes.ThreadMessage{
 				ID:        id,
 				Role:      apitypes.ThreadRoleAssistant,
@@ -281,7 +318,7 @@ func DisplayRow(id, runID string, msg *schema.AgenticMessage, errorText string, 
 }
 
 // userText is the visible text of a user message's input blocks.
-func userText(msg *schema.AgenticMessage) string {
+func UserText(msg *schema.AgenticMessage) string {
 	var out strings.Builder
 	for _, b := range msg.ContentBlocks {
 		if b == nil {
@@ -296,7 +333,7 @@ func userText(msg *schema.AgenticMessage) string {
 
 // assistantText is the visible text of an assistant message's text
 // blocks, concatenated in order.
-func assistantText(msg *schema.AgenticMessage) string {
+func AssistantText(msg *schema.AgenticMessage) string {
 	var out strings.Builder
 	for _, b := range msg.ContentBlocks {
 		if b == nil {
@@ -365,7 +402,7 @@ func Read(ctx context.Context, queries *db.Queries, agentID, rawCursor string, l
 			return nil, fmt.Errorf("%w: %q", ErrInvalidCursor, rawCursor)
 		}
 		meta, err := queries.GetThreadMeta(ctx, db.GetThreadMetaParams{
-			AgentID: agentID, ID: anchor.threadID,
+			AgentID: sql.NullString{String: agentID, Valid: true}, TaskID: sql.NullString{}, ID: anchor.threadID,
 		})
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("%w: %q", ErrInvalidCursor, rawCursor)
@@ -382,7 +419,8 @@ func Read(ctx context.Context, queries *db.Queries, agentID, rawCursor string, l
 			// cursor, not an empty page. The placement key (sort
 			// triple) is what the keyset read binds.
 			row, err := queries.GetThreadMessageMeta(ctx, db.GetThreadMessageMetaParams{
-				ID: agentID, AgentID: agentID, ThreadID: threadID, AnchorID: anchor.messageID,
+				ID: agentID, AgentID: sql.NullString{String: agentID, Valid: true},
+				ThreadID: threadID, AnchorID: anchor.messageID,
 			})
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("%w: %q", ErrInvalidCursor, rawCursor)
@@ -413,7 +451,7 @@ func Read(ctx context.Context, queries *db.Queries, agentID, rawCursor string, l
 			var rows []db.ListThreadPageRowsBeforeRow
 			rows, err = queries.ListThreadPageRowsBefore(ctx, db.ListThreadPageRowsBeforeParams{
 				ID:              agentID,
-				AgentID:         agentID,
+				AgentID:         sql.NullString{String: agentID, Valid: true},
 				ThreadID:        threadID,
 				BeforeCreatedAt: anchorCreatedAt,
 				BeforeBand:      anchorBand,
@@ -427,7 +465,7 @@ func Read(ctx context.Context, queries *db.Queries, agentID, rawCursor string, l
 		} else {
 			batch, err = queries.ListThreadPageRows(ctx, db.ListThreadPageRowsParams{
 				ID:       agentID,
-				AgentID:  agentID,
+				AgentID:  sql.NullString{String: agentID, Valid: true},
 				ThreadID: threadID,
 				RowLimit: limit + 1,
 			})
@@ -546,7 +584,7 @@ func probeOlderVisible(ctx context.Context, queries *db.Queries, agentID, thread
 	for {
 		rows, err := queries.ListThreadPageRowsBefore(ctx, db.ListThreadPageRowsBeforeParams{
 			ID:              agentID,
-			AgentID:         agentID,
+			AgentID:         sql.NullString{String: agentID, Valid: true},
 			ThreadID:        threadID,
 			BeforeCreatedAt: anchorCreatedAt,
 			BeforeBand:      anchorBand,
@@ -562,7 +600,7 @@ func probeOlderVisible(ctx context.Context, queries *db.Queries, agentID, thread
 		for _, r := range rows {
 			row := db.ListThreadPageRowsRow(r)
 			if row.Error.Valid {
-				display, err := DisplayRow(row.ID, row.RunID, nil, row.Error.String, row.CreatedAt, row.IsSummary != 0)
+				display, err := DisplayRow(row.ID, row.RunID, nil, row.Error.String, row.CreatedAt, row.IsSummary != 0, false)
 				if err != nil {
 					return false, err
 				}
@@ -575,7 +613,7 @@ func probeOlderVisible(ctx context.Context, queries *db.Queries, agentID, thread
 			if err != nil {
 				return false, err
 			}
-			display, err := DisplayRow(row.ID, row.RunID, msg, "", row.CreatedAt, row.IsSummary != 0)
+			display, err := DisplayRow(row.ID, row.RunID, msg, "", row.CreatedAt, row.IsSummary != 0, row.IsHost != 0)
 			if err != nil {
 				return false, err
 			}
@@ -611,7 +649,7 @@ func decodeBatch(ctx context.Context, queries *db.Queries, agentID string, batch
 	for i, r := range batch {
 		groups[i].sourceID = r.ID
 		if r.Error.Valid {
-			rows, err := DisplayRow(r.ID, r.RunID, nil, r.Error.String, r.CreatedAt, r.IsSummary != 0)
+			rows, err := DisplayRow(r.ID, r.RunID, nil, r.Error.String, r.CreatedAt, r.IsSummary != 0, false)
 			if err != nil {
 				return nil, err
 			}
@@ -622,7 +660,7 @@ func decodeBatch(ctx context.Context, queries *db.Queries, agentID string, batch
 		if err != nil {
 			return nil, err
 		}
-		rows, err := DisplayRow(r.ID, r.RunID, msg, "", r.CreatedAt, r.IsSummary != 0)
+		rows, err := DisplayRow(r.ID, r.RunID, msg, "", r.CreatedAt, r.IsSummary != 0, r.IsHost != 0)
 		if err != nil {
 			return nil, err
 		}
@@ -655,7 +693,8 @@ func decodeBatch(ctx context.Context, queries *db.Queries, agentID string, batch
 		return nil, fmt.Errorf("marshal tool lookup calls: %w", err)
 	}
 	results, err := queries.ListToolResultsForCalls(ctx, db.ListToolResultsForCallsParams{
-		AgentID: agentID,
+		AgentID: sql.NullString{String: agentID, Valid: true},
+		TaskID:  sql.NullString{},
 		RunIds:  string(runJSON),
 		CallIds: string(callJSON),
 	})

@@ -179,6 +179,15 @@ function checkName(name: string): { name: string; problem: string } {
 	return { name: normalized, problem: '' }
 }
 
+/** The one-line calling-agent description rule the backend enforces. */
+function checkCallingAgentDescription(value: string): string {
+	if (trimSpace(value) === '') return 'Calling agent description is required'
+	if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) {
+		return 'Calling agent description cannot contain control or invisible characters'
+	}
+	return ''
+}
+
 /** Install templates the mock catalog answers, keyed by canonical name:
  * the published connection definition behind a catalog entry's +. */
 const CATALOG_INSTALL_TEMPLATES: Record<string, CatalogInstallTemplate> = {
@@ -587,14 +596,24 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		})
 	}
 
-	// Deleting a server's tools cascades every agent's opt-out.
+	// A vanished tool id drops every owner's opt-out: agents and
+	// subagents keep separate maps but share the cascade.
+	const pruneDisabledToolIds = (ids: readonly string[]): void => {
+		for (const map of [store.agentDisabledTools, store.subagentDisabledTools])
+			for (const disabled of map.values())
+				for (const id of ids) disabled.delete(id)
+	}
+
+	// Deleting a server's tools cascades every owner's opt-out and its
+	// server gate: the backend's FK cascade removes both rows.
 	const dropServerTools = (id: string): void => {
 		const dropped = store.tools
 			.filter((tool) => tool.serverId === id)
 			.map((tool) => tool.id)
 		store.tools = store.tools.filter((tool) => tool.serverId !== id)
-		for (const disabled of store.agentDisabledTools.values())
-			for (const id of dropped) disabled.delete(id)
+		pruneDisabledToolIds(dropped)
+		for (const gates of [store.agentMcpGates, store.subagentMcpGates])
+			for (const owner of gates.values()) owner.delete(id)
 	}
 
 	// A re-sync keeps still-reported tools and their switches: the mock's
@@ -607,8 +626,7 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			.filter((tool) => tool.serverId === id && tool.id !== kept)
 			.map((tool) => tool.id)
 		store.tools = store.tools.filter((tool) => !dropped.includes(tool.id))
-		for (const disabled of store.agentDisabledTools.values())
-			for (const id of dropped) disabled.delete(id)
+		pruneDisabledToolIds(dropped)
 		if (!store.tools.some((tool) => tool.id === kept)) seedServerTools(id)
 	}
 
@@ -638,16 +656,136 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 		...(tool.serverId ? { serverId: tool.serverId } : {})
 	})
 
-	// The agent tool listing: this agent's opt-outs and gate states over
-	// the whole catalog and server set.
-	const agentListing = (id: string) => {
-		const disabled = store.agentDisabledTools.get(id) ?? new Set<string>()
-		const gates = store.agentMcpGates.get(id) ?? new Map<string, boolean>()
+	// One settings owner's preference maps. Agents and subagents keep
+	// separate maps, so a subagent's switches never touch an agent's.
+	interface ToolOwnerMaps {
+		disabled: Map<string, Set<string>>
+		gates: Map<string, Map<string, boolean>>
+	}
+
+	// One owner's listing: its own opt-outs and gate states over the
+	// whole catalog and server set.
+	const ownerListing = (id: string, maps: ToolOwnerMaps) => {
+		const disabled = maps.disabled.get(id) ?? new Set<string>()
+		const gates = maps.gates.get(id) ?? new Map<string, boolean>()
 		return {
 			tools: store.tools.map((tool) => agentToolView(tool, disabled)),
 			servers: store.mcpServers.map((server) => agentServerView(server, gates))
 		}
 	}
+
+	const AGENT_MAPS: ToolOwnerMaps = {
+		disabled: store.agentDisabledTools,
+		gates: store.agentMcpGates
+	}
+	const SUBAGENT_MAPS: ToolOwnerMaps = {
+		disabled: store.subagentDisabledTools,
+		gates: store.subagentMcpGates
+	}
+
+	// The two tool-management routes, parameterized only by path prefix,
+	// owner existence and maps. Validation, writes and response assembly
+	// stay single-sourced.
+	const toolOwnerHandlers = (
+		base: 'agent' | 'subagent',
+		ownerExists: (id: string) => boolean,
+		ownerMissing: (id: string) => string,
+		maps: ToolOwnerMaps
+	): HttpHandler[] => [
+		http.get(`*/api/${base}/:id/tools`, ({ params }) => {
+			const id = String(params.id)
+			if (!ownerExists(id)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: ownerMissing(id) },
+					{ status: 404 }
+				)
+			}
+			return HttpResponse.json(ownerListing(id, maps))
+		}),
+
+		// A pure gate flip — it never seeds or revokes a per-tool choice.
+		http.patch(
+			`*/api/${base}/:id/mcp/:serverId`,
+			async ({ params, request }) => {
+				const id = String(params.id)
+				const body = await readBody<{ enabled?: boolean }>(request)
+				if (body instanceof HttpResponse) return body
+				if (body.enabled === undefined || body.enabled === null) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'enabled is required' },
+						{ status: 400 }
+					)
+				}
+				// The backend decodes into *bool: another type is a malformed body.
+				if (typeof body.enabled !== 'boolean') {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Invalid request body' },
+						{ status: 400 }
+					)
+				}
+				if (!ownerExists(id)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: ownerMissing(id) },
+						{ status: 404 }
+					)
+				}
+				const serverId = String(params.serverId)
+				if (!store.mcpServers.some((server) => server.id === serverId)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `MCP server "${serverId}" not found` },
+						{ status: 404 }
+					)
+				}
+				const gates = maps.gates.get(id) ?? new Map<string, boolean>()
+				gates.set(serverId, body.enabled)
+				maps.gates.set(id, gates)
+				return HttpResponse.json(ownerListing(id, maps))
+			}
+		),
+
+		http.patch(
+			`*/api/${base}/:id/tools/:toolId`,
+			async ({ params, request }) => {
+				const id = String(params.id)
+				const body = await readBody<ToggleAgentToolRequest>(request)
+				if (body instanceof HttpResponse) return body
+				if (body.enabled === undefined || body.enabled === null) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'enabled is required' },
+						{ status: 400 }
+					)
+				}
+				// The backend decodes into *bool: another type is a malformed body.
+				if (typeof body.enabled !== 'boolean') {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Invalid request body' },
+						{ status: 400 }
+					)
+				}
+				if (!ownerExists(id)) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: ownerMissing(id) },
+						{ status: 404 }
+					)
+				}
+				const toolId = String(params.toolId)
+				const tool = store.tools.find((row) => row.id === toolId)
+				if (!tool) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: `Tool "${toolId}" not found` },
+						{ status: 404 }
+					)
+				}
+				const disabled = maps.disabled.get(id) ?? new Set<string>()
+				// Disabling records an opt-out; enabling clears it and the tool
+				// is inherited again.
+				if (body.enabled) disabled.delete(toolId)
+				else disabled.add(toolId)
+				maps.disabled.set(id, disabled)
+				return HttpResponse.json(ownerListing(id, maps))
+			}
+		)
+	]
 
 	return [
 		// The list mirrors the backend query: system ids (the `_` prefix)
@@ -1110,6 +1248,9 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			>(request)
 			if (parsed instanceof HttpResponse) return parsed
 			const body = omitNull(parsed)
+			// model is the one field the backend reads raw: an explicit
+			// null clears the override instead of being an absent field.
+			const model = parsed.model
 			const current = store.subagentConfigurations.get(id)
 			if (!current) {
 				return HttpResponse.json<ErrorResponse>(
@@ -1136,17 +1277,55 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 					)
 				}
 				nextName = checked.name
-				if (nameTaken(store.subagents, nextName, id)) {
+			}
+			if (
+				body.callingAgentDescription !== undefined &&
+				body.callingAgentDescription !== null
+			) {
+				if (typeof body.callingAgentDescription !== 'string') {
 					return HttpResponse.json<ErrorResponse>(
-						{ message: `A subagent named "${nextName}" already exists` },
-						{ status: 409 }
+						{ message: 'Invalid request body' },
+						{ status: 400 }
 					)
 				}
+				const problem = checkCallingAgentDescription(
+					body.callingAgentDescription
+				)
+				if (problem) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: problem },
+						{ status: 400 }
+					)
+				}
+			}
+			// null clears the override; an object must name a real provider.
+			if (model != null) {
+				if (
+					!model.id ||
+					!model.providerId ||
+					!store.providers.some((provider) => provider.id === model.providerId)
+				) {
+					return HttpResponse.json<ErrorResponse>(
+						{ message: 'Invalid model selection' },
+						{ status: 400 }
+					)
+				}
+			}
+			// The unique index answers at the write, after every field rule.
+			if (nextName !== undefined && nameTaken(store.subagents, nextName, id)) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: `A subagent named "${nextName}" already exists` },
+					{ status: 409 }
+				)
 			}
 			// Present fields overwrite; absent fields keep their stored
 			// value. soul replaces both columns as a unit.
 			store.subagentConfigurations.set(id, {
 				...current,
+				...(typeof body.callingAgentDescription === 'string' && {
+					callingAgentDescription: body.callingAgentDescription
+				}),
+				...(model !== undefined && { model }),
 				...(body.soul !== undefined && { soul: body.soul }),
 				...(body.operatingInstructions !== undefined && {
 					operatingInstructions: body.operatingInstructions
@@ -1181,6 +1360,10 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 			store.subagentConfigurations.delete(id)
 			store.subagents = store.subagents.filter((subagent) => subagent.id !== id)
+			// The DB cascade for this owner's preferences: they are
+			// deleted with the subagent, never left behind.
+			store.subagentDisabledTools.delete(id)
+			store.subagentMcpGates.delete(id)
 			// The DB's ON DELETE CASCADE: the deleted subagent's pairs go
 			// with it, leaving every other pair untouched.
 			for (const memberships of store.subagentMemberships.values()) {
@@ -1293,6 +1476,39 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				)
 			}
 			const storedName = checked.name
+			const rawDescription = body.callingAgentDescription
+			if (
+				rawDescription !== undefined &&
+				rawDescription !== null &&
+				typeof rawDescription !== 'string'
+			) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Invalid request body' },
+					{ status: 400 }
+				)
+			}
+			const callingAgentDescription = rawDescription ?? ''
+			const descriptionProblem = checkCallingAgentDescription(
+				callingAgentDescription
+			)
+			if (descriptionProblem) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: descriptionProblem },
+					{ status: 400 }
+				)
+			}
+			const model = body.model ?? null
+			if (
+				model !== null &&
+				(!model.id ||
+					!model.providerId ||
+					!store.providers.some((provider) => provider.id === model.providerId))
+			) {
+				return HttpResponse.json<ErrorResponse>(
+					{ message: 'Invalid model selection' },
+					{ status: 400 }
+				)
+			}
 			if (nameTaken(store.subagents, storedName)) {
 				return HttpResponse.json<ErrorResponse>(
 					{ message: `A subagent named "${storedName}" already exists` },
@@ -1303,6 +1519,8 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			const id = crypto.randomUUID()
 
 			store.subagentConfigurations.set(id, {
+				callingAgentDescription,
+				model,
 				soul: body.soul ?? { personality: '', identity: '' },
 				operatingInstructions: body.operatingInstructions ?? '',
 				toolsContext: body.toolsContext ?? ''
@@ -1312,6 +1530,9 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 				name: storedName,
 				icon: (body.icon ?? 'bot') as AgentIconName
 			})
+			// Inheritance is the default: no per-tool rows are written.
+			store.subagentDisabledTools.set(id, new Set())
+			store.subagentMcpGates.set(id, new Map())
 			return HttpResponse.json({ id }, { status: 201 })
 		}),
 
@@ -2193,96 +2414,21 @@ export function createHandlers(store: MockStore): HttpHandler[] {
 			}
 		),
 
-		// The agent's tool view: inheritance by default, an explicit
-		// opt-out per tool, and every server's gate state.
-		http.get('*/api/agent/:id/tools', ({ params }) => {
-			const id = String(params.id)
-			if (!store.configurations.has(id)) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: `Agent "${id}" not found` },
-					{ status: 404 }
-				)
-			}
-			return HttpResponse.json(agentListing(id))
-		}),
-
-		// The agent's MCP gate: a pure flip — it never seeds or revokes a
-		// per-tool choice.
-		http.patch('*/api/agent/:id/mcp/:serverId', async ({ params, request }) => {
-			const id = String(params.id)
-			const body = await readBody<{ enabled?: boolean }>(request)
-			if (body instanceof HttpResponse) return body
-			if (body.enabled === undefined || body.enabled === null) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: 'enabled is required' },
-					{ status: 400 }
-				)
-			}
-			// The backend decodes into *bool: another type is a malformed body.
-			if (typeof body.enabled !== 'boolean') {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: 'Invalid request body' },
-					{ status: 400 }
-				)
-			}
-			if (!store.configurations.has(id)) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: `Agent "${id}" not found` },
-					{ status: 404 }
-				)
-			}
-			const serverId = String(params.serverId)
-			if (!store.mcpServers.some((server) => server.id === serverId)) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: `MCP server "${serverId}" not found` },
-					{ status: 404 }
-				)
-			}
-			const gates = store.agentMcpGates.get(id) ?? new Map<string, boolean>()
-			gates.set(serverId, body.enabled)
-			store.agentMcpGates.set(id, gates)
-			return HttpResponse.json(agentListing(id))
-		}),
-
-		http.patch('*/api/agent/:id/tools/:toolId', async ({ params, request }) => {
-			const id = String(params.id)
-			const body = await readBody<ToggleAgentToolRequest>(request)
-			if (body instanceof HttpResponse) return body
-			if (body.enabled === undefined || body.enabled === null) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: 'enabled is required' },
-					{ status: 400 }
-				)
-			}
-			// The backend decodes into *bool: another type is a malformed body.
-			if (typeof body.enabled !== 'boolean') {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: 'Invalid request body' },
-					{ status: 400 }
-				)
-			}
-			if (!store.configurations.has(id)) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: `Agent "${id}" not found` },
-					{ status: 404 }
-				)
-			}
-			const toolId = String(params.toolId)
-			const tool = store.tools.find((row) => row.id === toolId)
-			if (!tool) {
-				return HttpResponse.json<ErrorResponse>(
-					{ message: `Tool "${toolId}" not found` },
-					{ status: 404 }
-				)
-			}
-			const disabled = store.agentDisabledTools.get(id) ?? new Set<string>()
-			// Disabling records an opt-out; enabling clears it and the tool
-			// is inherited again.
-			if (body.enabled) disabled.delete(toolId)
-			else disabled.add(toolId)
-			store.agentDisabledTools.set(id, disabled)
-			return HttpResponse.json(agentListing(id))
-		}),
+		// The tool view and live toggles, once per owner kind: inheritance
+		// by default, an explicit opt-out per tool, and every server's gate
+		// state.
+		...toolOwnerHandlers(
+			'agent',
+			(id) => store.configurations.has(id),
+			(id) => `Agent "${id}" not found`,
+			AGENT_MAPS
+		),
+		...toolOwnerHandlers(
+			'subagent',
+			(id) => store.subagentConfigurations.has(id),
+			(id) => `Subagent "${id}" not found`,
+			SUBAGENT_MAPS
+		),
 
 		http.post('*/api/providers', async ({ request }) => {
 			const body = await readBody<{

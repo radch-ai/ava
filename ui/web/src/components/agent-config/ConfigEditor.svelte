@@ -14,20 +14,26 @@
 		FIELD_CONFIGS,
 		getChangedFields
 	} from '#lib/types/agent'
+	import type { ToolOwnerOperations } from '#lib/types/tool'
 	import AgentIconPicker from './AgentIconPicker.svelte'
 	import ConfigTextField from './ConfigTextField.svelte'
 	import SoulEditor from './SoulEditor.svelte'
 	import ToolsEditor from './ToolsEditor.svelte'
 
 	interface Props {
-		/** The agent whose config is edited; undefined on the creation pages */
-		agentId?: string
-		/** Render the tool-list panel for toolsContext; off for
-		 * compositions that store only the tools text (subagents). */
-		toolsEditor?: boolean
+		/** The owner whose config is edited; undefined on the creation pages */
+		ownerId?: string
+		/** What the owner is called in the Tools panel's create-first placeholder */
+		ownerNoun?: string
+		/** The owner-bound tool transport the Tools panel calls. */
+		toolOperations: ToolOwnerOperations
 		configuration: C
 		/** Field list this composition renders */
 		fields: readonly ConfigFieldName[]
+		/** Fields tracked for dirty state but rendered inside another
+		 * field's panel (key), so they get no nav entry of their own and
+		 * their changes mark the host panel instead. */
+		companions?: Partial<Record<ConfigFieldName, readonly ConfigFieldName[]>>
 		/** Hint for the name input */
 		namePlaceholder?: string
 		/** Called when save is clicked with the configuration */
@@ -48,8 +54,9 @@
 	}
 
 	let {
-		agentId,
-		toolsEditor = true,
+		ownerId,
+		ownerNoun = 'agent',
+		toolOperations,
 		configuration,
 		fields,
 		namePlaceholder = FIELD_CONFIGS.name.placeholder,
@@ -60,16 +67,26 @@
 		helperText = 'Please review and edit the options above, then click Save to apply your changes.',
 		// bindable prop synced to parent via $effect
 		hasChanges = $bindable(false),
-		extraPanel
+		extraPanel,
+		companions
 	}: Props = $props()
 
-	// Nav shows one entry per panel; icon is tracked as a field but its picker
-	// lives in the Name panel, so it gets no sidebar entry of its own.
-	const navFields = $derived(fields.filter((field) => field !== 'icon'))
+	// Nav shows one entry per panel. Icon is tracked as a field but its
+	// picker lives in the Name panel; companions use the same rule for a
+	// composition's own fields: no entry of their own, and their dirty
+	// state marks the panel hosting them.
+	const hosts = $derived<
+		Partial<Record<ConfigFieldName, readonly ConfigFieldName[]>>
+	>({
+		name: ['icon'],
+		...companions
+	})
+	const hostedFields = $derived(new Set(Object.values(hosts).flat()))
+	const navFields = $derived(fields.filter((field) => !hostedFields.has(field)))
 
 	// The seeded system agent's name and icon are fixed by schema
 	// triggers; the editor never offers a change the database rejects.
-	const identityLocked = $derived(agentId === SUPERAGENT_AGENT_ID)
+	const identityLocked = $derived(ownerId === SUPERAGENT_AGENT_ID)
 
 	// Local working copy of configuration, cloned once at creation. Consumers
 	// that switch the underlying record remount the editor against the new
@@ -82,6 +99,12 @@
 	let dirtyFields = $derived(
 		new SvelteSet(getChangedFields(localConfiguration, configuration, fields))
 	)
+
+	// A panel's marker also reflects the fields it hosts.
+	function isPanelDirty(field: ConfigFieldName) {
+		if (dirtyFields.has(field)) return true
+		return (hosts[field] ?? []).some((hosted) => dirtyFields.has(hosted))
+	}
 
 	// Anything unsaved? Derived from the dirty set so guards, markers and
 	// save patches can never disagree
@@ -147,8 +170,7 @@
 				>
 					<span class="flex items-center gap-1">
 						{FIELD_CONFIGS[field]?.label ?? field}
-						{#if dirtyFields.has(field) ||
-							(field === 'name' && dirtyFields.has('icon'))}
+						{#if isPanelDirty(field)}
 							<span class="text-primary">*</span>
 						{/if}
 					</span>
@@ -201,23 +223,15 @@
 					}}
 				/>
 			{:else if selectedField === 'toolsContext'}
-				{#if toolsEditor}
-					<ToolsEditor
-						{agentId}
-						value={localConfiguration.toolsContext}
-						onchange={(v) => {
-							localConfiguration.toolsContext = v
-						}}
-					/>
-				{:else}
-					<ConfigTextField
-						value={localConfiguration.toolsContext}
-						config={FIELD_CONFIGS.toolsContext}
-						onchange={(v) => {
-							localConfiguration.toolsContext = v
-						}}
-					/>
-				{/if}
+				<ToolsEditor
+					{ownerId}
+					{ownerNoun}
+					operations={toolOperations}
+					value={localConfiguration.toolsContext}
+					onchange={(v) => {
+						localConfiguration.toolsContext = v
+					}}
+				/>
 			{:else if extraPanel}
 				{@render extraPanel(selectedField, localConfiguration)}
 			{/if}

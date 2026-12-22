@@ -33,16 +33,29 @@ func CreateSubagent(queries *db.Queries) api.Handler {
 		if problem != "" {
 			return api.WriteError(w, http.StatusBadRequest, problem)
 		}
+		if problem := validateCallingAgentDescription(req.CallingAgentDescription); problem != "" {
+			return api.WriteError(w, http.StatusBadRequest, problem)
+		}
+		model, providerID, ok, err := resolveModelSelection(r.Context(), queries, w, req.Model)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
 		id := uuid.NewString()
 
 		if err := queries.CreateSubagent(r.Context(), db.CreateSubagentParams{
-			ID:                    id,
-			Name:                  name,
-			Icon:                  req.Icon,
-			SoulPersonality:       req.Soul.Personality,
-			SoulIdentity:          req.Soul.Identity,
-			OperatingInstructions: req.OperatingInstructions,
-			ToolsContext:          req.ToolsContext,
+			ID:                      id,
+			Name:                    name,
+			Icon:                    req.Icon,
+			CallingAgentDescription: req.CallingAgentDescription,
+			SoulPersonality:         req.Soul.Personality,
+			SoulIdentity:            req.Soul.Identity,
+			OperatingInstructions:   req.OperatingInstructions,
+			ToolsContext:            req.ToolsContext,
+			Model:                   model,
+			ProviderID:              providerID,
 		}); err != nil {
 			// The unique index on the name is the authority; the
 			// driver's constraint code is the only thing read.

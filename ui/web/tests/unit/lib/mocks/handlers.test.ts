@@ -1563,8 +1563,10 @@ describe('mock subagent endpoints', () => {
 			id: 'librarian',
 			name: 'Librarian',
 			icon: 'globe',
+			callingAgentDescription: expect.any(String),
 			operatingInstructions: expect.any(String),
-			toolsContext: ''
+			toolsContext: '',
+			model: null
 		})
 		expect(detail.soul).toEqual({
 			personality: expect.any(String),
@@ -1583,6 +1585,7 @@ describe('mock subagent endpoints', () => {
 			body: JSON.stringify({
 				name: 'Archivist',
 				icon: 'pencil',
+				callingAgentDescription: 'Files everything and finds it later',
 				soul: { personality: 'Tidy', identity: 'Keeper' },
 				operatingInstructions: 'File everything',
 				toolsContext: ''
@@ -1595,6 +1598,16 @@ describe('mock subagent endpoints', () => {
 		)
 		createdSubagentId = createdBody.id
 
+		const missingDescription = await fetch(`${BASE}/subagent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ name: 'Archivist' })
+		})
+		expect(missingDescription.status).toBe(400)
+		expect(await missingDescription.json()).toMatchObject({
+			message: 'Calling agent description is required'
+		})
+
 		const invalid = await fetch(`${BASE}/subagent`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -1605,10 +1618,26 @@ describe('mock subagent endpoints', () => {
 			'Subagent name is required'
 		)
 
+		const wrongDescriptionType = await fetch(`${BASE}/subagent`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'Typed Archivist',
+				callingAgentDescription: 42
+			})
+		})
+		expect(wrongDescriptionType.status).toBe(400)
+		expect(await wrongDescriptionType.json()).toMatchObject({
+			message: 'Invalid request body'
+		})
+
 		const duplicate = await fetch(`${BASE}/subagent`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name: 'Archivist' })
+			body: JSON.stringify({
+				name: 'Archivist',
+				callingAgentDescription: 'Files everything and finds it later'
+			})
 		})
 		expect(duplicate.status).toBe(409)
 		expect(((await duplicate.json()) as { message: string }).message).toBe(
@@ -1630,10 +1659,54 @@ describe('mock subagent endpoints', () => {
 			id: createdSubagentId,
 			name: 'Archivist',
 			icon: 'pencil',
+			callingAgentDescription: 'Files everything and finds it later',
+			model: null,
 			soul: { personality: 'Tidy', identity: 'Keeper' },
 			operatingInstructions: 'Cite every claim',
 			toolsContext: ''
 		})
+
+		// A null description is omitted, matching the Go pointer-field
+		// decoder; it neither crashes nor clears the stored value.
+		const nullDescription = await fetch(
+			`${BASE}/subagent/${createdSubagentId}/config`,
+			{
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ callingAgentDescription: null })
+			}
+		)
+		expect(nullDescription.status).toBe(200)
+		expect(await nullDescription.json()).toMatchObject({
+			callingAgentDescription: 'Files everything and finds it later'
+		})
+
+		// Model rides the same patch: a selection stores, null clears.
+		const selected = await fetch(
+			`${BASE}/subagent/${createdSubagentId}/config`,
+			{
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					model: { id: 'gpt-4', providerId: 'anthropic' }
+				})
+			}
+		)
+		expect(selected.status).toBe(200)
+		expect(await selected.json()).toMatchObject({
+			model: { id: 'gpt-4', providerId: 'anthropic' }
+		})
+
+		const cleared = await fetch(
+			`${BASE}/subagent/${createdSubagentId}/config`,
+			{
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ model: null })
+			}
+		)
+		expect(cleared.status).toBe(200)
+		expect(await cleared.json()).toMatchObject({ model: null })
 
 		const missing = await fetch(`${BASE}/subagent/ghost/config`, {
 			method: 'PATCH',
@@ -1870,7 +1943,7 @@ describe('mock parity with the backend', () => {
 		const subagent = await send(
 			'POST',
 			'/subagent',
-			'{"name":"Librarian\\u0085"}'
+			'{"name":"Librarian\\u0085","callingAgentDescription":"Finds sources"}'
 		)
 		expect(subagent.status).toBe(409)
 		expect(await subagent.json()).toEqual({

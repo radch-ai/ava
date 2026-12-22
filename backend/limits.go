@@ -57,3 +57,11 @@ const MaxDeliveredBytes = tooladmission.MaxDeliveredBytes
 // model: the same ceiling, marker, and structured-overflow answer the
 // admission chain applies to a live tool's outcome.
 func DeliveredOutcome(s string) string { return tooladmission.DeliveredOutcome(s) }
+
+// BoundHandoffText bounds one child report for delivery to the model:
+// the delivered-output ceiling, a UTF-8-safe cut, and the shared
+// truncation marker. Free text is cut, never replaced by a structured
+// denial — a child's report is an answer, not a protocol payload.
+func BoundHandoffText(content string) string {
+	return tooladmission.BoundText(content)
+}

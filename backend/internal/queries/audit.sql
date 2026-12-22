@@ -5,10 +5,10 @@
 -- name: InsertAuditEvent :one
 -- The pre-dispatch admission record (or a point-in-time decision). Its
 -- returned id is the handle the outcome update closes.
-INSERT INTO tool_audit_events (occurred_at, event, agent_id, server_id, tool_id,
+INSERT INTO tool_audit_events (occurred_at, event, agent_id, subagent_id, server_id, tool_id,
                                tool_call_id, decision, reason_code,
                                count, state)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING id;
 
 -- name: UpdateAuditOutcome :execrows

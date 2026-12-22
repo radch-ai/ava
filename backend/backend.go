@@ -181,6 +181,9 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	if err := runs.recoverUnfinished(context.Background()); err != nil {
 		return nil, nil, nil, err
 	}
+	if err := runs.RecoverStaleSubagentTaskRuns(context.Background()); err != nil {
+		return nil, nil, nil, err
+	}
 	// Retention must expire by age without waiting for traffic. Each
 	// later boot step stops the ticker on its failure — a rejected boot
 	// leaks nothing.
@@ -239,6 +242,15 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		api.Log(logger, agent.ToggleAgentMcp(toggleThrottle, sqlDB, queries, runs)))
 	mux.Handle("PATCH /agent/{id}/tools/{toolId}",
 		api.Log(logger, agent.ToggleAgentTool(toggleThrottle, sqlDB, queries, runs)))
+
+	// Per-subagent tool preferences: the same live surface owned by the
+	// subagent's own identity. Revocation targets the subagent, never an
+	// agent that happens to share its textual id.
+	mux.Handle("GET /subagent/{id}/tools", api.Log(logger, subagent.GetSubagentTools(queries)))
+	mux.Handle("PATCH /subagent/{id}/mcp/{serverId}",
+		api.Log(logger, subagent.ToggleSubagentMcp(toggleThrottle, sqlDB, queries, runs)))
+	mux.Handle("PATCH /subagent/{id}/tools/{toolId}",
+		api.Log(logger, subagent.ToggleSubagentTool(toggleThrottle, sqlDB, queries, runs)))
 
 	// Tool catalog: one row by id (the built-in plugin page's read) plus
 	// the global switch. The whole-catalog list died with its only

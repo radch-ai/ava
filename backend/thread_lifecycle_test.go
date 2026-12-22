@@ -28,7 +28,7 @@ func switchThread(t *testing.T, svc *backend.RunService, agentID, itemID string)
 	if _, err := svc.AcceptItem(ctx, agentID, itemID, "/new", "new_thread", nil); err != nil {
 		t.Fatalf("accept %s: %v", itemID, err)
 	}
-	if _, _, err := svc.StartItem(ctx, agentID, itemID, nil); err != nil {
+	if _, _, err := svc.StartItem(ctx, agentID, itemID, nil, nil); err != nil {
 		t.Fatalf("start %s: %v", itemID, err)
 	}
 	activated, _, err := svc.ExecuteThreadSwitch(ctx, agentID, itemID)
@@ -162,7 +162,7 @@ func TestExecuteThreadSwitchRollbackLeavesNoThread(t *testing.T) {
 	if _, err := svc.AcceptItem(context.Background(), "lc-rb", "cmd-1", "/new", "new_thread", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := svc.StartItem(context.Background(), "lc-rb", "cmd-1", nil); err != nil {
+	if _, _, err := svc.StartItem(context.Background(), "lc-rb", "cmd-1", nil, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	before := countThreads(t, sqlDB)

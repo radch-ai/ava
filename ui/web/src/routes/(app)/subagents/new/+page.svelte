@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Bot } from '@lucide/svelte'
-	import { ConfigEditor } from '#components/agent-config'
+	import { SubagentConfigEditor } from '#components/agent-config'
 	import {
 		UnsavedChangesGuards,
 		type UnsavedChangesGuardsExports
@@ -8,7 +8,6 @@
 	import { createSubagent } from '#lib/services/subagent'
 	import {
 		createDefaultSubagentConfig,
-		SUBAGENT_FIELDS,
 		type SubagentConfig,
 		type SubagentIdentity
 	} from '#lib/types/agent'
@@ -58,16 +57,13 @@
 
 	<!-- Configuration Editor (full screen) -->
 	<div class="flex-1 overflow-auto rounded-lg border">
-		<ConfigEditor
+		<SubagentConfigEditor
 			{configuration}
-			fields={SUBAGENT_FIELDS}
-			toolsEditor={false}
-			namePlaceholder="Enter subagent name..."
 			onSave={handleSave}
 			onCancel={handleCancel}
 			saveLabel="Create Subagent"
 			cancelLabel="Cancel"
-			helperText="Start by setting the subagent name, then configure its instructions and tools."
+			helperText="Start by setting the subagent name and when agents should call it, then configure its instructions and tools."
 			bind:hasChanges
 		/>
 	</div>

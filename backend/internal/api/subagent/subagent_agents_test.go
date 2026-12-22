@@ -20,6 +20,7 @@ func seedTeamStore(t *testing.T) *db.Queries {
 	sqlDB := testdb.Open(t, true)
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 		ID: "librarian", Name: "Librarian", Icon: "globe",
+		CallingAgentDescription: "Finds sources and returns cited findings",
 	})
 	testdb.SeedAgent(t, sqlDB, db.CreateAgentParams{
 		ID: "research", Name: "Research", Icon: "globe",

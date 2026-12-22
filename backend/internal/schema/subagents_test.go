@@ -15,6 +15,7 @@ func TestSubagentCreatedAtStampedByDatabase(t *testing.T) {
 	// SeedSubagent omits created_at — the insert path never supplies it.
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 		ID: "librarian", Name: "Librarian", Icon: "globe",
+		CallingAgentDescription: "Finds sources and returns cited findings",
 	})
 
 	var createdAt int64
@@ -35,15 +36,49 @@ func TestSubagentNameUniqueIgnoringCase(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	testdb.SeedSubagent(t, sqlDB, db.CreateSubagentParams{
 		ID: "librarian", Name: "Librarian", Icon: "globe",
+		CallingAgentDescription: "Finds sources and returns cited findings",
 	})
 
 	for _, name := range []string{"Librarian", "librarian", "LIBRARIAN"} {
 		_, err := sqlDB.Exec(
-			`INSERT INTO subagents (id, name, icon, soul_personality,
-			                        soul_identity, operating_instructions, tools_context)
-			 VALUES (?, ?, 'globe', '', '', '', '')`, "u-"+name, name)
+			`INSERT INTO subagents (id, name, icon, calling_agent_description,
+			                        soul_personality, soul_identity, operating_instructions, tools_context)
+			 VALUES (?, ?, 'globe', 'finds sources', '', '', '', '')`, "u-"+name, name)
 		if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed: subagents.name") {
 			t.Errorf("insert %q err = %v, want subagents.name UNIQUE rejection", name, err)
+		}
+	}
+}
+
+// The model override is one all-or-nothing pair: a half-written pair
+// would make the stored selection ambiguous.
+func TestSubagentModelPairIsAllOrNothing(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	insert := func(model, providerID any) error {
+		_, err := sqlDB.Exec(
+			`INSERT INTO subagents (id, name, icon, calling_agent_description,
+				soul_personality, soul_identity, operating_instructions,
+				tools_context, model, provider_id)
+			 VALUES ('librarian', 'Librarian', 'globe', 'finds sources',
+				's', 's', 'o', 't', ?, ?)`, model, providerID)
+		return err
+	}
+
+	if err := insert(nil, nil); err != nil {
+		t.Fatalf("both NULL: %v", err)
+	}
+	if _, err := sqlDB.Exec(`DELETE FROM subagents`); err != nil {
+		t.Fatalf("clear table: %v", err)
+	}
+	if err := insert("gpt-5", "p-openai"); err != nil {
+		t.Fatalf("both set: %v", err)
+	}
+	if _, err := sqlDB.Exec(`DELETE FROM subagents`); err != nil {
+		t.Fatalf("clear table: %v", err)
+	}
+	for _, half := range [][2]any{{"gpt-5", nil}, {nil, "p-openai"}} {
+		if err := insert(half[0], half[1]); err == nil {
+			t.Errorf("half pair %v inserted, want CHECK violation", half)
 		}
 	}
 }

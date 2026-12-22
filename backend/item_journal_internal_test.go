@@ -54,7 +54,7 @@ func TestJournalRetentionPrunesPrefixAndProtectsUnresolved(t *testing.T) {
 		if _, err := runs.AcceptItem(ctx, agent, id, "prompt", "prompt", nil); err != nil {
 			t.Fatalf("accept %s: %v", id, err)
 		}
-		if _, _, err := runs.StartItem(ctx, agent, id, nil); err != nil {
+		if _, _, err := runs.StartItem(ctx, agent, id, nil, nil); err != nil {
 			t.Fatalf("start %s: %v", id, err)
 		}
 		if _, err := runs.FinishItem(ctx, agent, id, apitypes.ItemCompleted, "",
@@ -206,7 +206,7 @@ func TestReconcileAcceptedUpdateCommitError(t *testing.T) {
 	if err := runs.reconcileAcceptedUpdate(ctx, agent, item, "after", "prompt", modelJSON, commitErr); !errors.Is(err, commitErr) {
 		t.Fatalf("reconcile mismatched kind = %v, want commit error", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil, nil); err != nil {
 		t.Fatalf("start item: %v", err)
 	}
 	if err := runs.reconcileAcceptedUpdate(ctx, agent, item, "after", "new_thread", modelJSON, commitErr); !errors.Is(err, commitErr) {

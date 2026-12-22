@@ -44,13 +44,13 @@ WITH RECURSIVE chain(thread_id, depth) AS (
     FROM threads t JOIN chain ON t.id = chain.thread_id
     WHERE t.previous_thread_id IS NOT NULL
 )
-SELECT id, run_id, error, payload, created_at, is_summary,
+SELECT id, run_id, error, payload, created_at, is_summary, is_host,
        sort_ms AS placement_ms, band AS placement_band, CAST(sort_seq AS TEXT) AS placement_seq FROM (
     SELECT m.created_at AS sort_ms,
            CASE WHEN m.is_summary = 1 THEN 0 ELSE 2 END AS band,
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
            m.id AS id, m.run_id AS run_id, m.error AS error, m.payload AS payload,
-           m.created_at AS created_at, m.is_summary AS is_summary
+           m.created_at AS created_at, m.is_summary AS is_summary, m.is_host AS is_host
     FROM thread_messages m
     WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
       AND m.function_tool_result_call_id IS NULL
@@ -65,7 +65,7 @@ SELECT id, run_id, error, payload, created_at, is_summary,
                AND s.is_summary = 1
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
-           src.id, src.run_id, src.error, src.payload, src.created_at, src.is_summary
+           src.id, src.run_id, src.error, src.payload, src.created_at, src.is_summary, src.is_host
     FROM thread_context_refs r
     JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
     WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
@@ -91,13 +91,13 @@ WITH RECURSIVE chain(thread_id, depth) AS (
     FROM threads t JOIN chain ON t.id = chain.thread_id
     WHERE t.previous_thread_id IS NOT NULL
 )
-SELECT id, run_id, error, payload, created_at, is_summary,
+SELECT id, run_id, error, payload, created_at, is_summary, is_host,
        sort_ms AS placement_ms, band AS placement_band, CAST(sort_seq AS TEXT) AS placement_seq FROM (
     SELECT m.created_at AS sort_ms,
            CASE WHEN m.is_summary = 1 THEN 0 ELSE 2 END AS band,
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
            m.id AS id, m.run_id AS run_id, m.error AS error, m.payload AS payload,
-           m.created_at AS created_at, m.is_summary AS is_summary
+           m.created_at AS created_at, m.is_summary AS is_summary, m.is_host AS is_host
     FROM thread_messages m
     WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
       AND m.function_tool_result_call_id IS NULL
@@ -112,7 +112,7 @@ SELECT id, run_id, error, payload, created_at, is_summary,
                AND s.is_summary = 1
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
-           src.id, src.run_id, src.error, src.payload, src.created_at, src.is_summary
+           src.id, src.run_id, src.error, src.payload, src.created_at, src.is_summary, src.is_host
     FROM thread_context_refs r
     JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
     WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
@@ -175,14 +175,18 @@ SELECT sort_ms AS created_at, band, CAST(sort_seq AS TEXT) AS id FROM (
 WHERE placed.id = sqlc.arg(anchor_id);
 
 -- name: ListActiveThreadRows :many
--- The given thread's rows -- model replay scope, fed the agent's
--- active pointer by the caller. Unfiltered: the model sees structure
--- rows and every message kind; placement follows the same reference
--- rules as the display projection, with the seeded summary first. The
--- payload is the whole Eino message; the replay read substitutes
--- elision placeholders in Go.
+-- The given thread's rows -- model replay scope, fed the owner's
+-- active pointer by the caller: the chain seeds from the agent's
+-- active thread or the task's current thread, and the row predicate
+-- binds the owner. Unfiltered: the model sees structure rows and
+-- every message kind; placement follows the same reference rules as
+-- the display projection, with the seeded summary first. The payload
+-- is the whole Eino message; the replay read substitutes elision
+-- placeholders in Go.
 WITH RECURSIVE chain(thread_id, depth) AS (
-    SELECT a.active_thread_id AS thread_id, 0 AS depth FROM agents a WHERE a.id = ?
+    SELECT a.active_thread_id AS thread_id, 0 AS depth FROM agents a WHERE a.id = sqlc.arg(id)
+    UNION ALL
+    SELECT t.thread_id, 0 FROM subagent_tasks t WHERE t.execution_id = sqlc.arg(id)
     UNION ALL
     SELECT t.previous_thread_id AS thread_id, chain.depth + 1 AS depth
     FROM threads t JOIN chain ON t.id = chain.thread_id
@@ -194,27 +198,27 @@ SELECT id, error, payload, elided FROM (
            CASE WHEN m.is_summary = 1 THEN '' ELSE m.id END AS sort_seq,
            m.id AS id, m.error AS error, m.payload AS payload, m.elided AS elided
     FROM thread_messages m
-    WHERE m.agent_id = sqlc.arg(agent_id) AND m.thread_id = sqlc.arg(thread_id)
+    WHERE (m.agent_id = sqlc.arg(agent_id) OR m.task_id = sqlc.arg(task_id)) AND m.thread_id = sqlc.arg(thread_id)
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r
           JOIN chain c ON c.thread_id = r.thread_id
           JOIN chain tc ON tc.thread_id = m.thread_id
-          WHERE r.message_id = m.id AND r.agent_id = sqlc.arg(agent_id) AND c.depth < tc.depth)
+          WHERE r.message_id = m.id AND (r.agent_id = sqlc.arg(agent_id) OR r.task_id = sqlc.arg(task_id)) AND c.depth < tc.depth)
     UNION ALL
     SELECT (SELECT s.created_at FROM thread_messages s
-             WHERE s.agent_id = sqlc.arg(agent_id) AND s.thread_id = sqlc.arg(thread_id)
+             WHERE (s.agent_id = sqlc.arg(agent_id) OR s.task_id = sqlc.arg(task_id)) AND s.thread_id = sqlc.arg(thread_id)
                AND s.is_summary = 1
              ORDER BY s.created_at, s.id LIMIT 1),
            1, printf('%020d', r.position),
            src.id, src.error, src.payload, src.elided
     FROM thread_context_refs r
-    JOIN thread_messages src ON src.agent_id = r.agent_id AND src.id = r.message_id
-    WHERE r.agent_id = sqlc.arg(agent_id) AND r.thread_id = sqlc.arg(thread_id)
+    JOIN thread_messages src ON (src.agent_id = r.agent_id OR src.task_id = r.task_id) AND src.id = r.message_id
+    WHERE (r.agent_id = sqlc.arg(agent_id) OR r.task_id = sqlc.arg(task_id)) AND r.thread_id = sqlc.arg(thread_id)
       AND NOT EXISTS (
           SELECT 1 FROM thread_context_refs r2
           JOIN chain c2 ON c2.thread_id = r2.thread_id
           JOIN chain tc2 ON tc2.thread_id = r.thread_id
-          WHERE r2.message_id = src.id AND r2.agent_id = sqlc.arg(agent_id) AND c2.depth < tc2.depth)
+          WHERE r2.message_id = src.id AND (r2.agent_id = sqlc.arg(agent_id) OR r2.task_id = sqlc.arg(task_id)) AND c2.depth < tc2.depth)
 )
 ORDER BY sort_ms ASC, band ASC, sort_seq ASC;
 
@@ -255,12 +259,12 @@ WHERE threads.agent_id = ? AND threads.id = ?;
 -- declarations (write validation and display pairing) and filter by
 -- msg.Role themselves. created_at and id ride along as the placement
 -- key: a tool outcome pairs with the latest declaration at or before
--- its own position. Scoped by run alone -- run ids are item ids,
--- unique per agent, and a mid-run rotation places one run's rows
+-- its own position. Scoped by owner and run alone -- run ids are item
+-- ids, unique per owner, and a mid-run rotation places one run's rows
 -- across linked threads, so a thread predicate would lose the
 -- predecessor's declarations.
 SELECT payload, created_at, id FROM thread_messages
-WHERE agent_id = ? AND run_id = ?
+WHERE (agent_id = ? OR task_id = ?) AND run_id = ?
   AND function_tool_result_call_id IS NULL AND error IS NULL
 ORDER BY created_at ASC, id ASC;
 
@@ -269,13 +273,13 @@ ORDER BY created_at ASC, id ASC;
 -- function-tool-result rows plus every assistant message row of the
 -- same runs that can own them, ordered by real row position so
 -- duplicate call ids pair positionally across page boundaries. Scoped
--- by agent and run alone (no thread predicate) -- a mid-run rotation
+-- by owner and run alone (no thread predicate) -- a mid-run rotation
 -- places one run's rows across linked threads. Only assistant payloads
 -- enter the declaration branch, so unrelated run rows are neither
 -- returned nor decoded.
 SELECT id, run_id, function_tool_result_call_id, created_at, payload
 FROM thread_messages
-WHERE agent_id = ?
+WHERE (agent_id = ? OR task_id = ?)
   AND run_id IN (SELECT value FROM json_each(CAST(sqlc.arg('run_ids') AS TEXT)))
   AND (
     (
@@ -339,8 +343,10 @@ WHERE agent_id = ? AND id = ? AND elided = 1;
 -- failure text (NULL on message rows), and function_tool_result_call_id
 -- names the call_id of a message's function_tool_result block; thread_id
 -- is the active thread the sink resolves at write time; is_summary marks
--- a compaction successor's seeded summary row. elided keeps its column
--- default: only the shake engine marks rows elided, by id
--- (MarkThreadRowElided).
-INSERT INTO thread_messages (id, agent_id, thread_id, run_id, created_at, payload, error, function_tool_result_call_id, is_summary)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+-- a compaction successor's seeded summary row; is_host marks a
+-- host-written subagent result row. Exactly one owner column is set:
+-- agent_id for an agent's thread, task_id for a subagent task's.
+-- elided keeps its column default: only the shake engine marks rows
+-- elided, by id (MarkThreadRowElided).
+INSERT INTO thread_messages (id, agent_id, task_id, thread_id, run_id, created_at, payload, error, function_tool_result_call_id, is_summary, is_host)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);

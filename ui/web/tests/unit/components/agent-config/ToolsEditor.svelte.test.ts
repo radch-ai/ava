@@ -3,19 +3,19 @@ import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
 import ToolsEditor from '#components/agent-config/ToolsEditor.svelte'
 import { NOTES_SERVER_ID } from '#lib/mocks/data'
-import {
-	getAgentTools,
-	toggleAgentMcp,
-	toggleAgentTool
-} from '#lib/services/agent/config'
-import type { AgentMcpPreference, AgentTool } from '#lib/types/tool'
+import type {
+	AgentMcpPreference,
+	AgentTool,
+	ToolOwnerOperations
+} from '#lib/types/tool'
 
-// Mock the agent config service — the panel never hits the network.
-vi.mock('#lib/services/agent/config', () => ({
-	getAgentTools: vi.fn(),
-	toggleAgentTool: vi.fn(),
-	toggleAgentMcp: vi.fn()
-}))
+// The panel never hits the network: the owner-bound operations are the
+// only transport it knows. The same fixture stands in for any owner.
+const operations: ToolOwnerOperations = {
+	getTools: vi.fn(),
+	toggleTool: vi.fn(),
+	toggleMcp: vi.fn()
+}
 
 const available: AgentTool = {
 	id: 'duckduckgo_search',
@@ -38,11 +38,11 @@ const blocked: AgentTool = {
 // listing supplies the tools and every server fact the panel renders.
 function renderEditor(
 	tools: AgentTool[] = [available],
-	agentId = 'research',
+	ownerId = 'research',
 	servers: AgentMcpPreference[] = []
 ) {
-	vi.mocked(getAgentTools).mockResolvedValue({ tools, servers })
-	render(ToolsEditor, { agentId, value: '', onchange: () => {} })
+	vi.mocked(operations.getTools).mockResolvedValue({ tools, servers })
+	render(ToolsEditor, { ownerId, operations, value: '', onchange: () => {} })
 	return page.getByRole('switch', {
 		name: 'Enable DuckDuckGo Search for this agent'
 	})
@@ -91,17 +91,17 @@ describe('ToolsEditor', () => {
 	it('shows the create-first placeholder before the agent exists', async () => {
 		// Rendered directly: an explicit undefined would trip the
 		// helper's default parameter.
-		render(ToolsEditor, { value: '', onchange: () => {} })
+		render(ToolsEditor, { operations, value: '', onchange: () => {} })
 
 		await expect
 			.element(page.getByText('Create the agent first, then manage tools'))
 			.toBeVisible()
-		expect(getAgentTools).not.toHaveBeenCalled()
+		expect(operations.getTools).not.toHaveBeenCalled()
 	})
 
 	it('saves a toggle through the service once the debounce settles', async () => {
 		const sw = renderEditor()
-		vi.mocked(toggleAgentTool).mockResolvedValue({
+		vi.mocked(operations.toggleTool).mockResolvedValue({
 			tools: [{ ...available, locallyDisabled: true }],
 			servers: []
 		})
@@ -109,9 +109,13 @@ describe('ToolsEditor', () => {
 		await sw.click()
 
 		await vi.waitFor(() => {
-			expect(toggleAgentTool).toHaveBeenCalledWith('research', available.id, {
-				enabled: false
-			})
+			expect(operations.toggleTool).toHaveBeenCalledWith(
+				'research',
+				available.id,
+				{
+					enabled: false
+				}
+			)
 		})
 		await expect.element(sw).toHaveAttribute('aria-checked', 'false')
 	})
@@ -129,7 +133,7 @@ describe('ToolsEditor', () => {
 			handle.dispatchEvent(new MouseEvent('click', { bubbles: true }))
 
 			vi.advanceTimersByTimeAsync(300)
-			expect(toggleAgentTool).not.toHaveBeenCalled()
+			expect(operations.toggleTool).not.toHaveBeenCalled()
 			await expect.element(sw).toHaveAttribute('aria-checked', 'true')
 		} finally {
 			vi.useRealTimers()
@@ -141,7 +145,7 @@ describe('ToolsEditor', () => {
 		try {
 			const sw = renderEditor()
 			await vi.advanceTimersByTimeAsync(0)
-			vi.mocked(toggleAgentTool).mockResolvedValue({
+			vi.mocked(operations.toggleTool).mockResolvedValue({
 				tools: [{ ...available, locallyDisabled: true }],
 				servers: []
 			})
@@ -152,9 +156,13 @@ describe('ToolsEditor', () => {
 			cleanup()
 
 			await vi.advanceTimersByTimeAsync(0)
-			expect(toggleAgentTool).toHaveBeenCalledWith('research', available.id, {
-				enabled: false
-			})
+			expect(operations.toggleTool).toHaveBeenCalledWith(
+				'research',
+				available.id,
+				{
+					enabled: false
+				}
+			)
 		} finally {
 			vi.useRealTimers()
 		}
@@ -162,7 +170,7 @@ describe('ToolsEditor', () => {
 
 	it('surfaces a failed save and keeps the last saved state', async () => {
 		const sw = renderEditor()
-		vi.mocked(toggleAgentTool).mockRejectedValue(
+		vi.mocked(operations.toggleTool).mockRejectedValue(
 			new Error('tools store unreachable')
 		)
 
@@ -177,8 +185,13 @@ describe('ToolsEditor', () => {
 	})
 
 	it('shows the load error instead of an empty list', async () => {
-		vi.mocked(getAgentTools).mockRejectedValue(new Error('catalog down'))
-		render(ToolsEditor, { agentId: 'research', value: '', onchange: () => {} })
+		vi.mocked(operations.getTools).mockRejectedValue(new Error('catalog down'))
+		render(ToolsEditor, {
+			ownerId: 'research',
+			operations,
+			value: '',
+			onchange: () => {}
+		})
 
 		await expect.element(page.getByText('catalog down')).toBeVisible()
 	})
@@ -196,7 +209,7 @@ describe('ToolsEditor', () => {
 			cleanup()
 
 			await vi.advanceTimersByTimeAsync(0)
-			expect(toggleAgentTool).not.toHaveBeenCalled()
+			expect(operations.toggleTool).not.toHaveBeenCalled()
 		} finally {
 			vi.useRealTimers()
 		}
@@ -239,7 +252,7 @@ describe('ToolsEditor', () => {
 	})
 
 	it('turns the server gate on through the service', async () => {
-		vi.mocked(toggleAgentMcp).mockResolvedValue({
+		vi.mocked(operations.toggleMcp).mockResolvedValue({
 			tools: [available, notesTool],
 			servers: [{ ...notesServer, agentEnabled: true }]
 		})
@@ -250,9 +263,13 @@ describe('ToolsEditor', () => {
 			.click()
 
 		await vi.waitFor(() => {
-			expect(toggleAgentMcp).toHaveBeenCalledWith('research', NOTES_SERVER_ID, {
-				enabled: true
-			})
+			expect(operations.toggleMcp).toHaveBeenCalledWith(
+				'research',
+				NOTES_SERVER_ID,
+				{
+					enabled: true
+				}
+			)
 		})
 		// The response listing re-renders the per-tool switches.
 		await page.getByRole('button', { name: 'Notes MCP' }).click()
@@ -404,7 +421,7 @@ describe('ToolsEditor listing-derived server facts', () => {
 			tools: [available, notesTool],
 			servers: [{ ...notesServer, agentEnabled: true }]
 		}
-		vi.mocked(toggleAgentMcp)
+		vi.mocked(operations.toggleMcp)
 			.mockResolvedValueOnce({
 				tools: [available, notesTool],
 				servers: [notesServer]

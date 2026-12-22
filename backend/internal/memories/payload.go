@@ -9,6 +9,7 @@ package memories
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,7 +43,7 @@ func BuildPayload(ctx context.Context, q *db.Queries, scrubber *security.Scrubbe
 	agentID, itemID string,
 ) (string, error) {
 	rows, err := q.ListMemoryPayloadRows(ctx, db.ListMemoryPayloadRowsParams{
-		AgentID: agentID,
+		AgentID: sql.NullString{String: agentID, Valid: true},
 		RunID:   itemID,
 	})
 	if err != nil {

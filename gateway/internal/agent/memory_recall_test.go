@@ -766,3 +766,63 @@ func TestLocalRuntimeDownStillAdvertisesTools(t *testing.T) {
 	mem.mu.Unlock()
 	require.Equal(t, 0, recalls, "a stopped local runtime skips the live recall")
 }
+
+// Host items deliver subagent reports to the parent internally; they are
+// not user prompts and must not reach any memory surface on their own:
+// no status read, recall, projected block, memory tool, or retention.
+func TestHostItemRunSkipsMemory(t *testing.T) {
+	child := newChildFixture()
+	rec := &recordingTools{}
+	mem := &fakeMemory{
+		enabled: true, ready: true,
+		block: apitypes.MemoryBlock{Text: "<ava_memories>\n[user] remembered-fact\n</ava_memories>"},
+	}
+	st := wireSubagentStackConfigured(t, child, everyAgent,
+		openaiSession(t,
+			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiAnswer("started it"),
+			openaiAnswer("noted"),
+		),
+		openaiSession(t, parked()),
+		func(opts *agent.UserAgentManagerOptions) {
+			opts.Memory = mem
+			opts.Tools = rec.resolve
+		},
+	)
+	_, answer := st.run(t, "agent-host-memory", "conn-1", "go")
+	require.Equal(t, "started it", answer)
+
+	// The user prompt run was memory-enabled; snapshot before releasing
+	// the parked child so the host run is the only later memory caller.
+	mem.mu.Lock()
+	statuses, recalls := mem.statuses, mem.recalls
+	enqueues := append([]string(nil), mem.enqueues...)
+	mem.mu.Unlock()
+	require.Equal(t, 1, statuses)
+	require.Equal(t, 1, recalls)
+	require.Len(t, enqueues, 1)
+	flagsBefore := len(rec.decisions())
+
+	st.child.Load(openaiAnswer("Provider A wins"))
+	st.child.OpenGate("never")
+	require.Eventually(t, func() bool {
+		return scalarQuiet(st.sqlDB,
+			`SELECT state FROM queue_items WHERE agent_id = 'agent-host-memory' AND kind = 'host'`) == "completed"
+	}, 5*time.Second, 10*time.Millisecond)
+
+	mem.mu.Lock()
+	require.Equal(t, statuses, mem.statuses, "host run must not read memory status")
+	require.Equal(t, recalls, mem.recalls, "host run must not recall memory")
+	require.Equal(t, enqueues, append([]string(nil), mem.enqueues...), "host run must not enqueue retention")
+	mem.mu.Unlock()
+
+	flags := rec.decisions()
+	require.NotEmpty(t, flags[flagsBefore:], "host run must resolve its tools")
+	for _, flag := range flags[flagsBefore:] {
+		require.False(t, flag, "host run must not advertise memory tools")
+	}
+	requests := st.parent.received()
+	require.NotEmpty(t, requests)
+	require.NotContains(t, requests[len(requests)-1], "remembered-fact",
+		"host run must not project a recalled block")
+}

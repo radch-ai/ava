@@ -571,7 +571,8 @@ func readThread(t *testing.T, sqlDB *sql.DB, agentID string) []storedRow {
 	t.Helper()
 	rows, err := db.New(sqlDB).ListActiveThreadRows(context.Background(), db.ListActiveThreadRowsParams{
 		ID:       agentID,
-		AgentID:  agentID,
+		AgentID:  sql.NullString{String: agentID, Valid: true},
+		TaskID:   sql.NullString{},
 		ThreadID: testdb.ThreadID(agentID),
 	})
 	if err != nil {
@@ -736,7 +737,7 @@ func TestAcceptItemRejectsStoredMessageIDCollision(t *testing.T) {
 	if _, err := svc.AcceptItem(ctx, "row-id", "source-item", "hello", "prompt", nil); err != nil {
 		t.Fatalf("AcceptItem source: %v", err)
 	}
-	start, _, err := svc.StartItem(ctx, "row-id", "source-item", nil)
+	start, _, err := svc.StartItem(ctx, "row-id", "source-item", nil, nil)
 	if err != nil {
 		t.Fatalf("StartItem source: %v", err)
 	}
@@ -803,7 +804,7 @@ func TestUpdateAcceptedItemReplacesAcceptedRow(t *testing.T) {
 		t.Fatal("UpdateAcceptedItem with unknown kind = nil error, want refusal")
 	}
 
-	start, started, err := svc.StartItem(ctx, "edit-item", "item-edit", nil)
+	start, started, err := svc.StartItem(ctx, "edit-item", "item-edit", nil, nil)
 	if err != nil {
 		t.Fatalf("StartItem: %v", err)
 	}

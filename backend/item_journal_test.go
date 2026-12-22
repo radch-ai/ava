@@ -107,7 +107,7 @@ func TestItemLifecycleCommitsRowsWithEvents(t *testing.T) {
 		t.Errorf("cursor = %q, want the v1 shape at position 1", accepted.Cursor)
 	}
 
-	start, started, err := runs.StartItem(ctx, agent, item, nil)
+	start, started, err := runs.StartItem(ctx, agent, item, nil, nil)
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestFinishItemRollbackLeavesNeitherRowNorEvent(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	rowsBefore := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = ?`, agent)
@@ -351,7 +351,7 @@ func TestThreadSwitchBatchReplaysWhole(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "/new", "new_thread", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	start, _, err := runs.StartItem(ctx, agent, item, nil)
+	start, _, err := runs.StartItem(ctx, agent, item, nil, nil)
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -413,7 +413,7 @@ func TestReplayCursorBounds(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemStopped, "", nil); err != nil {
@@ -521,7 +521,7 @@ func TestSyncSnapshotPairsPageWithHead(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, item, nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, item, nil, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	if _, err := runs.FinishItem(ctx, agent, item, apitypes.ItemCompleted, "",
@@ -576,7 +576,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	if _, err := first.AcceptItem(ctx, "research", "running", "was running", "prompt", nil); err != nil {
 		t.Fatalf("accept running: %v", err)
 	}
-	if _, _, err := first.StartItem(ctx, "research", "running", nil); err != nil {
+	if _, _, err := first.StartItem(ctx, "research", "running", nil, nil); err != nil {
 		t.Fatalf("start running: %v", err)
 	}
 	var runningThread string
@@ -588,7 +588,7 @@ func TestRestartRecoverySettlesUnfinishedItems(t *testing.T) {
 	if _, err := first.AcceptItem(ctx, "research", "settled", "done already", "prompt", nil); err != nil {
 		t.Fatalf("accept settled: %v", err)
 	}
-	if _, _, err := first.StartItem(ctx, "research", "settled", nil); err != nil {
+	if _, _, err := first.StartItem(ctx, "research", "settled", nil, nil); err != nil {
 		t.Fatalf("start settled: %v", err)
 	}
 	if _, err := first.FinishItem(ctx, "research", "settled", apitypes.ItemCompleted, "", nil); err != nil {

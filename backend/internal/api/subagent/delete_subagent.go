@@ -9,8 +9,8 @@ import (
 )
 
 // DeleteSubagent answers the UI's deleteSubagent(): remove one
-// configuration, 404 on an unknown id. Team memberships cascade with
-// the row; no other subagent state is touched.
+// configuration, 404 on an unknown id. Its memberships, tool preferences,
+// and private task records cascade with the row.
 func DeleteSubagent(queries *db.Queries) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")

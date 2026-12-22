@@ -33,7 +33,7 @@ func runShake(t *testing.T, runs *backend.RunService, agentID, itemID string) in
 	if _, err := runs.AcceptItem(ctx, agentID, itemID, "", "shake", nil); err != nil {
 		t.Fatalf("accept shake: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agentID, itemID, nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agentID, itemID, nil, nil); err != nil {
 		t.Fatalf("start shake: %v", err)
 	}
 	res, _, err := runs.ShakeThreadContext(ctx, agentID, itemID)
@@ -274,7 +274,7 @@ func TestShakeCommitsOneTerminalEvent(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "shake-1", "", "shake", nil); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "shake-1", nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "shake-1", nil, nil); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	before := countRows(t, sqlDB, `SELECT COUNT(*) FROM thread_messages`)
@@ -328,7 +328,7 @@ func TestShakeRejectsWrongItem(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, "p1", "hello", "prompt", nil); err != nil {
 		t.Fatalf("accept prompt: %v", err)
 	}
-	if _, _, err := runs.StartItem(ctx, agent, "p1", nil); err != nil {
+	if _, _, err := runs.StartItem(ctx, agent, "p1", nil, nil); err != nil {
 		t.Fatalf("start prompt: %v", err)
 	}
 	if _, _, err := runs.ShakeThreadContext(ctx, agent, "p1"); err == nil ||

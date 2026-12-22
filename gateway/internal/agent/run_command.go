@@ -42,7 +42,7 @@ func (a *UserAgent) executeCommandRun(claim *runClaim, emitCtx context.Context, 
 	// The started batch publishes under the state's publication
 	// boundary, exactly like a prompt's start.
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
-		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil)
+		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, nil, nil)
 	}); err != nil {
 		return a.prepareFailure(emitCtx, claim, msgID, "start "+name,
 			fmt.Errorf("persist %s start: %w", name, err))

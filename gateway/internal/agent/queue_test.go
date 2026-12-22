@@ -213,7 +213,7 @@ func TestQueueFailureBoundaryExcludesLaterAdmissions(t *testing.T) {
 		journal := newFakeJournal()
 		_, err = journal.AcceptItem(context.Background(), s.agentID, a.id, "A", wstypes.QueueItemKindPrompt, m1)
 		require.NoError(t, err)
-		_, _, err = journal.StartItem(context.Background(), s.agentID, a.id, nil)
+		_, _, err = journal.StartItem(context.Background(), s.agentID, a.id, nil, nil)
 		require.NoError(t, err)
 		agent := &UserAgent{state: s, journal: journal, logger: zerolog.Nop()}
 		require.True(t, agent.failRun(context.Background(), a.id, "model failed"))
@@ -977,6 +977,34 @@ func TestQueueAdmissionRejectsDuplicateAndClearsHeld(t *testing.T) {
 		s.stopNow()
 		require.True(t, s.stateSnapshot().Held)
 		require.False(t, s.finish(outcomeStopped))
+		_, err = testAdmit(s, "C", nil, wstypes.QueueItemKindPrompt)
+		require.NoError(t, err)
+		require.False(t, s.stateSnapshot().Held, "an accepted prompt clears the hold")
+	})
+
+	t.Run("host admission keeps the stop hold and the host item runs under it", func(t *testing.T) {
+		s, _ := newTestState()
+		_, err := testAdmit(s, "A", nil, wstypes.QueueItemKindPrompt)
+		require.NoError(t, err)
+		_, err = testAdmit(s, "B", nil, wstypes.QueueItemKindPrompt)
+		require.NoError(t, err)
+		require.NotNil(t, s.claim())
+		s.stopNow()
+		require.True(t, s.stateSnapshot().Held)
+		require.False(t, s.finish(outcomeStopped))
+
+		host, err := testAdmit(s, "subagent results: Researcher", nil, wstypes.QueueItemKindHost)
+		require.NoError(t, err)
+		require.True(t, s.stateSnapshot().Held, "a host admission leaves the stop hold set")
+		claimed := s.claim()
+		require.NotNil(t, claimed, "a host item runs under the stop hold")
+		require.Equal(t, host.id, claimed.item.id)
+		require.NoError(t, s.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
+			return &backend.ItemStart{}, nil, nil
+		}))
+		require.False(t, s.finish(outcomeSucceeded), "the held prompts still wait after the host run")
+		require.Nil(t, s.claim())
+
 		_, err = testAdmit(s, "C", nil, wstypes.QueueItemKindPrompt)
 		require.NoError(t, err)
 		require.False(t, s.stateSnapshot().Held, "an accepted prompt clears the hold")
