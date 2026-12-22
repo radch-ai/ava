@@ -12,6 +12,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/auth"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/api/agent"
@@ -19,6 +20,7 @@ import (
 	mcpcatalog "github.com/radch-ai/ava/backend/internal/api/catalog"
 	"github.com/radch-ai/ava/backend/internal/api/installed"
 	mcpservers "github.com/radch-ai/ava/backend/internal/api/mcpservers"
+	memoryapi "github.com/radch-ai/ava/backend/internal/api/memory"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
 	"github.com/radch-ai/ava/backend/internal/api/subagent"
 	"github.com/radch-ai/ava/backend/internal/api/subagents"
@@ -27,7 +29,10 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcpauth"
 	mcpserver "github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/memories"
+	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	toolreg "github.com/radch-ai/ava/backend/internal/tools"
 	"github.com/radch-ai/ava/backend/internal/vault"
@@ -82,7 +87,11 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 //
 // registryURL overrides the MCP Registry the plugins catalog resolves
 // against; empty takes the official registry.
-func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog, oauth OAuthConfig) (http.Handler, auth.Sessions, *RunService, error) {
+//
+// dataDir is the binary's writable data root (AVA_DATA_DIR): the local
+// runtime defaults and ava's installation receipts live under it. An
+// empty value disables local-runtime path defaults, not memory itself.
+func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimits, registryURL string, catalog *ModelCatalog, oauth OAuthConfig, dataDir string) (http.Handler, auth.Sessions, *RunService, error) {
 	if err := oauth.Validate(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -132,6 +141,15 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	// registry per process, shared by every run.
 	registry2 := tooladmission.NewCancelRegistry()
 	admitter := tooladmission.New(queries, limits, registry2, logger)
+	sup := supervisor.New("ava", logger)
+	booted := false
+	defer func() {
+		if !booted {
+			ctx, cancel := context.WithTimeout(context.Background(), supervisor.DefaultStopTimeout)
+			defer cancel()
+			_ = sup.Close(ctx)
+		}
+	}()
 	runs := &RunService{
 		queries:         queries,
 		sqlDB:           sqlDB,
@@ -142,8 +160,24 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 		catalog:         catalog,
 		lastPersistedMs: watermark,
 		historyID:       historyID,
+		supervisor:      sup,
 	}
 	runs.grants = grants
+	memMgr := mem.New(sqlDB, queries, vaultStore, dataDir, logger,
+		func(ctx context.Context, entry *apitypes.ModelEntry) (mem.ModelConfig, error) {
+			resolved, err := runs.ResolveModel(ctx, entry)
+			if err != nil {
+				return mem.ModelConfig{}, err
+			}
+			return mem.ModelConfig{
+				BaseURL: resolved.BaseURL,
+				APIKey:  resolved.APIKey,
+				Model:   resolved.Model,
+			}, nil
+		}, sup)
+	runs.memory = memMgr
+	runs.memSvc = memories.NewService(sqlDB, memMgr.Connection, logger)
+	runs.memDeliver = memories.NewDeliverer(sqlDB, memMgr.Connection, logger)
 	if err := runs.recoverUnfinished(context.Background()); err != nil {
 		return nil, nil, nil, err
 	}
@@ -157,7 +191,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	}
 	// MCP discovery is best-effort per server: a down server's
 	// tools stay listed but inert; boot never fails on it.
-	if err := mcpserver.SyncEnabled(context.Background(), sqlDB, queries, registry.MCP(), vaultStore, logger, grants); err != nil {
+	if err := mcpserver.SyncEnabled(context.Background(), sqlDB, queries, registry.MCP(), vaultStore, logger, sup, grants); err != nil {
 		runs.stopPrune()
 		return nil, nil, nil, err
 	}
@@ -215,13 +249,13 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	// MCP servers: CRUD + refresh; writes throttled per server.
 	mcpThrottle := api.NewThrottle(500 * time.Millisecond)
 	mux.Handle("GET /mcp/servers/{id}", api.Log(logger, mcpservers.Get(queries)))
-	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sqlDB, queries, vaultStore, catalogService)))
+	mux.Handle("POST /mcp/servers", api.Log(logger, mcpservers.Create(registry.MCP(), sup, sqlDB, queries, vaultStore, catalogService, logger)))
 	mux.Handle("PATCH /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, runs, logger, grants)))
+		api.Log(logger, mcpservers.Update(mcpThrottle, registry.MCP(), sup, sqlDB, queries, vaultStore, runs, logger, grants)))
 	mux.Handle("DELETE /mcp/servers/{id}",
-		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), queries, vaultStore, runs, grants)))
+		api.Log(logger, mcpservers.Delete(mcpThrottle, registry.MCP(), sup, queries, vaultStore, runs, grants)))
 	mux.Handle("POST /mcp/servers/{id}/refresh",
-		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sqlDB, queries, vaultStore, runs, logger, grants)))
+		api.Log(logger, mcpservers.Refresh(mcpThrottle, registry.MCP(), sup, sqlDB, queries, vaultStore, runs, logger, grants)))
 	mux.Handle("GET /mcp/servers/{id}/tools/{toolId}/definition",
 		api.Log(logger, mcpservers.ToolDefinition(queries)))
 	mux.Handle("POST /mcp/servers/{id}/tools/{toolId}/definition/viewed",
@@ -273,9 +307,19 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("PUT /vault/{name}", api.Log(logger, vaults.PutSecret(vaultStore)))
 	mux.Handle("DELETE /vault/{name}", api.Log(logger, vaults.DeleteSecret(vaultStore)))
 
+	// Memory plugin: saved configuration, connection test, and explicit
+	// runtime updates. An enabled save re-tests server-side.
+	mux.Handle("GET /memory", api.Log(logger, memoryapi.Get(memMgr)))
+	mux.Handle("POST /memory/test", api.Log(logger, memoryapi.Test(memMgr)))
+	mux.Handle("PUT /memory", api.Log(logger, memoryapi.Put(memMgr)))
+	mux.Handle("POST /memory/updates/check", api.Log(logger, memoryapi.CheckUpdates(memMgr)))
+	mux.Handle("POST /memory/updates/apply", api.Log(logger, memoryapi.ApplyUpdate(memMgr)))
+	mux.Handle("DELETE /memory/api-key", api.Log(logger, memoryapi.DeleteAPIKey(memMgr)))
+
 	if err := seedDevProviders(context.Background(), queries, logger); err != nil {
 		return nil, nil, nil, fmt.Errorf("dev providers: %w", err)
 	}
 
+	booted = true
 	return mux, sessions, runs, nil
 }

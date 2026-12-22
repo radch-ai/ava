@@ -46,7 +46,7 @@ func newAdmissionSetup(t *testing.T, limits backend.ToolLimits, opts ...mcptest.
 		params.ID = "helper"
 		params.TimeoutMs = sql.NullInt64{Int64: 5000, Valid: true}
 	})
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, limits, "", nil, backend.OAuthConfig{})
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, limits, "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -69,7 +69,7 @@ func newAdmissionSetup(t *testing.T, limits backend.ToolLimits, opts ...mcptest.
 // toolNamed returns the wrapped invokable for one remote fixture tool.
 func (s *admissionSetup) toolNamed(t *testing.T, remote string) tool.InvokableTool {
 	t.Helper()
-	resolved, err := s.svc.AgentTools(t.Context(), "research")
+	resolved, err := s.svc.AgentTools(t.Context(), "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestLargeToolsetResolves(t *testing.T) {
 	setup := newAdmissionSetup(t, backend.DefaultToolLimits(),
 		mcptest.WithDescribedTools(40, 4<<10))
 
-	resolved, err := setup.svc.AgentTools(t.Context(), "research")
+	resolved, err := setup.svc.AgentTools(t.Context(), "research", "user", false)
 	if err != nil {
 		t.Fatalf("agent tools: %v", err)
 	}

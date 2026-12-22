@@ -172,6 +172,89 @@ func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 		"the run's transcript carries summary before prompt")
 }
 
+// Pre-prompt compaction commits its successor before the one automatic
+// recall runs. Recall observes that committed thread and the compacted
+// history, not the old transcript.
+func TestPrePromptCompactionFinishesBeforeRecall(t *testing.T) {
+	bulk := strings.Repeat("measurement observation record ", 140)
+	b := contextStack(t, "agent-pprecall")
+	sess := windowedSession(t, 1500,
+		testprovider.CompletedResponse("resp-sum", "auto summary"),
+		testprovider.TextStream("resp-run", "final_answer", "the answer"))
+	llm := stackSessionMock(t, sess)
+	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	sqlDB, svc := b.sqlDB, b.runs
+	seedConversation(t, sqlDB, "agent-pprecall", []seedRun{
+		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
+		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
+	})
+	block := "<ava_memories>\n[user] prefers concise answers\n</ava_memories>"
+	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: block}}
+	type observation struct {
+		threadID string
+		kind     string
+		previous sql.NullString
+		recent   []apitypes.MemoryTurn
+		err      error
+	}
+	var (
+		mu           sync.Mutex
+		observations []observation
+	)
+	mem.observe = func(_ context.Context, agentID, _ string, recent []apitypes.MemoryTurn) {
+		obs := observation{recent: append([]apitypes.MemoryTurn(nil), recent...)}
+		obs.err = sqlDB.QueryRow(
+			`SELECT t.id, t.kind, t.previous_thread_id
+			 FROM agents a JOIN threads t ON t.id = a.active_thread_id
+			 WHERE a.id = ?`, agentID).Scan(&obs.threadID, &obs.kind, &obs.previous)
+		mu.Lock()
+		observations = append(observations, obs)
+		mu.Unlock()
+	}
+	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+		ResolveModel:   svc.ResolveModel,
+		Tools:          svc.AgentTools,
+		GetAgentThread: svc.GetAgentThread,
+		ActiveThreadID: svc.ActiveThreadID,
+		Memory:         mem,
+	}, &journalHook{LifecycleJournal: svc})
+	before := activeThreadID(t, sqlDB, "agent-pprecall")
+
+	c, sc := wsPair(t)
+	prompt, err := admitItem(t, mgr, "agent-pprecall", "conn-1", sc, "continue", &entry, "")
+	require.NoError(t, err)
+	terminal, _ := drainToTerminal(t, c, prompt)
+	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome, "turn outcome: %s", terminal.Reason)
+
+	mu.Lock()
+	got := append([]observation(nil), observations...)
+	mu.Unlock()
+	require.Len(t, got, 1, "exactly one automatic recall runs for the turn")
+	require.NoError(t, got[0].err)
+	require.Equal(t, "compact", got[0].kind, "recall observes the already-committed compact successor")
+	require.NotEqual(t, before, got[0].threadID)
+	require.True(t, got[0].previous.Valid)
+	require.Equal(t, before, got[0].previous.String)
+	require.Equal(t, []apitypes.MemoryTurn{{Role: "assistant", Text: "auto summary"}}, got[0].recent,
+		"recall receives the compacted summary history, not the old transcript")
+
+	mem.mu.Lock()
+	recalls := mem.recalls
+	mem.mu.Unlock()
+	require.Equal(t, 1, recalls, "one automatic recall stage per run")
+
+	bodies := llm.received()
+	require.Len(t, bodies, 2)
+	summaryAt := strings.Index(bodies[1], "auto summary")
+	blockAt := strings.Index(bodies[1], "prefers concise answers")
+	promptAt := strings.Index(bodies[1], "continue")
+	require.NotEqual(t, -1, summaryAt)
+	require.NotEqual(t, -1, blockAt)
+	require.NotEqual(t, -1, promptAt)
+	require.Less(t, summaryAt, blockAt, "summary precedes the memory block")
+	require.Less(t, blockAt, promptAt, "memory block precedes the prompt")
+}
+
 // Below the compact threshold with tool mass over the shake line, the
 // durable shake runs: old oversized rows elide, the protected newest
 // run keeps its payload, no rotation happens, and the run's request
@@ -281,7 +364,7 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 	successor := activeThreadID(t, sqlDB, "agent-ppcold")
 
 	// A fresh process over the same store: replay reads the successor.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
 	thread, err := cold.GetAgentThread(context.Background(), "agent-ppcold", successor)
 	require.NoError(t, err)
@@ -746,8 +829,8 @@ func TestPrePromptSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 	})
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel: svc.ResolveModel,
-		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
-			tools, err := svc.AgentTools(ctx, agentID)
+		Tools: func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error) {
+			tools, err := svc.AgentTools(ctx, agentID, trigger, memoryEnabled)
 			if err != nil {
 				return backend.RunTools{}, err
 			}

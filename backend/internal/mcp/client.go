@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -76,7 +78,7 @@ type Client struct {
 // it: the caller owns the result until Manager.Adopt (or Close).
 func Dial(ctx context.Context, cfg ServerConfig) (*Client, error) {
 	if err := cfg.validate(); err != nil {
-		return nil, fmt.Errorf("mcp server %s: %w", cfg.ID, err)
+		return nil, fmt.Errorf("mcp server %s: %w", cfg.ID, &ConfigError{err})
 	}
 	// One scrubber per connection build: transport, protocol logging
 	// and the client itself share it.
@@ -197,9 +199,19 @@ func (c *Client) wrapStartupError(stage string, err error) error {
 }
 
 // startupError renders one scrubbed startup stage failure: the text can
-// carry server- or filesystem-controlled strings, never a secret.
+// carry server- or filesystem-controlled strings, never a secret. The
+// host's own "executable not found" and "permission denied" spawn
+// classes keep their sentinels so callers can tell a permanent failure
+// from a transient one; the sentinels' text is static, so nothing
+// unscrubbed joins the message.
 func startupError(scrub *security.Scrubber, stage string, err error) error {
 	detail, _ := scrub.ScrubString(err.Error())
+	switch {
+	case errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("%s: %s (%w)", stage, detail, exec.ErrNotFound)
+	case errors.Is(err, fs.ErrPermission):
+		return fmt.Errorf("%s: %s (%w)", stage, detail, fs.ErrPermission)
+	}
 	return fmt.Errorf("%s: %s", stage, detail)
 }
 
@@ -572,6 +584,31 @@ func decodeJSONValue(data []byte) (any, error) {
 
 // Config reports the connection config this client was built from.
 func (c *Client) Config() ServerConfig { return c.cfg }
+
+// Done reports when a stdio connection's process exits: closed when the
+// child has been reaped. It is nil for HTTP connections, which have no
+// process to watch.
+func (c *Client) Done() <-chan struct{} {
+	if c.proc == nil {
+		return nil
+	}
+	return c.proc.exited
+}
+
+// Alive reports whether a stdio connection's process is still running.
+// HTTP connections have no process and always report alive.
+func (c *Client) Alive() bool {
+	done := c.Done()
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return false
+	default:
+		return true
+	}
+}
 
 // SyncStaged reads the bounded listing, validates and fingerprints it, and
 // wraps every tool into a staged generation — without touching the live

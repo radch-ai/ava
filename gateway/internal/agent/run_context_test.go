@@ -404,7 +404,7 @@ func TestColdRestartRebuildsContextFromReplay(t *testing.T) {
 
 	// A fresh backend over the same store: the read is cold, exactly
 	// as after a restart.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
 	coldMgr := contextManager(t, cold, llm, nil)
 	submitStackEntry(t, coldMgr, "agent-restart", "conn-1", sc, "new prompt", &entry)

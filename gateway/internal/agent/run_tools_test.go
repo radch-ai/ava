@@ -71,7 +71,7 @@ func (t *fakeTool) ranWith() []string {
 // fixedTools answers every run with the same tools, their metadata
 // resolved beside them the way the backend does.
 func fixedTools(ts ...tool.InvokableTool) agent.AgentToolsFunc {
-	return func(ctx context.Context, _ string) (backend.RunTools, error) {
+	return func(ctx context.Context, _, _ string, _ bool) (backend.RunTools, error) {
 		infos := make([]*schema.ToolInfo, 0, len(ts))
 		for _, t := range ts {
 			info, err := t.Info(ctx)
@@ -127,7 +127,7 @@ func TestMismatchedToolResolutionFailsRun(t *testing.T) {
 	b := newStackBackend(t)
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{Impls: []tool.InvokableTool{echo}}, nil
 		},
 	})
@@ -201,9 +201,9 @@ func TestToolResolutionCountedPerRun(t *testing.T) {
 	b := newStackBackend(t)
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
+		Tools: func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error) {
 			resolves.Add(1)
-			return snapshot(ctx, agentID)
+			return snapshot(ctx, agentID, trigger, memoryEnabled)
 		},
 	})
 
@@ -335,7 +335,7 @@ func TestToolFetchFailureFailsRun(t *testing.T) {
 	b := newStackBackend(t)
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, errors.New("tools store unreachable")
 		},
 	})
@@ -362,7 +362,7 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 		// Prep resolves the registered model, then parks in the tools
 		// fetch before the durable start.
 		ResolveModel: b.runs.ResolveModel,
-		Tools: func(ctx context.Context, _ string) (backend.RunTools, error) {
+		Tools: func(ctx context.Context, _, _ string, _ bool) (backend.RunTools, error) {
 			close(entered)
 			<-ctx.Done()
 			return backend.RunTools{}, ctx.Err()

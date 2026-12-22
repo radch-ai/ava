@@ -444,7 +444,7 @@ func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 	b := newStackBackend(t)
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			// Zero tools, but the scrubber is resolved: the seam
 			// owns scrub policy for this run.
 			return backend.RunTools{Scrubber: new(backend.Scrubber)}, nil

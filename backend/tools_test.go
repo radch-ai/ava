@@ -25,7 +25,7 @@ import (
 func toolsDB(t *testing.T, ephemeral bool) (*sql.DB, *db.Queries, *backend.RunService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, ephemeral)
-	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -54,7 +54,7 @@ func builtinID(t *testing.T, queries *db.Queries) string {
 // pins below assert exactly the catalog.
 func fetchTools(t *testing.T, svc *backend.RunService, agentID string) []string {
 	t.Helper()
-	resolved, err := svc.AgentTools(context.Background(), agentID)
+	resolved, err := svc.AgentTools(context.Background(), agentID, "user", false)
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestSyncPreservesSavedGlobalSwitch(t *testing.T) {
 
 	// Reboot over the same file: metadata refreshes, the switch
 	// stays OFF.
-	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}); err != nil {
+	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, ""); err != nil {
 		t.Fatalf("second boot: %v", err)
 	}
 	after, err := db.New(sqlDB).GetTool(t.Context(), id)
@@ -191,7 +191,7 @@ func TestSyncDoesNotRestoreOptOut(t *testing.T) {
 		t.Fatalf("opt out %s: %v", id, err)
 	}
 
-	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}); err != nil {
+	if _, _, _, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, ""); err != nil {
 		t.Fatalf("second boot: %v", err)
 	}
 	queries = db.New(sqlDB)
@@ -214,7 +214,7 @@ func TestSyncDoesNotRestoreOptOut(t *testing.T) {
 func TestAgentToolsIncludesReadToolOutput(t *testing.T) {
 	_, queries, svc := toolsDB(t, true)
 
-	resolved, err := svc.AgentTools(context.Background(), "research")
+	resolved, err := svc.AgentTools(context.Background(), "research", "user", false)
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}
@@ -245,7 +245,7 @@ func TestAgentToolsIncludesReadToolOutput(t *testing.T) {
 	if _, err := queries.ToggleToolEnabled(t.Context(), db.ToggleToolEnabledParams{Enabled: 0, ID: id}); err != nil {
 		t.Fatalf("disable %s: %v", id, err)
 	}
-	resolved, err = svc.AgentTools(context.Background(), "research")
+	resolved, err = svc.AgentTools(context.Background(), "research", "user", false)
 	if err != nil {
 		t.Fatalf("AgentTools behind the switch: %v", err)
 	}
@@ -296,7 +296,7 @@ func TestAgentToolsReadToolOutputInvokesScopedRead(t *testing.T) {
 		t.Fatalf("elide other row: %v", err)
 	}
 
-	resolved, err := runs.AgentTools(ctx, "research")
+	resolved, err := runs.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}
@@ -352,7 +352,7 @@ func TestAgentToolsReadToolOutputScrubsRestore(t *testing.T) {
 		t.Fatalf("elide seed row: %v", err)
 	}
 
-	resolved, err := runs.AgentTools(ctx, "research")
+	resolved, err := runs.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}
@@ -393,7 +393,7 @@ func TestAgentToolsReadToolOutputDeliversBounded(t *testing.T) {
 		t.Fatalf("elide seed rows: %v", err)
 	}
 
-	resolved, err := runs.AgentTools(ctx, "research")
+	resolved, err := runs.AgentTools(ctx, "research", "user", false)
 	if err != nil {
 		t.Fatalf("AgentTools: %v", err)
 	}

@@ -192,9 +192,9 @@ func newOAuthStack(t *testing.T, configure func(*mcpauth.Config), asOpts ...oaut
 	mux.Handle("POST /mcp/oauth/attempts/{id}/start", api.Log(zerolog.Nop(), deps.Start))
 	mux.Handle("GET /mcp/oauth/callback", api.Log(zerolog.Nop(), deps.Callback))
 	mux.Handle("PATCH /mcp/servers/{id}",
-		api.Log(zerolog.Nop(), Update(throttle, manager, sqlDB, queries, vaultStore, nil, zerolog.Nop(), grants)))
+		api.Log(zerolog.Nop(), Update(throttle, manager, newTestSupervisor(t), sqlDB, queries, vaultStore, nil, zerolog.Nop(), grants)))
 	mux.Handle("DELETE /mcp/servers/{id}",
-		api.Log(zerolog.Nop(), Delete(throttle, manager, queries, vaultStore, nil, grants)))
+		api.Log(zerolog.Nop(), Delete(throttle, manager, newTestSupervisor(t), queries, vaultStore, nil, grants)))
 	middleware, err := auth.NewMiddleware("ui-token", sessions)
 	if err != nil {
 		t.Fatal(err)

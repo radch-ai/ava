@@ -8,7 +8,10 @@ import (
 
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/memories"
+	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 	"github.com/radch-ai/ava/backend/internal/tools"
 	"github.com/radch-ai/ava/backend/internal/vault"
@@ -34,6 +37,16 @@ type RunService struct {
 	catalog *modelcatalog.Catalog
 	// stopPrune ends the audit retention ticker on shutdown.
 	stopPrune func()
+	// supervisor owns every ava-owned child process; the binary closes it
+	// on shutdown.
+	supervisor *supervisor.Manager
+	// memory owns the plugin's saved configuration and any local
+	// Hindsight child this process started.
+	memory *mem.Manager
+	// memSvc is the scoped conversation-memory surface; memDeliver owns
+	// the durable delivery queue and its one background loop.
+	memSvc     *memories.Service
+	memDeliver *memories.Deliverer
 
 	// Journal writer state — see item_journal.go. The mutex serializes
 	// message batches, item transitions, thread switches, and retention,

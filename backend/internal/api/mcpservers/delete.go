@@ -13,12 +13,13 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
 // Delete removes one server and everything it owns. grants retires the
 // server's managed OAuth source; nil when OAuth is not wired.
-func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, grants mcpserver.GrantResolver) api.Handler {
+func Delete(throttle *api.Throttle, manager *mcp.Manager, sup *supervisor.Manager, queries *db.Queries, vaultStore *vault.Store, canceler api.Canceler, grants mcpserver.GrantResolver) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 
@@ -29,6 +30,10 @@ func Delete(throttle *api.Throttle, manager *mcp.Manager, queries *db.Queries, v
 			return api.WriteError(w, http.StatusTooManyRequests,
 				"Deleting too fast — try again in a moment")
 		}
+
+		// Units first: a watcher that saw its client die would respawn
+		// the server. Stop on an unknown key returns at once.
+		_ = sup.Stop(mcpserver.StdioKey(id), mcpserver.StdioStopWait)
 
 		// The commit section holds the publication lock: no verified
 		// publication can install a client for a row being deleted, and

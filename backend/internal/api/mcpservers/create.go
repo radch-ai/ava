@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
@@ -20,13 +21,14 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
 // Create installs one MCP server. A candidate that fails to connect or
 // initialize writes nothing.
-func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store,
-	resolver CatalogResolver) api.Handler {
+func Create(manager *mcp.Manager, sup *supervisor.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore *vault.Store,
+	resolver CatalogResolver, logger zerolog.Logger) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		r.Body = http.MaxBytesReader(w, r.Body, maxMcpBodyBytes)
 		var req apitypes.CreateMcpServerRequest
@@ -230,6 +232,9 @@ func Create(manager *mcp.Manager, sqlDB *sql.DB, queries *db.Queries, vaultStore
 			return errors.Join(fmt.Errorf("discover mcp server %q: %w", id, err), rollback, withdraw())
 		}
 		adopted = true
+		if cfg.Transport == mcp.TransportStdio {
+			sup.Ensure(mcpserver.StdioKey(id), mcpserver.NewStdioService(id, sqlDB, queries, manager, vaultStore, logger, nil))
+		}
 
 		return respondServer(r.Context(), w, http.StatusCreated, queries, id, listed)
 	}

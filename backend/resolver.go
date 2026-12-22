@@ -8,6 +8,7 @@ import (
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api/providers"
+	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
@@ -48,9 +49,10 @@ func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntr
 		def, err := s.queries.GetDefaultModel(ctx)
 		if err != nil {
 			// No row set is a configuration state, not a failure to
-			// read one — it reaches users verbatim.
+			// read one — it reaches users verbatim, and the memory
+			// save path answers it as an actionable refusal.
 			if errors.Is(err, sql.ErrNoRows) {
-				return ResolvedModel{}, errors.New("no default model set — pick a model in the composer")
+				return ResolvedModel{}, mem.StateError("no default model set — pick a model in the composer")
 			}
 			return ResolvedModel{}, fmt.Errorf("read default model: %w", err)
 		}

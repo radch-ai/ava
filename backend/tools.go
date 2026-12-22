@@ -13,6 +13,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcpserver"
 	"github.com/radch-ai/ava/backend/internal/security"
+	"github.com/radch-ai/ava/backend/internal/supervisor"
 	"github.com/radch-ai/ava/backend/internal/tooladmission"
 )
 
@@ -21,6 +22,10 @@ import (
 // against the registry's executables, each wrapped in the admission
 // chain, with the internal read_tool_output always beside them. An
 // error fails the run; the bound seam never resolves to zero tools.
+// memoryEnabled is the lane's assembly-time decision: false registers
+// no memory tools and reads no memory setup; true registers them
+// unconditionally — an enabled mode keeps its tools even when the live
+// recall is unavailable.
 // RunTools carries the whole resolution: the admitted invokables, each
 // tool's metadata, and the scrubber for every observable copy of the
 // run's traffic (the agent's servers' known values plus the pattern
@@ -50,7 +55,7 @@ type RunServer struct {
 // reaching into the backend's internals.
 type Scrubber = tooladmission.Scrubber
 
-func (s *RunService) AgentTools(ctx context.Context, agentID string) (RunTools, error) {
+func (s *RunService) AgentTools(ctx context.Context, agentID, trigger string, memoryEnabled bool) (RunTools, error) {
 	rows, err := s.queries.ResolveAgentToolsDetailed(ctx, agentID)
 	if err != nil {
 		return RunTools{}, fmt.Errorf("resolve tools for %q: %w", agentID, err)
@@ -66,6 +71,16 @@ func (s *RunService) AgentTools(ctx context.Context, agentID string) (RunTools, 
 	impls = append(impls, internal)
 	infos = append(infos, readToolOutputInfo)
 
+	// Conversation memory is internal too: registered only while the
+	// lane's assembly lookup says memory is enabled, never a catalog
+	// row, and bound to the trusted trigger the invocation supplied.
+	if memoryEnabled && s.memSvc != nil {
+		tk := memoryToolkit{svc: s.memSvc, deliver: s.memDeliver}
+		for _, entry := range memoryToolEntries(tk, agentID, trigger) {
+			impls = append(impls, entry.impl)
+			infos = append(infos, entry.info)
+		}
+	}
 	// One credential read per server per run: the scrubber's known
 	// values and the call deadline both come from the row.
 	metas := make(map[string]serverMeta)
@@ -198,6 +213,14 @@ func (s *RunService) CloseTools() {
 	if s.stopPrune != nil {
 		s.stopPrune()
 		s.stopPrune = nil
+	}
+	if s.supervisor != nil {
+		// Units first: a watcher that saw its client die would respawn the
+		// server. Every unit left at this point is an MCP unit —
+		// CloseMemory already removed the memory one.
+		ctx, cancel := context.WithTimeout(context.Background(), supervisor.DefaultStopTimeout)
+		_ = s.supervisor.Close(ctx)
+		cancel()
 	}
 	s.registry.MCP().CloseAll()
 }

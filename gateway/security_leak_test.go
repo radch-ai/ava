@@ -159,7 +159,7 @@ func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testin
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
 
-	router, _, runs, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	router, _, runs, err := backend.New(sqlDB, zerolog.Nop(), leakKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -205,7 +205,7 @@ func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testin
 	if code != http.StatusOK {
 		t.Fatalf("approve gate = %d: %s", code, body)
 	}
-	resolved, err := runs.AgentTools(t.Context(), createdAgent.ID)
+	resolved, err := runs.AgentTools(t.Context(), createdAgent.ID, "user", false)
 	if err != nil {
 		t.Fatalf("resolve fixture tools: %v", err)
 	}

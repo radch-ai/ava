@@ -154,6 +154,12 @@ test service test_path="": (validate_service service) (sqlc-generate-for service
     go tool cover -html="coverage.$1.out" -o "coverage.$1.html"
     echo "Coverage report: coverage.$1.html"
 
+# Opt-in real-runtime Memory acceptance (minutes long, several GB):
+# builds the acceptance binary, drives a real browser through a
+# private run root, and audits the vault. Never reuses dev state.
+memory-acceptance:
+    @exec bun ui/web/tests/e2e/memory/run.ts
+
 ## --- validate ---
 
 # sqlc-generate → go mod tidy → golangci-lint --fix → go fmt → goimports.
@@ -162,6 +168,9 @@ validate:
     @just require_tool goimports
     @just sqlc-generate
     go mod tidy
+    # The local memory runtime is Linux-only; its !linux stubs must still compile.
+    GOOS=darwin go build ./backend/...
+    GOOS=windows go build ./backend/...
     golangci-lint run --fix ./...
     go fmt ./...
     goimports -w -local github.com/radch-ai/ava .

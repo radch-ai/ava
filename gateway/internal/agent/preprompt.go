@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/utils"
 )
 
 const (
@@ -43,6 +44,10 @@ type preparedPrompt struct {
 	cfg         backend.ResolvedModel
 	instruction string
 	tools       backend.RunTools
+	// memoryEnabled and memoryReady are prep's one memory decision;
+	// the run uses both for recall and tool registration.
+	memoryEnabled bool
+	memoryReady   bool
 }
 
 // prePromptTokens measures the projected complete request. Per message,
@@ -53,10 +58,10 @@ type preparedPrompt struct {
 // project as ~50-byte placeholders and weigh accordingly.
 func prePromptTokens(instruction string, infos []*schema.ToolInfo,
 	msgs []*schema.AgenticMessage, prompt string) (whole, toolMass int) {
-	whole = estimateTokens(instruction)
+	whole = utils.EstimateTokens(instruction)
 	for _, info := range infos {
 		raw, _ := json.Marshal(info)
-		whole += estimateTokens(string(raw))
+		whole += utils.EstimateTokens(string(raw))
 	}
 	for _, m := range msgs {
 		if m == nil {
@@ -66,14 +71,14 @@ func prePromptTokens(instruction string, infos []*schema.ToolInfo,
 		if results := functionToolResults(m); len(results) > 0 {
 			for _, r := range results {
 				outcome := r.Name + toolResultText(r)
-				toolMass += estimateTokens(outcome)
-				whole += estimateTokens(outcome) + perMessageOverheadTokens
+				toolMass += utils.EstimateTokens(outcome)
+				whole += utils.EstimateTokens(outcome) + perMessageOverheadTokens
 			}
 			continue
 		}
-		whole += estimateTokens(text) + perMessageOverheadTokens
+		whole += utils.EstimateTokens(text) + perMessageOverheadTokens
 	}
-	whole += estimateTokens(prompt)
+	whole += utils.EstimateTokens(prompt)
 	return whole, toolMass
 }
 
@@ -136,13 +141,21 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 			instruction = BuildSystemPrompt(agentCfg)
 		}
 	}
+	// One assembly decision drives both memory surfaces: the recall
+	// stage runs only while ready, and the memory tools are advertised
+	// while enabled. The run consumes this decision for both, so a mode
+	// change during a long pre-prompt compaction cannot split the two.
+	memoryEnabled, memoryReady := false, false
+	if a.memory != nil {
+		memoryEnabled, memoryReady = a.memory.MemoryStatus(ctx)
+	}
 
 	// Tools arrive through their own seam — permissions and global
 	// switches already applied, ready to wrap. The run's scrubber rides
 	// the same resolution, empty toolset included.
 	var resolved backend.RunTools
 	if a.tools != nil {
-		resolved, err = a.tools(ctx, a.state.agentID)
+		resolved, err = a.tools(ctx, a.state.agentID, triggerUser, memoryEnabled)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +171,10 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 		// stated: skip automation entirely; the prompt still runs.
 		a.logger.Warn().Str("model", cfg.Model).Str("agent_id", a.state.agentID).
 			Msg("pre-prompt automations: no known context window; skipped")
-		return &preparedPrompt{thread: thread, cfg: cfg, instruction: instruction, tools: resolved}, nil
+		return &preparedPrompt{
+			thread: thread, cfg: cfg, instruction: instruction, tools: resolved,
+			memoryEnabled: memoryEnabled, memoryReady: memoryReady,
+		}, nil
 	}
 
 	replayed := replayView(thread.Messages)
@@ -185,7 +201,7 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 					Msg("pre-prompt automation: summarization failed; prompt proceeds uncompacted")
 				break
 			}
-			if err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
+			if _, err := a.state.commitAndPublish(func() (*backend.JournalBatch, error) {
 				_, batch, err := a.journal.RotateThreadCompacted(ctx, a.state.agentID, item.id, summary)
 				return batch, err
 			}); err != nil {
@@ -238,5 +254,8 @@ func (a *UserAgent) preparePrompt(ctx context.Context, item *queuedItem) (*prepa
 	if runStopped(ctx) {
 		return nil, ctx.Err()
 	}
-	return &preparedPrompt{thread: thread, cfg: cfg, instruction: instruction, tools: resolved}, nil
+	return &preparedPrompt{
+		thread: thread, cfg: cfg, instruction: instruction, tools: resolved,
+		memoryEnabled: memoryEnabled, memoryReady: memoryReady,
+	}, nil
 }

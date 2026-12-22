@@ -418,7 +418,7 @@ func TestRefProjectionSuppressesIntermediateCarriage(t *testing.T) {
 // process reads back from storage: no gateway state involved.
 func TestRefProjectionRestartReplaysSamePlacement(t *testing.T) {
 	sqlDB := testdb.Open(t, false)
-	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, runs, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
@@ -441,7 +441,7 @@ func TestRefProjectionRestartReplaysSamePlacement(t *testing.T) {
 		t.Fatalf("warm GetAgentThread: %v", err)
 	}
 
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	if err != nil {
 		t.Fatalf("reopen backend: %v", err)
 	}

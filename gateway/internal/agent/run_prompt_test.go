@@ -157,7 +157,7 @@ func TestRunCarriesMcpServersSectionOnce(t *testing.T) {
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		GetAgentConfig: fixedConfig(cfg),
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{Servers: servers}, nil
 		},
 	})

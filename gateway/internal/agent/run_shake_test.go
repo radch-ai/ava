@@ -370,7 +370,7 @@ func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 	drainToTerminal(t, c, shakeID)
 
 	// A fresh backend and manager over the same store: the read is cold.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
 	coldMgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel:   cold.ResolveModel,
@@ -445,8 +445,8 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 		ResolveModel:   svc.ResolveModel,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
-		Tools: func(ctx context.Context, agentID string) (backend.RunTools, error) {
-			resolved, err := svc.AgentTools(ctx, agentID)
+		Tools: func(ctx context.Context, agentID, trigger string, _ bool) (backend.RunTools, error) {
+			resolved, err := svc.AgentTools(ctx, agentID, trigger, false)
 			if err != nil {
 				return backend.RunTools{}, err
 			}

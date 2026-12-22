@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,7 +28,7 @@ func newServeCmd(logger zerolog.Logger) *cobra.Command {
 		Short: "Serve the API (/api) and the gateway (/ws)",
 		Args:  cobra.NoArgs,
 		Run: func(*cobra.Command, []string) {
-			serve(logger, nil)
+			serveOrFatal(logger, nil)
 		},
 	}
 }
@@ -45,7 +46,7 @@ func newWebCmd(logger zerolog.Logger) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			serve(logger, ui)
+			serveOrFatal(logger, ui)
 			return nil
 		},
 	}
@@ -66,8 +67,18 @@ func newRootMux(api, ws, ui http.Handler) *http.ServeMux {
 	return root
 }
 
+// serveOrFatal runs serve and fails the process on a server error,
+// after serve's defers have unwound.
+func serveOrFatal(logger zerolog.Logger, ui http.Handler) {
+	if err := serve(logger, ui); err != nil {
+		logger.Fatal().Err(err).Msg("Server failed")
+	}
+}
+
 // serve runs the server; ui is nil when the web client is not served.
-func serve(logger zerolog.Logger, ui http.Handler) {
+// It answers a failure instead of exiting, so its defers unwind before
+// the caller logs and fails the process.
+func serve(logger zerolog.Logger, ui http.Handler) error {
 	logger.Info().Str("version", Version).Msg("starting ava")
 
 	// Load configuration
@@ -84,8 +95,11 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	// Open the store here so the backend stays engine-agnostic.
 	sqlDB, err := sqlstore.OpenSQLite(cfg.DBPath)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Failed to open store")
+		return fmt.Errorf("open store: %w", err)
 	}
+	// Cleanup runs on every return path below; the caller logs and
+	// exits only after the defers have unwound.
+	defer func() { _ = sqlDB.Close() }()
 
 	// The catalog's cache lives beside the database: the directory is
 	// the one this process owns and already exists for a file-backed
@@ -96,16 +110,16 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	}
 	catalog, err := backend.LoadModelCatalog(cfg.ModelCatalogURL, catalogCache, logger)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Model catalog load failed")
+		return fmt.Errorf("model catalog load: %w", err)
 	}
 
-	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth)
+	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth, cfg.DataDir)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Backend init failed")
+		return fmt.Errorf("backend init: %w", err)
 	}
 	authMiddleware, err := auth.NewMiddleware(cfg.Token, authSessions)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Auth setup failed")
+		return fmt.Errorf("auth setup: %w", err)
 	}
 	apiHandler := authMiddleware.Authenticate(apiRouter, backend.OAuthCallbackRoute)
 
@@ -116,9 +130,10 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 		Tools:          runSvc.AgentTools,
 		ActiveThreadID: runSvc.ActiveThreadID,
 		GetAgentThread: runSvc.GetAgentThread,
+		Memory:         runSvc,
 	}, logger)
 	if err != nil {
-		logger.Fatal().Err(err).Msg("Gateway init failed")
+		return fmt.Errorf("gateway init: %w", err)
 	}
 
 	if ui != nil {
@@ -126,9 +141,11 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	}
 	root := newRootMux(apiHandler, authMiddleware.Guard(gw), ui)
 
-	if err := utils.Serve(ctx, root, cfg.Addr, logger); err != nil {
-		logger.Fatal().Err(err).Msg("Server failed")
-	}
+	// Memory readiness never gates chat or the API: the saved local
+	// runtime starts in the background and reports its own failures.
+	runSvc.StartMemory(ctx)
+
+	serveErr := utils.Serve(ctx, root, cfg.Addr, logger)
 	// Retire the signal handler now that Serve returned: a second
 	// Ctrl-C during the drain below otherwise lands in a channel
 	// nobody reads.
@@ -139,7 +156,20 @@ func serve(logger zerolog.Logger, ui http.Handler) {
 	// thread before the process exits.
 	gw.Drain(10 * time.Second)
 
+	// Stop the owned runtime tree before the tool layer and database
+	// go away: a fresh context, because the signal context is already
+	// cancelled. 85s covers stopProcess's worst case — a 60s drain
+	// grace and a 20s marker sweep — with headroom.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 85*time.Second)
+	defer shutdownCancel()
+	runSvc.CloseMemory(shutdownCtx)
+
 	// Close the tool layer: live MCP clients are torn down and the audit
 	// retention ticker stops.
 	runSvc.CloseTools()
+
+	if serveErr != nil {
+		return fmt.Errorf("server: %w", serveErr)
+	}
+	return nil
 }

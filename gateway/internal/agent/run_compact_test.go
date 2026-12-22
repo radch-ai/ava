@@ -777,7 +777,7 @@ func TestCompactLaneRestartCarriesSummary(t *testing.T) {
 	successor := activeThreadID(t, sqlDB, "agent-compactcold")
 
 	// A fresh process and lane on the same store.
-	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{})
+	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
 	freshSess := windowedSession(t, 128<<10, testprovider.TextStream("resp-cold", "final_answer", "cold answer"))
 	fresh := stackSessionMock(t, freshSess)
@@ -889,7 +889,7 @@ func TestCompactLaneScrubsSummaryWithResolvedScrubber(t *testing.T) {
 	}
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel: svc.ResolveModel,
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{Scrubber: new(backend.Scrubber)}, nil
 		},
 		GetAgentThread: svc.GetAgentThread,
@@ -914,7 +914,7 @@ func TestCompactLaneScrubsSummaryWithResolvedScrubber(t *testing.T) {
 	})
 	mgr2 := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel: svc2.ResolveModel,
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, errors.New("seam down")
 		},
 		GetAgentThread: svc2.GetAgentThread,
@@ -1105,7 +1105,7 @@ func TestCompactLaneRedactsProviderKeyFromSummary(t *testing.T) {
 	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, key)
 	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
 		ResolveModel: b.runs.ResolveModel,
-		Tools: func(context.Context, string) (backend.RunTools, error) {
+		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, nil
 		},
 		GetAgentThread: b.runs.GetAgentThread,
