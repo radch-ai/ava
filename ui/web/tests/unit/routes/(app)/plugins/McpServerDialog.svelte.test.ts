@@ -9,11 +9,13 @@ import {
 } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
-import { LOCAL_NOTES_SERVER_ID, NOTES_SERVER_ID } from '#lib/mocks/data'
 import * as mcpService from '#lib/services/mcp'
 import type { CatalogInstallTemplate } from '#lib/types/catalog'
 import type { McpServer, McpServerWithToolsResponse } from '#lib/types/mcp'
 import McpServerDialog from '#routes/plugins/McpServerDialog.svelte'
+
+const NOTES_SERVER_ID = '71db25de-e64b-49c1-b580-22b160ae00af'
+const LOCAL_NOTES_SERVER_ID = '972f1d36-c54b-485d-bdf5-26bd29ac43d4'
 
 // The form never hits the network; the service layer is a spy.
 vi.mock('#lib/services/mcp', () => ({

@@ -1,105 +1,116 @@
-import { type SetupServer, setupServer } from 'msw/node'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createSeedData } from '#lib/mocks/data'
-import { createHandlers } from '#lib/mocks/handlers'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+	AgentSubagentMembership,
+	AgentWithMembership,
+	SubagentWithMembership
+} from '#lib/types/agent'
+
+vi.mock('#lib/services/api', () => ({
+	api: {
+		get: vi.fn(),
+		patch: vi.fn()
+	}
+}))
+
+import { type ApiResponsePromise, api } from '#lib/services/api'
 import {
-	deleteSubagent,
 	getAgentSubagents,
 	getSubagentAgents,
 	setAgentSubagentEnabled
 } from '#lib/services/subagent'
 
-// The membership services over a fresh mock store per test: the
-// persisted pair is the observable, never a request-shape echo.
-let server: SetupServer
+const agents: AgentWithMembership[] = [
+	{ id: '_superagent', name: 'Ava', icon: 'sparkles', enabled: false },
+	{ id: 'research', name: 'Research', icon: 'globe', enabled: true }
+]
 
-beforeEach(() => {
-	server = setupServer(...createHandlers(createSeedData()))
-	server.listen()
-})
+const subagents: SubagentWithMembership[] = [
+	{ id: 'librarian', name: 'Librarian', icon: 'brain', enabled: true }
+]
 
-afterEach(() => {
-	server.close()
-})
+const confirmed: AgentSubagentMembership = {
+	agentId: 'research',
+	subagentId: 'librarian',
+	enabled: true
+}
 
 describe('subagent/membership service', () => {
-	it('lists every agent for a subagent, disabled by default', async () => {
-		const agents = await getSubagentAgents('librarian')
-
-		// The superagent is part of the complete team read, unlike the
-		// user-agent sidebar list.
-		expect(agents.map((agent) => agent.id)).toEqual([
-			'_superagent',
-			'research',
-			'scribe',
-			'sentinel'
-		])
-		expect(agents.every((agent) => !agent.enabled)).toBe(true)
+	beforeEach(() => {
+		vi.clearAllMocks()
 	})
 
-	it('persists a pair and reads it back in both directions', async () => {
+	it('lists every agent using a subagent', async () => {
+		vi.mocked(api.get).mockReturnValue({
+			json: async () => ({ agents })
+		} as ApiResponsePromise)
+
+		await expect(getSubagentAgents('librarian')).resolves.toEqual(agents)
+
+		expect(api.get).toHaveBeenCalledWith('subagent/librarian/agents')
+	})
+
+	it('lists every subagent for an agent', async () => {
+		vi.mocked(api.get).mockReturnValue({
+			json: async () => ({ subagents })
+		} as ApiResponsePromise)
+
+		await expect(getAgentSubagents('research')).resolves.toEqual(subagents)
+
+		expect(api.get).toHaveBeenCalledWith('agent/research/subagents')
+	})
+
+	it('patches an enabled pair and returns the confirmed pair', async () => {
+		vi.mocked(api.patch).mockReturnValue({
+			json: async () => confirmed
+		} as ApiResponsePromise)
+
 		await expect(
 			setAgentSubagentEnabled('research', 'librarian', true)
-		).resolves.toEqual({
-			agentId: 'research',
-			subagentId: 'librarian',
-			enabled: true
-		})
+		).resolves.toEqual(confirmed)
 
-		const usedBy = await getSubagentAgents('librarian')
-		expect(usedBy.find((agent) => agent.id === 'research')?.enabled).toBe(true)
-		expect(usedBy.find((agent) => agent.id === '_superagent')?.enabled).toBe(
-			false
-		)
-
-		const team = await getAgentSubagents('research')
-		expect(team.find((subagent) => subagent.id === 'librarian')?.enabled).toBe(
-			true
-		)
-
-		// A second agent's relationship is untouched.
-		const other = await getAgentSubagents('scribe')
-		expect(other.find((subagent) => subagent.id === 'librarian')?.enabled).toBe(
-			false
+		expect(api.patch).toHaveBeenCalledWith(
+			'agent/research/subagents/librarian',
+			{ json: { enabled: true } }
 		)
 	})
 
-	it('keeps an explicit disable instead of dropping the pair', async () => {
-		await setAgentSubagentEnabled('research', 'librarian', true)
-		await setAgentSubagentEnabled('research', 'librarian', false)
+	it('still patches an explicit disable', async () => {
+		const disabled: AgentSubagentMembership = { ...confirmed, enabled: false }
+		vi.mocked(api.patch).mockReturnValue({
+			json: async () => disabled
+		} as ApiResponsePromise)
 
-		expect(
-			(await getSubagentAgents('librarian')).find(
-				(agent) => agent.id === 'research'
-			)?.enabled
-		).toBe(false)
-		expect(
-			(await getAgentSubagents('research')).find(
-				(subagent) => subagent.id === 'librarian'
-			)?.enabled
-		).toBe(false)
+		await expect(
+			setAgentSubagentEnabled('research', 'librarian', false)
+		).resolves.toEqual(disabled)
+
+		expect(api.patch).toHaveBeenCalledWith(
+			'agent/research/subagents/librarian',
+			{ json: { enabled: false } }
+		)
 	})
 
-	it('surfaces missing parents and leaves state unchanged', async () => {
+	it('propagates read failures', async () => {
+		const error = new Error('membership unavailable')
+		vi.mocked(api.get).mockReturnValue({
+			json: async () => Promise.reject(error)
+		} as ApiResponsePromise)
+
 		await expect(getSubagentAgents('ghost')).rejects.toThrow(
-			'Subagent "ghost" not found'
+			'membership unavailable'
 		)
 		await expect(getAgentSubagents('ghost')).rejects.toThrow(
-			'Agent "ghost" not found'
+			'membership unavailable'
 		)
-		await expect(
-			setAgentSubagentEnabled('research', 'ghost', true)
-		).rejects.toThrow('Subagent "ghost" not found')
-
-		const usedBy = await getSubagentAgents('librarian')
-		expect(usedBy.every((agent) => !agent.enabled)).toBe(true)
 	})
 
-	it('drops a deleted subagent from the team reads', async () => {
-		await setAgentSubagentEnabled('research', 'librarian', true)
-		await deleteSubagent('librarian')
+	it('propagates patch failures', async () => {
+		vi.mocked(api.patch).mockReturnValue({
+			json: async () => Promise.reject(new Error('membership write failed'))
+		} as ApiResponsePromise)
 
-		const team = await getAgentSubagents('research')
-		expect(team.some((subagent) => subagent.id === 'librarian')).toBe(false)
+		await expect(
+			setAgentSubagentEnabled('research', 'ghost', true)
+		).rejects.toThrow('membership write failed')
 	})
 })

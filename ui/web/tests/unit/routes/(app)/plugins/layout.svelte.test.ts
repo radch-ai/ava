@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
-import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import * as mcpService from '#lib/services/mcp'
 import * as toolsService from '#lib/services/tools'
 import type {
@@ -12,6 +11,7 @@ import type {
 import { goto, invalidate } from '$app/navigation'
 import LayoutHost from './LayoutHost.svelte'
 
+const NOTES_SERVER_ID = '71db25de-e64b-49c1-b580-22b160ae00af'
 const OFF_SERVER_ID = 'd67985ae-af5d-40da-aec8-c9a5377c9252'
 
 // The layout's sidebar never hits the network; the service layer is a

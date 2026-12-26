@@ -8,24 +8,20 @@ import { expect, test } from '../setup/fixtures'
 /**
  * The Connect UI end to end: a real backend, a real browser, a TLS
  * authorization server and a Bearer-protected MCP server sharing one
- * fixture process. Sign-in tests register only in real-backend mode and
- * fail instead of skipping (like the registry specs): ava must trust
- * the fixture certificate.
+ * fixture process. Sign-in tests fail instead of skipping: ava must
+ * trust the fixture certificate.
  *
  *   SSL_CERT_FILE=$PWD/ui/web/tests/e2e/fixtures/oauth-provider.crt
  *
  * No OAuth origin is configured: each attempt's callback follows the
- * page the test drives. The catalog/banner tests need no provider and
- * run in both modes.
+ * page the test drives.
  */
-const useMocks = process.env.VITE_USE_MOCKS === 'true'
 const namePrefix = 'OAuth Fixture'
 
 let fixture: OAuthFixture
 
 test.beforeAll(async () => {
-	// The catalog checks run in mock mode too and need no provider.
-	if (!useMocks) fixture = await startOAuthProvider()
+	fixture = await startOAuthProvider()
 })
 
 test.afterAll(async () => {
@@ -37,9 +33,7 @@ test.afterAll(async () => {
 test.use({ ignoreHTTPSErrors: true })
 
 test.beforeEach(() => {
-	// The catalog cases run without a provider (mock mode included).
-	if (!useMocks)
-		fixture.setMode({ registration: true, staticClient: undefined })
+	fixture.setMode({ registration: true, staticClient: undefined })
 })
 
 async function cleanup(page: Page): Promise<void> {
@@ -78,19 +72,7 @@ async function installFixture(page: Page, name: string): Promise<string> {
 	return new URL(page.url()).pathname.split('/').pop() ?? ''
 }
 
-const signInTests = useMocks ? test.describe.skip : test.describe
-const registryStubbed = Boolean(process.env.AVA_MCP_REGISTRY_URL)
-
-/** Fail, never skip: an untested registry surface must go red. */
-function requireRegistryStub(): void {
-	if (!useMocks && !registryStubbed) {
-		throw new Error(
-			'real-backend run needs the local registry stub: start it and set AVA_MCP_REGISTRY_URL (see ui/web/AGENTS.md, "Real-backend e2e"), or run with VITE_USE_MOCKS=true'
-		)
-	}
-}
-
-signInTests('mcp oauth sign-in', () => {
+test.describe('mcp oauth sign-in', () => {
 	// The signed-in server outlives the flow (its fixture port does
 	// not): remove it so the shared backend sees no orphan.
 	test.afterEach(async ({ page }) => {
@@ -209,7 +191,7 @@ signInTests('mcp oauth sign-in', () => {
 
 // The same flow opened through another loopback name uses that page's
 // own callback; no configured origin decides where the provider returns.
-signInTests('mcp oauth sign-in from localhost', () => {
+test.describe('mcp oauth sign-in from localhost', () => {
 	test.use({ baseURL: 'http://localhost:4173' })
 
 	test.afterEach(async ({ page }) => {
@@ -244,7 +226,6 @@ test.describe('catalog oauth surfaces', () => {
 	test('the root redirects and featured cards offer Connect', async ({
 		page
 	}) => {
-		requireRegistryStub()
 		await page.goto('/plugins')
 		await expect(page).toHaveURL(/\/plugins\/catalog$/)
 		await expect(

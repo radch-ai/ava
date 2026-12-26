@@ -307,19 +307,13 @@ test.describe('subagent management', () => {
 		await expect(page).toHaveURL(/\/subagents\/new$/)
 
 		await picker.click()
-		const options = page.getByRole('option')
-		await options
-			.first()
-			.waitFor({ state: 'visible', timeout: 2000 })
-			.catch(() => {})
-		test.skip(
-			(await options.count()) === 0,
-			'Requires a provider with at least one configured model'
-		)
-		const picked = (await options.first().textContent())?.trim() ?? ''
-		expect(picked).not.toBe('')
-		await options.first().click()
-		await expect(picker).toHaveText(picked)
+		const fixtureModel = page.getByRole('option', {
+			name: 'fixture-openai',
+			exact: true
+		})
+		await expect(fixtureModel).toBeVisible()
+		await fixtureModel.click()
+		await expect(picker).toHaveText('fixture-openai')
 
 		const created = page.waitForResponse(
 			(response) =>
@@ -337,11 +331,11 @@ test.describe('subagent management', () => {
 		await page.getByRole('button', { name: 'Calling agents' }).click()
 		await expect(inherit).not.toBeChecked()
 		await expect(picker).toBeEnabled()
-		await expect(picker).toHaveText(picked)
+		await expect(picker).toHaveText('fixture-openai')
 		await page.reload()
 		await page.getByRole('button', { name: 'Calling agents' }).click()
 		await expect(inherit).not.toBeChecked()
-		await expect(picker).toHaveText(picked)
+		await expect(picker).toHaveText('fixture-openai')
 
 		// An unsaved edit trips the guard: Cancel opens the discard dialog
 		// and Keep Editing stays on the page with the edit intact.

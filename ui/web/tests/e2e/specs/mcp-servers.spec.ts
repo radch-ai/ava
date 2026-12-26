@@ -2,7 +2,7 @@
 import type { Locator, Page } from '@playwright/test'
 import { type McpFixture, startMcpFixture } from '../fixtures/mcp-server'
 import { createAgentViaUi, openToolsPanel } from '../fixtures/ui'
-import { expect, test } from '../setup/fixtures'
+import { exchangeUiToken, expect, test } from '../setup/fixtures'
 
 /**
  * The MCP server lifecycle on the Plugins section: a create that
@@ -17,37 +17,25 @@ test.describe.configure({ mode: 'serial' })
 
 const SERVER_NAME = 'Live Helper'
 
-/** Mock mode drives the mock's URL sentinels; a real-backend run starts
- * its own MCP fixture on an ephemeral port (AVA_E2E_MCP_URL points the
- * suite at an external server instead). */
-const useMocks = process.env.VITE_USE_MOCKS === 'true'
-const externalFixtureUrl = process.env.AVA_E2E_MCP_URL
-let fixtureUrl = 'http://127.0.0.1:3333'
+/** The suite starts its own MCP fixture on an ephemeral port. */
+let fixtureUrl = ''
 let fixture: McpFixture | undefined
 // Serial state: the gated-agent test mints a second agent whose panel
 // the blocker and cascade tests read.
 let toolTwoAgentId = ''
 
-test.beforeAll(async ({ request }) => {
-	if (!useMocks) {
-		// The suite is serial over the shared catalog: clear any Live
-		// Helper or Skip Helper an aborted earlier run left behind, so
-		// the create tests start from absence.
-		await request.post('/api/auth/exchange', {
-			data: { token: process.env.AVA_UI_TOKEN }
-		})
-		const servers = (await (await request.get('/api/plugins/installed')).json())
-			.servers as { id: string; name: string }[]
-		await Promise.all(
-			servers
-				.filter((server) => [SERVER_NAME, 'Skip Helper'].includes(server.name))
-				.map((server) => request.delete(`/api/mcp/servers/${server.id}`))
-		)
-	}
-	if (externalFixtureUrl) {
-		fixtureUrl = externalFixtureUrl
-		return
-	}
+test.beforeAll(async ({ request, baseURL }) => {
+	await exchangeUiToken(request, baseURL)
+	// The suite is serial over the shared catalog: clear any Live
+	// Helper or Skip Helper an aborted earlier run left behind, so
+	// the create tests start from absence.
+	const servers = (await (await request.get('/api/plugins/installed')).json())
+		.servers as { id: string; name: string }[]
+	await Promise.all(
+		servers
+			.filter((server) => [SERVER_NAME, 'Skip Helper'].includes(server.name))
+			.map((server) => request.delete(`/api/mcp/servers/${server.id}`))
+	)
 	fixture = await startMcpFixture()
 	fixtureUrl = fixture.url
 })
@@ -158,8 +146,7 @@ test('a healthy create lands a sidebar row with its tools enabled', async ({
 	).toHaveAttribute('aria-checked', 'true')
 })
 
-// Runs after the create: in real mode the suite's own server is the
-// only installed row; mock mode also carries the seeded Notes MCP.
+// Runs after the create: the suite's own server is the only installed row.
 test('the installed page states the inheritance rule', async ({ page }) => {
 	await page.goto('/plugins/catalog')
 	await page.getByRole('link', { name: SERVER_NAME }).click()
@@ -203,31 +190,8 @@ test('a rejected refresh pauses the catalog until a healthy one', async ({
 	page
 }) => {
 	test.slow()
-	// Rejected generation: mock mode re-aims the edit dialog at a URL
-	// the refresh handler treats as security-invalid; the real run
-	// flips its own fixture to the deep-schema listing.
-	if (useMocks) {
-		await openServerDetail(page)
-		await page.getByRole('button', { name: `Edit ${SERVER_NAME}` }).click()
-		await page.getByLabel('URL').fill(`${fixtureUrl}/paused`)
-		// The destination change resets both approvals: re-approve the
-		// loopback destination the sentinel lives on.
-		await page
-			.getByRole('checkbox', { name: /Allow non-public destinations/ })
-			.click()
-		await page
-			.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
-			.click()
-		const saved = page.waitForResponse(
-			(r) =>
-				r.request().method() === 'PATCH' &&
-				r.url().includes('/api/mcp/servers/')
-		)
-		await page.getByRole('button', { name: 'Save changes' }).click()
-		await saved
-	} else {
-		await page.request.get(`${fixtureUrl}/__fixture/pause`)
-	}
+	// Flip the fixture to the deep-schema listing so the refresh rejects.
+	await page.request.get(`${fixtureUrl}/__fixture/pause`)
 
 	// The refresh answers with the rejection and the page shows it —
 	// the banner carries the rejection's own code, not the fallback.
@@ -261,12 +225,8 @@ test('a rejected refresh pauses the catalog until a healthy one', async ({
 		page.getByRole('alert').filter({ hasText: 'Paused.' })
 	).toBeVisible()
 
-	// A healthy listing unpauses the same way: mock mode's second
-	// refresh on the sentinel falls through to the healthy branch, the
-	// real fixture restores its listing.
-	if (!useMocks) {
-		await page.request.get(`${fixtureUrl}/__fixture/ok`)
-	}
+	// A healthy listing unpauses the same way.
+	await page.request.get(`${fixtureUrl}/__fixture/ok`)
 	await openServerDetail(page)
 	const recovered = page.waitForResponse(
 		(r) => r.request().method() === 'POST' && r.url().includes('/refresh')
@@ -285,26 +245,6 @@ test('a rejected refresh pauses the catalog until a healthy one', async ({
 	).toHaveCount(0)
 	await page.keyboard.press('Escape')
 	await expect(reopened).not.toBeVisible({ timeout: 5000 })
-
-	// Mock mode leaves the sentinel URL behind: restore the original.
-	if (useMocks) {
-		await openServerDetail(page)
-		await page.getByRole('button', { name: `Edit ${SERVER_NAME}` }).click()
-		await page.getByLabel('URL').fill(`${fixtureUrl}/mcp`)
-		await page
-			.getByRole('checkbox', { name: /Allow non-public destinations/ })
-			.click()
-		await page
-			.getByRole('checkbox', { name: /Allow credentials over insecure HTTP/ })
-			.click()
-		const restored = page.waitForResponse(
-			(r) =>
-				r.request().method() === 'PATCH' &&
-				r.url().includes('/api/mcp/servers/')
-		)
-		await page.getByRole('button', { name: 'Save changes' }).click()
-		await restored
-	}
 })
 
 test('refresh keeps a healthy server healthy', async ({ page }) => {
@@ -469,15 +409,12 @@ test('deleting the server cascades it out of the agent panel', async ({
 
 test('a bad tool is skipped and the rest install', async ({ page }) => {
 	test.slow()
-	// The real run flips its own fixture to a listing with one deep tool
-	// beside two good ones; mock mode's "skipped" URL is the same case.
-	if (!useMocks) {
-		await page.request.get(`${fixtureUrl}/__fixture/skip`)
-	}
+	// Flip the fixture to a listing with one deep tool beside two good ones.
+	await page.request.get(`${fixtureUrl}/__fixture/skip`)
 	await page.goto('/plugins/catalog')
 	await page.getByRole('button', { name: 'Add MCP server' }).click()
 	await page.getByLabel('Name').fill('Skip Helper')
-	await page.getByLabel('URL').fill(`${fixtureUrl}/skipped`)
+	await page.getByLabel('URL').fill(`${fixtureUrl}/mcp`)
 	await page
 		.getByRole('checkbox', { name: /Allow non-public destinations/ })
 		.click()
@@ -494,17 +431,14 @@ test('a bad tool is skipped and the rest install', async ({ page }) => {
 	await expect(
 		page.getByText('input schema nests deeper than 32 levels')
 	).toBeVisible()
-	// The two good tools installed; the skipped tool has no row, so it has
-	// no switch. The mock's skipped server serves one good tool, not two.
-	if (!useMocks) {
-		await expect(
-			page.getByRole('heading', { name: /^Tools\s*\(2\)$/ })
-		).toBeVisible()
-		await expect(
-			page.getByRole('switch', { name: 'Enable echo globally' })
-		).toHaveCount(0)
-		await page.request.get(`${fixtureUrl}/__fixture/ok`)
-	}
+	// Two good tools installed; the skipped echo tool has no row/switch.
+	await expect(
+		page.getByRole('heading', { name: /^Tools\s*\(2\)$/ })
+	).toBeVisible()
+	await expect(
+		page.getByRole('switch', { name: 'Enable echo globally' })
+	).toHaveCount(0)
+	await page.request.get(`${fixtureUrl}/__fixture/ok`)
 
 	await page.getByRole('button', { name: 'Remove' }).click()
 	await page

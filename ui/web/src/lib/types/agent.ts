@@ -2,9 +2,8 @@
  * Agent domain types, defaults, and the field configs driving the UI.
  */
 
-// Icon data/types are pure TS with no component imports, keeping this
-// file loadable by the mock server's node-side module graph
-// (vite.config / msw) — never import the AgentIcon component here.
+// Icon data/types stay pure TS with no Svelte component imports —
+// never import the AgentIcon component here.
 import {
 	type AgentIconName,
 	ALL_AGENT_ICON_NAMES

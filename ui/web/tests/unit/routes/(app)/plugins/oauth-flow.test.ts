@@ -8,13 +8,14 @@ vi.mock('#lib/services/oauth', () => ({
 	startOAuth: vi.fn()
 }))
 
-import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import { prepareOAuth, startOAuth } from '#lib/services/oauth'
 import {
 	connectOAuth,
 	isPrefixConflict,
 	startOAuthSetup
 } from '#routes/plugins/oauth-flow'
+
+const NOTES_SERVER_ID = '71db25de-e64b-49c1-b580-22b160ae00af'
 
 const setup: OAuthClientSetup = {
 	callbackUrl: 'https://ava.test/api/mcp/oauth/callback',

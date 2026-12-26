@@ -1,192 +1,137 @@
-import { type SetupServer, setupServer } from 'msw/node'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { GetAgentToolsResponse } from '#lib/types/tool'
+
+vi.mock('#lib/services/api', () => ({
+	api: {
+		get: vi.fn(),
+		patch: vi.fn()
+	}
+}))
+
+import { type ApiResponsePromise, api } from '#lib/services/api'
 import {
-	createSeedData,
-	type MockStore,
-	NOTES_SERVER_ID
-} from '#lib/mocks/data'
-import { createHandlers } from '#lib/mocks/handlers'
-import { createAgent, getAgentTools } from '#lib/services/agent/config'
-import { deleteMcpServer } from '#lib/services/mcp'
-import {
-	createSubagent,
-	deleteSubagent,
 	getSubagentTools,
 	toggleSubagentMcp,
 	toggleSubagentTool
 } from '#lib/services/subagent'
-import { createDefaultHeartbeatConfig } from '#lib/types/agent'
-import type { ToggleAgentToolRequest } from '#lib/types/tool'
 
-// The subagent tool services over a fresh mock store per test: the
-// persisted owner-local state is the observable, never a request-shape
-// echo. The seeded subagent `librarian` and the agent created as
-// `Librarian` share a display name on purpose: the server mints their
-// ids, and their preferences must still stay apart.
-let server: SetupServer
-let store: MockStore
+const NOTES_SERVER_ID = '71db25de-e64b-49c1-b580-22b160ae00af'
 
-beforeEach(() => {
-	store = createSeedData()
-	server = setupServer(...createHandlers(store))
-	server.listen()
-})
+const listing: GetAgentToolsResponse = {
+	tools: [
+		{
+			id: 'duckduckgo_search',
+			name: 'DuckDuckGo Search',
+			description: 'Searches the web and returns the top results.',
+			globalEnabled: true,
+			locallyDisabled: false,
+			kind: 'builtin'
+		},
+		{
+			id: `${NOTES_SERVER_ID}:fetch_note`,
+			name: 'fetch_note',
+			description: 'Reads one note.',
+			globalEnabled: true,
+			locallyDisabled: true,
+			kind: 'mcp',
+			serverId: NOTES_SERVER_ID
+		}
+	],
+	servers: [
+		{
+			serverId: NOTES_SERVER_ID,
+			name: 'Notes MCP',
+			agentEnabled: false,
+			serverEnabled: true,
+			catalogState: 'active'
+		}
+	]
+}
 
-afterEach(() => {
-	server.close()
-})
+function mockJson<T>(value: T): void {
+	vi.mocked(api.get).mockReturnValue({
+		json: async () => value
+	} as ApiResponsePromise)
+	vi.mocked(api.patch).mockReturnValue({
+		json: async () => value
+	} as ApiResponsePromise)
+}
 
 describe('subagent/tools service', () => {
-	it('inherits the catalog by default and persists a toggle', async () => {
-		const initial = await getSubagentTools('librarian')
-		expect(
-			initial.tools.find((tool) => tool.id === 'duckduckgo_search')
-				?.locallyDisabled
-		).toBe(false)
-
-		await toggleSubagentTool('librarian', 'duckduckgo_search', {
-			enabled: false
-		})
-		const after = await getSubagentTools('librarian')
-		expect(
-			after.tools.find((tool) => tool.id === 'duckduckgo_search')
-				?.locallyDisabled
-		).toBe(true)
-
-		await toggleSubagentTool('librarian', 'duckduckgo_search', {
-			enabled: true
-		})
-		const restored = await getSubagentTools('librarian')
-		expect(
-			restored.tools.find((tool) => tool.id === 'duckduckgo_search')
-				?.locallyDisabled
-		).toBe(false)
+	beforeEach(() => {
+		vi.clearAllMocks()
 	})
 
-	it('flips the MCP gate without touching per-tool choices', async () => {
-		await toggleSubagentTool('librarian', `${NOTES_SERVER_ID}:fetch_note`, {
-			enabled: false
-		})
+	it('lists the tools and MCP gates for one subagent', async () => {
+		mockJson(listing)
 
-		const on = await toggleSubagentMcp('librarian', NOTES_SERVER_ID, {
-			enabled: true
-		})
-		expect(
-			on.servers.find((server) => server.serverId === NOTES_SERVER_ID)
-				?.agentEnabled
-		).toBe(true)
-		expect(
-			on.tools.find((tool) => tool.id === `${NOTES_SERVER_ID}:fetch_note`)
-				?.locallyDisabled
-		).toBe(true)
+		await expect(getSubagentTools('librarian')).resolves.toEqual(listing)
 
-		const off = await toggleSubagentMcp('librarian', NOTES_SERVER_ID, {
-			enabled: false
-		})
-		expect(
-			off.servers.find((server) => server.serverId === NOTES_SERVER_ID)
-				?.agentEnabled
-		).toBe(false)
-		expect(
-			off.tools.find((tool) => tool.id === `${NOTES_SERVER_ID}:fetch_note`)
-				?.locallyDisabled
-		).toBe(true)
+		expect(api.get).toHaveBeenCalledWith('subagent/librarian/tools')
 	})
 
-	it('keeps agent and subagent preferences separate under one name', async () => {
-		const agent = await createAgent({
-			name: 'Librarian',
-			icon: 'globe',
-			soul: { personality: '', identity: '' },
-			operatingInstructions: '',
-			toolsContext: '',
-			heartbeat: createDefaultHeartbeatConfig()
-		})
+	it('sends an explicit tool preference and returns the refreshed listing', async () => {
+		mockJson(listing)
 
-		await toggleSubagentTool('librarian', 'duckduckgo_search', {
-			enabled: false
-		})
+		await expect(
+			toggleSubagentTool('librarian', 'duckduckgo_search', {
+				enabled: false
+			})
+		).resolves.toEqual(listing)
+		await expect(
+			toggleSubagentTool('librarian', 'duckduckgo_search', {
+				enabled: true
+			})
+		).resolves.toEqual(listing)
 
-		const subagent = await getSubagentTools('librarian')
-		expect(
-			subagent.tools.find((tool) => tool.id === 'duckduckgo_search')
-				?.locallyDisabled
-		).toBe(true)
-
-		// The agent behind the same name still inherits the tool.
-		const agentTools = await getAgentTools(agent.id)
-		expect(
-			agentTools.tools.find((tool) => tool.id === 'duckduckgo_search')
-				?.locallyDisabled
-		).toBe(false)
-	})
-
-	it('rejects an unknown subagent', async () => {
-		await expect(getSubagentTools('ghost')).rejects.toThrow(
-			'Subagent "ghost" not found'
+		expect(api.patch).toHaveBeenNthCalledWith(
+			1,
+			'subagent/librarian/tools/duckduckgo_search',
+			{ json: { enabled: false } }
+		)
+		expect(api.patch).toHaveBeenNthCalledWith(
+			2,
+			'subagent/librarian/tools/duckduckgo_search',
+			{ json: { enabled: true } }
 		)
 	})
 
-	it('rejects an unknown tool, an unknown server and a missing switch', async () => {
+	it('sends an MCP gate preference and returns the refreshed listing', async () => {
+		mockJson(listing)
+
 		await expect(
-			toggleSubagentTool('librarian', 'nope', { enabled: false })
-		).rejects.toThrow('Tool "nope" not found')
+			toggleSubagentMcp('librarian', NOTES_SERVER_ID, { enabled: false })
+		).resolves.toEqual(listing)
 		await expect(
-			toggleSubagentMcp('librarian', 'ghost', { enabled: true })
-		).rejects.toThrow('MCP server "ghost" not found')
-		await expect(
-			toggleSubagentTool(
-				'librarian',
-				'duckduckgo_search',
-				{} as ToggleAgentToolRequest
-			)
-		).rejects.toThrow('enabled is required')
+			toggleSubagentMcp('librarian', NOTES_SERVER_ID, { enabled: true })
+		).resolves.toEqual(listing)
+
+		expect(api.patch).toHaveBeenNthCalledWith(
+			1,
+			`subagent/librarian/mcp/${NOTES_SERVER_ID}`,
+			{ json: { enabled: false } }
+		)
+		expect(api.patch).toHaveBeenNthCalledWith(
+			2,
+			`subagent/librarian/mcp/${NOTES_SERVER_ID}`,
+			{ json: { enabled: true } }
+		)
 	})
 
-	it('drops the subagent opt-out with the server that owned the tool', async () => {
-		await toggleSubagentTool('librarian', `${NOTES_SERVER_ID}:fetch_note`, {
-			enabled: false
-		})
-		expect(
-			store.subagentDisabledTools
-				.get('librarian')
-				?.has(`${NOTES_SERVER_ID}:fetch_note`)
-		).toBe(true)
+	it('propagates read and write failures', async () => {
+		vi.mocked(api.get).mockReturnValue({
+			json: async () => Promise.reject(new Error('tools unavailable'))
+		} as ApiResponsePromise)
+		vi.mocked(api.patch).mockReturnValue({
+			json: async () => Promise.reject(new Error('preference rejected'))
+		} as ApiResponsePromise)
 
-		await deleteMcpServer(NOTES_SERVER_ID)
-
-		expect(
-			store.subagentDisabledTools
-				.get('librarian')
-				?.has(`${NOTES_SERVER_ID}:fetch_note`)
-		).toBe(false)
-		expect(
-			(await getSubagentTools('librarian')).tools.some(
-				(tool) => tool.id === `${NOTES_SERVER_ID}:fetch_note`
-			)
-		).toBe(false)
-	})
-
-	it('starts a recreated subagent with fresh preferences', async () => {
-		await toggleSubagentTool('librarian', 'duckduckgo_search', {
-			enabled: false
-		})
-		await deleteSubagent('librarian')
-
-		const recreated = await createSubagent({
-			name: 'Librarian',
-			icon: 'globe',
-			callingAgentDescription: 'Finds sources',
-			soul: { personality: '', identity: '' },
-			operatingInstructions: '',
-			toolsContext: '',
-			model: null
-		})
-
-		const tools = await getSubagentTools(recreated.id)
-		expect(
-			tools.tools.find((tool) => tool.id === 'duckduckgo_search')
-				?.locallyDisabled
-		).toBe(false)
+		await expect(getSubagentTools('ghost')).rejects.toThrow('tools unavailable')
+		await expect(
+			toggleSubagentTool('librarian', 'duckduckgo_search', { enabled: false })
+		).rejects.toThrow('preference rejected')
+		await expect(
+			toggleSubagentMcp('librarian', NOTES_SERVER_ID, { enabled: true })
+		).rejects.toThrow('preference rejected')
 	})
 })

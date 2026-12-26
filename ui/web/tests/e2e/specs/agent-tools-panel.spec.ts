@@ -14,7 +14,6 @@ import { expect, test } from '../setup/fixtures'
  */
 test.describe.configure({ mode: 'serial' })
 
-const useMocks = process.env.VITE_USE_MOCKS === 'true'
 const toolSwitchName = 'Enable DuckDuckGo Search for this agent'
 
 /** Close the sheet; tool rows save live, so no unsaved-changes guard. */
@@ -115,40 +114,36 @@ test.describe('agent tools panel', () => {
 
 /**
  * A globally off MCP tool under a healthy server labels itself and links
- * to the page that owns the switch. Mock mode reads the seeded Notes
- * MCP; a real-backend run provisions that state itself — one fixture
- * server whose every discovered tool is flipped globally off — and
- * removes it afterwards.
+ * to the page that owns the switch. The test provisions that state itself
+ * — one fixture server whose every discovered tool is flipped globally
+ * off — and removes it afterwards.
  */
 test('labels a globally off MCP tool and links to the tools page', async ({
 	page
 }) => {
 	let fixture: McpFixture | undefined
 	let serverId: string | undefined
-	const serverName = useMocks ? 'Notes MCP' : 'Gated Notes'
-	let agentPath = '/agent/research'
+	const serverName = 'Gated Notes'
 	try {
-		if (!useMocks) {
-			fixture = await startMcpFixture()
-			const created = (await (
-				await page.request.post('/api/mcp/servers', {
-					data: {
-						name: serverName,
-						url: `${fixture.url}/mcp`,
-						allowPrivateNetwork: true,
-						allowPlaintext: true
-					}
-				})
-			).json()) as McpServerWithToolsResponse
-			serverId = created.server.id
-			for (const tool of created.tools) {
-				await page.request.patch(`/api/tools/${tool.id}`, {
-					data: { enabled: false }
-				})
-			}
-			const agentId = await createAgentViaUi(page, `Tools Mcp ${Date.now()}`)
-			agentPath = `/agent/${agentId}`
+		fixture = await startMcpFixture()
+		const created = (await (
+			await page.request.post('/api/mcp/servers', {
+				data: {
+					name: serverName,
+					url: `${fixture.url}/mcp`,
+					allowPrivateNetwork: true,
+					allowPlaintext: true
+				}
+			})
+		).json()) as McpServerWithToolsResponse
+		serverId = created.server.id
+		for (const tool of created.tools) {
+			await page.request.patch(`/api/tools/${tool.id}`, {
+				data: { enabled: false }
+			})
 		}
+		const agentId = await createAgentViaUi(page, `Tools Mcp ${Date.now()}`)
+		const agentPath = `/agent/${agentId}`
 
 		// Server facts ride the tool listing: the panel must not fetch
 		// the management catalog to render its rows. Attached after the

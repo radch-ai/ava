@@ -4,7 +4,7 @@
 
 ## ava-webui
 
-**ava-webui** — SvelteKit web app in SPA mode (`adapter-static`), Tailwind CSS 4, shadcn-svelte/bits-ui components. Talks to the platform API via a ky client (`src/lib/services/api.ts`) at same-origin `/api`, and to the gateway (`src/lib/services/agent/ws.ts`) at same-origin `/ws` — the vite dev/preview servers proxy both to the ava binary's `AVA_ADDR` (see `.env.example`; same env `just run-dev ava` reads, defaults to `:8080`); production serves UI, API, and gateway from the single ava binary (`ava web`).
+**ava-webui** — SvelteKit web app in SPA mode (`adapter-static`), Tailwind CSS 4, shadcn-svelte/bits-ui components. Talks to the platform API via a ky client (`src/lib/services/api.ts`) at same-origin `/api`, and to the gateway (`src/lib/services/agent/ws.ts`) at same-origin `/ws` — the vite dev/preview servers proxy both to the ava binary's `AVA_ADDR` (see the repo-root `.env.example`; `just run-dev` reads it, defaults to `:8080`); production serves UI, API, and gateway from the single ava binary (`ava web`).
 
 ### Commands
 
@@ -16,30 +16,22 @@ Run from `ui/web/` with [bun](https://bun.sh):
 - `bun run build` — production build
 - `bun run check` — svelte-check
 - `bun run biome-check` — biome (lint + format check; `bun run biome-write` auto-fixes)
-- `bun run test:unit` — vitest (unit + component), runs backend-free via msw/node — see `docs/vitest.md`
-- `bun run test:e2e` — Playwright e2e (browser provisioned by the postinstall hook); real backend by default, mock mode without one — see `docs/playwright.md`
+- `bun run test:unit` — backend-free Vitest (unit + component); prefer `just test-ui-unit` from the repo root — see `docs/vitest.md`
+- `bun run test:e2e` — Playwright against the owned real stack; use `just test-ui-e2e` — see `docs/playwright.md`
 
-### Real-backend e2e
+### UI tests
 
-`bun run test:e2e` runs against the real backend by default; the plugins-catalog specs require the local registry stub and fail with instructions when it is missing (`AVA_MCP_REGISTRY_URL` both points ava at the stub and satisfies the specs' guard). The MCP OAuth spec needs no origin setting: the preview's `/api` proxy preserves the browser's Host, so each sign-in's callback follows the page the test drives. It does need `SSL_CERT_FILE` (the committed loopback fixture certificate) on ava. Hermetic run — loopback only, nothing from `.env`:
+From the repository root, `just` owns the public test commands; the e2e Process Compose config owns the coordinated test stack and supplies its fixed test inputs, ignoring `.env` files but not scrubbing inherited environment variables:
 
-```sh
-bun tests/e2e/fixtures/registry-stub.ts &          # :3519 — keep running
-just build ava && AVA_ADDR=127.0.0.1:8080 AVA_DB=:memory: \
-  AVA_SECRETS_MASTER_KEY=$(openssl rand -hex 32) AVA_UI_TOKEN=e2e-$(openssl rand -hex 16) \
-  AVA_MCP_REGISTRY_URL=http://127.0.0.1:3519 \
-  SSL_CERT_FILE=$PWD/ui/web/tests/e2e/fixtures/oauth-provider.crt ./bin/ava serve &
-VITE_USE_MOCKS=false AVA_UI_TOKEN=<same token> AVA_ADDR=127.0.0.1:8080 \
-  AVA_MCP_REGISTRY_URL=http://127.0.0.1:3519 \
-  bun run test:e2e
-kill %1 %2                                        # teardown when done
-```
+- `just test-ui-unit` — backend-free Vitest only; starts neither ava nor the registry and needs no Process Compose on `PATH`
+- `just test-ui-e2e` — real ava (`-tags dev`, `:memory:`, fixed test token/key and `/tmp` scratch paths), owned registry stub on `127.0.0.1:13519`, built preview on `127.0.0.1:4173`, Playwright, owned readiness checks, and ordered teardown on success, failure, partial startup, or signals
+- `just test-ui` — Vitest first; starts the e2e stack only if Vitest passes
 
-The OAuth spec starts its own TLS authorization server and Bearer-protected MCP resource (`ui/web/tests/e2e/fixtures/oauth-provider.ts`, ephemeral ports); it installs that server with "Allow non-public destinations", the approval ava requires before reaching a loopback sign-in provider. The certificate is loopback-only test material, committed on purpose so ava can trust it at launch; regenerate it with the `openssl` command in the fixture's header. Paths above are relative to the repo root (the test command runs from `ui/web`).
+Fixed ports fail rather than reuse another server. The MCP OAuth spec needs no origin setting: the preview's `/api` proxy preserves the browser's Host, so each sign-in's callback follows the page the test drives, and the stack points ava at the committed loopback fixture certificate through `SSL_CERT_FILE`. The OAuth spec starts its own TLS authorization server and Bearer-protected MCP resource (`ui/web/tests/e2e/fixtures/oauth-provider.ts`, ephemeral ports) and installs it with "Allow non-public destinations", the approval ava requires before reaching a loopback sign-in provider. The certificate is loopback-only test material, committed on purpose so ava can trust it at launch; regenerate it with the `openssl` command in the fixture's header.
 
 ### UI verification
 
-After changing anything user-facing (routes, components, styles, interactions), verify in a real browser before reporting done: open the changed surface and confirm the behavior visually. Without a backend: `VITE_USE_MOCKS=true bun run dev` serves the deterministic mock API from the dev server itself (log in with the token `ava-mock-token`) — otherwise run `just run-dev ava` from the repo root: it starts the backend (`ava serve`) and the dev server (`bun run dev`) together, both reading `AVA_ADDR` (defaults to `:8080`), and the dev server proxies `/api` and `/ws` to the backend. Use whatever agentic browser tooling your environment provides to drive and inspect the page. Unit and component tests are not a substitute for this check. OAuth sign-in uses the page's own origin as the provider callback (the dev proxy preserves the browser's Host), so Connect needs no OAuth configuration through the dev server.
+After changing anything user-facing (routes, components, styles, interactions), verify in a real browser before reporting done: open the changed surface and confirm the behavior visually. Run `just run-dev` from the repo root: it starts the backend (`ava serve`) and the dev server (`bun run dev`) together, both reading `AVA_ADDR` (defaults to `:8080`), and the dev server proxies `/api` and `/ws` to the backend. Use whatever agentic browser tooling your environment provides to drive and inspect the page. Unit and component tests are not a substitute for this check. OAuth sign-in uses the preview proxy above; when exercising it manually set `AVA_ADDR` to the backend's listen address and start ava with `SSL_CERT_FILE` pointing at the loopback fixture certificate.
 
 ## Svelte MCP
 

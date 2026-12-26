@@ -2,22 +2,42 @@
  * Playwright test fixtures.
  *
  * Re-exports the base Playwright test so specs share a single import point.
- * Every test starts authenticated: the fixture exchanges a UI token for the
- * `ava_session` cookie via `context.request` (shared cookie jar), so specs
- * enter the app directly instead of landing on the login page.
- *
- * - Mock runs (`VITE_USE_MOCKS=true`): the seeded `ava-mock-token`.
- * - Real-backend runs: `AVA_UI_TOKEN` — the same var the backend itself
- *   reads, so one shell exporting it can run both `./bin/ava serve` and e2e.
+ * Every test starts authenticated: the fixture exchanges `AVA_UI_TOKEN` for
+ * the `ava_session` cookie via `context.request` (shared cookie jar), so
+ * specs enter the app directly instead of landing on the login page.
  *
  * The exchange happens at the test's own `baseURL`, so a spec that opens
  * the app through another loopback name gets a cookie for that origin.
  */
 
-import { test as base } from '@playwright/test'
+import { type APIRequestContext, test as base } from '@playwright/test'
 
-const useMocks = process.env.VITE_USE_MOCKS === 'true'
-const uiToken = useMocks ? 'ava-mock-token' : process.env.AVA_UI_TOKEN
+/** Exchange `AVA_UI_TOKEN` for a session cookie at the test origin. */
+export async function exchangeUiToken(
+	request: APIRequestContext,
+	baseURL: string | undefined
+): Promise<void> {
+	const token = process.env.AVA_UI_TOKEN
+	if (!token) {
+		throw new Error(
+			'Playwright UI tests require AVA_UI_TOKEN. Run `just test-ui-e2e`.'
+		)
+	}
+	if (!baseURL) {
+		throw new Error(
+			'e2e needs a baseURL to exchange the UI token at the page origin'
+		)
+	}
+	const origin = new URL(baseURL).origin
+	const res = await request.post(`${origin}/api/auth/exchange`, {
+		data: { token }
+	})
+	if (!res.ok()) {
+		throw new Error(
+			`UI token exchange failed at ${origin}: ${res.status()} ${res.statusText()}`
+		)
+	}
+}
 
 export const test = base.extend<{
 	/** Exchanged once per test; `context.request` shares the cookie jar. */
@@ -25,19 +45,7 @@ export const test = base.extend<{
 }>({
 	session: [
 		async ({ context, baseURL }, use) => {
-			if (!uiToken) {
-				throw new Error(
-					'real-backend e2e needs AVA_UI_TOKEN (the token the backend was started with) — or run with VITE_USE_MOCKS=true'
-				)
-			}
-			if (!baseURL) {
-				throw new Error(
-					'e2e needs a baseURL to exchange the UI token at the page origin'
-				)
-			}
-			await context.request.post(`${baseURL}/api/auth/exchange`, {
-				data: { token: uiToken }
-			})
+			await exchangeUiToken(context.request, baseURL)
 			await use(undefined)
 		},
 		{ auto: true }

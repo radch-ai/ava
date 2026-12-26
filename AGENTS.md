@@ -4,11 +4,17 @@
 
 ## ava
 
-**ava** — personal superagent. One app, one `ava` binary: `ava web` serves the web client, the API and the gateway from one origin; `ava serve` serves the API and the gateway only. The web client is packed at build time (`just build ava`, build tag `ava_webui`). Env vars use the `AVA_*` prefix.
+**ava** — personal superagent. One app, one `ava` binary: `ava web` serves the web client, the API and the gateway from one origin; `ava serve` serves the API and the gateway only. `just build ava` packs the web client into the binary (build tag `ava_webui`); `just build web-ui` builds only the client. Env vars use the `AVA_*` prefix.
 
 ## ava-webui
 
 The web client (SvelteKit). Details live in `ui/web/` — see `ui/web/AGENTS.md`.
+
+## Environment
+
+Use `.env.example` as the variable reference. For agent-run commands, set the needed `AVA_*` values in the command's environment; do not create or edit `.env`. `just run-dev` gives those values precedence over an existing `.env` and defaults `AVA_DB` to `:memory:` when unset.
+
+Keep `AVA_SECRETS_MASTER_KEY` stable across restarts. OAuth sign-in needs no server setting; callbacks must be HTTPS outside loopback, and a reverse proxy must preserve the browser's Host.
 
 ## Go
 

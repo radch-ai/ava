@@ -2,12 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
 import ToolsEditor from '#components/agent-config/ToolsEditor.svelte'
-import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import type {
 	AgentMcpPreference,
 	AgentTool,
 	ToolOwnerOperations
 } from '#lib/types/tool'
+
+const NOTES_SERVER_ID = '71db25de-e64b-49c1-b580-22b160ae00af'
 
 // The panel never hits the network: the owner-bound operations are the
 // only transport it knows. The same fixture stands in for any owner.

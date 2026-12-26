@@ -1,10 +1,6 @@
 // tests/e2e/specs/superagent.spec.ts
 import { expect, test } from '../setup/fixtures'
 
-/** Mock-mode runs have no gateway, so the synchronization handshake never
- * completes: the live-lane scenarios belong to the real-backend run. */
-const GATEWAYLESS = process.env.VITE_USE_MOCKS === 'true'
-
 test.describe('ava agent', () => {
 	test('should load home page as superagent chat', async ({ page }) => {
 		await page.goto('/')
@@ -44,19 +40,23 @@ test.describe('ava agent', () => {
 
 		const modelSelector = page.getByRole('combobox').first()
 		await modelSelector.click()
-		const options = page.getByRole('option')
-		test.skip(
-			(await options.count()) < 2,
-			'Requires a provider with at least one configured model'
-		)
-
-		const picked = (await options.nth(1).textContent())?.trim() ?? ''
-		expect(picked).not.toBe('')
-		await options.nth(1).click()
-		await expect(modelSelector).toHaveText(picked)
+		const openAi = page.getByRole('option', {
+			name: 'fixture-openai',
+			exact: true
+		})
+		const anthropic = page.getByRole('option', {
+			name: 'fixture-anthropic',
+			exact: true
+		})
+		await expect(openAi).toBeVisible()
+		await expect(anthropic).toBeVisible()
+		await openAi.click()
+		await expect(modelSelector).toHaveText('fixture-openai')
 
 		await page.reload()
-		await expect(page.getByRole('combobox').first()).toHaveText(picked)
+		await expect(page.getByRole('combobox').first()).toHaveText(
+			'fixture-openai'
+		)
 	})
 
 	test('should navigate to ava from sidebar', async ({ page }) => {
@@ -249,7 +249,6 @@ test.describe('ava agent synchronization', () => {
 		page,
 		context
 	}) => {
-		test.skip(GATEWAYLESS, 'Requires the real gateway')
 		await page.goto('/')
 		// Live only after the handshake replayed the committed state.
 		await expect(page.getByText(/^lane /)).toBeVisible()

@@ -1,26 +1,26 @@
 # Vitest Coverage
 
-`bun run test:unit` runs two Vitest projects from `vite.config.ts`:
+From the repo root, run `just test-ui-unit` (or `just test-ui` for unit then Playwright e2e). `bun run test:unit` runs the same two Vitest projects from `vite.config.ts`:
 
 - `client`: browser-mode Svelte tests under `tests/unit/**/*.svelte.{test,spec}.ts` (launches the local Chromium via Playwright)
 - `server`: Node-based tests under `tests/unit/**/*.{test,spec}.ts`
 
+Both projects are backend-free: no ava process, database, or registry is needed.
+
 ## Testing Conventions
 
-- Unit tests run against the mock API, never a real backend.
-- Service and handler tests intercept HTTP with `msw/node` against `createHandlers(createSeedData())` from `src/lib/mocks` — the same handlers the dev server mounts in mock mode.
-- No env configuration is needed: node-mode tests load `tests/setup/fetch-base.ts`, which resolves relative request URLs against a fixed base (Node's fetch cannot construct them), so the api client's same-origin `/api` default works unchanged.
-- The vitest browser server mounts the same `ava-api-mocks` middleware as `VITE_USE_MOCKS=true` dev, so fetches that component tests don't `vi.mock` (e.g. the model catalog) are still answered by the mock API instead of the dead backend proxy.
-- Component tests mock the `api` module directly.
-- End-to-end integration belongs in Playwright against the real backend — see `docs/playwright.md`.
+- Unit tests never hit a real backend or fake shared API; there is no shared mock API or mock middleware.
+- Browser-mode specs stub services with `vi.mock` or focused test-local responses; component tests mock the `api` module or the relevant service directly.
+- Service contract tests use module mocks of `#lib/services/api` (`vi.mock`) to assert method paths, query params, retry options, payloads, unwrapping, and error propagation.
+- Node-mode tests that exercise the API client or auth/OAuth flows use inline `msw/node` handlers local to each test; node-mode tests load `tests/setup/fetch-base.ts`, which resolves relative request URLs against a fixed base so the api client's same-origin `/api` default works unchanged.
+- Real backend and browser integration belongs in Playwright against the owned real stack — see `docs/playwright.md`.
 
 ## Coverage Model
 
 - Vitest covers logic closer to the unit/component boundary than Playwright.
-- Browser-mode tests validate Svelte UI behavior; server-mode tests validate non-DOM logic (services, mock handlers, utilities).
+- Browser-mode tests validate Svelte UI behavior; server-mode tests validate non-DOM logic (services, utilities, auth/API/OAuth client behavior).
 
-- `tests/unit/lib/mocks/handlers.test.ts`: the mock API contract — agent listing, cursor pagination, configuration CRUD, provider catalog CRUD (key masking, opaque ids, opaque uuid ids, user-convention model ids (provider-prefixed), released model references), and error responses (400/404/409).
-- `tests/unit/lib/services/catalog.test.ts`: the MCP catalog service — one-page shapes and cursor traversal against the mock `/api/catalog/servers` endpoint (45 registry + 45 featured seeds → 20/20/5), search narrowing, the featured listing's own dataset, unknown-source/malformed-cursor rejection, and one entry's detail (published version, fuller description, 404 for a miss).
+- `tests/unit/lib/services/catalog.test.ts`: the MCP catalog service contract — listing/detail/install API paths, retry limit, query-string forwarding and omission, response return values, and JSON error propagation.
 - `tests/unit/routes/(app)/plugins/catalog/page.svelte.test.ts`: the plugins catalog page — the component-owned first fetch (the grid is the composition rule's one exception: its whole surface is a browsing session), cursor paging, the 300ms debounce with the ≥3-character gate, stale-response and source-switch resets, error + Retry, the + → prefilled setup dialog flow (cancel preserves browsing; save invalidates the installed sidebar), and the history snapshot restoring a captured view without refetching.
 - `tests/unit/routes/(app)/plugins/CatalogEntry.svelte.test.ts`: the catalog row — the shared fallback icon for missing and broken icons, the entry-specific add label, the busy state, and the identity link to the detail page staying independent of +.
 - `tests/unit/lib/utils/catalog-slug.test.ts`: the catalog route ids — unpadded base64url round-trips for slash-bearing and unicode names, with malformed and noncanonical (padded) spellings rejected.
@@ -36,8 +36,8 @@
 - `tests/unit/routes/(app)/settings/providers/page.svelte.test.ts`: the providers page — catalog rows with model ids, the add-form open/cancel flow, the PATCH payload on save (qualified model ids, blank key withheld), and surfaced save errors.
 - Agent configuration tests such as `tests/unit/routes/agent/[agentId]/ConfigSheet.svelte.test.ts` and `tests/unit/components/agent-config/AgentConfigEditor.svelte.test.ts`: cover editor layout, field switching, the one agent field list (cron omitted before creation), save/cancel flows, unsaved-change dialogs, retry behavior after API failure, and post-save callbacks.
 - Subagent management tests such as `tests/unit/routes/(app)/subagents/layout.svelte.test.ts`, `tests/unit/routes/(app)/subagents/new/page.svelte.test.ts`, `tests/unit/routes/(app)/subagents/[id]/page.svelte.test.ts`, `tests/unit/routes/(app)/subagents/[id]/page.load.test.ts`, `tests/unit/components/agent-config/SubagentConfigEditor.svelte.test.ts`, and `tests/unit/lib/services/subagent/config.test.ts`: cover the management sidebar (rows, search, delete confirmation), in-page creation and validation, detail prefill and changed-field-only PATCHes, the member section's immediate Available to toggles (including the unsaved-draft and rollback paths), the team read's section-level failure isolation, the Calling agents panel (inherit/override/clear, model selection, dirty marker), and the subagent service's method/path/payload contract.
-- `tests/unit/lib/services/subagent/membership.test.ts`: drives the membership services against a fresh mock store per test — the complete agent membership list (superagent included), desired-state persistence read back in both directions, explicit disables, pair isolation, missing-parent errors, and deletion cascades.
-- `tests/unit/lib/services/subagent/tools.test.ts`: drives the subagent tool services against a fresh mock store per test — inherited defaults, persisted per-tool opt-outs and MCP gates (a gate flip keeps tool choices), unknown-owner errors, disjoint preferences for an agent and a subagent with the same display name, and a recreated subagent starting clean.
+- `tests/unit/lib/services/subagent/membership.test.ts`: drives the membership service contracts — agent/subagent list unwrapping, enabled/disabled PATCH payloads, confirmed-pair returns, and error propagation. Pair persistence, isolation, missing-parent errors, and deletion cascades belong to Go API tests and Playwright.
+- `tests/unit/lib/services/subagent/tools.test.ts`: drives the subagent tool service contracts — listing paths, tool and MCP gate PATCH payloads, refreshed listing returns, and error propagation. Persisted opt-outs, MCP gates, owner isolation, unknown-owner errors, and server-delete cascades belong to Go API tests and Playwright.
 - `tests/unit/components/agent-config/ToolsEditor.svelte.test.ts`: the shared panel over injected owner operations rather than a service import — listing, debounced live writes, rollback, gates, and global blockers stay owner-agnostic; the subagent detail/new page suites cover the child-owned wiring (live toggles with no config PATCH, and no ownerless read before creation).
 - `tests/unit/components/unsaved-changes/index.svelte.test.ts`: covers the shared unsaved-changes guards used by both the create page and the config sheet — beforeunload prevention, in-app navigation cancel with dialog, discard (cleanup + resume) vs keep-editing, leave-navigation pass-through, and `bypassNavigation` re-arming.
 - `tests/unit/components/unsaved-changes/SheetCloseGuard.svelte.test.ts`: drives the sheet-close guard's exported escape/outside handlers directly (the bits-ui dismissible layer dispatches only trusted pointer input, which a fixture cannot aim outside a sheet that fills its viewport) — prevention + dialog while dirty, no-op while clean, discard closes, keep-editing stays. The real backdrop click is covered end-to-end in Playwright.
@@ -48,16 +48,15 @@
 
 ## Main Logic Areas Covered
 
-- Auth logic: session restore, token exchange, logout, and session-expiry clearing.
-- Service logic: correct API path usage (`agent/{id}` addressing, `agent/{id}/thread`), name validation and create-response handling, error propagation, and shape handling for agent configuration responses.
-- Mock API logic: pagination, persistence, and error semantics of the handlers in `src/lib/mocks` (navigation list filters the `_` system prefix while seeded identities stay stored, POST collection with 400/409, per-agent thread).
+- Auth logic: session restore, token exchange, logout, and session-expiry clearing (inline MSW handlers in the Node auth/API/OAuth tests).
+- Service logic: correct API path usage (`agent/{id}` addressing, `agent/{id}/thread`), query/payload contracts, name validation and create-response handling, error propagation, and shape handling for agent configuration responses.
 - Route/component logic: rendering the new-agent experience, the merged agent page layout, the `/` redirect, and config editor interactions.
 - Helper logic: cursor-based pagination and date formatting.
 
 ## What It Is Best For
 
 - Fast feedback on isolated rendering and state changes.
-- Verifying service and mock contracts without a full backend/browser stack.
+- Verifying service contracts without a full backend/browser stack.
 
 ## What It Does Not Try To Replace
 
@@ -66,11 +65,12 @@
 ## Overlap With Playwright
 
 - There is intentional overlap in feature areas like agent pages and configuration editing.
-- The difference is boundary: Vitest checks component/service correctness in isolation, while Playwright checks that the same areas work together in the running app.
+- The difference is boundary: Vitest checks component/service correctness in isolation with test-local doubles, while Playwright checks that the same areas work together against the real Go API, database, and gateway.
+- Real backend integration assertions belong to Playwright (and Go API tests), not Vitest.
 - If both files mention the same feature, that is not necessarily duplication; duplication only becomes a problem when both suites assert the same thing at the same level.
 
 ## Current Scope Snapshot
 
 - Vitest currently spans browser-mode Svelte specs and Node-based unit tests.
-- The suite is broad on component and helper behavior, especially around auth state, mock handlers, editor interactions, and route rendering.
+- The suite is broad on component and helper behavior, especially around auth state, API contracts, editor interactions, and route rendering.
 - `tests/unit/lib/components/AppSidebar.svelte.test.ts`: covers the sidebar's persisted open state (localStorage, including the Cmd/Ctrl+B shortcut persisting like the header button) and the route-keyed policy for management views — collapse on entry without writing the store, no change when switching between subagents and plugins, restoring the persisted preference on leave, and respecting a mid-view manual toggle.

@@ -1,0 +1,57 @@
+version: "0.5"
+is_strict: true
+ordered_shutdown: true
+
+environment:
+  - "AVA_DB=:memory:"
+  - "AVA_DATA_DIR=/tmp/ava-ui-test-data"
+  - "AVA_ADDR=127.0.0.1:18080"
+  - "AVA_MCP_REGISTRY_URL=http://127.0.0.1:13519"
+  - "AVA_MODEL_CATALOG_URL="
+  - "AVA_SECRETS_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  - "AVA_UI_TOKEN=e2e-test-token"
+  - "SSL_CERT_FILE=${PWD}/ui/web/tests/e2e/fixtures/oauth-provider.crt"
+
+processes:
+  registry:
+    command: "bun --no-env-file ui/web/tests/e2e/fixtures/registry-stub.ts 13519"
+    working_dir: "${PWD}"
+    ready_log_line: "registry stub listening on http://127.0.0.1:13519"
+    shutdown:
+      signal: 15
+      timeout_seconds: 5
+
+  ava:
+    command: "go run -tags dev ./cmd/ava serve"
+    working_dir: "${PWD}"
+    log_location: "/tmp/ava-ui-test-ava.log"
+    log_configuration:
+      flush_each_line: true
+    depends_on:
+      registry:
+        condition: process_log_ready
+    readiness_probe:
+      exec:
+        command: >-
+          grep -Fq '\"addr\":\"127.0.0.1:18080\"' /tmp/ava-ui-test-ava.log &&
+          grep -Fq '\"message\":\"listening\"' /tmp/ava-ui-test-ava.log &&
+          curl -fsS --max-time 2 http://127.0.0.1:18080/healthz >/dev/null
+      period_seconds: 1
+      timeout_seconds: 2
+      failure_threshold: 120
+    shutdown:
+      signal: 2
+      timeout_seconds: 5
+
+  playwright:
+    command: "bun --no-env-file run test:e2e"
+    working_dir: "${PWD}/ui/web"
+    depends_on:
+      ava:
+        condition: process_healthy
+    availability:
+      exit_on_end: true
+      exit_on_skipped: true
+    shutdown:
+      signal: 2
+      timeout_seconds: 5

@@ -1,20 +1,21 @@
 # Playwright Coverage
 
-`bun run test:e2e` runs browser-level coverage from `tests/e2e/specs/` against the built app preview and the Chromium instance configured in `playwright.config.ts`.
+From the repo root, `just test-ui-e2e` (or `just test-ui` for Vitest then e2e) runs browser-level coverage from `tests/e2e/specs/` against the built app preview and the Chromium instance configured in `playwright.config.ts`.
 
 ## Testing Conventions
 
-- E2E is integration testing: the specs run against the **real backend** through the preview server's `/api` proxy (derived from the backend's `AVA_ADDR`, like `AVA_UI_TOKEN` — the same env the backend reads) and a real browser, authenticated via `AVA_UI_TOKEN`. They never use mocks.
-- Unit-level correctness against the mock API belongs in Vitest — see `docs/vitest.md`.
-- The MCP lifecycle spec is self-contained in real-backend mode: it starts its own streamable-HTTP MCP fixture (`tests/e2e/fixtures/mcp-server.ts`) on an ephemeral port, including the `/__fixture/pause` control its paused-catalog flow drives. Set `AVA_E2E_MCP_URL` to point the suite at an external MCP server instead — it must serve the same `/__fixture/pause` and `/__fixture/ok` controls, which the paused-catalog test drives.
-- The plugins catalog's registry surfaces (listing switch, detail lookups, install templates) resolve an upstream registry. A hermetic real-backend run starts the local registry stub (`tests/e2e/fixtures/registry-stub.ts`, port 3519) and points ava at it via `AVA_MCP_REGISTRY_URL` — the full procedure lives in `AGENTS.md` ("Real-backend e2e"). The specs require that env in real mode and fail with the setup instructions when it is absent — a quiet skip would hide the untested surface; against the live registry's publisher-controlled content the assertions would drift. The stub's install template remote is `127.0.0.1:3520`, where the install spec starts an MCP fixture for the connection check.
-- The MCP OAuth spec is self-contained in real-backend mode too: `tests/e2e/fixtures/oauth-provider.ts` starts a TLS authorization server plus the Bearer-protected MCP resource it defends on ephemeral loopback ports, sharing token state in one process, so a browser run completes a real sign-in (consent page, redirects, code + PKCE exchange). ava must trust the fixture certificate (`SSL_CERT_FILE=$PWD/ui/web/tests/e2e/fixtures/oauth-provider.crt`). No OAuth origin is configured: the preview's `/api` proxy preserves the browser's Host, so the callback follows the page the test drives (including the localhost case); without the certificate the sign-in tests fail visibly. The catalog and banner cases run in both modes.
+- E2E is integration testing: the specs run against the **real backend** — Go API, database, and gateway — through the preview server's `/api`/`/ws` proxy and a real browser, authenticated via the test-only `AVA_UI_TOKEN`. They never use a shared mock API; there is no mock mode.
+- Unit-level correctness with test-local doubles belongs in Vitest — see `docs/vitest.md`.
+- The MCP lifecycle spec is self-contained: it starts its own streamable-HTTP MCP fixture (`tests/e2e/fixtures/mcp-server.ts`) on an ephemeral port, including the `/__fixture/pause`, `/__fixture/skip`, and `/__fixture/ok` controls its refresh/skip flows drive. There is no external fixture override.
+- The plugins catalog's registry surfaces (listing switch, detail lookups, install templates) resolve the owned registry stub (`tests/e2e/fixtures/registry-stub.ts`) started on `127.0.0.1:13519`. A missing fixture or registry fails instead of skipping; against the live registry's publisher-controlled content the assertions would drift. The stub's install template remote is `127.0.0.1:3520`, where the install spec starts an MCP fixture for the connection check.
+- The MCP OAuth spec is self-contained too: `tests/e2e/fixtures/oauth-provider.ts` starts a TLS authorization server plus the Bearer-protected MCP resource it defends on ephemeral loopback ports, sharing token state in one process, so a browser run completes a real sign-in (consent page, redirects, code + PKCE exchange). The e2e Process Compose config points ava at the committed loopback certificate via `SSL_CERT_FILE`; without it the sign-in tests fail visibly. No OAuth origin is configured: the preview's `/api` proxy preserves the browser's Host, so the callback follows the page the test drives (including the `localhost:4173` case).
+- Token exchanges fail closed: a non-2xx exchange stops the test with origin/status/statusText and never prints the token.
 
 ## Coverage Model
 
-- The suite exercises browser routing, UI interaction, network requests, and backend-facing flows together.
+- The suite exercises browser routing, UI interaction, network requests, and real backend-facing flows together.
 - This is the place to check whether a user can actually complete a flow in the running app, not just whether a component or service behaves in isolation.
-- Until the backend serves the API, the specs document the intended flows; they become executable as backend endpoints land.
+- Real backend behavior is proved here and in Go API tests; Vitest stays backend-free.
 
 ## What It Covers
 
@@ -26,8 +27,8 @@
 - `tests/e2e/specs/navigation.spec.ts`: checks unsaved-changes guards on both editing surfaces — the create page and the config sheet — at both levels: the in-app `beforeNavigate` dialog (discard vs keep-editing, including back-button navigation away from a dirty sheet), the sheet-close protection on a real backdrop click, and the native `beforeunload` dialog on reload (leave on accept, stay on cancel, run through one shared surface definition). Also mobile sidebar interactions and deep-link loading directly into an agent page.
 - `tests/e2e/specs/error-handling.spec.ts`: covers 404 behavior for missing agents, error banners when the agents API fails or is unreachable, concurrent-edit handling, and large-input tolerance.
 - `tests/e2e/specs/api.spec.ts`: verifies the running app emits the expected list/create/update requests, JSON payloads, and content-type headers.
-- `tests/e2e/specs/superagent.spec.ts`: checks the seeded agent page at `/agent/_superagent` (including the `/` redirect), composer and model selector presence, selected-model persistence across reloads, and navigation to it from the sidebar. The persistence scenario is skipped when no model is configured; backend-free runs use the seeded catalog.
-- `tests/e2e/specs/plugins-catalog.spec.ts`: covers the Plugins catalog against the embedded Featured snapshot — offline cursor paging, catalog-only search, identity links with independent + buttons, and (in mock mode or against the registry stub behind `AVA_MCP_REGISTRY_URL`, where upstreams are deterministic) the + → prefilled setup dialog with cancel preserving browsing and the registry source switch, and the detail pages: row navigation, Back restoring page and rows, direct detail URLs, no Tools section on catalog details, and Add-from-detail landing on the installed server with its snapshot.
+- `tests/e2e/specs/superagent.spec.ts`: checks the seeded agent page at `/agent/_superagent` (including the `/` redirect), composer and model selector presence, selected-model persistence across reloads, navigation to it from the sidebar, and two-tab `/new` synchronization through the real gateway. The persistence scenario requires the keyless dev-provider fixture models (`fixture-openai` and `fixture-anthropic`) and fails when they are missing.
+- `tests/e2e/specs/plugins-catalog.spec.ts`: covers the Plugins catalog against the embedded Featured snapshot — cursor paging (20 then 6), catalog-only search, identity links with independent + buttons, the + → prefilled setup dialog with cancel preserving browsing and the registry source switch, and the detail pages: row navigation, Back restoring page and rows, direct detail URLs, no Tools section on catalog details, and Add-from-detail landing on the installed server with its snapshot against the owned registry stub and local install fixture.
 - `tests/e2e/specs/mcp-oauth.spec.ts`: covers Connect end to end — a manual Add with the destination approvals, **Connect OAuth**, the provider's same-tab consent page, the **Connected successfully** return on the same instance (and the fixture seeing the issued Bearer rather than the manual header), denial keeping the working grant, the advanced-setup dialog (and an exchange failure) against a provider without registration, the `/plugins` → `/plugins/catalog` redirect, Featured Connect buttons with the same action component on a detail header, and the named callback banners on the grid and a detail page, and the same advanced-setup sign-in from `http://localhost:4173` selecting that page's own callback.
 
 ## Main User Flows Covered
@@ -39,8 +40,9 @@
 
 ## Shared Test Infrastructure
 
-- `tests/e2e/setup/fixtures.ts` re-exports the base Playwright test so specs share a single import point.
-- `playwright.config.ts` runs the built preview app in a locally launched Chromium; the preview server proxies `/api` to the backend (derived from its `AVA_ADDR`, default `:8080`).
+- `tests/e2e/setup/fixtures.ts` re-exports the base Playwright test, exchanges `AVA_UI_TOKEN` for a session cookie at each test's origin, and shares the fail-closed exchange helper with the MCP lifecycle suite.
+- `playwright.config.ts` validates the owned inputs (`AVA_ADDR=127.0.0.1:18080`, `AVA_MCP_REGISTRY_URL=http://127.0.0.1:13519`, nonempty `AVA_UI_TOKEN`), builds and serves the preview on strict loopback port `4173` with `reuseExistingServer: false`, and runs Chromium. The preview proxies `/api` and `/ws` to `AVA_ADDR` while preserving the browser's Host.
+- `just test-ui-e2e` runs the e2e Process Compose config directly: registry `127.0.0.1:13519`, ava on `127.0.0.1:18080` (`-tags dev`, `:memory:`, `/tmp` scratch paths), fixed test key/token, `SSL_CERT_FILE`, readiness from owned process logs plus `/healthz`, ordered shutdown with `SIGINT` to Playwright and bounded force-stop, and status preservation. The config sets its test inputs explicitly, ignores `.env` files, and does not scrub inherited environment variables. `/healthz` alone never proves ownership, and fixed ports fail on conflict. Scratch paths are reused across runs; there is no per-run runtime directory or post-exit filesystem cleanup.
 
 ## What This Does Not Try To Replace
 
@@ -50,12 +52,13 @@
 ## Overlap With Vitest
 
 - There is intentional overlap in feature areas like agent detail, agent creation, and agent configuration.
-- The difference is level: Playwright proves the whole browser-to-backend flow works together, while Vitest proves smaller units and mocked boundaries behave correctly.
+- The difference is level: Playwright proves the whole browser-to-real-backend flow works together, while Vitest proves smaller units and test-local boundaries behave correctly without a backend.
 - If a check can be expressed without real browser routing, network interaction, or backend integration, it usually belongs in Vitest instead of being duplicated here.
 
 ## Current Scope Snapshot
 
-- E2E specs live under `tests/e2e/specs/*.spec.ts`.
+- E2E specs live under `tests/e2e/specs/*.spec.ts` and run only against the owned real stack via `just test-ui-e2e`/`just test-ui`.
+- The two browser fault tests in `tests/e2e/specs/error-handling.spec.ts` remain deliberate test-local fault injection.
 - Test count is intentionally not tracked here — it changes with every addition. Note that static `test(` counting undercounts the suite: the `guardSurfaces` loop in `navigation.spec.ts` generates tests at runtime for each editing surface.
 
 ## Opt-in Memory runtime acceptance

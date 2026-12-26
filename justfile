@@ -4,15 +4,6 @@ set shell := ["/bin/bash", "-euo", "pipefail", "-c"]
 # the script text, so an argument cannot inject commands.
 set positional-arguments := true
 
-allowed_services := "ava"
-sqlc_services := "ava"
-
-# Validate that a service name is in allowed_services. Used by service-arg recipes.
-[private]
-validate_service name:
-    @test -n "$1" || { echo "Error: service name required. Allowed: {{ allowed_services }}"; exit 1; }
-    @[[ " {{ allowed_services }} " == *" $1 "* ]] || { echo "Error: unknown service '$1'. Allowed: {{ allowed_services }}"; exit 1; }
-
 # Fail with a friendly pointer to install-tools when a required CLI is missing.
 [private]
 require_tool tool:
@@ -24,8 +15,31 @@ default:
 
 ## --- tools / codegen ---
 
-# Install dev tools (sqlc, goimports, tygo, golangci-lint) to ~/.local/bin.
-install-tools:
+# Install pinned, checksum-verified Process Compose into ~/.local/bin.
+[private]
+install-process-compose:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=1.130.0
+    case "$(uname -m)" in
+        x86_64) arch=amd64 ;;
+        arm64|aarch64) arch=arm64 ;;
+        *) echo "Error: Process Compose does not support architecture $(uname -m)." >&2; exit 1 ;;
+    esac
+    base="https://github.com/F1bonacc1/process-compose/releases/download/v${version}"
+    file="process-compose_$(uname -s | tr '[:upper:]' '[:lower:]')_${arch}.tar.gz"
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    curl -fsSL --retry 2 -o "$tmp/$file" "$base/$file"
+    curl -fsSL --retry 2 -o "$tmp/checksums.txt" "$base/process-compose_checksums.txt"
+    (cd "$tmp" && grep " $file\$" checksums.txt | { if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi; })
+    tar -xzf "$tmp/$file" -C "$tmp" process-compose
+    mkdir -p "$HOME/.local/bin"
+    install -m 0755 "$tmp/process-compose" "$HOME/.local/bin/process-compose"
+    echo "Installed Process Compose v${version} to $HOME/.local/bin/process-compose"
+
+# Install dev tools (sqlc, goimports, tygo, process-compose, golangci-lint) to ~/.local/bin.
+install-tools: install-process-compose
     @mkdir -p ~/.local/bin
     GOBIN=~/.local/bin go install github.com/sqlc-dev/sqlc/cmd/sqlc@latest
     GOBIN=~/.local/bin go install golang.org/x/tools/cmd/goimports@latest
@@ -50,11 +64,6 @@ sqlc-generate:
 [private]
 schema-generate:
     go run ./backend/cmd/schema-snapshot -output docs/schema.sql
-
-# Run sqlc-generate, but only for services that use it (see sqlc_services).
-[private]
-sqlc-generate-for service:
-    @case " {{ sqlc_services }} " in *" $1 "*) just sqlc-generate ;; esac
 
 # Regenerate the UI wire types from the Go contracts
 # (backend/apitypes, gateway/wstypes → ui/web/src/lib/types/gen/,
@@ -81,78 +90,62 @@ refresh-catalog:
 
 ## --- build / run ---
 
-# Build a service into ./bin. Usage: just build <service>
-build service: (validate_service service) (sqlc-generate-for service)
+# Build a Go command into ./bin, or build just the frontend with web-ui.
+build target:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [[ "$1" != "web-ui" ]]; then
+        if [[ -z "$1" || "$1" == . || "$1" == .. || "$1" == */* || ! -d "./cmd/$1" ]]; then
+            echo "Error: unknown build target '$1'. Expected web-ui or a command in ./cmd." >&2
+            exit 1
+        fi
+    fi
+    if [[ "$1" == "web-ui" ]]; then
+        command -v bun >/dev/null || { echo "Error: bun not found on PATH"; exit 1; }
+        [ -d ui/web/node_modules ] || { echo "Error: ui/web/node_modules missing - run 'bun install' in ui/web"; exit 1; }
+        cd ui/web
+        exec bun run build
+    fi
     mkdir -p bin
-    if [ "$1" != "ava" ]; then
-        go build -o "bin/$1" "./cmd/$1"
-        exit 0
+    if [[ "$1" == "ava" ]]; then
+        just sqlc-generate
+        just build web-ui
+        exec go build -tags ava_webui -o bin/ava ./cmd/ava
     fi
-    command -v bun >/dev/null || { echo "Error: bun not found on PATH"; exit 1; }
-    [ -d ui/web/node_modules ] || { echo "Error: ui/web/node_modules missing - run 'bun install' in ui/web"; exit 1; }
-    (cd ui/web && bun run build)
-    go build -tags ava_webui -o "bin/$1" "./cmd/$1"
+    exec go build -o "bin/$1" "./cmd/$1"
 
-# Run a service in dev: `go run` (ava: `serve`, plus `bun run dev` in ui/web).
-# ava starts with `-tags dev`, which adds the dev provider fixture.
-# Usage: just run-dev <service>. Uses :memory: unless AVA_DB is set.
-run-dev service: (validate_service service) (sqlc-generate-for service)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # Job control gives each job its own process group: go run and bun both
-    # spawn children, so signals must reach the group, not just the leader.
-    set -m
-    args=()
-    if [ "$1" = "ava" ]; then args=(serve); fi
-    AVA_DB="${AVA_DB:-:memory:}" go run -tags dev "./cmd/$1" "${args[@]}" &
-    pid=$!
-    ui_pid=""
-    if [ "$1" = "ava" ]; then
-        (cd ui/web && bun run dev) &
-        ui_pid=$!
-    fi
-    cleanup() {
-        kill -TERM -- "-$pid" 2>/dev/null || true
-        [ -z "$ui_pid" ] || kill -TERM -- "-$ui_pid" 2>/dev/null || true
-    }
-    trap cleanup TERM INT
-    code=0
-    if [ -z "$ui_pid" ]; then
-        wait "$pid" || code=$?
-    else
-        wait -n "$pid" "$ui_pid" || code=$?
-    fi
-    cleanup
-    wait "$pid" 2>/dev/null || true
-    [ -z "$ui_pid" ] || wait "$ui_pid" 2>/dev/null || true
-    exit "$code"
+# Run the dev stack under Process Compose: ava (`go run -tags dev`, plus
+# Vite in ui/web). Process Compose loads repo .env and supplies the :memory:
+# default unless AVA_DB is set in the shell or .env.
+run-dev: sqlc-generate
+    @just require_tool process-compose
+    exec process-compose up -f process-compose.yaml --tui=false --no-server
 
-# Build, then run a service: ava runs `web` with the packed UI, others plain.
-# Usage: just run-preview <service>. Uses :memory: unless AVA_DB is set.
-run-preview service: (build service)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    args=()
-    if [ "$1" = "ava" ]; then args=(web); fi
-    AVA_DB="${AVA_DB:-:memory:}" "./bin/$1" "${args[@]}" &
-    pid=$!
-    trap 'kill -TERM "$pid" 2>/dev/null || true' TERM INT
-    code=0
-    wait "$pid" || code=$?
-    wait "$pid" 2>/dev/null || true
-    exit "$code"
+# Build, then run ava's web mode with the packed UI. Uses :memory: unless AVA_DB is set.
+run-preview: (build "ava")
+    AVA_DB="${AVA_DB:-:memory:}" exec ./bin/ava web
 
 ## --- test ---
 
-# Run unit tests with race + coverage. Usage: just test <service> [test_path]
-test service test_path="": (validate_service service) (sqlc-generate-for service)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    CGO_ENABLED=1 go test -race -coverprofile="coverage.$1.out" ${2:-./...}
-    go tool cover -html="coverage.$1.out" -o "coverage.$1.html"
-    echo "Coverage report: coverage.$1.html"
+# Run unit tests with race + coverage. Usage: just test [test_path]
+test test_path="./...": sqlc-generate
+    CGO_ENABLED=1 go test -race -coverprofile="coverage.out" "$1"
+    go tool cover -html="coverage.out" -o "coverage.html"
+    @echo "Coverage report: coverage.html"
+
+# Run UI unit tests, then the owned real e2e stack.
+test-ui:
+    @just test-ui-unit
+    @just test-ui-e2e
+
+# Run backend-free UI unit tests only.
+test-ui-unit:
+    cd ui/web && bun --no-env-file run test:unit
+
+# Run Playwright only against the owned real e2e stack.
+test-ui-e2e: sqlc-generate
+    @just require_tool process-compose
+    exec process-compose up -f ui/web/tests/e2e/fixtures/process-compose.yaml --tui=false --no-server --disable-dotenv
 
 # Opt-in real-runtime Memory acceptance (minutes long, several GB):
 # builds the acceptance binary, drives a real browser through a

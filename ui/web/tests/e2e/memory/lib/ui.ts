@@ -2,7 +2,7 @@
  * Private UI for the acceptance run: builds once with the existing
  * package scripts (`bun run build`, which regenerates wire types via
  * the root typegen) and serves the preview on an ephemeral loopback
- * origin with mocks explicitly disabled. The dev/preview proxy sends
+ * origin backed by ava's real API. The dev/preview proxy sends
  * same-origin /api traffic to ava's AVA_ADDR, so both sides share one
  * backend address.
  */
@@ -64,9 +64,8 @@ export class UiApp {
 	}
 
 	private get env(): Record<string, string> {
-		// The preview proxy reads AVA_ADDR from its environment; mocks
-		// are explicitly off for the real journey. Inherited AVA_*/VITE_*
-		// values (the developer's own secrets/config) are dropped.
+		// The preview proxy reads AVA_ADDR from its environment. Inherited
+		// AVA_*/VITE_* values (the developer's own secrets/config) are dropped.
 		const inherited = Object.fromEntries(
 			Object.entries(process.env).filter(
 				([key]) => !key.startsWith('AVA_') && !key.startsWith('VITE_')
@@ -75,7 +74,6 @@ export class UiApp {
 		return {
 			...inherited,
 			AVA_ADDR: `127.0.0.1:${this.options.backendPort}`,
-			VITE_USE_MOCKS: 'false',
 			NO_COLOR: '1'
 		}
 	}

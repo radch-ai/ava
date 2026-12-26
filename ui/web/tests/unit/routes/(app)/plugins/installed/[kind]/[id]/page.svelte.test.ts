@@ -3,7 +3,6 @@ import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { cleanup, render } from 'vitest-browser-svelte'
-import { NOTES_SERVER_ID } from '#lib/mocks/data'
 import * as mcpService from '#lib/services/mcp'
 import * as toolsService from '#lib/services/tools'
 import type { McpServer } from '#lib/types/mcp'
@@ -12,6 +11,8 @@ import InstalledPage from '#routes/plugins/installed/[kind]/[id]/+page.svelte'
 import type { ConnectOptions } from '#routes/plugins/oauth-flow'
 import { connectOAuth } from '#routes/plugins/oauth-flow'
 import { goto, invalidate } from '$app/navigation'
+
+const NOTES_SERVER_ID = '71db25de-e64b-49c1-b580-22b160ae00af'
 
 // One merged installed page, two kinds: the load fetched the row, this
 // component renders it and owns only the actions. The service layer is a

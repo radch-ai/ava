@@ -5,8 +5,9 @@
  * upstream shapes the catalog service consumes (backend/internal/
  * api/catalog — service.go's registryPage, refresh.go's
  * resolveLatest), served with deterministic content so assertions
- * never drift with the live registry. Run directly per ui/web/AGENTS.md
- * ("Real-backend e2e") and pointed at through AVA_MCP_REGISTRY_URL.
+ * never drift with the live registry. `just test-ui-e2e` starts it on
+ * 127.0.0.1:13519 via the optional port argument (standalone default
+ * 3519) and points ava at it through AVA_MCP_REGISTRY_URL.
  *
  *   GET /v0.1/servers?version=latest&limit&search&cursor — one page
  *        of { servers, metadata: { nextCursor } }; the cursor walks a
@@ -76,8 +77,22 @@ const LISTING = Array.from(
 			: entry(`io.demo/stub-${String(i).padStart(2, '0')}`, `Stub ${i}`)
 )
 
+const DEFAULT_PORT = 3519
+
+function parsePort(raw: string | undefined): number {
+	if (raw === undefined) return DEFAULT_PORT
+	if (!/^\d+$/.test(raw)) {
+		throw new Error(`invalid port: ${raw} (expected 1-65535)`)
+	}
+	const port = Number(raw)
+	if (port < 1 || port > 65535) {
+		throw new Error(`invalid port: ${raw} (expected 1-65535)`)
+	}
+	return port
+}
+
 const server = createServer((req, res) => {
-	const url = new URL(req.url ?? '/', 'http://127.0.0.1:3519')
+	const url = new URL(req.url ?? '/', 'http://127.0.0.1')
 	const send = (status: number, body: unknown): void => {
 		res.writeHead(status, { 'Content-Type': 'application/json' })
 		res.end(JSON.stringify(body))
@@ -134,8 +149,24 @@ const server = createServer((req, res) => {
 })
 
 if (import.meta.main) {
-	server.listen(3519, '127.0.0.1', () => {
-		console.log('registry stub listening on http://127.0.0.1:3519')
+	let port: number
+	try {
+		port = parsePort(process.argv[2])
+	} catch (error) {
+		console.error(
+			`registry stub failed: ${error instanceof Error ? error.message : String(error)}`
+		)
+		process.exit(1)
+	}
+	const listeningUrl = `http://127.0.0.1:${port}`
+	server.on('error', (error) => {
+		console.error(
+			`registry stub failed to bind ${listeningUrl}: ${error instanceof Error ? error.message : String(error)}`
+		)
+		process.exit(1)
+	})
+	server.listen(port, '127.0.0.1', () => {
+		console.log(`registry stub listening on ${listeningUrl}`)
 	})
 	process.on('SIGTERM', () => {
 		server.close(() => process.exit(0))

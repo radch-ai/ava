@@ -1,0 +1,20 @@
+version: "0.5"
+is_strict: true
+
+processes:
+  ava:
+    command: "AVA_DB=\"$${AVA_DB:-:memory:}\" go run -tags dev ./cmd/ava serve"
+    availability:
+      exit_on_end: true
+    shutdown:
+      signal: 1
+      timeout_seconds: 5
+
+  vite:
+    command: "bun run dev"
+    working_dir: ui/web
+    availability:
+      exit_on_end: true
+    shutdown:
+      signal: 1
+      timeout_seconds: 5
