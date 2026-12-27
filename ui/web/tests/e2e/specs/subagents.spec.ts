@@ -3,6 +3,7 @@
 // A unique display name keeps repeated runs valid against the real
 // backend (which has no seeded subagents).
 import type { Response } from '@playwright/test'
+import { seededModelIds } from '../fixtures/seeded-models'
 import { createAgentViaUi, openToolsPanel } from '../fixtures/ui'
 import { expect, test } from '../setup/fixtures'
 
@@ -306,14 +307,14 @@ test.describe('subagent management', () => {
 		).toBeVisible()
 		await expect(page).toHaveURL(/\/subagents\/new$/)
 
+		const model = (await seededModelIds(page.request))[0]
 		await picker.click()
-		const fixtureModel = page.getByRole('option', {
-			name: 'fixture-openai',
-			exact: true
-		})
-		await expect(fixtureModel).toBeVisible()
-		await fixtureModel.click()
-		await expect(picker).toHaveText('fixture-openai')
+		const pickedModel = page
+			.getByRole('option', { name: model, exact: true })
+			.first()
+		await expect(pickedModel).toBeVisible()
+		await pickedModel.click()
+		await expect(picker).toHaveText(model)
 
 		const created = page.waitForResponse(
 			(response) =>
@@ -331,11 +332,11 @@ test.describe('subagent management', () => {
 		await page.getByRole('button', { name: 'Calling agents' }).click()
 		await expect(inherit).not.toBeChecked()
 		await expect(picker).toBeEnabled()
-		await expect(picker).toHaveText('fixture-openai')
+		await expect(picker).toHaveText(model)
 		await page.reload()
 		await page.getByRole('button', { name: 'Calling agents' }).click()
 		await expect(inherit).not.toBeChecked()
-		await expect(picker).toHaveText('fixture-openai')
+		await expect(picker).toHaveText(model)
 
 		// An unsaved edit trips the guard: Cancel opens the discard dialog
 		// and Keep Editing stays on the page with the edit intact.

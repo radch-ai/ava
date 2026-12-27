@@ -115,8 +115,9 @@ build target:
     exec go build -o "bin/$1" "./cmd/$1"
 
 # Run the dev stack under Process Compose: ava (`go run -tags dev`, plus
-# Vite in ui/web). Process Compose loads repo .env and supplies the :memory:
-# default unless AVA_DB is set in the shell or .env.
+# Vite in ui/web). Process Compose loads repo .env, supplies the :memory:
+# default unless AVA_DB is set in the shell or .env, and generates a fresh
+# master key and UI token per run when unset.
 run-dev: sqlc-generate
     @just require_tool process-compose
     exec process-compose up -f process-compose.yaml --tui=false --no-server

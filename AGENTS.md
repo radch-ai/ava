@@ -14,7 +14,7 @@ The web client (SvelteKit). Details live in `ui/web/` — see `ui/web/AGENTS.md`
 
 Use `.env.example` as the variable reference. For agent-run commands, set the needed `AVA_*` values in the command's environment; do not create or edit `.env`. `just run-dev` gives those values precedence over an existing `.env` and defaults `AVA_DB` to `:memory:` when unset.
 
-Keep `AVA_SECRETS_MASTER_KEY` stable across restarts. OAuth sign-in needs no server setting; callbacks must be HTTPS outside loopback, and a reverse proxy must preserve the browser's Host.
+With a file database, keep `AVA_SECRETS_MASTER_KEY` stable across restarts. OAuth sign-in needs no server setting; callbacks must be HTTPS outside loopback, and a reverse proxy must preserve the browser's Host.
 
 ## Go
 
