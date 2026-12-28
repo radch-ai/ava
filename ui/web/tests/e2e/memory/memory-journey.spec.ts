@@ -38,10 +38,28 @@ import {
 // operator secret and never printed, titled, or interpolated.
 const tenantKey = process.env.AVA_MEMORY_ACC_TENANT_KEY ?? ''
 
-// The seeded provider the runner boots with. AVA_DEV_OPENAI_MODEL reaches
-// the spec as a model id, not a secret; empty picks the group's first model.
-const DEV_OPENAI_PROVIDER = 'Dev (OpenAI)'
-const devOpenAIModel = process.env.AVA_DEV_OPENAI_MODEL ?? ''
+const leakedDevEnv = Object.keys(process.env)
+	.filter((name) => name.startsWith('AVA_DEV_'))
+	.sort()
+if (leakedDevEnv.length > 0) {
+	throw new Error(
+		`dev credentials leaked to Playwright: ${leakedDevEnv.join(', ')}`
+	)
+}
+
+function requiredEnv(name: string): string {
+	const value = process.env[name]
+	if (!value) {
+		throw new Error(`${name} is missing — the runner must start the spec`)
+	}
+	return value
+}
+
+// The runner resolves one seeded provider row and model after ava starts;
+// none of the dev URLs or credentials reach the browser process.
+const providerName = requiredEnv('AVA_MEMORY_ACC_PROVIDER')
+const providerId = requiredEnv('AVA_MEMORY_ACC_PROVIDER_ID')
+const modelId = requiredEnv('AVA_MEMORY_ACC_MODEL')
 
 interface SavedConfigView {
 	mode: 'off' | 'external' | 'local'
@@ -87,25 +105,15 @@ async function selectMode(
 	await page.locator(`input[name="memory-mode"][value="${mode}"]`).check()
 }
 
-// The model the journey settles on; later stages assert the saved and
-// displayed id against it without re-selecting.
-let selectedModelId = ''
-
-/** Selects the seeded dev OpenAI model in the memory model picker. */
-async function selectSeededOpenAIModel(page: Page): Promise<string> {
+/** Selects the runner-resolved model under its seeded provider. */
+async function selectSeededModel(page: Page): Promise<void> {
 	await page.locator('#memory-model button').first().click()
 	const group = page.getByRole('group', {
-		name: DEV_OPENAI_PROVIDER,
+		name: providerName,
 		exact: true
 	})
-	const option = devOpenAIModel
-		? group.getByRole('option', { name: devOpenAIModel, exact: true })
-		: group.getByRole('option').first()
-	const modelId = ((await option.textContent()) ?? '').trim()
-	await option.click()
+	await group.getByRole('option', { name: modelId, exact: true }).click()
 	await expect(page.locator('#memory-model button')).toContainText(modelId)
-	selectedModelId = modelId
-	return modelId
 }
 
 async function clickAndAwait(
@@ -195,7 +203,7 @@ test('A2: a draft Local Test without install permission fails honestly', async (
 	)
 	await expect(page.locator('input[type="checkbox"]')).not.toBeChecked()
 
-	await selectSeededOpenAIModel(page)
+	await selectSeededModel(page)
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
 	await expect(failureText(page)).toContainText('hindsight is not installed at')
 
@@ -218,7 +226,7 @@ test('A3: enabling Install if missing installs the real pinned release and reach
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectSeededOpenAIModel(page)
+	await selectSeededModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	const response = await clickAndAwait(
@@ -251,7 +259,7 @@ test('A4: the draft Test leaves saved mode Off and stops the draft-only child', 
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectSeededOpenAIModel(page)
+	await selectSeededModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
@@ -273,7 +281,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	const modelId = await selectSeededOpenAIModel(page)
+	await selectSeededModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	const response = await clickAndAwait(page, 'Save', SAVE_URL)
@@ -287,7 +295,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 	expect(config.runtimePath).toBe((await installation()).installRoot)
 	expect(config.installIfMissing).toBe(true)
 	expect(config.avaProvisioned).toBe(true)
-	expect(config.model?.id).toBe(modelId)
+	expect(config.model).toEqual({ id: modelId, providerId })
 
 	const kids = await children()
 	expect(kids.count).toBeGreaterThan(0)
@@ -352,9 +360,7 @@ test('B3: restarting ava reuses the existing installation without reinstalling',
 	await expect(
 		page.locator('input[name="memory-mode"][value="local"]')
 	).toBeChecked()
-	await expect(page.locator('#memory-model button')).toContainText(
-		selectedModelId
-	)
+	await expect(page.locator('#memory-model button')).toContainText(modelId)
 	await expect(
 		page.getByRole('button', { name: 'Check for updates' })
 	).toBeVisible()

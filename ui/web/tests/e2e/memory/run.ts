@@ -80,17 +80,46 @@ interface Credentials {
 	controlToken: string
 }
 
-interface DevEnv {
+export interface DevPair {
 	baseUrl: string
-	/** "xxx" = keyless. */
+	/** AVA_DEV_*_API_KEY, forwarded to ava unchanged. */
 	apiKey: string
+	/** AVA_DEV_*_MODEL when set; '' = the first model the provider lists. */
+	model: string
 }
 
 /** The AVA_DEV_* values the `-tags dev` boot seeds; see devSeeds(). */
-interface DevSeeds {
-	openai: DevEnv
-	anthropic: DevEnv
-	/** AVA_DEV_OPENAI_MODEL when set; '' = the first model "Dev (OpenAI)" lists. */
+export interface DevSeeds {
+	openai: DevPair
+	anthropic: DevPair
+}
+
+export interface DevProvider {
+	pair: keyof DevSeeds
+	name: string
+	protocol: string
+	modelVar: string
+}
+
+export interface ProviderRow {
+	id: string
+	name: string
+	baseUrl: string
+	protocol: string
+}
+
+export interface PlaywrightRun {
+	uiOrigin: string
+	controlOrigin: string
+	controlToken: string
+	artifacts: string
+	tenantKey: string
+	uiToken: string
+}
+
+export interface PlaywrightJourney {
+	provider: string
+	providerId: string
 	model: string
 }
 
@@ -100,7 +129,7 @@ function fail(message: string): never {
 }
 
 /** Sanitized tail of a run log, for failure diagnostics only. */
-function sanitizedLogTail(
+export function sanitizedLogTail(
 	logFile: string,
 	creds: Credentials,
 	seeds: DevSeeds,
@@ -113,9 +142,8 @@ function sanitizedLogTail(
 			creds.uiToken,
 			creds.tenantKey,
 			creds.controlToken,
-			// "xxx" is the keyless seed value, not a secret.
-			seeds.openai.apiKey === 'xxx' ? '' : seeds.openai.apiKey,
-			seeds.anthropic.apiKey === 'xxx' ? '' : seeds.anthropic.apiKey
+			seeds.openai.apiKey,
+			seeds.anthropic.apiKey
 		]) {
 			if (secret) out = out.split(secret).join('[redacted]')
 		}
@@ -324,6 +352,50 @@ function installSignalHandlers(owner: CleanupOwner): void {
 	})
 }
 
+const PLAYWRIGHT_LLM_CREDENTIAL_ENV_KEYS: Record<string, true> = {
+	OPENAI_API_KEY: true,
+	ANTHROPIC_API_KEY: true,
+	ANTHROPIC_AUTH_TOKEN: true,
+	HINDSIGHT_API_LLM_API_KEY: true
+}
+
+/**
+ * The journey's environment: inherited non-ava/non-vite values excluding
+ * ambient LLM credentials, plus the explicit runner inputs and only the
+ * chosen provider's name/id and model — never an AVA_DEV_* value.
+ */
+export function playwrightEnv(
+	parent: Record<string, string | undefined>,
+	run: PlaywrightRun,
+	journey: PlaywrightJourney
+): Record<string, string> {
+	const inherited: Record<string, string> = {}
+	for (const [key, value] of Object.entries(parent)) {
+		if (
+			value === undefined ||
+			key.startsWith('AVA_') ||
+			key.startsWith('VITE_') ||
+			Object.hasOwn(PLAYWRIGHT_LLM_CREDENTIAL_ENV_KEYS, key)
+		) {
+			continue
+		}
+		inherited[key] = value
+	}
+	return {
+		...inherited,
+		AVA_MEMORY_ACC_UI_ORIGIN: run.uiOrigin,
+		AVA_MEMORY_ACC_CONTROL: run.controlOrigin,
+		AVA_MEMORY_ACC_CONTROL_TOKEN: run.controlToken,
+		AVA_MEMORY_ACC_ARTIFACTS: run.artifacts,
+		AVA_MEMORY_ACC_TENANT_KEY: run.tenantKey,
+		AVA_MEMORY_ACC_PROVIDER: journey.provider,
+		AVA_MEMORY_ACC_PROVIDER_ID: journey.providerId,
+		AVA_MEMORY_ACC_MODEL: journey.model,
+		AVA_UI_TOKEN: run.uiToken,
+		NO_COLOR: '1'
+	}
+}
+
 async function runPlaywright(options: {
 	uiDir: string
 	playwrightBin: string
@@ -376,51 +448,113 @@ async function runPlaywright(options: {
 	return promise
 }
 
-/** The provider row the dev boot seeds from AVA_DEV_OPENAI_*. */
-const DEV_OPENAI_PROVIDER = 'Dev (OpenAI)'
+/** The two providers the `-tags dev` boot seeds from AVA_DEV_*. */
+const DEV_PROVIDERS: readonly DevProvider[] = [
+	{
+		pair: 'openai',
+		name: 'Dev (OpenAI)',
+		protocol: 'openai-responses',
+		modelVar: 'AVA_DEV_OPENAI_MODEL'
+	},
+	{
+		pair: 'anthropic',
+		name: 'Dev (Anthropic)',
+		protocol: 'anthropic',
+		modelVar: 'AVA_DEV_ANTHROPIC_MODEL'
+	}
+]
+
+/** Choose one of the seeded dev providers at random; no provider is preferred. */
+export function pickDevProvider(
+	random: () => number = Math.random
+): DevProvider {
+	const provider = DEV_PROVIDERS[Math.floor(random() * DEV_PROVIDERS.length)]
+	if (!provider) throw new Error('no dev providers are configured')
+	return provider
+}
+
+/** AVA_DEV_*_API_KEY value for a provider with no key. */
+const KEYLESS_API_KEY = 'xxx'
 
 /**
- * The four AVA_DEV_* values the `-tags dev` boot seeds, read before
- * anything is built or started so a missing variable fails the run
- * before sqlc or go build. AVA_DEV_OPENAI_MODEL is optional.
+ * The AVA_DEV_* provider configuration, read before anything is built or
+ * started so a missing variable or keyless key fails the run before sqlc or
+ * go build. The two model overrides are optional.
  */
 function devSeeds(): DevSeeds {
 	const missing: string[] = []
+	const keyless: string[] = []
 	const required = (name: string): string => {
 		const value = process.env[name] ?? ''
 		if (!value) missing.push(name)
 		return value
 	}
+	const key = (name: string): string => {
+		const value = required(name)
+		if (value === KEYLESS_API_KEY) keyless.push(name)
+		return value
+	}
 	const seeds: DevSeeds = {
 		openai: {
 			baseUrl: required('AVA_DEV_OPENAI_BASE_URL'),
-			apiKey: required('AVA_DEV_OPENAI_API_KEY')
+			apiKey: key('AVA_DEV_OPENAI_API_KEY'),
+			model: process.env.AVA_DEV_OPENAI_MODEL ?? ''
 		},
 		anthropic: {
 			baseUrl: required('AVA_DEV_ANTHROPIC_BASE_URL'),
-			apiKey: required('AVA_DEV_ANTHROPIC_API_KEY')
-		},
-		model: process.env.AVA_DEV_OPENAI_MODEL ?? ''
+			apiKey: key('AVA_DEV_ANTHROPIC_API_KEY'),
+			model: process.env.AVA_DEV_ANTHROPIC_MODEL ?? ''
+		}
 	}
 	if (missing.length > 0) {
 		const note =
-			"the OpenAI endpoint must answer POST /responses (Ava's probe and Hindsight's startup call)"
+			"the OpenAI endpoint must answer POST /responses and the Anthropic endpoint must answer POST /v1/messages (Ava's probes and Hindsight's startup calls)"
 		fail(
 			`AVA_DEV_* must all be set (see .env.example): ${missing.join(', ')}\n[memory-acceptance] ${note}`
+		)
+	}
+	if (keyless.length > 0) {
+		fail(
+			`memory acceptance needs keyed providers (see .env.example); ${KEYLESS_API_KEY} is keyless: ${keyless.join(', ')}`
 		)
 	}
 	return seeds
 }
 
-/** AVA_DEV_OPENAI_MODEL when set — it must be listed — else the first listed model. */
-function pickOpenAIModel(seeds: DevSeeds, listed: string[]): string {
-	const model = seeds.model || listed[0]
+/** The chosen provider's explicit model when listed, else its first listed model. */
+export function pickDevModel(
+	provider: DevProvider,
+	override: string,
+	listed: readonly string[]
+): string {
+	const first = listed[0]
+	if (!first) {
+		throw new Error(`"${provider.name}" lists no models`)
+	}
+	const model = override || first
 	if (!listed.includes(model)) {
 		throw new Error(
-			`AVA_DEV_OPENAI_MODEL=${model} is not listed by "${DEV_OPENAI_PROVIDER}"`
+			`${provider.modelVar}=${model} is not listed by "${provider.name}"`
 		)
 	}
 	return model
+}
+
+/** Find and protocol-check the row the chosen provider's dev seed created. */
+export function findProviderRow(
+	providers: ReadonlyArray<ProviderRow>,
+	provider: DevProvider
+): ProviderRow {
+	const row = providers.find((entry) => entry.name === provider.name)
+	if (!row) {
+		throw new Error(`"${provider.name}" was not seeded by the dev boot`)
+	}
+	if (row.protocol !== provider.protocol) {
+		throw new Error(
+			`"${provider.name}" seeded with protocol ${row.protocol}, want ${provider.protocol}`
+		)
+	}
+	return row
 }
 
 /**
@@ -466,6 +600,8 @@ async function main(): Promise<number> {
 		)
 	}
 	const seeds = devSeeds()
+	const provider = pickDevProvider()
+	const selectedSeed = seeds[provider.pair]
 	const osTempParent = await validateOsTempParent()
 	const paths = await createRunPaths(osTempParent)
 	const creds: Credentials = {
@@ -529,11 +665,11 @@ async function main(): Promise<number> {
 	const childExpectations: AvaChildExpectations = {
 		installRoot: installRootFor(paths.data),
 		stateDir: join(paths.data, 'memory', 'hindsight'),
-		// Filled from the seeded "Dev (OpenAI)" row once ava is up.
+		// Filled from the chosen seeded provider row once ava is up.
 		llmBaseUrl: '',
 		llmModel: '',
 		llmProvider: '',
-		llmApiKey: seeds.openai.apiKey === 'xxx' ? '' : seeds.openai.apiKey
+		llmApiKey: selectedSeed.apiKey
 	}
 
 	async function currentExternal(
@@ -594,8 +730,7 @@ async function main(): Promise<number> {
 						baseUrl: childExpectations.llmBaseUrl,
 						model: childExpectations.llmModel,
 						provider: childExpectations.llmProvider,
-						apiKey:
-							seeds.openai.apiKey === 'xxx' ? undefined : seeds.openai.apiKey
+						apiKey: selectedSeed.apiKey
 					},
 					logFile: join(paths.artifacts, `external-${mode}.log`)
 				})
@@ -667,10 +802,7 @@ async function main(): Promise<number> {
 					dbPath: paths.db,
 					masterKey: creds.masterKey,
 					expectKey: expectation === 'stored' ? creds.tenantKey : '',
-					providerKey:
-						withProviderKey && seeds.openai.apiKey !== 'xxx'
-							? seeds.openai.apiKey
-							: undefined,
+					providerKey: withProviderKey ? selectedSeed.apiKey : undefined,
 					logFile: join(paths.artifacts, `vault-audit-${auditCounter}.log`)
 				})
 				return { ...result, expectation, withProviderKey }
@@ -710,27 +842,23 @@ async function main(): Promise<number> {
 		owner.registerPort(ports.backend, 'ava backend')
 
 		const { providers } = await authedJSON<{
-			providers: { id: string; name: string; baseUrl: string; protocol: string }[]
+			providers: ProviderRow[]
 		}>(backendOrigin, creds.uiToken, '/api/providers')
-		const devOpenAI = providers.find((row) => row.name === DEV_OPENAI_PROVIDER)
-		if (!devOpenAI) {
-			throw new Error(`"${DEV_OPENAI_PROVIDER}" was not seeded by the dev boot`)
-		}
-		if (devOpenAI.protocol !== 'openai-responses') {
-			throw new Error(
-				`"${DEV_OPENAI_PROVIDER}" seeded with protocol ${devOpenAI.protocol}, want openai-responses`
-			)
-		}
+		const selected = findProviderRow(providers, provider)
 		const { systemModels } = await authedJSON<{ systemModels: string[] }>(
 			backendOrigin,
 			creds.uiToken,
-			`/api/providers/${devOpenAI.id}/models`
+			`/api/providers/${selected.id}/models`
 		)
-		childExpectations.llmBaseUrl = devOpenAI.baseUrl
-		childExpectations.llmModel = pickOpenAIModel(seeds, systemModels)
-		childExpectations.llmProvider = devOpenAI.protocol
+		childExpectations.llmBaseUrl = selected.baseUrl
+		childExpectations.llmModel = pickDevModel(
+			provider,
+			selectedSeed.model,
+			systemModels
+		)
+		childExpectations.llmProvider = selected.protocol
 		console.log(
-			`[memory-acceptance] "${DEV_OPENAI_PROVIDER}" seeded at ${devOpenAI.baseUrl}, model ${childExpectations.llmModel}`
+			`[memory-acceptance] provider "${provider.name}" seeded at ${selected.baseUrl}, model ${childExpectations.llmModel}`
 		)
 
 		console.log('[memory-acceptance] building the UI (bun run build)')
@@ -751,24 +879,22 @@ async function main(): Promise<number> {
 			uiDir,
 			playwrightBin,
 			owner,
-			env: {
-				// The shebang resolves node via PATH; inherited AVA_*/VITE_*
-				// values are dropped so no developer secret reaches it.
-				...Object.fromEntries(
-					Object.entries(process.env).filter(
-						([key]) => !key.startsWith('AVA_') && !key.startsWith('VITE_')
-					)
-				),
-				AVA_MEMORY_ACC_UI_ORIGIN: uiOrigin,
-				AVA_MEMORY_ACC_CONTROL: controlOrigin,
-				AVA_MEMORY_ACC_CONTROL_TOKEN: creds.controlToken,
-				AVA_MEMORY_ACC_ARTIFACTS: paths.playwrightOut,
-				AVA_MEMORY_ACC_TENANT_KEY: creds.tenantKey,
-				// A model id, not a secret: the one AVA_* value the journey keeps.
-				AVA_DEV_OPENAI_MODEL: seeds.model,
-				AVA_UI_TOKEN: creds.uiToken,
-				NO_COLOR: '1'
-			} as Record<string, string>
+			env: playwrightEnv(
+				process.env,
+				{
+					uiOrigin,
+					controlOrigin,
+					controlToken: creds.controlToken,
+					artifacts: paths.playwrightOut,
+					tenantKey: creds.tenantKey,
+					uiToken: creds.uiToken
+				},
+				{
+					provider: provider.name,
+					providerId: selected.id,
+					model: childExpectations.llmModel
+				}
+			)
 		})
 		journeyExit = avaCrashed && code === 0 ? EXIT_JOURNEY_FAILED : code
 
@@ -801,12 +927,14 @@ async function main(): Promise<number> {
 	return journeyExit
 }
 
-main().then(
-	(code) => {
-		process.exitCode = code
-	},
-	(err) => {
-		console.error(`[memory-acceptance] unexpected failure: ${err}`)
-		process.exitCode = EXIT_HARNESS_FAILED
-	}
-)
+if (import.meta.main) {
+	main().then(
+		(code) => {
+			process.exitCode = code
+		},
+		(err) => {
+			console.error(`[memory-acceptance] unexpected failure: ${err}`)
+			process.exitCode = EXIT_HARNESS_FAILED
+		}
+	)
+}

@@ -66,7 +66,10 @@ From the repo root, `just test-ui-e2e` (or `just test-ui` for Vitest then e2e) r
 From the repository root run `just memory-acceptance`. This uses a separate
 Playwright configuration and spec directory; `bun run test:e2e` does not
 discover it. The runner owns its backend, browser and UI origins and never
-borrows an existing developer server or credentials.
+borrows an existing developer server or credentials. All four `AVA_DEV_*`
+variables are required and both dev providers are seeded; each Memory run
+randomly uses one keyed provider and passes only its name, row id, and model
+id to Playwright.
 
 The journey asserts a real older-version install, local ModelEntry/process
 ownership and saved-state restart, explicit upgrade with version/release-link

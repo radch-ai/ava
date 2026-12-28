@@ -168,34 +168,34 @@ func TestSeedProvidersKeyedAndKeyless(t *testing.T) {
 	}
 }
 
-func TestSeedProvidersReseedPatchesAndReprobes(t *testing.T) {
-	hits, reject, _ := seedEnv(t, seedListing, "k1", keylessAPIKey)
+// TestSeedProvidersRejectedProbeLeavesRowsUnchanged proves the patch re-probes;
+// a listing count cannot, because the fetch after every upsert misses the
+// cache whenever the key changes.
+func TestSeedProvidersReseedPatches(t *testing.T) {
+	_, reject, _ := seedEnv(t, seedListing, "k1", keylessAPIKey)
 	api := newSeededBackend(t)
 	rows := listProviders(t, api)
 	if len(rows) != 2 {
 		t.Fatalf("after boot seed providers = %+v, want two rows", rows)
 	}
-	firstOpenAI, firstAnthropic, firstHits := rows[0].ID, rows[1].ID, hits.Load()
+	firstOpenAI, firstAnthropic := rows[0].ID, rows[1].ID
 
-	// A keyed re-seed replaces the key; the patch re-probes.
+	// A keyed re-seed replaces the key on the reused rows.
 	setSeedKeys(t, "k2", "k2")
 	seed(t, api)
 	if rows = listProviders(t, api); len(rows) != 2 || rows[0].ID != firstOpenAI || rows[1].ID != firstAnthropic {
 		t.Fatalf("after re-seed providers = %+v, want the reused rows %s, %s", rows, firstOpenAI, firstAnthropic)
 	}
-	if hits.Load() == firstHits {
-		t.Error("re-seed did not re-probe the listing")
-	}
 	if rows[0].HasKey != true || rows[1].HasKey != true {
 		t.Fatalf("after keyed re-seed providers = %+v, want two keyed rows", rows)
 	}
 
-	// A keyless re-seed leaves apiKey out of the patch, as the settings
-	// form does: the stored keys stay.
+	// A keyless re-seed sends an empty apiKey, as the API's own keyless
+	// patch does: the stored keys are gone.
 	setSeedKeys(t, keylessAPIKey, keylessAPIKey)
 	seed(t, api)
-	if rows = listProviders(t, api); len(rows) != 2 || !rows[0].HasKey || !rows[1].HasKey {
-		t.Fatalf("after keyless re-seed providers = %+v, want the two keyed rows kept", rows)
+	if rows = listProviders(t, api); len(rows) != 2 || rows[0].HasKey || rows[1].HasKey {
+		t.Fatalf("after keyless re-seed providers = %+v, want two keyless rows", rows)
 	}
 
 	reject.Store(true)
@@ -209,8 +209,8 @@ func TestSeedProvidersReseedPatchesAndReprobes(t *testing.T) {
 			t.Errorf("error = %q, want it to name %q", err, want)
 		}
 	}
-	if rows = listProviders(t, api); len(rows) != 2 || rows[0].ID != firstOpenAI || !rows[0].HasKey {
-		t.Errorf("after failed re-seed providers = %+v, want the unchanged keyed row %s first", rows, firstOpenAI)
+	if rows = listProviders(t, api); len(rows) != 2 || rows[0].ID != firstOpenAI || rows[0].HasKey {
+		t.Errorf("after failed re-seed providers = %+v, want the unchanged keyless row %s first", rows, firstOpenAI)
 	}
 }
 

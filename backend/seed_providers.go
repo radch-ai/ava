@@ -22,11 +22,12 @@ import (
 const keylessAPIKey = "xxx"
 
 // SeedDevProviders seeds the AVA_DEV_* providers through api in process. All
-// four variables are required, and base URLs are never defaulted. A row with
-// the seed's name is patched, otherwise one is created; both go through the
-// provider API's own probe and key storage. A keyless seed saves no key: a
-// patch leaves apiKey out, a create sends it empty. The live model listing
-// must be non-empty, and any non-2xx answer is an error naming the provider.
+// four variables are required, and base URLs are never defaulted; an API key
+// of xxx is converted to an empty key at the read. A row with the seed's
+// name is patched, otherwise one is created; both go through the provider
+// API's own probe and key storage, and a patch always sends apiKey so an
+// empty key removes a stored key. The live model listing must be non-empty,
+// and any non-2xx answer is an error naming the provider.
 func SeedDevProviders(ctx context.Context, api http.Handler, logger zerolog.Logger) error {
 	var listed apitypes.GetProvidersResponse
 	if err := seedCall(ctx, api, http.MethodGet, "/providers", nil, &listed); err != nil {
@@ -41,7 +42,9 @@ func SeedDevProviders(ctx context.Context, api http.Handler, logger zerolog.Logg
 	} {
 		baseURL := utils.GetEnvRequired(p.urlVar, logger)
 		key := utils.GetEnvRequired(p.keyVar, logger)
-		keyless := key == keylessAPIKey
+		if key == keylessAPIKey {
+			key = ""
+		}
 		protocol := string(p.protocol)
 
 		var id string
@@ -52,19 +55,11 @@ func SeedDevProviders(ctx context.Context, api http.Handler, logger zerolog.Logg
 			}
 		}
 		if id != "" {
-			// A keyless seed leaves apiKey out, so a stored key is kept.
-			patch := apitypes.UpdateProviderRequest{BaseURL: &baseURL, Protocol: &protocol}
-			if !keyless {
-				patch.APIKey = &key
-			}
+			patch := apitypes.UpdateProviderRequest{BaseURL: &baseURL, Protocol: &protocol, APIKey: &key}
 			if err := seedCall(ctx, api, http.MethodPatch, "/providers/"+id, patch, nil); err != nil {
 				return fmt.Errorf("seed provider %q: %w", p.name, err)
 			}
 		} else {
-			// Create carries the key as-is: "" is keyless.
-			if keyless {
-				key = ""
-			}
 			var created apitypes.CreateProviderResponse
 			if err := seedCall(ctx, api, http.MethodPost, "/providers",
 				apitypes.CreateProviderRequest{Name: p.name, BaseURL: baseURL, Protocol: protocol, APIKey: key},
