@@ -13,7 +13,7 @@ import (
 // metadata, one text block — and the next prompt on the same agent
 // replays that row and completes.
 func TestLiveAvaWrittenTextAccepted(t *testing.T) {
-	p := live.providers[apitypes.ProviderProtocolOpenAI]
+	p := live.providers[apitypes.ProviderProtocolOpenAIResponses]
 	g := openLive(t, liveConfig(&gateway.Config{}), createLiveAgent(t, "stopped-text"))
 
 	itemID := sendPrompt(t, g, p, "Count from 1 to 60, one number per line, with a short sentence after each.")
@@ -51,7 +51,7 @@ func TestLiveAvaWrittenTextAccepted(t *testing.T) {
 // An optional parameter is a schema the OpenAI strict mode cannot
 // express; the run completes because Ava leaves strict unset.
 func TestLiveStrictFallback(t *testing.T) {
-	p := live.providers[apitypes.ProviderProtocolOpenAI]
+	p := live.providers[apitypes.ProviderProtocolOpenAIResponses]
 	cfg := liveConfig(&gateway.Config{Tools: liveTools(&lookupCodeOptional{})})
 	g := openLive(t, cfg, createLiveAgent(t, "strict-fallback"))
 

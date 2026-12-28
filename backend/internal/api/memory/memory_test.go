@@ -87,6 +87,29 @@ func TestPutStateRefusalIsA400(t *testing.T) {
 	}
 }
 
+// The keyless Local Memory refusal crosses both routes unchanged: Save is
+// a 400 carrying the message, Test is a 200 with ok false.
+func TestKeylessRefusalCarriesTheMessage(t *testing.T) {
+	const msg = "Local Memory requires an API key on the selected model's provider."
+	f := &fakeService{saveErr: memory.StateError(msg)}
+	rec := serve(Put(f), http.MethodPut, `{"mode":"local"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("put status = %d, want 400", rec.Code)
+	}
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"message":"`+msg+`"}`; got != want {
+		t.Errorf("put body = %s, want %s", got, want)
+	}
+
+	f = &fakeService{testResult: apitypes.MemoryTestResult{OK: false, Message: msg}}
+	rec = serve(Test(f), http.MethodPost, `{"mode":"local"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("test status = %d, want 200", rec.Code)
+	}
+	if got, want := strings.TrimSpace(rec.Body.String()), `{"ok":false,"message":"`+msg+`"}`; got != want {
+		t.Errorf("test body = %s, want %s", got, want)
+	}
+}
+
 func TestPutInternalFailureIsAGeneric500(t *testing.T) {
 	f := &fakeService{saveErr: errors.New("write memory configuration: pq: connection refused")}
 	rec := serve(Put(f), http.MethodPut, `{"mode":"external","baseUrl":"https://h.example"}`)

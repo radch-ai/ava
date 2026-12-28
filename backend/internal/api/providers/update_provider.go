@@ -48,11 +48,11 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store,
 			trimmed := strings.TrimSpace(*req.Protocol)
 			if trimmed == "" {
 				return api.WriteError(w, http.StatusBadRequest,
-					"protocol must be openai or anthropic")
+					"protocol must be openai-responses or anthropic")
 			}
 			if _, ok := parseProviderProtocol(trimmed); !ok {
 				return api.WriteError(w, http.StatusBadRequest,
-					"protocol must be openai or anthropic")
+					"protocol must be openai-responses or anthropic")
 			}
 		}
 		var submitted []apitypes.UpdateProviderModel

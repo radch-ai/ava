@@ -190,8 +190,8 @@ func seedProviderKey(t *testing.T, sqlDB *sql.DB, id, key string) {
 
 func TestResolveModelEndpoint(t *testing.T) {
 	_, api, svc := resolverDB(t, nil)
-	base := listingFixture(t, "openai")
-	id := saveProvider(t, api, base, "openai", "sk-test")
+	base := listingFixture(t, "openai-responses")
+	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":200000}]`)
 
 	got, err := svc.ResolveModel(context.Background(),
@@ -204,7 +204,7 @@ func TestResolveModelEndpoint(t *testing.T) {
 		BaseURL:             base,
 		APIKey:              "sk-test",
 		Model:               "glm-4.7",
-		ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
+		ProviderProtocol:    apitypes.ProviderProtocolOpenAIResponses,
 		ContextWindowTokens: 200000,
 	}
 	if got != want {
@@ -221,8 +221,8 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 		"catalog/only": 32000,
 	})
 	_, api, svc := resolverDB(t, catalog)
-	base := listingFixture(t, "openai")
-	id := saveProvider(t, api, base, "openai", "sk-test")
+	base := listingFixture(t, "openai-responses")
+	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 	resolve := func(model string) int {
 		t.Helper()
 		got, err := svc.ResolveModel(context.Background(),
@@ -259,12 +259,12 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 func TestResolveModelLearnsWindowFromListing(t *testing.T) {
 	catalog := modelcatalog.NewFromMap(map[string]int{"shared/id": 32000})
 	sqlDB, api, svc := resolverDB(t, catalog)
-	base := listingFixture(t, "openai",
+	base := listingFixture(t, "openai-responses",
 		listingModel{ID: "live/model", Context: 96000},
 		listingModel{ID: "shared/id", Context: 64000},
 		listingModel{ID: "input-only"},
 	)
-	id := saveProvider(t, api, base, "openai", "sk-test")
+	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 
 	window := func(model string) int {
 		t.Helper()
@@ -304,8 +304,8 @@ func TestResolveModelUnknownWindowIsZero(t *testing.T) {
 	// A local listing that states nothing: even the live tier is
 	// exercised and misses without leaving the machine.
 	sqlDB, api, svc := resolverDB(t, nil)
-	base := listingFixture(t, "openai", listingModel{ID: "other/model"})
-	id := saveProvider(t, api, base, "openai", "sk-test")
+	base := listingFixture(t, "openai-responses", listingModel{ID: "other/model"})
+	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 
 	resolved, err := svc.ResolveModel(context.Background(),
 		&apitypes.ModelEntry{ID: "nobody/unknown", ProviderID: id})
@@ -352,8 +352,8 @@ func TestResolveModelNilWithoutDefaultFails(t *testing.T) {
 
 func TestResolveModelNilFollowsDefault(t *testing.T) {
 	sqlDB, api, svc := resolverDB(t, nil)
-	base := listingFixture(t, "openai")
-	id := saveProvider(t, api, base, "openai", "sk-test")
+	base := listingFixture(t, "openai-responses")
+	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":131072}]`)
 	if _, err := sqlDB.ExecContext(context.Background(),
 		`INSERT INTO default_model (id, model, provider_id) VALUES (1, 'glm-4.7', '`+id+`')`,
@@ -370,7 +370,7 @@ func TestResolveModelNilFollowsDefault(t *testing.T) {
 		BaseURL:             base,
 		APIKey:              "sk-test",
 		Model:               "glm-4.7",
-		ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
+		ProviderProtocol:    apitypes.ProviderProtocolOpenAIResponses,
 		ContextWindowTokens: 131072,
 	}
 	if got != want {
@@ -389,8 +389,8 @@ func TestResolveModelUnknownProviderFails(t *testing.T) {
 // A vault entry that cannot open stays a failure.
 func TestResolveModelBrokenVaultEntryFails(t *testing.T) {
 	sqlDB, api, svc := resolverDB(t, nil)
-	base := listingFixture(t, "openai")
-	id := saveProvider(t, api, base, "openai", "sk-test")
+	base := listingFixture(t, "openai-responses")
+	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":8192}]`)
 	// A corrupted envelope is not a state the API can produce: direct
 	// SQL write.
@@ -409,8 +409,8 @@ func TestResolveModelBrokenVaultEntryFails(t *testing.T) {
 // the empty key and the SDK defaults apply.
 func TestResolveModelKeylessProviderResolves(t *testing.T) {
 	_, api, svc := resolverDB(t, nil)
-	base := listingFixture(t, "openai")
-	id := saveProvider(t, api, base, "openai", "")
+	base := listingFixture(t, "openai-responses")
+	id := saveProvider(t, api, base, "openai-responses", "")
 	// A declared window keeps resolution local: no listing fetch.
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":8192}]`)
 	got, err := svc.ResolveModel(context.Background(),

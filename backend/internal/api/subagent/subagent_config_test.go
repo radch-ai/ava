@@ -376,7 +376,7 @@ func seedConfigProvider(t *testing.T, queries *db.Queries, id string) {
 	t.Helper()
 	if err := queries.CreateProvider(t.Context(), db.CreateProviderParams{
 		ID: id, Name: "OpenAI", BaseUrl: "https://api.openai.com",
-		Protocol: "openai", Models: "[]",
+		Protocol: "openai-responses", Models: "[]",
 	}); err != nil {
 		t.Fatalf("seed provider %q: %v", id, err)
 	}

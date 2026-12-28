@@ -36,7 +36,7 @@ func newTestRecorder(journal LifecycleJournal) *runRecorder {
 		journal: journal,
 	}
 	return newRunRecorder(laneRunSink{lane: lane}, "run-1", context.Background(),
-		lane.scrubCopy, lane.scrubArguments, lane.hasSecret, apitypes.ProviderProtocolOpenAI,
+		lane.scrubCopy, lane.scrubArguments, lane.hasSecret, apitypes.ProviderProtocolOpenAIResponses,
 		lane.logger, lane.state.agentID)
 }
 

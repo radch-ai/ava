@@ -42,7 +42,7 @@ func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store,
 		protocol, ok := parseProviderProtocol(req.Protocol)
 		if !ok {
 			return api.WriteError(w, http.StatusBadRequest,
-				"protocol must be openai or anthropic")
+				"protocol must be openai-responses or anthropic")
 		}
 
 		// The saved value is the SDK base URL: the one candidate is

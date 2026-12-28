@@ -38,7 +38,7 @@ func (f *failThenQuick) resolve(ctx context.Context, entry *apitypes.ModelEntry)
 func TestPausedPendingWorkStaysIntact(t *testing.T) {
 	b := newStackBackend(t)
 	d := stackLLM(t, modeldouble.Say("resumed"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	r := &failThenQuick{runs: b.runs}
 
 	mgr := llmLaneManager(t, b, d, r.resolve)
@@ -124,9 +124,9 @@ func TestEmptyQueueFailureKeepsHoldClearAndStateSurvivesEviction(t *testing.T) {
 func TestStopInterruptsAndHoldsQueue(t *testing.T) {
 	b := newStackBackend(t)
 	parked := stackLLM(t, modeldouble.Held("never", "slow "))
-	parkedEntry := registerLLM(t, b, parked, apitypes.ProviderProtocolOpenAI, "sk-test")
+	parkedEntry := registerLLM(t, b, parked, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	quick := stackLLM(t, modeldouble.Say("quick answer"))
-	quickEntry := registerLLM(t, b, quick, apitypes.ProviderProtocolOpenAI, "sk-test")
+	quickEntry := registerLLM(t, b, quick, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	var quickHits atomic.Int32
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {

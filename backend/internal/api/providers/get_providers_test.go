@@ -96,9 +96,9 @@ func TestGetProvidersListsRows(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	sess := keylessProbe(t)
 	api := providerAPI(t, sqlDB)
-	first := saveProvider(t, api, sess.URL(), "openai", "OpenRouter", "k")
+	first := saveProvider(t, api, sess.URL(), "openai-responses", "OpenRouter", "k")
 	nextMillisecond(t)
-	second := saveProvider(t, api, sess.URL(), "openai", "Mistral", "")
+	second := saveProvider(t, api, sess.URL(), "openai-responses", "Mistral", "")
 	for _, patch := range []struct{ id, models string }{
 		{first, `{"models":[{"id":"or/m1"}]}`},
 		{second, `{"models":[{"id":"mistral/m1","contextWindow":32000}]}`},
@@ -112,8 +112,8 @@ func TestGetProvidersListsRows(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	want := `{"providers":[` +
-		`{"id":"` + first + `","name":"OpenRouter","baseUrl":"` + sess.URL() + `","protocol":"openai","hasKey":true,"models":[{"id":"or/m1"}]},` +
-		`{"id":"` + second + `","name":"Mistral","baseUrl":"` + sess.URL() + `","protocol":"openai","hasKey":false,"models":[{"id":"mistral/m1","contextWindow":32000}]}]}` + "\n"
+		`{"id":"` + first + `","name":"OpenRouter","baseUrl":"` + sess.URL() + `","protocol":"openai-responses","hasKey":true,"models":[{"id":"or/m1"}]},` +
+		`{"id":"` + second + `","name":"Mistral","baseUrl":"` + sess.URL() + `","protocol":"openai-responses","hasKey":false,"models":[{"id":"mistral/m1","contextWindow":32000}]}]}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body = %s\nwant %s", got, want)
 	}

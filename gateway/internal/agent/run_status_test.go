@@ -20,7 +20,7 @@ import (
 func TestRunBroadcastsWorkingTransitions(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("working done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -51,7 +51,7 @@ func TestRunBroadcastsWorkingTransitions(t *testing.T) {
 func TestWorkerExitLowersLane(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)

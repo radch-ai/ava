@@ -85,7 +85,7 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 		t.Run(text, func(t *testing.T) {
 			b := contextStack(t, "agent-cmd")
 			d := stackLLM(t)
-			registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+			registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 			sqlDB := b.sqlDB
 			mgr := commandManager(t, b.runs, d, nil)
 
@@ -172,7 +172,7 @@ func TestCommandBypassesModelResolution(t *testing.T) {
 func TestCommandQueuedBehindPrompt(t *testing.T) {
 	b := contextStack(t, "agent-cmdq")
 	d := stackLLM(t, modeldouble.Held("mid", "par ", "tial"), modeldouble.Say("par tial"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	mgr := commandManager(t, b.runs, d, nil)
 
@@ -217,7 +217,7 @@ func TestCommandSendNowPromotion(t *testing.T) {
 			modeldouble.Text("tial"),
 			modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15})),
 		modeldouble.Say("par tial"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	mgr := commandManager(t, b.runs, d, nil)
 
@@ -250,7 +250,7 @@ func TestCommandSendNowPromotion(t *testing.T) {
 func TestCommandFailureReportsAndKeepsQueueMoving(t *testing.T) {
 	b := contextStack(t, "agent-cmdf")
 	d := stackLLM(t, modeldouble.Say("answer B"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	failing := func(context.Context, string, string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 		return nil, nil, errSink

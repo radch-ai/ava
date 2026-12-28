@@ -130,7 +130,7 @@ var wireFixtureSeq atomic.Int64
 // double.
 func listingEndpoint(t *testing.T) string {
 	t.Helper()
-	base, _ := wireServer(t, apitypes.ProviderProtocolOpenAI, 0, "")
+	base, _ := wireServer(t, apitypes.ProviderProtocolOpenAIResponses, 0, "")
 	return base
 }
 

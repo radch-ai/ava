@@ -45,7 +45,7 @@ func newTestManager(t *testing.T, dataDir string) (*Manager, *vault.Store) {
 	})
 	m := New(sqlDB, db.New(sqlDB), store, dataDir, zerolog.Nop(),
 		func(context.Context, *apitypes.ModelEntry) (ModelConfig, error) {
-			return ModelConfig{BaseURL: "https://llm.example/v1", APIKey: "sk-llm", Model: "glm-4.7"}, nil
+			return ModelConfig{BaseURL: "https://llm.example/v1", APIKey: "sk-llm", Model: "glm-4.7", Protocol: apitypes.ProviderProtocolOpenAIResponses}, nil
 		}, sup)
 	// Registered after testdb.Open registered its close, so LIFO runs
 	// it before the database closes: a t.Fatal mid-test must not leak

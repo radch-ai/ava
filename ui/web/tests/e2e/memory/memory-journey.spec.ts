@@ -296,6 +296,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 		expect(child.llmBaseUrlOk).toBe(true)
 		expect(child.llmModelOk).toBe(true)
 		expect(child.llmKeyOk).toBe(true)
+		expect(child.llmProviderOk).toBe(true)
 		expect(child.dbUrlOk).toBe(true)
 		expect(child.secretsAbsent).toBe(true)
 	}
@@ -500,7 +501,9 @@ test('C3: Update installs the genuine 1.3.0 environment and prunes the old one',
 	expect(updated.lockHolders).toBe(1)
 	expect(runtimePids(updated)).not.toEqual(old)
 	expect(
-		updated.entries.every((entry) => entry.llmKeyOk && entry.secretsAbsent)
+		updated.entries.every(
+			(entry) => entry.llmKeyOk && entry.llmProviderOk && entry.secretsAbsent
+		)
 	).toBe(true)
 })
 

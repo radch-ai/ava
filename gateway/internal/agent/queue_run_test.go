@@ -24,7 +24,7 @@ import (
 func TestClaimHidesEntryAndStartedPrecedesFirstChunk(t *testing.T) {
 	b := newStackBackend(t)
 	d := stackLLM(t, modeldouble.Say("quick answer"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -60,11 +60,11 @@ func TestClaimHidesEntryAndStartedPrecedesFirstChunk(t *testing.T) {
 func TestSendNowInterruptsActiveAndRunsSelectedNext(t *testing.T) {
 	b := newStackBackend(t)
 	parked := stackLLM(t, modeldouble.Held("never", "slow "))
-	parkedEntry := registerLLM(t, b, parked, apitypes.ProviderProtocolOpenAI, "sk-test")
+	parkedEntry := registerLLM(t, b, parked, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	quick := stackLLM(t,
 		modeldouble.Say("quick answer"),
 		modeldouble.Say("quick answer"))
-	quickEntry := registerLLM(t, b, quick, apitypes.ProviderProtocolOpenAI, "sk-test")
+	quickEntry := registerLLM(t, b, quick, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	var quickHits atomic.Int32
 	resolve := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {

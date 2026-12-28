@@ -17,7 +17,7 @@ func TestRetryableProviderFailureIsRetriedOnce(t *testing.T) {
 	p := agent.SSEServer(t, agent.OpenAITextStream("resp-2", "final_answer", "the answer"))
 	p.FailNext(1, http.StatusInternalServerError, `{"error":{"message":"overloaded"}}`)
 	b := newStackBackend(t)
-	entry := registerAt(t, b, p.URL(), apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerAt(t, b, p.URL(), apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 	c, sc := wsPair(t)

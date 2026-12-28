@@ -116,7 +116,7 @@ func TestChildSettlementStartsOnlyUnreadJoinedRequests(t *testing.T) {
 		ctx := context.Background()
 		d := modeldouble.New(modeldouble.Say("child answer"))
 		modelCfg := backend.ResolvedModel{
-			ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+			ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 			BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
 		}
 		bridge, err := d.Factory()(ctx, modelCfg)
@@ -183,7 +183,7 @@ func TestRuntimeChildResultCarriesSubagentIdentity(t *testing.T) {
 	ctx := context.Background()
 	d := modeldouble.New(modeldouble.Say("child answer"))
 	modelCfg := backend.ResolvedModel{
-		ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+		ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 		BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
 	}
 	bridge, err := d.Factory()(ctx, modelCfg)
@@ -220,7 +220,7 @@ func TestTerminalEndWriteFailureSettlesInterrupted(t *testing.T) {
 	ctx := context.Background()
 	d := modeldouble.New(modeldouble.Say("child answer"))
 	modelCfg := backend.ResolvedModel{
-		ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+		ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 		BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
 	}
 	bridge, err := d.Factory()(ctx, modelCfg)

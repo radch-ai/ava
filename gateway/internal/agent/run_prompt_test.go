@@ -37,7 +37,7 @@ func TestRunLeadsModelCallWithPersona(t *testing.T) {
 	}
 	d := stackLLM(t, modeldouble.Say("hello from the model"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{GetAgentConfig: fixedConfig(cfg)})
 
 	c, sc := wsPair(t)
@@ -60,7 +60,7 @@ func TestRunLeadsModelCallWithPersona(t *testing.T) {
 func TestRunConfigFetchFailureStillAnswers(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("still answering"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		GetAgentConfig: func(ctx context.Context, agentID string) (*apitypes.AgentConfig, error) {
 			return nil, errors.New("db down")
@@ -138,7 +138,7 @@ func TestRunCarriesMcpServersSectionOnce(t *testing.T) {
 	}}
 	d := stackLLM(t, modeldouble.Say("hi"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		GetAgentConfig: fixedConfig(cfg),
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {

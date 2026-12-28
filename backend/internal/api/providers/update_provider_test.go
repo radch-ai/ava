@@ -29,7 +29,7 @@ func TestUpdateProviderPatchKeepsAbsentFields(t *testing.T) {
 	if patch.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", patch.Code)
 	}
-	want := `{"id":"` + id + `","name":"Mistral Pro","baseUrl":"` + url + `","protocol":"openai","hasKey":false,"models":[]}`
+	want := `{"id":"` + id + `","name":"Mistral Pro","baseUrl":"` + url + `","protocol":"openai-responses","hasKey":false,"models":[]}`
 	if got := body(patch); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -56,19 +56,19 @@ func TestUpdateProviderProtocol(t *testing.T) {
 	// protocol: the patch moves the base URL to the OpenAI session too.
 	openaiURL := listOnlyBase(t)
 	patch = do(t, sqlDB, http.MethodPatch, "/providers/"+id,
-		`{"protocol":"openai","baseUrl":"`+openaiURL+`"}`)
+		`{"protocol":"openai-responses","baseUrl":"`+openaiURL+`"}`)
 	if patch.Code != http.StatusOK {
 		t.Fatalf("protocol patch status = %d, want 200", patch.Code)
 	}
-	if want := `"protocol":"openai"`; !containsStr(body(patch), want) {
+	if want := `"protocol":"openai-responses"`; !containsStr(body(patch), want) {
 		t.Errorf("protocol body = %s, want %s", body(patch), want)
 	}
 	var protocol string
 	if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
 		t.Fatalf("read protocol: %v", err)
 	}
-	if protocol != "openai" {
-		t.Errorf("stored protocol = %q, want openai", protocol)
+	if protocol != "openai-responses" {
+		t.Errorf("stored protocol = %q, want openai-responses", protocol)
 	}
 
 	// An explicit empty protocol is not "absent": it must not fall
@@ -78,29 +78,31 @@ func TestUpdateProviderProtocol(t *testing.T) {
 		if patch.Code != http.StatusBadRequest {
 			t.Fatalf("empty protocol %s status = %d, want 400", raw, patch.Code)
 		}
-		if got, want := body(patch), `{"message":"protocol must be openai or anthropic"}`; got != want {
+		if got, want := body(patch), `{"message":"protocol must be openai-responses or anthropic"}`; got != want {
 			t.Errorf("empty protocol body = %s, want %s", got, want)
 		}
 		if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
 			t.Fatalf("read protocol: %v", err)
 		}
-		if protocol != "openai" {
-			t.Errorf("stored protocol after empty patch = %q, want openai (unchanged)", protocol)
+		if protocol != "openai-responses" {
+			t.Errorf("stored protocol after empty patch = %q, want openai-responses (unchanged)", protocol)
 		}
 	}
 
-	patch = do(t, sqlDB, http.MethodPatch, "/providers/"+id, `{"protocol":"bogus"}`)
-	if patch.Code != http.StatusBadRequest {
-		t.Fatalf("bogus status = %d, want 400", patch.Code)
-	}
-	if got, want := body(patch), `{"message":"protocol must be openai or anthropic"}`; got != want {
-		t.Errorf("bogus body = %s, want %s", got, want)
-	}
-	if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
-		t.Fatalf("read protocol: %v", err)
-	}
-	if protocol != "openai" {
-		t.Errorf("stored protocol after rejection = %q, want openai (nothing saved)", protocol)
+	for _, rejected := range []string{"bogus", "openai"} {
+		patch = do(t, sqlDB, http.MethodPatch, "/providers/"+id, `{"protocol":"`+rejected+`"}`)
+		if patch.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", rejected, patch.Code)
+		}
+		if got, want := body(patch), `{"message":"protocol must be openai-responses or anthropic"}`; got != want {
+			t.Errorf("%s body = %s, want %s", rejected, got, want)
+		}
+		if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
+			t.Fatalf("read protocol: %v", err)
+		}
+		if protocol != "openai-responses" {
+			t.Errorf("stored protocol after %s rejection = %q, want openai-responses (nothing saved)", rejected, protocol)
+		}
 	}
 }
 
@@ -118,7 +120,7 @@ func TestUpdateProviderModelsReplace(t *testing.T) {
 	if patch.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", patch.Code)
 	}
-	want := `{"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","protocol":"openai","hasKey":false,"models":[{"id":"f/m1"},{"id":"f/m2"}]}`
+	want := `{"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","protocol":"openai-responses","hasKey":false,"models":[{"id":"f/m1"},{"id":"f/m2"}]}`
 	if got := body(patch); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -338,7 +340,7 @@ func TestUpdateProviderProbe(t *testing.T) {
 	}
 	// Nothing saved: the stored key survives.
 	rec = do(t, sqlDB, http.MethodGet, "/providers", "")
-	if want := `"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","protocol":"openai","hasKey":true`; !containsStr(body(rec), want) {
+	if want := `"id":"` + id + `","name":"Fake","baseUrl":"` + url + `","protocol":"openai-responses","hasKey":true`; !containsStr(body(rec), want) {
 		t.Errorf("rejected key was saved: %s", body(rec))
 	}
 
@@ -595,8 +597,8 @@ func TestUpdateProviderProtocolFlipProbesExistingCustom(t *testing.T) {
 	if err := sqlDB.QueryRow(`SELECT protocol FROM providers WHERE id = ?`, id).Scan(&protocol); err != nil {
 		t.Fatalf("read protocol: %v", err)
 	}
-	if protocol != "openai" {
-		t.Errorf("stored protocol = %q, want openai (rejected patch changed nothing)", protocol)
+	if protocol != "openai-responses" {
+		t.Errorf("stored protocol = %q, want openai-responses (rejected patch changed nothing)", protocol)
 	}
 }
 

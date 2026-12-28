@@ -32,7 +32,7 @@ func toolTurnOnMock(t *testing.T, echo *fakeTool, replies ...modeldouble.Reply) 
 	t.Helper()
 	d := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 	return mgr, b.sqlDB, entry
 }
@@ -235,7 +235,7 @@ func TestToolFailureIsOneStringEverywhere(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -297,7 +297,7 @@ func TestToolFailureWithPartialResultReadsTheError(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -320,7 +320,7 @@ func TestToolPanicIsAResult(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -370,7 +370,7 @@ func TestToolPanicCauseIsOneLineAndBounded(t *testing.T) {
 				modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 				modeldouble.Say("recovered"))
 			b := newStackBackend(t)
-			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 			c, sc := wsPair(t)
@@ -422,7 +422,7 @@ func TestUnknownToolCallIsAResult(t *testing.T) {
 				modeldouble.ToolCall("call-1", tc.tool, `{"query":"otters"}`),
 				modeldouble.Say("recovered"))
 			b := newStackBackend(t)
-			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 			c, sc := wsPair(t)
@@ -465,7 +465,7 @@ func TestParallelBatchDeliversEveryResult(t *testing.T) {
 			modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15})),
 		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo, weather)})
 
 	c, sc := wsPair(t)
@@ -495,7 +495,7 @@ func TestStopDuringFailingCallSettlesStopped(t *testing.T) {
 	d := stackLLM(t,
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)

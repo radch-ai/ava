@@ -154,7 +154,7 @@ func TestSeedProvidersKeyedAndKeyless(t *testing.T) {
 		t.Fatalf("providers = %+v, want Dev (OpenAI) and Dev (Anthropic)", rows)
 	}
 	if row := rows[0]; row.ID == "" || row.Name != "Dev (OpenAI)" || !row.HasKey ||
-		row.Protocol != apitypes.ProviderProtocolOpenAI ||
+		row.Protocol != apitypes.ProviderProtocolOpenAIResponses ||
 		!slices.Equal(providerModels(t, api, row.ID), []string{"seed-model"}) {
 		t.Errorf("row = %+v, want keyed Dev (OpenAI) openai listing seed-model", row)
 	}

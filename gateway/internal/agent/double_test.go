@@ -159,13 +159,13 @@ func listingEndpoint(t *testing.T, protocol apitypes.ProviderProtocol, models ..
 // 8192 context window and the given replies.
 func stackLLM(t *testing.T, replies ...modeldouble.Reply) *double {
 	t.Helper()
-	return newDouble(t, apitypes.ProviderProtocolOpenAI, []listingModel{{ID: "test-model", Context: 8192}}, replies...)
+	return newDouble(t, apitypes.ProviderProtocolOpenAIResponses, []listingModel{{ID: "test-model", Context: 8192}}, replies...)
 }
 
 // windowedLLM is stackLLM with an explicit context window.
 func windowedLLM(t *testing.T, window int, replies ...modeldouble.Reply) *double {
 	t.Helper()
-	return newDouble(t, apitypes.ProviderProtocolOpenAI, []listingModel{{ID: "test-model", Context: window}}, replies...)
+	return newDouble(t, apitypes.ProviderProtocolOpenAIResponses, []listingModel{{ID: "test-model", Context: window}}, replies...)
 }
 
 // anthropicLLM starts one Messages-protocol fixture listing test-model
@@ -313,7 +313,7 @@ func toolResultText(r *schema.FunctionToolResult) string {
 func TestLaneBuildsModelThroughFactory(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("through the seam"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-seam")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-seam")
 	mgr := llmManager(t, b, d, nil)
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-seam", "conn-1", sc, "hello", &entry, "")
@@ -324,5 +324,5 @@ func TestLaneBuildsModelThroughFactory(t *testing.T) {
 	require.Len(t, calls, 1)
 	require.Equal(t, "test-model", calls[0].Model.Model)
 	require.Equal(t, "sk-seam", calls[0].Model.APIKey)
-	require.Equal(t, apitypes.ProviderProtocolOpenAI, calls[0].Model.ProviderProtocol)
+	require.Equal(t, apitypes.ProviderProtocolOpenAIResponses, calls[0].Model.ProviderProtocol)
 }

@@ -63,7 +63,7 @@ func TestStackOperationURLRegistration(t *testing.T) {
 	openai := stackLLM(t, modeldouble.Say("openai answer"))
 	claude := anthropicLLM(t, modeldouble.Say("anthropic answer"))
 	b := newStackBackend(t)
-	openaiEntry := registerAt(t, b, openai.url+"/responses", apitypes.ProviderProtocolOpenAI, "sk-openai")
+	openaiEntry := registerAt(t, b, openai.url+"/responses", apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
 	anthropicEntry := registerAt(t, b, claude.url+"/v1/messages", apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
@@ -103,7 +103,7 @@ func TestStackInterruptedCallReplayBothProtocols(t *testing.T) {
 	}{
 		{
 			name:     "openai",
-			protocol: apitypes.ProviderProtocolOpenAI,
+			protocol: apitypes.ProviderProtocolOpenAIResponses,
 			fixture:  func(t *testing.T) *double { return stackLLM(t, modeldouble.Say("after")) },
 		},
 		{
@@ -272,7 +272,7 @@ func TestStackCompactChecksProtocolBeforeNoOp(t *testing.T) {
 	claude := anthropicLLM(t)
 	b := contextStack(t, "agent-cnoop")
 	seedBoundSummaryThread(t, b.sqlDB, "agent-cnoop")
-	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
 	anthropicEntry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
@@ -301,8 +301,8 @@ func TestStackCompactChecksProtocolBeforeNoOp(t *testing.T) {
 }
 
 // seedBoundSummaryThread turns the agent's initial thread into a
-// compact-kind one bound to openai, whose only row is the seeded
-// summary.
+// compact-kind one bound to openai-responses, whose only row is the
+// seeded summary.
 func seedBoundSummaryThread(t *testing.T, sqlDB *sql.DB, agentID string) {
 	t.Helper()
 	threadID := agentID + "-t1"
@@ -312,7 +312,7 @@ func seedBoundSummaryThread(t *testing.T, sqlDB *sql.DB, agentID string) {
 			return err
 		}
 		if _, err := tx.Exec(
-			`UPDATE threads SET kind = 'compact', provider_protocol = 'openai' WHERE id = ? AND agent_id = ?`,
+			`UPDATE threads SET kind = 'compact', provider_protocol = 'openai-responses' WHERE id = ? AND agent_id = ?`,
 			threadID, agentID); err != nil {
 			_ = tx.Rollback()
 			return err
@@ -389,7 +389,7 @@ func TestStackEscapedToolArgumentScrub(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", escaped),
 		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"}),
 	})
@@ -445,7 +445,7 @@ func TestStackEscapedProviderKeyScrubsFromToolArguments(t *testing.T) {
 			`{"q":"tenant-custom\u003ckey\u003e\u00261"}`),
 		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, key)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, key)
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"}),
 	})

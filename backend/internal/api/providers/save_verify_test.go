@@ -14,7 +14,7 @@ func TestVerifySaveListingRejectionBlocksBeforePrompt(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		base, requests := probeServer(t, probeServerOpts{key: "k-1", listingStatus: status})
 
-		err := verifySave(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil, nil)
+		err := verifySave(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "key missing or invalid") {
 			t.Errorf("listing %d: verifySave = %v, want key-missing-or-invalid failure", status, err)
 		}
@@ -27,7 +27,7 @@ func TestVerifySaveListingRejectionBlocksBeforePrompt(t *testing.T) {
 func TestVerifySaveProbesWithFirstLiveModel(t *testing.T) {
 	base, requests := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"z"},{"id":"a"}]}`})
 
-	if err := verifySave(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil, nil); err != nil {
+	if err := verifySave(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, nil, nil); err != nil {
 		t.Fatalf("verifySave: %v", err)
 	}
 	sent := posts(*requests)
@@ -39,7 +39,7 @@ func TestVerifySaveProbesWithFirstLiveModel(t *testing.T) {
 func TestVerifySaveProbesWithCatalogModelOn404(t *testing.T) {
 	base, requests := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
 
-	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI,
+	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses,
 		providerIndex(base+"/v1", "c2", "c1"), nil); err != nil {
 		t.Fatalf("verifySave: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestVerifySaveProbesWithFirstCustomWhenNoSystemModels(t *testing.T) {
 	base, requests := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
 	custom := []apitypes.ProviderModel{{ID: "u2"}, {ID: "u1"}}
 
-	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI, nil, custom); err != nil {
+	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses, nil, custom); err != nil {
 		t.Fatalf("verifySave: %v", err)
 	}
 	sent := posts(*requests)
@@ -68,7 +68,7 @@ func TestVerifySaveNoModelMeansNoProbe(t *testing.T) {
 		probe:         func(string) int { return http.StatusInternalServerError },
 	})
 
-	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI, nil, nil); err != nil {
+	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses, nil, nil); err != nil {
 		t.Fatalf("verifySave with no model = %v, want nil (saves as is)", err)
 	}
 	if sent := posts(*requests); len(sent) != 0 {
@@ -82,7 +82,7 @@ func TestVerifySaveErrorBodyListingIsNotABlock(t *testing.T) {
 	})
 
 	custom := []apitypes.ProviderModel{{ID: "u1"}}
-	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI, nil, custom); err != nil {
+	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses, nil, custom); err != nil {
 		t.Fatalf("verifySave with a 2xx error-body listing = %v, want nil", err)
 	}
 	sent := posts(*requests)
@@ -92,7 +92,7 @@ func TestVerifySaveErrorBodyListingIsNotABlock(t *testing.T) {
 }
 
 func TestVerifySaveUnreachableBlocks(t *testing.T) {
-	err := verifySave(t.Context(), "http://127.0.0.1:1/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil, nil)
+	err := verifySave(t.Context(), "http://127.0.0.1:1/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "could not reach") {
 		t.Fatalf("unreachable verifySave = %v, want could-not-reach failure", err)
 	}
@@ -104,7 +104,7 @@ func TestVerifySaveProbeFailureCarriesModel(t *testing.T) {
 		probe:   func(string) int { return http.StatusNotFound },
 	})
 
-	err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI, nil, nil)
+	err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses, nil, nil)
 	if err == nil {
 		t.Fatal("verifySave with a rejected probe = nil, want failure")
 	}
@@ -119,7 +119,7 @@ func TestVerifySaveProbeFailureCarriesModel(t *testing.T) {
 // the save path decides the block rule from one listing read.
 func TestResolveModelsReturnsTheLiveError(t *testing.T) {
 	base, _ := probeServer(t, probeServerOpts{key: "k-1", listingStatus: http.StatusUnauthorized})
-	models, source, err := resolveModels(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	models, source, err := resolveModels(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, nil)
 	if listingStatus(err) != http.StatusUnauthorized {
 		t.Fatalf("listingStatus(err) = %d, want 401 (err %v)", listingStatus(err), err)
 	}
@@ -128,7 +128,7 @@ func TestResolveModelsReturnsTheLiveError(t *testing.T) {
 	}
 
 	base, _ = probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
-	models, source, err = resolveModels(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI,
+	models, source, err = resolveModels(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses,
 		providerIndex(base+"/v1", "c1"))
 	if listingStatus(err) != http.StatusNotFound {
 		t.Fatalf("listingStatus(err) = %d, want 404 (err %v)", listingStatus(err), err)
@@ -143,7 +143,7 @@ func TestResolveModelsReturnsTheLiveError(t *testing.T) {
 func TestVerifySaveMakesOneListingRequest(t *testing.T) {
 	base, requests := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"m1"}]}`})
 	for range 2 {
-		if err := verifySave(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil, nil); err != nil {
+		if err := verifySave(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, nil, nil); err != nil {
 			t.Fatalf("verifySave: %v", err)
 		}
 	}

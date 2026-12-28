@@ -20,7 +20,7 @@ import (
 func TestTextAnswerStreamsDeltasInOrder(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("par ", "tial", " answer"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 	c, sc := wsPair(t)
@@ -66,7 +66,7 @@ func TestStoredPayloadCarriesScrubbedCopies(t *testing.T) {
 		),
 		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"})})
 
 	c, sc := wsPair(t)

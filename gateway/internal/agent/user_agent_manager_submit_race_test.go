@@ -67,7 +67,7 @@ func registerRaceProvider(t *testing.T, api http.Handler, baseURL string) apityp
 	t.Helper()
 	body, err := json.Marshal(apitypes.CreateProviderRequest{
 		Name: "race-fixture", BaseURL: baseURL,
-		Protocol: string(apitypes.ProviderProtocolOpenAI), APIKey: "sk-test",
+		Protocol: string(apitypes.ProviderProtocolOpenAIResponses), APIKey: "sk-test",
 	})
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()

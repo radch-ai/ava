@@ -480,7 +480,7 @@ func registerGatewayProvider(t *testing.T, api http.Handler, baseURL string) api
 	body, err := json.Marshal(apitypes.CreateProviderRequest{
 		Name:     "gateway-stack-openai",
 		BaseURL:  baseURL,
-		Protocol: string(apitypes.ProviderProtocolOpenAI),
+		Protocol: string(apitypes.ProviderProtocolOpenAIResponses),
 		APIKey:   "sk-test",
 	})
 	if err != nil {

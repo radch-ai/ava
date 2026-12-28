@@ -2,12 +2,14 @@ package apitypes
 
 // ProviderProtocol is the wire protocol a provider speaks. It is
 // stored on the row and selects both the SDK listing probe and the
-// native Eino bridge a model call builds.
+// native Eino bridge a model call builds. The Responses value is also
+// Hindsight's own provider name, so the Memory runtime is configured
+// from it.
 type ProviderProtocol string
 
 const (
-	ProviderProtocolOpenAI    ProviderProtocol = "openai"
-	ProviderProtocolAnthropic ProviderProtocol = "anthropic"
+	ProviderProtocolOpenAIResponses ProviderProtocol = "openai-responses"
+	ProviderProtocolAnthropic       ProviderProtocol = "anthropic"
 )
 
 // Provider is one catalog connection: display name, base URL and

@@ -404,7 +404,7 @@ function devSeeds(): DevSeeds {
 	}
 	if (missing.length > 0) {
 		const note =
-			"the OpenAI endpoint must answer `POST /responses` (Ava's probe) and `POST /chat/completions` (Hindsight's startup call)"
+			"the OpenAI endpoint must answer POST /responses (Ava's probe and Hindsight's startup call)"
 		fail(
 			`AVA_DEV_* must all be set (see .env.example): ${missing.join(', ')}\n[memory-acceptance] ${note}`
 		)
@@ -416,7 +416,7 @@ function devSeeds(): DevSeeds {
 function pickOpenAIModel(seeds: DevSeeds, listed: string[]): string {
 	const model = seeds.model || listed[0]
 	if (!listed.includes(model)) {
-		fail(
+		throw new Error(
 			`AVA_DEV_OPENAI_MODEL=${model} is not listed by "${DEV_OPENAI_PROVIDER}"`
 		)
 	}
@@ -532,6 +532,7 @@ async function main(): Promise<number> {
 		// Filled from the seeded "Dev (OpenAI)" row once ava is up.
 		llmBaseUrl: '',
 		llmModel: '',
+		llmProvider: '',
 		llmApiKey: seeds.openai.apiKey === 'xxx' ? '' : seeds.openai.apiKey
 	}
 
@@ -592,6 +593,7 @@ async function main(): Promise<number> {
 					llm: {
 						baseUrl: childExpectations.llmBaseUrl,
 						model: childExpectations.llmModel,
+						provider: childExpectations.llmProvider,
 						apiKey:
 							seeds.openai.apiKey === 'xxx' ? undefined : seeds.openai.apiKey
 					},
@@ -708,11 +710,16 @@ async function main(): Promise<number> {
 		owner.registerPort(ports.backend, 'ava backend')
 
 		const { providers } = await authedJSON<{
-			providers: { id: string; name: string; baseUrl: string }[]
+			providers: { id: string; name: string; baseUrl: string; protocol: string }[]
 		}>(backendOrigin, creds.uiToken, '/api/providers')
 		const devOpenAI = providers.find((row) => row.name === DEV_OPENAI_PROVIDER)
 		if (!devOpenAI) {
 			throw new Error(`"${DEV_OPENAI_PROVIDER}" was not seeded by the dev boot`)
+		}
+		if (devOpenAI.protocol !== 'openai-responses') {
+			throw new Error(
+				`"${DEV_OPENAI_PROVIDER}" seeded with protocol ${devOpenAI.protocol}, want openai-responses`
+			)
 		}
 		const { systemModels } = await authedJSON<{ systemModels: string[] }>(
 			backendOrigin,
@@ -721,6 +728,7 @@ async function main(): Promise<number> {
 		)
 		childExpectations.llmBaseUrl = devOpenAI.baseUrl
 		childExpectations.llmModel = pickOpenAIModel(seeds, systemModels)
+		childExpectations.llmProvider = devOpenAI.protocol
 		console.log(
 			`[memory-acceptance] "${DEV_OPENAI_PROVIDER}" seeded at ${devOpenAI.baseUrl}, model ${childExpectations.llmModel}`
 		)

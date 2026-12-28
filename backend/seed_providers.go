@@ -36,7 +36,7 @@ func SeedDevProviders(ctx context.Context, api http.Handler, logger zerolog.Logg
 		name, urlVar, keyVar string
 		protocol             apitypes.ProviderProtocol
 	}{
-		{"Dev (OpenAI)", "AVA_DEV_OPENAI_BASE_URL", "AVA_DEV_OPENAI_API_KEY", apitypes.ProviderProtocolOpenAI},
+		{"Dev (OpenAI)", "AVA_DEV_OPENAI_BASE_URL", "AVA_DEV_OPENAI_API_KEY", apitypes.ProviderProtocolOpenAIResponses},
 		{"Dev (Anthropic)", "AVA_DEV_ANTHROPIC_BASE_URL", "AVA_DEV_ANTHROPIC_API_KEY", apitypes.ProviderProtocolAnthropic},
 	} {
 		baseURL := utils.GetEnvRequired(p.urlVar, logger)

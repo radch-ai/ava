@@ -73,7 +73,7 @@ func parkedSummaryStack(t *testing.T, b *stackBackend, d *double, answer, summar
 		prep = modeldouble.Held("parked")
 	}
 	d.Load(prep, modeldouble.Say(answer))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	// parked closes once the prep request has reached the double and is
 	// waiting on its gate.
@@ -116,7 +116,7 @@ func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppcompact")
 	llm := windowedLLM(t, 1500, modeldouble.Say("auto summary"), modeldouble.Say("the answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppcompact", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -179,7 +179,7 @@ func TestPrePromptCompactionFinishesBeforeRecall(t *testing.T) {
 	llm := windowedLLM(t, 1500,
 		modeldouble.Say("auto summary"),
 		modeldouble.Say("the answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-pprecall", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -261,7 +261,7 @@ func TestPrePromptShakeBelowCompactThreshold(t *testing.T) {
 	newBulk := strings.Repeat("fresh protected payload ", 200)
 	b := contextStack(t, "agent-ppshake")
 	llm := windowedLLM(t, 3000, modeldouble.Say("answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppshake", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: oldBulk},
@@ -308,7 +308,7 @@ func TestPrePromptShakeNoElidableIsSilent(t *testing.T) {
 		},
 	}
 	llm := windowedLLM(t, 3000, modeldouble.Say("answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-ppsilent", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-only", name: "fetch", result: bulk},
@@ -343,7 +343,7 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppcold")
 	llm := windowedLLM(t, 1500, modeldouble.Say("carried summary"), modeldouble.Say("the answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-ppcold", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -374,7 +374,7 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 
 	// And the next run on the fresh lane reasons over the summary.
 	fresh := windowedLLM(t, 128<<10, modeldouble.Say("cold answer"))
-	entry = registerLLM(t, b, fresh, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry = registerLLM(t, b, fresh, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	coldMgr := laneCompactManager(t, cold, fresh, nil)
 	c2, sc2 := wsPair(t)
 	next, err := admitItem(t, coldMgr, "agent-ppcold", "conn-2", sc2, "next", &entry, "")
@@ -397,7 +397,7 @@ func TestPrePromptWindowUnresolvableSkipsAutomation(t *testing.T) {
 	b := contextStack(t, "agent-ppzero")
 	var reads atomic.Int32
 	llm := windowedLLM(t, 0, modeldouble.Say("answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppzero", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
@@ -432,7 +432,7 @@ func TestPrePromptCompactFailureDegrades(t *testing.T) {
 		// A failure whose message matches no overflow shape: a plain failure.
 		modeldouble.Fail(errors.New("the summarizer exploded")),
 		modeldouble.Say("uncompacted answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-ppdegrade", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -465,7 +465,7 @@ func TestPrePromptCompactFailureDegrades(t *testing.T) {
 func TestPrePromptEmptyHistorySkipsCompact(t *testing.T) {
 	b := contextStack(t, "agent-ppempty")
 	llm := windowedLLM(t, 200, modeldouble.Say("answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	mgr := laneCompactManager(t, b.runs, llm, nil)
 	before := activeThreadID(t, sqlDB, "agent-ppempty")
@@ -495,7 +495,7 @@ func TestPrePromptEmptyHistorySkipsCompact(t *testing.T) {
 func TestPrePromptSummaryOnlyHistorySkipsCompact(t *testing.T) {
 	b := contextStack(t, "agent-ppsummary")
 	llm := windowedLLM(t, 200, modeldouble.Say("answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-ppsummary", "prior summary of earlier work")
 	mgr := laneCompactManager(t, b.runs, llm, nil)
@@ -529,7 +529,7 @@ func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-pponce")
 	llm := windowedLLM(t, 1500, modeldouble.Say("auto summary"), modeldouble.Say("the answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-pponce", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -604,7 +604,7 @@ func TestPrePromptCommandItemsExempt(t *testing.T) {
 	b := contextStack(t, "agent-ppcmd")
 	var reads atomic.Int32
 	llm := windowedLLM(t, 128<<10, modeldouble.Say("cmd summary"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppcmd", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "payload"},
@@ -641,7 +641,7 @@ func TestPrePromptStopReturnsQueuedAfterRotation(t *testing.T) {
 	llm := windowedLLM(t, 1500,
 		modeldouble.Say("auto summary"),
 		modeldouble.Say("the answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, agentID, []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -707,7 +707,7 @@ func TestPrePromptSendNowDuringPrep(t *testing.T) {
 	llm := windowedLLM(t, 128<<10,
 		modeldouble.Say("B answer"),
 		modeldouble.Say("A answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 
 	var loads atomic.Int32
@@ -780,7 +780,7 @@ func TestPrePromptSummaryCarriesUnansweredCallWithNotice(t *testing.T) {
 		modeldouble.Say("the answer"))
 	// Inserted on the empty thread, so its stamp sorts it first.
 	insertOrphanCall(t, b.sqlDB, "agent-ppnotice", "agent-ppnotice-t1", "orphan-call")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	seedConversation(t, b.sqlDB, "agent-ppnotice", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
@@ -810,7 +810,7 @@ func TestPrePromptSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 	llm := windowedLLM(t, 1500,
 		modeldouble.Say("auto summary includes "+key),
 		modeldouble.Say("the answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, key)
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, key)
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppkey", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},

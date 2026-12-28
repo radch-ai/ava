@@ -83,7 +83,7 @@ func memoryLane(t *testing.T, mem agent.MemorySeam, opts *agent.UserAgentManager
 	}
 	llm := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	if opts == nil {
 		opts = &agent.UserAgentManagerOptions{}
 	}
@@ -328,7 +328,7 @@ func TestMidLoopCompactionNeverSeesMemory(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlmemory", "prior summary")
 	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: block}}
@@ -392,7 +392,7 @@ func TestMidLoopOrdinaryCompactionNeverSeesMemory(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1", "call-2"}, 1560), // 78% + delta crosses
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-mlordmemory", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -456,7 +456,7 @@ func TestCompactCommandNeverTouchesMemory(t *testing.T) {
 	llm := windowedLLM(t, 128<<10,
 		modeldouble.Say("first answer"),
 		modeldouble.Say("summary"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	svc := b.runs
 	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: "<ava_memories>\n[]\n</ava_memories>"}}
 	hook := &journalHook{}
@@ -553,7 +553,7 @@ func TestSmallWindowOmitsMemoryFromTheWire(t *testing.T) {
 	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: block}}
 	llm := windowedLLM(t, 5, modeldouble.Say("hi"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{Memory: mem})
 	_ = runOneMemoryTurn(t, mgr, &entry)
 
@@ -614,7 +614,7 @@ func TestMemoryRetentionFollowsMidRunCompaction(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	seedSummaryOnlyThread(t, b.sqlDB, "agent-mldoc", "prior summary")
 	mem := &fakeMemory{ready: true}
 	mgr := memoryMidLoopManager(t, b.runs, llm, echo, mem)
@@ -669,7 +669,7 @@ func TestMemoryStoppedTurnRetainsNothing(t *testing.T) {
 		modeldouble.Held("first"),
 		modeldouble.Say("after interrupt"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mem := &fakeMemory{ready: true}
 	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{Memory: mem})
 	c, sc := wsPair(t)

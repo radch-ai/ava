@@ -114,7 +114,7 @@ func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
 		{"model", backend.ResolvedModel{BaseURL: "http://example.test", APIKey: "k"}, "model cannot be empty"},
 	}
 	for _, protocol := range []apitypes.ProviderProtocol{
-		apitypes.ProviderProtocolOpenAI,
+		apitypes.ProviderProtocolOpenAIResponses,
 		apitypes.ProviderProtocolAnthropic,
 	} {
 		for _, tc := range cases {
@@ -248,7 +248,7 @@ func TestRefuseRedirectsClosesBodyWithoutDraining(t *testing.T) {
 // the provider key to whatever host the answer names.
 func TestBridgeRefusesRedirects(t *testing.T) {
 	for _, protocol := range []apitypes.ProviderProtocol{
-		apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic,
+		apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic,
 	} {
 		t.Run(string(protocol), func(t *testing.T) {
 			var steals atomic.Int32

@@ -67,14 +67,12 @@ func buildProvider(ctx context.Context, queries *db.Queries, vaultStore *vault.S
 }
 
 // parseProviderProtocol maps a request spelling to the stored
-// protocol: absent means openai, anything else must name a const.
-// false means the request is invalid.
+// protocol: absent means openai-responses, anything else must name a
+// const. false means the request is invalid.
 func parseProviderProtocol(raw string) (apitypes.ProviderProtocol, bool) {
 	switch apitypes.ProviderProtocol(strings.TrimSpace(raw)) {
-	case "":
-		return apitypes.ProviderProtocolOpenAI, true
-	case apitypes.ProviderProtocolOpenAI:
-		return apitypes.ProviderProtocolOpenAI, true
+	case "", apitypes.ProviderProtocolOpenAIResponses:
+		return apitypes.ProviderProtocolOpenAIResponses, true
 	case apitypes.ProviderProtocolAnthropic:
 		return apitypes.ProviderProtocolAnthropic, true
 	}

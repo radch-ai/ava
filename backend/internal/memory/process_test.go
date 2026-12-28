@@ -9,9 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/radch-ai/ava/backend/apitypes"
 )
 
 // TestHelperHindsight is not a normal test: the supervisor starts this
@@ -65,10 +68,11 @@ func TestLocalRuntimeLifecycle(t *testing.T) {
 	script := hindsightHelperScript(t)
 
 	p, err := m.startLocal(context.Background(), runtimeSpec{
-		entrypoint: script,
-		modelURL:   "https://llm.example/v1",
-		modelID:    "glm-4.7",
-		modelKey:   "sk-runtime-test",
+		entrypoint:    script,
+		modelURL:      "https://llm.example/v1",
+		modelID:       "glm-4.7",
+		modelKey:      "sk-runtime-test",
+		modelProtocol: apitypes.ProviderProtocolOpenAIResponses,
 	})
 	if err != nil {
 		t.Fatalf("start local runtime: %v", err)
@@ -93,6 +97,68 @@ func TestLocalRuntimeLifecycle(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("runtime was not reaped")
 	}
+}
+
+// The resolved model's protocol names the Hindsight provider, and the
+// saved base URL reaches the child unchanged — prefix intact.
+func TestLocalRuntimeSpeaksTheModelsProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		protocol apitypes.ProviderProtocol
+		want     string
+	}{
+		{apitypes.ProviderProtocolOpenAIResponses, "openai-responses"},
+		{apitypes.ProviderProtocolAnthropic, "anthropic"},
+	} {
+		m, _ := newTestManager(t, t.TempDir())
+		p, err := m.startLocal(context.Background(), runtimeSpec{
+			entrypoint:    hindsightHelperScript(t),
+			modelURL:      "https://llm.example/prefix/v1",
+			modelID:       "m",
+			modelKey:      "sk-x",
+			modelProtocol: tc.protocol,
+		})
+		if err != nil {
+			t.Fatalf("start local runtime: %v", err)
+		}
+		stopped := false
+		t.Cleanup(func() {
+			if !stopped {
+				_ = stopProcess(p, context.Background())
+			}
+		})
+		env := childEnv(t, p.cmd.Process.Pid)
+		for key, want := range map[string]string{
+			"HINDSIGHT_API_LLM_PROVIDER": tc.want,
+			"HINDSIGHT_API_LLM_BASE_URL": "https://llm.example/prefix/v1",
+			"HINDSIGHT_API_LLM_MODEL":    "m",
+			"HINDSIGHT_API_LLM_API_KEY":  "sk-x",
+		} {
+			if env[key] != want {
+				t.Errorf("%s = %q, want %q", key, env[key], want)
+			}
+		}
+		if err := stopProcess(p, context.Background()); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		stopped = true
+	}
+}
+
+// childEnv reads one process's environment from /proc.
+func childEnv(t *testing.T, pid int) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
+	if err != nil {
+		t.Fatalf("read child environ: %v", err)
+	}
+	env := make(map[string]string)
+	for _, entry := range strings.Split(string(raw), "\x00") {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			env[key] = value
+		}
+	}
+	return env
 }
 
 // hindsightHelperScript writes a runtime executable that serves the

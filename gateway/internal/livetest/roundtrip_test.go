@@ -13,7 +13,7 @@ import (
 // liveProtocols lists the seeded providers in a fixed order for the
 // per-provider subtests.
 var liveProtocols = []apitypes.ProviderProtocol{
-	apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic,
+	apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic,
 }
 
 // A plain prompt streams text and completes on each provider, leaving

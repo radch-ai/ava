@@ -229,7 +229,7 @@ func eventPayload[T any](t *testing.T, ev wstypes.Event) T {
 func TestRunStreamsChunks(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("hello ", "streamed ", "world"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -269,7 +269,7 @@ func TestRunStreamsChunks(t *testing.T) {
 func TestRunBroadcastsAnswer(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("hello from the model"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -286,7 +286,7 @@ func TestRunBroadcastsAnswer(t *testing.T) {
 func TestRunResolverErrorPausesUntilEdit(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	var resolveCalls atomic.Int32
 	resolved := make(chan string, 8)
@@ -363,7 +363,7 @@ func TestRunInterruptCancelsQuery(t *testing.T) {
 		modeldouble.Held("first"), // hold the first query open
 		modeldouble.Say("after interrupt"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -408,7 +408,7 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 		modeldouble.Say("the key is "+secret),
 		modeldouble.Held("second", "the key is "+secret))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -453,7 +453,7 @@ func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
 	d := stackLLM(t, modeldouble.Say("the key is "+secret))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			// Zero tools, but the scrubber is resolved: the seam
@@ -479,7 +479,7 @@ func TestPromptRunWorksOnUnresolvedWindow(t *testing.T) {
 	// every resolution tier comes up empty and the window stays zero.
 	d := windowedLLM(t, 0, modeldouble.Say("still answering"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -562,7 +562,7 @@ func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 func TestStreamCoalescesFastChunks(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("a", "b", "c", "d", "e"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -602,7 +602,7 @@ func TestStreamCoalescesFastChunks(t *testing.T) {
 func TestInterruptMidStreamSettlesPartial(t *testing.T) {
 	d := stackLLM(t, modeldouble.Held("mid", "partial ", "answer"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -675,8 +675,8 @@ func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
 	held := stackLLM(t, modeldouble.Held("held"))
 	fast := stackLLM(t, modeldouble.Say("quick reply"))
 	b := newStackBackend(t)
-	heldEntry := registerLLM(t, b, held, apitypes.ProviderProtocolOpenAI, "sk-test")
-	fastEntry := registerLLM(t, b, fast, apitypes.ProviderProtocolOpenAI, "sk-test")
+	heldEntry := registerLLM(t, b, held, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	fastEntry := registerLLM(t, b, fast, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: providerRoute(held, map[string]*double{fastEntry.ProviderID: fast}),
 	})
@@ -722,7 +722,7 @@ func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
 func TestRunSurvivesSubmittingConnectionLoss(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("survivor"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -805,7 +805,7 @@ var errJournalWrite = errors.New("journal write unavailable")
 func TestQueuedPromptsRunOnePerRun(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("same reply"), modeldouble.Say("same reply"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -847,7 +847,7 @@ func TestQueuedPromptsRunOnePerRun(t *testing.T) {
 func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("ordered"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	// Park the answer row's journal write: the terminal event and the
 	// row are one transaction, so while the write is parked neither
@@ -956,7 +956,7 @@ func TestRunErrorPersistsBeforeEvent(t *testing.T) {
 	// never outruns it.
 	d := stackLLM(t, modeldouble.Fail(errors.New("overloaded")))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	journal := &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}
 	parked := &parkedFinish{
@@ -1024,7 +1024,7 @@ func TestRunErrorSinkFailureStaysTransient(t *testing.T) {
 	// transient — the user row stands and the item waits for recovery.
 	d := stackLLM(t, modeldouble.Fail(errors.New("overloaded")))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	hook := &journalHook{LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}}
 	hook.finishItem = func(ctx context.Context, agentID, itemID, outcome, reason string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
@@ -1060,7 +1060,7 @@ func TestRunStreamErrorPersistsErrorRow(t *testing.T) {
 	// failure exit than the resolver.
 	d := stackLLM(t, modeldouble.Fail(errors.New("overloaded")))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -1081,7 +1081,7 @@ func TestRunStreamErrorPersistsErrorRow(t *testing.T) {
 func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	// The user-row write fails like a sick database: a prompt that
 	// cannot become durable never reaches the model. The failing hook
@@ -1123,7 +1123,7 @@ func TestProviderKeyEchoScrubsFromRunError(t *testing.T) {
 	const key = "tenant-custom-key-7f2c9"
 	d := stackLLM(t, modeldouble.Fail(errors.New("credentials "+key+" rejected")))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, key)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, key)
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)

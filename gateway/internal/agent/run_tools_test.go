@@ -102,7 +102,7 @@ func TestToolMetadataFailureFailsRun(t *testing.T) {
 	broken := &fakeTool{name: "echo_tool", infoErr: errors.New("schema unavailable")}
 	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(broken)})
 
 	c, sc := wsPair(t)
@@ -122,7 +122,7 @@ func TestMismatchedToolResolutionFailsRun(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool"}
 	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{Impls: []tool.InvokableTool{echo}}, nil
@@ -146,7 +146,7 @@ func TestToolTurnFeedsResultAndStreamsAnswer(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("final answer"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -189,7 +189,7 @@ func TestToolResolutionCountedPerRun(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("final answer"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error) {
 			resolves.Add(1)
@@ -213,7 +213,7 @@ func TestFetchedToolsAreAllOffered(t *testing.T) {
 	weather := &fakeTool{name: "weather_tool", result: "sunny"}
 	d := stackLLM(t, modeldouble.Say("no tools needed"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo, weather)})
 
 	c, sc := wsPair(t)
@@ -232,7 +232,7 @@ func TestEmptyFetchAttachesNoTools(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "unused"}
 	d := stackLLM(t, modeldouble.Say("plain answer"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 	c, sc := wsPair(t)
@@ -259,7 +259,7 @@ func TestToolFailureIsAResultAndRunCompletes(t *testing.T) {
 	}{
 		{
 			name:     "openai",
-			protocol: apitypes.ProviderProtocolOpenAI,
+			protocol: apitypes.ProviderProtocolOpenAIResponses,
 			session: func(t *testing.T) *double {
 				return stackLLM(t,
 					modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
@@ -323,7 +323,7 @@ func TestToolFailureIsAResultAndRunCompletes(t *testing.T) {
 func TestToolFetchFailureFailsRun(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, errors.New("tools store unreachable")
@@ -346,7 +346,7 @@ func TestToolFetchFailureFailsRun(t *testing.T) {
 func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	entered := make(chan struct{})
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		// Prep resolves the registered model, then parks in the tools
@@ -412,7 +412,7 @@ func TestPrefixExcludesCommittedTurns(t *testing.T) {
 	t.Cleanup(unpark)
 
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 	c1, sc1 := wsPair(t)
 	itemID := submitStackEntry(t, mgr, "agent-prefix", "conn-1", sc1, "search", &entry)

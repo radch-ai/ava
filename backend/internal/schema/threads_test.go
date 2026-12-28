@@ -186,7 +186,7 @@ func TestThreadProviderProtocolCheck(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedAgentRow(t, sqlDB, "a")
 
-	for _, protocol := range []string{"openai", "anthropic"} {
+	for _, protocol := range []string{"openai-responses", "anthropic"} {
 		if _, err := sqlDB.Exec(
 			`UPDATE threads SET provider_protocol = ? WHERE agent_id = 'a' AND id = 'a-t1'`,
 			protocol); err != nil {
@@ -197,9 +197,11 @@ func TestThreadProviderProtocolCheck(t *testing.T) {
 		`UPDATE threads SET provider_protocol = NULL WHERE agent_id = 'a' AND id = 'a-t1'`); err != nil {
 		t.Fatalf("clear binding: %v", err)
 	}
-	_, err := sqlDB.Exec(
-		`UPDATE threads SET provider_protocol = 'other' WHERE agent_id = 'a' AND id = 'a-t1'`)
-	if err == nil || !strings.Contains(err.Error(), "CHECK") {
-		t.Fatalf("bind 'other' err = %v, want CHECK constraint failure", err)
+	for _, rejected := range []string{"other", "openai"} {
+		_, err := sqlDB.Exec(
+			`UPDATE threads SET provider_protocol = ? WHERE agent_id = 'a' AND id = 'a-t1'`, rejected)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Errorf("bind %q err = %v, want CHECK constraint failure", rejected, err)
+		}
 	}
 }

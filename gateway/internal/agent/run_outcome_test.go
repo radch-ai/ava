@@ -47,7 +47,7 @@ func TestStreamOutcomesOtherThanCompletedFailTheRun(t *testing.T) {
 			agentID := "agent-outcome-" + tc.name
 			d := stackLLM(t, tc.reply)
 			b := newStackBackend(t)
-			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 			c, sc := wsPair(t)
@@ -86,7 +86,7 @@ func TestIncompleteResponseWithDeclaredCallsRunsNoTool(t *testing.T) {
 		modeldouble.Tool("call-1", "echo_tool", `{"query":"x"}`),
 		modeldouble.StopIncomplete("max_output_tokens")))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)

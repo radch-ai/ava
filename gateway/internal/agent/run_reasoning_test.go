@@ -42,7 +42,7 @@ func nextLaneStatus(t *testing.T, c *websocket.Conn) wstypes.LaneStatus {
 func TestRunSignalsReasoningPhasesOnTheMock(t *testing.T) {
 	d := stackLLM(t, modeldouble.Reasoning("pondering", "enc-1", "the answer"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -71,7 +71,7 @@ func TestReasoningSignalResetsWhenTheStreamEndsUnanswered(t *testing.T) {
 	// still lowers the flag — the run cannot end mid-thought.
 	d := stackLLM(t, modeldouble.Turn(modeldouble.Think("only thinking", "enc-1"), modeldouble.Done()))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)

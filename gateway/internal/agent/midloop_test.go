@@ -254,7 +254,7 @@ func TestMidLoopBelowThresholdNoRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "moderate outcome"}
 	b := contextStack(t, "agent-mlbelow")
 	llm := windowedLLM(t, 100000, mlToolTurn("echo_tool", []string{"call-1"}, 300), mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlbelow", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -278,7 +278,7 @@ func TestMidLoopExactThresholdTriggers(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small outcome"}
 	b := contextStack(t, "agent-mlexact")
 	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1600), mlSummary("mid summary"), mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlexact", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -311,7 +311,7 @@ func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 		mlSummary("mid summary"),
 		mlHeldSummary("release", "the answer"), // park the post-rotation request
 		mlFinal("behind answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlrotate", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -404,7 +404,7 @@ func TestMidLoopEstimatorFallbackRotates(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlfallback")
 	llm := windowedLLM(t, 1000, mlToolTurnArgs("echo_tool", "call-1", `{"query":"`+blob+`"}`, 0), mlSummary("fallback summary"), mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlfallback", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -454,7 +454,7 @@ func TestMidLoopRollingRetainsLatestBatch(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: trigger
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlrolling", "prior summary")
 	mgr := midLoopManager(t, b.runs, llm, echo, nil)
@@ -504,7 +504,7 @@ func TestMidLoopOneOperationPerCheckpoint(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1900), // still 95%: a later turn
 		mlSummary("second summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlone", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -532,7 +532,7 @@ func TestMidLoopUnknownWindowSkips(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlzero")
 	llm := windowedLLM(t, 0, mlToolTurn("echo_tool", []string{"call-1"}, 999999), mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlzero", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -555,7 +555,7 @@ func TestMidLoopSummarizerFailureDegrades(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mldegrade")
 	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlSummary(""), mlFinal("the answer", 0)) // empty summary: the engine's no-content failure
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mldegrade", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -584,7 +584,7 @@ func TestMidLoopRotationFailureDegrades(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900),
 		mlHeldSummary("parked", "mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlrotfail", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -623,7 +623,7 @@ func TestMidLoopProviderRejectionAfterRotation(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900), // 95%: rotate
 		mlSummary("mid summary"),
 		modeldouble.Fail(errors.New("maximum context length exceeded")))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlrej", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -650,7 +650,7 @@ func TestMidLoopStopDuringSummarizeCancels(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlstop1")
 	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1560), mlHeldSummary("parked", "mid summary"), mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlstop1", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -695,7 +695,7 @@ func TestMidLoopStopAfterCommitKeepsSuccessor(t *testing.T) {
 			modeldouble.Tool("call-2", "echo_tool", `{"query":"run it"}`),
 			modeldouble.Done(mlTurnUsage(1900))),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlstop2", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -727,7 +727,7 @@ func TestMidLoopCompactingStatusWhileWorking(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlstatus")
 	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlHeldSummary("parked", "mid summary"), mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlstatus", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -760,7 +760,7 @@ func TestMidLoopReconnectAfterRotation(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900),
 		mlSummary("mid summary"),
 		mlHeldSummary("second", "the answer"))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-mljoin", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
@@ -820,7 +820,7 @@ func TestMidLoopReconnectAfterRollingRotation(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 		mlSummary("rolling summary"),
 		mlHeldSummary("post", "the answer")) // park the post-rotation request
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedSummaryOnlyThread(t, sqlDB, "agent-mljoinroll", "prior summary")
 	mgr := midLoopManager(t, b.runs, llm, echo, nil)
@@ -879,7 +879,7 @@ func TestMidLoopRollingReductionUsesNeutralOmission(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),
 		mlSummary("rolling two"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlnote", "prior summary")
 	mgr := midLoopManager(t, b.runs, llm, echo, nil)
@@ -934,7 +934,7 @@ func TestMidLoopOversizedRangeDegradesWithoutRetry(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),             // 85%: trigger
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlbig", "prior summary")
 	mgr := midLoopManager(t, b.runs, llm, echo, nil)
@@ -966,7 +966,7 @@ func TestMidLoopRollingContinuationCarriesUserFrame(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mluserframe", "prior summary")
 	mgr := midLoopManager(t, b.runs, llm, echo, nil)
@@ -1007,7 +1007,7 @@ func TestMidLoopRotationsUnchanged(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1", "call-2"}, 1560),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlv8", []seedRun{
 		{runID: "t1", callID: "call-seed", rowID: "row-old", name: "fetch", result: "small"},
@@ -1069,7 +1069,7 @@ func TestMidLoopRollingRotationsUnchanged(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlv8roll", "prior summary")
 	mgr := midLoopManager(t, b.runs, llm, echo, nil)
@@ -1135,7 +1135,7 @@ func TestMidLoopRollingCompactionOnFirstPrompt(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1680),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -1166,7 +1166,7 @@ func TestMidLoopOrdinaryCutKeepsPromptAfterFilteredHistory(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1700),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	seedConversation(t, b.sqlDB, "agent-mlcut", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: "small"},
@@ -1226,7 +1226,7 @@ func TestMidLoopOrdinaryCutCountsTheViewNotStoredRows(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1700),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	// Stored on the empty thread, so it sorts first: it declares call-2
 	// before the second run redeclares it with its result.
 	insertOrphanCall(t, b.sqlDB, "agent-mlcount", "agent-mlcount-t1", "call-2")
@@ -1270,7 +1270,7 @@ func TestMidLoopRollingKeepsPersonaPrefix(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1680),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{
 		GetAgentConfig: fixedConfig(cfg),
 		Tools:          fixedTools(echo),
@@ -1312,7 +1312,7 @@ func TestMidLoopSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-1"}, 1600),
 		mlSummary("mid summary includes "+key),
 		mlFinal("the answer", 0))
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, key)
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, key)
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-mlkey", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},

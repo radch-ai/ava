@@ -5,6 +5,7 @@ package schema_test
 // never DB state.
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/radch-ai/ava/backend/internal/db"
@@ -56,8 +57,8 @@ func TestProviderModelsDefaultsEmpty(t *testing.T) {
 }
 
 // The protocol a provider speaks is stored and constrained: an
-// absent value means openai, both real protocols are accepted, and
-// any other spelling is rejected by the schema.
+// absent value means openai-responses, both real protocols are accepted,
+// and any other spelling is rejected by the schema.
 func TestProviderProtocolCheck(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	if _, err := sqlDB.Exec(
@@ -71,8 +72,8 @@ func TestProviderProtocolCheck(t *testing.T) {
 	).Scan(&protocol); err != nil {
 		t.Fatalf("read protocol: %v", err)
 	}
-	if protocol != "openai" {
-		t.Errorf("protocol default = %q, want openai", protocol)
+	if protocol != "openai-responses" {
+		t.Errorf("protocol default = %q, want openai-responses", protocol)
 	}
 	if _, err := sqlDB.Exec(
 		`INSERT INTO providers (id, name, base_url, protocol)
@@ -82,9 +83,17 @@ func TestProviderProtocolCheck(t *testing.T) {
 	}
 	if _, err := sqlDB.Exec(
 		`INSERT INTO providers (id, name, base_url, protocol)
-		 VALUES ('p3', 'P3', 'https://p3.dev/v1', 'other')`,
-	); err == nil {
-		t.Fatal("protocol 'other' accepted, want CHECK rejection")
+		 VALUES ('p3', 'P3', 'https://p3.dev/v1', 'openai-responses')`,
+	); err != nil {
+		t.Fatalf("openai-responses protocol rejected: %v", err)
+	}
+	for _, rejected := range []string{"other", "openai"} {
+		_, err := sqlDB.Exec(
+			`INSERT INTO providers (id, name, base_url, protocol)
+			 VALUES ('p-bad', 'Bad', 'https://bad.dev/v1', ?)`, rejected)
+		if err == nil || !strings.Contains(err.Error(), "CHECK") {
+			t.Errorf("protocol %q err = %v, want CHECK constraint failure", rejected, err)
+		}
 	}
 }
 

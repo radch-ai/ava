@@ -29,7 +29,7 @@ func TestGetModelsEmptyStore(t *testing.T) {
 func TestGetModelsMergesLiveAndCustom(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	sess := keyedProbe(t)
-	id := saveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai", "Fake", "k-1")
+	id := saveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai-responses", "Fake", "k-1")
 	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+id,
 		`{"models":[{"id":"live-a"},{"id":"custom-1"}]}`); rec.Code != http.StatusOK {
 		t.Fatalf("patch models: %d %s", rec.Code, body(rec))
@@ -63,9 +63,9 @@ func TestGetModelsMergesGroupsByName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	sess := keyedProbe(t)
 	api := providerAPI(t, sqlDB)
-	first := saveProvider(t, api, sess.URL(), "openai", "OpenAI", "k-1")
+	first := saveProvider(t, api, sess.URL(), "openai-responses", "OpenAI", "k-1")
 	nextMillisecond(t)
-	second := saveProvider(t, api, sess.URL(), "openai", "OpenAI", "k-1")
+	second := saveProvider(t, api, sess.URL(), "openai-responses", "OpenAI", "k-1")
 	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+second,
 		`{"models":[{"id":"custom-1"},{"id":"live-z"}]}`); rec.Code != http.StatusOK {
 		t.Fatalf("patch models: %d %s", rec.Code, body(rec))
@@ -91,7 +91,7 @@ func TestGetModelsMergesGroupsByName(t *testing.T) {
 func TestGetModelsCarriesNoConfig(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	sess := keyedProbe(t)
-	saveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai", "Fake", "k-1")
+	saveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai-responses", "Fake", "k-1")
 	rec := do(t, sqlDB, http.MethodGet, "/models", "")
 	if b := body(rec); strings.Contains(b, `"k-1"`) || strings.Contains(b, sess.URL()) || strings.Contains(b, "baseUrl") {
 		t.Errorf("body leaks connection config: %s", b)

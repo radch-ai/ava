@@ -152,7 +152,7 @@ func inputToolResult(msg *schema.AgenticMessage) *schema.FunctionToolResult {
 func TestNextRunReceivesPriorContext(t *testing.T) {
 	llm := stackLLM(t, modeldouble.Say("answer one"), modeldouble.Say("answer two"))
 	b := contextStack(t, "agent-ctx")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	mgr := contextManager(t, b.runs, llm, nil)
 
@@ -192,7 +192,7 @@ func TestNextRunReceivesPriorContext(t *testing.T) {
 func TestQueuedSubmissionsShareContext(t *testing.T) {
 	llm := stackLLM(t, modeldouble.Say("a"), modeldouble.Say("b"))
 	b := contextStack(t, "agent-q")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := contextManager(t, b.runs, llm, nil)
 
 	c, sc := wsPair(t)
@@ -219,7 +219,7 @@ func TestToolContextReplayedWithCallIDs(t *testing.T) {
 		modeldouble.Say("after tool"),
 		modeldouble.Say("done"))
 	b := contextStack(t, "agent-tctx")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	mgr := contextManager(t, b.runs, llm, nil, echo)
 
@@ -294,7 +294,7 @@ func TestReasoningIdentityReplayedAfterReload(t *testing.T) {
 		modeldouble.Reasoning("Thinking", "enc-1", "the answer"),
 		modeldouble.Say("done"))
 	b := contextStack(t, "agent-reason-replay")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := contextManager(t, b.runs, llm, nil)
 
 	c, sc := wsPair(t)
@@ -323,7 +323,7 @@ func TestReasoningIdentityReplayedAfterReload(t *testing.T) {
 func TestColdRestartRebuildsContextFromReplay(t *testing.T) {
 	llm := stackLLM(t, modeldouble.Say("first answer"), modeldouble.Say("second answer"))
 	b := contextStack(t, "agent-restart")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	mgr := contextManager(t, b.runs, llm, nil)
 
@@ -352,7 +352,7 @@ func TestColdRestartRebuildsContextFromReplay(t *testing.T) {
 func TestStopDuringReplayLoadIsQuietStop(t *testing.T) {
 	llm := stackLLM(t, modeldouble.Say("never reached"))
 	b := contextStack(t, "agent-stopload")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 
 	started := make(chan struct{})
@@ -402,7 +402,7 @@ func TestToolRowPersistFailureFailsRun(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("never shown"))
 	b := contextStack(t, "agent-tsink")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 
 	var sawTool bool
@@ -460,7 +460,7 @@ func TestToolErrorOutcomeWriteFailureFailsRun(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("never reached"))
 	b := contextStack(t, "agent-capwrite")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	hook := &journalHook{toolFinished: func(context.Context, string, string, string, string, *string) (*backend.JournalBatch, error) {
 		return nil, errSink
@@ -482,7 +482,7 @@ func TestToolErrorOutcomeWriteFailureFailsRun(t *testing.T) {
 func TestThreadSwitchIsolatesModelContext(t *testing.T) {
 	llm := stackLLM(t, modeldouble.Held("first"), modeldouble.Say("answer B"))
 	b := contextStack(t, "agent-switch")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
@@ -550,7 +550,7 @@ func TestThreadSwitchIsolatesModelContext(t *testing.T) {
 func TestAssistantSettleFailureFailsRun(t *testing.T) {
 	llm := stackLLM(t, modeldouble.Say("streamed but not durable"))
 	b := contextStack(t, "agent-asink")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	hook := &journalHook{finishItem: func(context.Context, string, string, string, string, []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 		return nil, errSink
@@ -579,7 +579,7 @@ func TestPersistFailureRacingStopIsMessageFailure(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("never shown"))
 	b := contextStack(t, "agent-race")
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 
 	var once sync.Once

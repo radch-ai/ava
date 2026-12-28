@@ -56,7 +56,7 @@ func modelIDs(models []modelInfo) []string { return systemModelIDs(models) }
 func TestSystemModelsLiveFetch(t *testing.T) {
 	base, requests := keyedOpenAI(t)
 
-	models, _ := systemModelsWithSource(t.Context(), base, "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	models, _ := systemModelsWithSource(t.Context(), base, "k-1", apitypes.ProviderProtocolOpenAIResponses, nil)
 	if got := modelIDs(models); len(got) != 2 || got[0] != "live-a" || got[1] != "live-z" {
 		t.Errorf("systemModels = %v, want [live-a live-z]", got)
 	}
@@ -72,7 +72,7 @@ func TestSystemModelsKeylessSendsNoCredential(t *testing.T) {
 	base, requests := keylessOpenAI(t)
 	t.Setenv("OPENAI_API_KEY", "leaked-env-key")
 
-	models, _ := systemModelsWithSource(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, nil)
+	models, _ := systemModelsWithSource(t.Context(), base, "", apitypes.ProviderProtocolOpenAIResponses, nil)
 	if got := modelIDs(models); len(got) != 2 || got[0] != "local-m1" || got[1] != "local-m2" {
 		t.Errorf("systemModels keyless = %v, want [local-m1 local-m2]", got)
 	}
@@ -88,7 +88,7 @@ func TestSystemModelsKeylessSendsNoCredential(t *testing.T) {
 // surface the error.
 func TestSystemModelsKeylessRejectedEmpty(t *testing.T) {
 	base, _ := keyedOpenAI(t)
-	if got, _ := systemModelsWithSource(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, nil); got != nil {
+	if got, _ := systemModelsWithSource(t.Context(), base, "", apitypes.ProviderProtocolOpenAIResponses, nil); got != nil {
 		t.Errorf("systemModels keyless-rejected = %v, want nil", got)
 	}
 }
@@ -97,7 +97,7 @@ func TestSystemModelsKeylessRejectedEmpty(t *testing.T) {
 // the error.
 func TestSystemModelsFetchFailureEmpty(t *testing.T) {
 	base, _ := keyedOpenAI(t)
-	if got, _ := systemModelsWithSource(t.Context(), base, "wrong", apitypes.ProviderProtocolOpenAI, nil); got != nil {
+	if got, _ := systemModelsWithSource(t.Context(), base, "wrong", apitypes.ProviderProtocolOpenAIResponses, nil); got != nil {
 		t.Errorf("systemModels fetch failure = %v, want nil", got)
 	}
 }
@@ -107,8 +107,8 @@ func TestSystemModelsFetchFailureEmpty(t *testing.T) {
 func TestSystemModelsCached(t *testing.T) {
 	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
 
-	_, _ = systemModelsWithSource(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil)
-	_, _ = systemModelsWithSource(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	_, _ = systemModelsWithSource(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, nil)
+	_, _ = systemModelsWithSource(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, nil)
 	if n := len(*requests); n != 1 {
 		t.Errorf("recorded requests = %d, want 1 (second resolve cached)", n)
 	}
@@ -170,7 +170,7 @@ func TestTruncateMessageKeepsRunesWhole(t *testing.T) {
 func TestSystemModelsBareListingHasNoWindows(t *testing.T) {
 	base, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"bare-1"},{"id":"bare-2"}]}`})
 
-	models, _ := systemModelsWithSource(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI, nil)
+	models, _ := systemModelsWithSource(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses, nil)
 	if got := modelIDs(models); len(got) != 2 {
 		t.Fatalf("systemModels = %v, want two ids", got)
 	}
@@ -184,7 +184,7 @@ func TestSystemModelsBareListingHasNoWindows(t *testing.T) {
 // spelling of the key in process memory.
 func TestModelCacheKeysCarryNoSecret(t *testing.T) {
 	base, _ := keylessOpenAI(t)
-	if _, err := resolvedModels(t.Context(), base, "sk-livetest-secret-123", apitypes.ProviderProtocolOpenAI); err != nil {
+	if _, err := resolvedModels(t.Context(), base, "sk-livetest-secret-123", apitypes.ProviderProtocolOpenAIResponses); err != nil {
 		t.Fatalf("resolvedModels: %v", err)
 	}
 	modelCacheMu.Lock()
@@ -279,7 +279,7 @@ func TestSystemModelsCachesFetchFailures(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	if _, err := resolvedModels(t.Context(), srv.URL, "", apitypes.ProviderProtocolOpenAI); err == nil {
+	if _, err := resolvedModels(t.Context(), srv.URL, "", apitypes.ProviderProtocolOpenAIResponses); err == nil {
 		t.Fatalf("first fetch against a failing endpoint = nil error, want failure")
 	}
 	// The single fetch bound admits exactly one attempt: the SDK's
@@ -288,7 +288,7 @@ func TestSystemModelsCachesFetchFailures(t *testing.T) {
 	if attempts != 1 {
 		t.Fatalf("fetch attempts = %d, want 1 (no SDK retries inside the fetch bound)", attempts)
 	}
-	if _, err := resolvedModels(t.Context(), srv.URL, "", apitypes.ProviderProtocolOpenAI); err == nil {
+	if _, err := resolvedModels(t.Context(), srv.URL, "", apitypes.ProviderProtocolOpenAIResponses); err == nil {
 		t.Fatalf("second fetch = nil error, want the cached failure")
 	}
 	if got := hits.Load(); got != attempts {
@@ -341,7 +341,7 @@ func TestListingErrorOmitsURLUsername(t *testing.T) {
 		URL: "https://secretuser:secretpass@127.0.0.1:1/models",
 		Err: errors.New("dial tcp 127.0.0.1:1: connect: connection refused"),
 	}
-	err := listingError(apitypes.ProviderProtocolOpenAI, "https://secretuser:secretpass@127.0.0.1:1", urlErr)
+	err := listingError(apitypes.ProviderProtocolOpenAIResponses, "https://secretuser:secretpass@127.0.0.1:1", urlErr)
 	if err == nil {
 		t.Fatal("listingError returned no error")
 	}

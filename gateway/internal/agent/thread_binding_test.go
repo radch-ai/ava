@@ -43,7 +43,7 @@ func TestFirstPromptBindsThreadProtocol(t *testing.T) {
 		modeldouble.Say("second answer"))
 	anthropicD := anthropicLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	anthropicEntry := registerLLM(t, b, anthropicD, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: providerRoute(openaiD, map[string]*double{anthropicEntry.ProviderID: anthropicD}),
@@ -57,7 +57,7 @@ func TestFirstPromptBindsThreadProtocol(t *testing.T) {
 
 	bound := protocolOf(t, b.sqlDB, "agent-bind", "agent-bind-t1")
 	require.True(t, bound.Valid, "the first prompt left the thread unbound")
-	require.Equal(t, "openai", bound.String)
+	require.Equal(t, "openai-responses", bound.String)
 
 	// A same-protocol prompt answers on the bound thread — the binding
 	// is the thread's, not the item's.
@@ -75,7 +75,7 @@ func TestFirstPromptBindsThreadProtocol(t *testing.T) {
 	cross, err := admitItem(t, mgr, "agent-bind", "conn-2", sc2, "cross protocol", &anthropicEntry, "")
 	require.NoError(t, err)
 
-	wantMsg := `this thread's history is bound to openai; model "test-model" uses anthropic — use /new or /compact to switch providers`
+	wantMsg := `this thread's history is bound to openai-responses; model "test-model" uses anthropic — use /new or /compact to switch providers`
 	failure := readRunError(t, c2)
 	require.Equal(t, cross, failure.RunID)
 	require.Equal(t, wantMsg, failure.Message)
@@ -87,7 +87,7 @@ func TestFirstPromptBindsThreadProtocol(t *testing.T) {
 	for _, row := range rows {
 		require.NotEqual(t, cross, row.RunID, "the rejected prompt left a row: "+describe(rows))
 	}
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, "agent-bind", "agent-bind-t1").String,
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, "agent-bind", "agent-bind-t1").String,
 		"the mismatch must keep the binding")
 	_ = first
 	_ = second
@@ -99,7 +99,7 @@ func TestNewThreadStartsUnboundAndRebinds(t *testing.T) {
 	openaiD := stackLLM(t, modeldouble.Say("one"))
 	anthropicD := anthropicLLM(t, modeldouble.Say("two"))
 	b := newStackBackend(t)
-	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	anthropicEntry := registerLLM(t, b, anthropicD, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: providerRoute(openaiD, map[string]*double{anthropicEntry.ProviderID: anthropicD}),
@@ -110,7 +110,7 @@ func TestNewThreadStartsUnboundAndRebinds(t *testing.T) {
 	require.NoError(t, err)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "one", p.Content)
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, "agent-rebind", "agent-rebind-t1").String)
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, "agent-rebind", "agent-rebind-t1").String)
 
 	// The switch itself binds nothing; the new thread starts NULL.
 	cmdID := newItemID()
@@ -141,7 +141,7 @@ func TestManualCompactSuccessorIsUnbound(t *testing.T) {
 		modeldouble.Say("after answer"))
 	anthropicD := anthropicLLM(t, modeldouble.Say("bound fresh"))
 	b := newStackBackend(t)
-	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	anthropicEntry := registerLLM(t, b, anthropicD, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: providerRoute(openaiD, map[string]*double{anthropicEntry.ProviderID: anthropicD}),
@@ -153,7 +153,7 @@ func TestManualCompactSuccessorIsUnbound(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "first answer", p.Content)
 	oldThread := activeThreadID(t, b.sqlDB, "agent-cbind")
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, "agent-cbind", oldThread).String)
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, "agent-cbind", oldThread).String)
 
 	compactID, err := admitItem(t, mgr, "agent-cbind", "conn-1", sc, "/compact", &openaiEntry, wstypes.QueueItemKindCompact)
 	require.NoError(t, err)
@@ -183,7 +183,7 @@ func TestAutomaticCompactionInheritsBinding(t *testing.T) {
 		modeldouble.Say("auto summary"),
 		modeldouble.Say("the answer"))
 	b := contextStack(t, "agent-abind")
-	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	seedConversation(t, b.sqlDB, "agent-abind", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
@@ -198,7 +198,7 @@ func TestAutomaticCompactionInheritsBinding(t *testing.T) {
 
 	successor := activeThreadID(t, b.sqlDB, "agent-abind")
 	require.NotEqual(t, "agent-abind-t1", successor, "the history pressure must have rotated")
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, "agent-abind", successor).String,
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, "agent-abind", successor).String,
 		"an automatic compaction keeps the thread's binding")
 }
 
@@ -209,10 +209,10 @@ func TestStartItemBindOnHistoriedThreadIsSilentNoOp(t *testing.T) {
 	sqlDB, svc := contextBackend(t, "agent-bindevent")
 	_, err := svc.AcceptItem(context.Background(), "agent-bindevent", "p1", "hello", "prompt", nil)
 	require.NoError(t, err)
-	openai := apitypes.ProviderProtocolOpenAI
+	openai := apitypes.ProviderProtocolOpenAIResponses
 	_, _, err = svc.StartItem(context.Background(), "agent-bindevent", "p1", &openai, nil)
 	require.NoError(t, err)
-	require.Equal(t, "openai", protocolOf(t, sqlDB, "agent-bindevent", "agent-bindevent-t1").String)
+	require.Equal(t, "openai-responses", protocolOf(t, sqlDB, "agent-bindevent", "agent-bindevent-t1").String)
 
 	// A second item started with a different bind: the guard sees the
 	// thread's rows — the first prompt's included — and matches nothing.
@@ -222,6 +222,6 @@ func TestStartItemBindOnHistoriedThreadIsSilentNoOp(t *testing.T) {
 	start, _, err := svc.StartItem(context.Background(), "agent-bindevent", "p2", &anthropic, nil)
 	require.NoError(t, err, "a stale bind is a silent skip, never a failure")
 	require.NotEmpty(t, start.UserMessageID, "the prompt still commits its user row")
-	require.Equal(t, "openai", protocolOf(t, sqlDB, "agent-bindevent", "agent-bindevent-t1").String,
+	require.Equal(t, "openai-responses", protocolOf(t, sqlDB, "agent-bindevent", "agent-bindevent-t1").String,
 		"a raced bind must not move the binding")
 }

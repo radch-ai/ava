@@ -31,7 +31,7 @@ func TestSystemModelsFallsBackToCatalogOnAbsentRoute(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			base := listingServer(t, status, `{}`)
 			models, source := systemModelsWithSource(t.Context(), base, "",
-				apitypes.ProviderProtocolOpenAI, providerIndex(base, "c2", "c1"))
+				apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c2", "c1"))
 			if source != apitypes.ModelSourceCatalog {
 				t.Fatalf("source = %q, want catalog", source)
 			}
@@ -45,7 +45,7 @@ func TestSystemModelsFallsBackToCatalogOnAbsentRoute(t *testing.T) {
 func TestSystemModelsFallsBackToCatalogOnEmptyList(t *testing.T) {
 	base := listingServer(t, http.StatusOK, `{"data":[]}`)
 	models, source := systemModelsWithSource(t.Context(), base, "",
-		apitypes.ProviderProtocolOpenAI, providerIndex(base, "c2", "c1"))
+		apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c2", "c1"))
 	if source != apitypes.ModelSourceCatalog {
 		t.Fatalf("source = %q, want catalog", source)
 	}
@@ -57,7 +57,7 @@ func TestSystemModelsFallsBackToCatalogOnEmptyList(t *testing.T) {
 func TestSystemModelsPrefersLiveListing(t *testing.T) {
 	base := listingServer(t, http.StatusOK, `{"data":[{"id":"live"}]}`)
 	models, source := systemModelsWithSource(t.Context(), base, "",
-		apitypes.ProviderProtocolOpenAI, providerIndex(base, "c1"))
+		apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c1"))
 	if source != apitypes.ModelSourceLive {
 		t.Fatalf("source = %q, want live", source)
 	}
@@ -81,7 +81,7 @@ func TestSystemModelsNeverFallsBackOnRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := listingServer(t, tc.status, tc.body)
 			models, source := systemModelsWithSource(t.Context(), base, "",
-				apitypes.ProviderProtocolOpenAI, providerIndex(base, "c1"))
+				apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c1"))
 			if len(models) != 0 || source != apitypes.ModelSourceNone {
 				t.Fatalf("(models=%v, source=%q), want (none, none)", modelIDs(models), source)
 			}
@@ -95,7 +95,7 @@ func TestSystemModelsNoneWhenCatalogDoesNotKnowBase(t *testing.T) {
 		"x": {API: "https://elsewhere.example/v1", Models: []string{"c1"}},
 	})
 	models, source := systemModelsWithSource(t.Context(), base, "",
-		apitypes.ProviderProtocolOpenAI, catalog)
+		apitypes.ProviderProtocolOpenAIResponses, catalog)
 	if len(models) != 0 || source != apitypes.ModelSourceNone {
 		t.Fatalf("(models=%v, source=%q), want (none, none)", modelIDs(models), source)
 	}
@@ -115,7 +115,7 @@ func TestSystemModelsAnthropicBaseReachesV1CatalogAPI(t *testing.T) {
 	}{
 		{"api with /v1", apitypes.ProviderProtocolAnthropic, base + "/v1", apitypes.ModelSourceCatalog},
 		{"api without /v1", apitypes.ProviderProtocolAnthropic, base, apitypes.ModelSourceCatalog},
-		{"openai never gains /v1", apitypes.ProviderProtocolOpenAI, base + "/v1", apitypes.ModelSourceNone},
+		{"openai never gains /v1", apitypes.ProviderProtocolOpenAIResponses, base + "/v1", apitypes.ModelSourceNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			models, source := systemModelsWithSource(t.Context(), base, "", tc.protocol, providerIndex(tc.api, "c1"))
@@ -150,7 +150,7 @@ func TestGetProviderModelsReportsSource(t *testing.T) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/providers",
-			strings.NewReader(`{"name":"`+name+`","baseUrl":"`+base+`","protocol":"openai"}`)))
+			strings.NewReader(`{"name":"`+name+`","baseUrl":"`+base+`","protocol":"openai-responses"}`)))
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("POST /providers = %d %s, want 201", rec.Code, rec.Body.String())
 		}

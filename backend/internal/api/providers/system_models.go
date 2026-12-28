@@ -186,7 +186,7 @@ func listOpenAIModels(ctx context.Context, baseURL, apiKey string) ([]modelInfo,
 	service := openai.NewModelService(opts...)
 	page, err := service.List(ctx)
 	if err != nil {
-		return nil, listingError(apitypes.ProviderProtocolOpenAI, baseURL, err)
+		return nil, listingError(apitypes.ProviderProtocolOpenAIResponses, baseURL, err)
 	}
 	if len(page.Data) == 0 {
 		// The provider answered — with an error, over HTTP 200. The

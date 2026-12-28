@@ -11,7 +11,7 @@ import (
 )
 
 func TestNormalizeBaseURL(t *testing.T) {
-	openai := apitypes.ProviderProtocolOpenAI
+	openai := apitypes.ProviderProtocolOpenAIResponses
 	anthropic := apitypes.ProviderProtocolAnthropic
 	cases := []struct {
 		protocol apitypes.ProviderProtocol

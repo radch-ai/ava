@@ -170,9 +170,10 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 				return mem.ModelConfig{}, err
 			}
 			return mem.ModelConfig{
-				BaseURL: resolved.BaseURL,
-				APIKey:  resolved.APIKey,
-				Model:   resolved.Model,
+				BaseURL:  resolved.BaseURL,
+				APIKey:   resolved.APIKey,
+				Model:    resolved.Model,
+				Protocol: resolved.ProviderProtocol,
 			}, nil
 		}, sup)
 	runs.memory = memMgr

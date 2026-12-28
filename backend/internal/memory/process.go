@@ -21,13 +21,14 @@ import (
 )
 
 // runtimeSpec is the effective configuration of one owned process.
-// Equality decides reuse: a changed model, key, endpoint, or executable
-// is a restart, never a silent in-place edit.
+// Equality decides reuse: a changed model, key, protocol, endpoint, or
+// executable is a restart, never a silent in-place edit.
 type runtimeSpec struct {
-	entrypoint string
-	modelURL   string
-	modelID    string
-	modelKey   string
+	entrypoint    string
+	modelURL      string
+	modelID       string
+	modelKey      string
+	modelProtocol apitypes.ProviderProtocol
 }
 
 // localProcess is one child ava started and therefore owns. A process
@@ -102,22 +103,28 @@ func (m *Manager) prepareLocal(ctx context.Context, st state, allowInstall bool)
 	return m.prepareLocalInner(ctx, st, allowInstall)
 }
 
-// prepareLocalInner resolves the runtime and model, reuses a healthy
-// child with the same effective configuration, or replaces it.
+// prepareLocalInner resolves the model before the runtime, so a keyless
+// model is refused before any install, stop, or launch happens; then it
+// resolves the runtime, reuses a healthy child with the same effective
+// configuration, or replaces it.
 func (m *Manager) prepareLocalInner(ctx context.Context, st state, allowInstall bool) (*localProcess, string, error) {
-	entrypoint, err := m.resolveEntrypoint(ctx, st.runtimePath, allowInstall)
-	if err != nil {
-		return nil, "", err
-	}
 	model, err := m.resolve(ctx, st.model)
 	if err != nil {
 		return nil, "", fmt.Errorf("resolve memory model: %w", err)
 	}
+	if model.APIKey == "" {
+		return nil, "", errLocalNeedsKey
+	}
+	entrypoint, err := m.resolveEntrypoint(ctx, st.runtimePath, allowInstall)
+	if err != nil {
+		return nil, "", err
+	}
 	spec := runtimeSpec{
-		entrypoint: entrypoint,
-		modelURL:   model.BaseURL,
-		modelID:    model.Model,
-		modelKey:   model.APIKey,
+		entrypoint:    entrypoint,
+		modelURL:      model.BaseURL,
+		modelID:       model.Model,
+		modelKey:      model.APIKey,
+		modelProtocol: model.Protocol,
 	}
 	if m.proc != nil && m.proc.spec == spec && m.proc.alive() {
 		return m.proc, m.proc.baseURL, nil
@@ -162,6 +169,15 @@ func (m *Manager) stopLocked(ctx context.Context) {
 
 func (m *Manager) stateDirPath() string {
 	return filepath.Join(m.dataDir, "memory", "hindsight")
+}
+
+// hindsightLLMProvider maps the resolved model's protocol to the provider
+// name Hindsight configures for it: Responses or Messages.
+func hindsightLLMProvider(p apitypes.ProviderProtocol) string {
+	if p == apitypes.ProviderProtocolAnthropic {
+		return "anthropic"
+	}
+	return "openai-responses"
 }
 
 func (m *Manager) startLocal(ctx context.Context, spec runtimeSpec) (*localProcess, error) {
@@ -243,7 +259,7 @@ func (m *Manager) startLocal(ctx context.Context, spec runtimeSpec) (*localProce
 		// overrides (HINDSIGHT_API_EMBEDDINGS_* / _RERANKER_*); ava
 		// intentionally leaves them unset so the runtime keeps its
 		// packaged local defaults.
-		"HINDSIGHT_API_LLM_PROVIDER=openai",
+		"HINDSIGHT_API_LLM_PROVIDER="+hindsightLLMProvider(spec.modelProtocol),
 		"HINDSIGHT_API_LLM_MODEL="+spec.modelID,
 		"HINDSIGHT_API_LLM_API_KEY="+spec.modelKey,
 		"HINDSIGHT_API_LLM_BASE_URL="+spec.modelURL,

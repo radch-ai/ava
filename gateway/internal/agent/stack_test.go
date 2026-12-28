@@ -133,7 +133,7 @@ func TestStackTwoProviderAcceptance(t *testing.T) {
 	openai := stackLLM(t, modeldouble.Say("openai answer"))
 	claude := anthropicLLM(t, modeldouble.Say("anthropic answer"))
 	b := newStackBackend(t)
-	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
 	anthropicEntry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
@@ -158,7 +158,7 @@ func TestStackTwoProviderAcceptance(t *testing.T) {
 	require.Equal(t, "sk-openai", calls[0].Model.APIKey)
 	require.Equal(t, "test-model", calls[0].Model.Model)
 	require.Zero(t, claude.CallCount(), "the unselected provider must not receive a generation request")
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
 		"the first prompt binds its thread to the selected provider's protocol")
 
 	// A cross-protocol prompt on the bound thread: rejected with the
@@ -166,14 +166,14 @@ func TestStackTwoProviderAcceptance(t *testing.T) {
 	rowsBefore := storedRows(t, b.sqlDB, agentID)
 	cross, err := admitItem(t, mgr, agentID, "conn-1", sc, "wrong protocol", &anthropicEntry, "")
 	require.NoError(t, err)
-	wantMsg := `this thread's history is bound to openai; model "test-model" uses anthropic — use /new or /compact to switch providers`
+	wantMsg := `this thread's history is bound to openai-responses; model "test-model" uses anthropic — use /new or /compact to switch providers`
 	failure := readRunError(t, c)
 	require.Equal(t, cross, failure.RunID)
 	require.Equal(t, wantMsg, failure.Message)
 	require.Zero(t, claude.CallCount(), "no generation request may reach the selected provider on a mismatch")
 	require.Equal(t, rowsBefore, storedRows(t, b.sqlDB, agentID),
 		"the rejected prompt must not change the thread's history")
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
 		"the mismatch must keep the binding")
 
 	// /new starts an unbound thread; its first prompt binds the
@@ -208,7 +208,7 @@ func TestStackManualCompactAcrossProtocols(t *testing.T) {
 		modeldouble.Say("compaction summary"))
 	claude := anthropicLLM(t, modeldouble.Say("after the switch"))
 	b := newStackBackend(t)
-	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
 	anthropicEntry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
@@ -310,7 +310,7 @@ func TestStackKeylessBehavior(t *testing.T) {
 	openaiWire := agent.SSEServer(t, agent.OpenAITextStream("resp-1", "final_answer", "keyless openai"))
 	claudeWire := agent.SSEServer(t, agent.ClaudeTextStream("resp-a1", "keyless anthropic"))
 	b := newStackBackend(t)
-	openaiEntry := registerAt(t, b, openaiWire.URL(), apitypes.ProviderProtocolOpenAI, "")
+	openaiEntry := registerAt(t, b, openaiWire.URL(), apitypes.ProviderProtocolOpenAIResponses, "")
 	anthropicEntry := registerAt(t, b, claudeWire.URL(), apitypes.ProviderProtocolAnthropic, "")
 	mgr := stackManager(t, b, nil)
 
@@ -351,7 +351,7 @@ func TestStackKeyedWireHeaders(t *testing.T) {
 	openaiWire := agent.SSEServer(t, agent.OpenAITextStream("resp-k1", "final_answer", "keyed openai"))
 	claudeWire := agent.SSEServer(t, agent.ClaudeTextStream("resp-k2", "keyed anthropic"))
 	b := newStackBackend(t)
-	openaiEntry := registerAt(t, b, openaiWire.URL(), apitypes.ProviderProtocolOpenAI, "sk-openai")
+	openaiEntry := registerAt(t, b, openaiWire.URL(), apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
 	anthropicEntry := registerAt(t, b, claudeWire.URL(), apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, nil)
 

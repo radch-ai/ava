@@ -46,7 +46,7 @@ func TestPreparePromptResolvesHostModelAtClaim(t *testing.T) {
 		resolveModel: func(_ context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			resolved = entry
 			return backend.ResolvedModel{
-				ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
+				ProviderProtocol:    apitypes.ProviderProtocolOpenAIResponses,
 				BaseURL:             "http://127.0.0.1:1",
 				APIKey:              "sk-test",
 				Model:               entry.ID,

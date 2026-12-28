@@ -101,7 +101,7 @@ func TestRequireCompleted(t *testing.T) {
 func TestCreateModelProtocolAndKeyless(t *testing.T) {
 	ctx := context.Background()
 	for _, protocol := range []apitypes.ProviderProtocol{
-		apitypes.ProviderProtocolOpenAI,
+		apitypes.ProviderProtocolOpenAIResponses,
 		apitypes.ProviderProtocolAnthropic,
 	} {
 		if _, err := createModel(ctx, backend.ResolvedModel{

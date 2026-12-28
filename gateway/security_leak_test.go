@@ -145,7 +145,7 @@ func startLeakPipeline(t *testing.T) *leakPipeline {
 // OpenAI scripted provider.
 func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) scriptedModel) *leakPipeline {
 	t.Helper()
-	return startLeakPipelineProto(t, apitypes.ProviderProtocolOpenAI, provider)
+	return startLeakPipelineProto(t, apitypes.ProviderProtocolOpenAIResponses, provider)
 }
 
 // startLeakPipelineProto is startLeakPipelineWith over an explicit
@@ -534,7 +534,7 @@ func failingProvider(t *testing.T, message string) scriptedModel {
 	body := fmt.Sprintf(`{"error":{"message":%s,"type":"server_error"}}`, quoted)
 	// The provider is a real endpoint answering 500: the production bridge
 	// builds the error text from the body and the SDK retries it itself.
-	base, _ := wireServer(t, apitypes.ProviderProtocolOpenAI, http.StatusInternalServerError, body)
+	base, _ := wireServer(t, apitypes.ProviderProtocolOpenAIResponses, http.StatusInternalServerError, body)
 	return scriptedModel{url: base}
 }
 
@@ -561,7 +561,7 @@ func TestFailedRunErrorRowCarriesNoCredential(t *testing.T) {
 		protocol apitypes.ProviderProtocol
 		provider func(*testing.T, string) scriptedModel
 	}{
-		{"openai", apitypes.ProviderProtocolOpenAI, func(t *testing.T, _ string) scriptedModel {
+		{"openai", apitypes.ProviderProtocolOpenAIResponses, func(t *testing.T, _ string) scriptedModel {
 			return failingProvider(t, "provider exploded: "+leakCanary)
 		}},
 		{"anthropic", apitypes.ProviderProtocolAnthropic, func(t *testing.T, _ string) scriptedModel {

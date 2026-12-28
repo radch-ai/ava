@@ -227,7 +227,7 @@ func saveProvider(t *testing.T, api http.Handler, baseURL, protocol, name, apiKe
 func TestProbePromptOpenAIRequestShape(t *testing.T) {
 	base, requests := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"m1"}]}`})
 
-	if err := probePrompt(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, "m1"); err != nil {
+	if err := probePrompt(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, "m1"); err != nil {
 		t.Fatalf("probePrompt: %v", err)
 	}
 
@@ -301,7 +301,7 @@ func TestProbePromptKeylessSendsNoCredential(t *testing.T) {
 	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
 	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
 
-	if err := probePrompt(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI, "m1"); err != nil {
+	if err := probePrompt(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses, "m1"); err != nil {
 		t.Fatalf("openai keyless probePrompt: %v", err)
 	}
 	if err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolAnthropic, "m1"); err != nil {
@@ -322,7 +322,7 @@ func TestProbePromptPassesOn2xxAnd429(t *testing.T) {
 			listing: `{"data":[{"id":"m1"}]}`,
 			probe:   func(string) int { return status },
 		})
-		if err := probePrompt(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, "m1"); err != nil {
+		if err := probePrompt(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, "m1"); err != nil {
 			t.Errorf("probe on HTTP %d = %v, want nil", status, err)
 		}
 	}
@@ -335,7 +335,7 @@ func TestProbePromptFailsWithProviderMessage(t *testing.T) {
 			listing: `{"data":[{"id":"m1"}]}`,
 			probe:   func(string) int { return status },
 		})
-		err := probePrompt(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, "m1")
+		err := probePrompt(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, "m1")
 		if err == nil {
 			t.Fatalf("probe on HTTP %d = nil, want failure", status)
 		}
@@ -355,7 +355,7 @@ func TestProbePromptFailsWithProviderMessage(t *testing.T) {
 }
 
 func TestProbePromptUnreachable(t *testing.T) {
-	err := probePrompt(t.Context(), "http://127.0.0.1:1/v1", "k-1", apitypes.ProviderProtocolOpenAI, "m1")
+	err := probePrompt(t.Context(), "http://127.0.0.1:1/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, "m1")
 	if err == nil || !strings.Contains(err.Error(), "could not reach") {
 		t.Fatalf("unreachable probe = %v, want could-not-reach failure", err)
 	}
@@ -370,7 +370,7 @@ func TestProbePromptDoesNotFollowRedirects(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := probePrompt(t.Context(), srv.URL+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, "m1")
+	err := probePrompt(t.Context(), srv.URL+"/v1", "k-1", apitypes.ProviderProtocolOpenAIResponses, "m1")
 	if err == nil {
 		t.Fatal("redirected probe = nil, want failure")
 	}
@@ -395,7 +395,7 @@ func probeBase(t *testing.T, protocol apitypes.ProviderProtocol, o probeServerOp
 }
 
 func TestProbePromptRejectsErrorBodyWithOKStatus(t *testing.T) {
-	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic} {
+	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic} {
 		base := probeBase(t, protocol, probeServerOpts{
 			probeBody: `{"code":1001,"msg":"Authentication parameter not received in Header","success":false}`,
 		})
@@ -413,7 +413,7 @@ func TestProbePromptRejectsErrorBodyWithOKStatus(t *testing.T) {
 }
 
 func TestProbePromptRejectsEmptyAnswer(t *testing.T) {
-	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic} {
+	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic} {
 		base := probeBase(t, protocol, probeServerOpts{probeBody: `{}`})
 		err := probePrompt(t.Context(), base, "", protocol, "m1")
 		if err == nil {
@@ -430,10 +430,10 @@ func TestProbePromptRejectsEmptyAnswer(t *testing.T) {
 func TestProbePromptAcceptsCappedAnswers(t *testing.T) {
 	// A capped answer is cut short, not an error: it still counts as
 	// received.
-	openai := probeBase(t, apitypes.ProviderProtocolOpenAI, probeServerOpts{
+	openai := probeBase(t, apitypes.ProviderProtocolOpenAIResponses, probeServerOpts{
 		probeBody: `{"id":"resp_1","object":"response","created_at":0,"model":"m1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":1,"output_tokens":16,"total_tokens":17}}`,
 	})
-	if err := probePrompt(t.Context(), openai, "", apitypes.ProviderProtocolOpenAI, "m1"); err != nil {
+	if err := probePrompt(t.Context(), openai, "", apitypes.ProviderProtocolOpenAIResponses, "m1"); err != nil {
 		t.Errorf("openai incomplete answer = %v, want nil", err)
 	}
 	anthropic := probeBase(t, apitypes.ProviderProtocolAnthropic, probeServerOpts{
@@ -459,7 +459,7 @@ func TestProbePromptOmitsKeyFromRejection(t *testing.T) {
 		// would leave the fragment "sekret" behind.
 		{"straddle", `{"error":{"message":"` + strings.Repeat("x", 193) + ` ` + key + ` tail"}}`, "sekret", false},
 	}
-	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic} {
+	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic} {
 		for _, b := range bodies {
 			for _, status := range []int{http.StatusUnauthorized, http.StatusOK} {
 				base := probeBase(t, protocol, probeServerOpts{
@@ -481,7 +481,7 @@ func TestProbePromptOmitsKeyFromRejection(t *testing.T) {
 // The cause on the unreadable branch is upstream text (the content type
 // it names): it is capped like every other upstream message.
 func TestProbePromptUnreadableCauseIsCapped(t *testing.T) {
-	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic} {
+	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic} {
 		base := probeBase(t, protocol, probeServerOpts{
 			probeContentType: "text/plain; " + strings.Repeat("x", 400),
 		})
@@ -500,7 +500,7 @@ func TestProbePromptUnreadableCauseIsCapped(t *testing.T) {
 // not follow whose body looks like a response would verify a connection
 // that is not usable: the status is checked before the body.
 func TestProbePromptRejectsRedirectWithJSONBody(t *testing.T) {
-	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic} {
+	for _, protocol := range []apitypes.ProviderProtocol{apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic} {
 		for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
 			http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 			base := probeBase(t, protocol, probeServerOpts{
@@ -521,8 +521,8 @@ func TestProbePromptRejectsFailedResponse(t *testing.T) {
 		{"message", `{"id":"resp_1","object":"response","created_at":0,"model":"m1","status":"failed","error":{"code":"server_error","message":"boom"},"output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`, "boom"},
 		{"empty error", `{"id":"resp_1","object":"response","created_at":0,"model":"m1","status":"failed","error":{},"output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`, "status failed"},
 	} {
-		base := probeBase(t, apitypes.ProviderProtocolOpenAI, probeServerOpts{probeBody: tc.body})
-		err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, "m1")
+		base := probeBase(t, apitypes.ProviderProtocolOpenAIResponses, probeServerOpts{probeBody: tc.body})
+		err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAIResponses, "m1")
 		if err == nil {
 			t.Fatalf("%s: probe on a failed response = nil, want failure", tc.name)
 		}
@@ -539,9 +539,9 @@ func TestProbePromptRejectsFailedResponse(t *testing.T) {
 func TestProbePromptFailedResponseMessageIsCapped(t *testing.T) {
 	body := fmt.Sprintf(`{"id":"resp_1","object":"response","created_at":0,"model":"m1","status":"failed","error":{"code":"server_error","message":%q},"output":[]}`,
 		strings.Repeat("x", 400))
-	base := probeBase(t, apitypes.ProviderProtocolOpenAI, probeServerOpts{probeBody: body})
+	base := probeBase(t, apitypes.ProviderProtocolOpenAIResponses, probeServerOpts{probeBody: body})
 
-	err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, "m1")
+	err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAIResponses, "m1")
 
 	if err == nil {
 		t.Fatalf("probe on a failed response = nil, want failure")
@@ -554,12 +554,12 @@ func TestProbePromptFailedResponseMessageIsCapped(t *testing.T) {
 
 // An empty answer on another 2xx status names that status, not 200.
 func TestProbePromptEmptyAnswerNamesItsStatus(t *testing.T) {
-	base := probeBase(t, apitypes.ProviderProtocolOpenAI, probeServerOpts{
+	base := probeBase(t, apitypes.ProviderProtocolOpenAIResponses, probeServerOpts{
 		probe:     func(string) int { return http.StatusCreated },
 		probeBody: `{}`,
 	})
 
-	err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, "m1")
+	err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAIResponses, "m1")
 
 	if err == nil {
 		t.Fatalf("probe on HTTP 201 with an empty answer = nil, want failure")

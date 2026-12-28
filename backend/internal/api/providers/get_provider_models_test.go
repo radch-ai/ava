@@ -18,12 +18,12 @@ func TestGetProviderModelsUserProvider(t *testing.T) {
 	keyed := keyedProbe(t)
 	local := keylessProbe(t)
 	api := providerAPI(t, sqlDB)
-	u1 := saveProvider(t, api, keyed.URL(), "openai", "Fake", "k-1")
+	u1 := saveProvider(t, api, keyed.URL(), "openai-responses", "Fake", "k-1")
 	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+u1,
 		`{"models":[{"id":"custom-1"}]}`); rec.Code != http.StatusOK {
 		t.Fatalf("patch models: %d %s", rec.Code, body(rec))
 	}
-	u2 := saveProvider(t, api, local.URL(), "openai", "Local", "")
+	u2 := saveProvider(t, api, local.URL(), "openai-responses", "Local", "")
 	// A keyless row against an auth-required listing cannot be saved
 	// through the API (the probe rejects it); reads must still answer
 	// an empty list for it.

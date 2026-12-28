@@ -238,7 +238,7 @@ func TestShakeLaneElidesWithoutModel(t *testing.T) {
 func TestShakeLaneQueueContinues(t *testing.T) {
 	b := contextStack(t, "agent-shakeq")
 	d := stackLLM(t, modeldouble.Say("after shake"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-shakeq", []seedRun{
 		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: strings.Repeat("x", 3000)},
@@ -326,7 +326,7 @@ func TestShakeLaneRetrievalTurn(t *testing.T) {
 	d := stackLLM(t,
 		modeldouble.ToolCall("call-restore", "read_tool_output", `{"reference":"row-big"}`),
 		modeldouble.Say("restored"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-shaker", []seedRun{
 		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
@@ -355,7 +355,7 @@ func TestShakeLaneRetrievalTurn(t *testing.T) {
 func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 	b := contextStack(t, "agent-shakecold")
 	d := stackLLM(t, modeldouble.Say("cold answer"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	big := strings.Repeat("x", 3000)
 	seedConversation(t, sqlDB, "agent-shakecold", []seedRun{
@@ -417,7 +417,7 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
 		modeldouble.Say("done"),        // run A settles
 		modeldouble.Say("tail answer")) // run B: the protected active tail
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 
 	// The leaky echo rides beside the internal tool through the real

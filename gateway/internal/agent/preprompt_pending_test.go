@@ -88,7 +88,7 @@ func TestPrePromptCountsPendingInboxReports(t *testing.T) {
 				},
 				resolveModel: func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 					return backend.ResolvedModel{
-						ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
+						ProviderProtocol:    apitypes.ProviderProtocolOpenAIResponses,
 						APIKey:              "sk-test",
 						Model:               "test-model",
 						ContextWindowTokens: 2000,

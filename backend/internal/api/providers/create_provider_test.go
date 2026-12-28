@@ -57,8 +57,8 @@ func TestCreateProviderKeylessProbesWithListModel(t *testing.T) {
 }
 
 // The protocol rides the row: anthropic saves and echoes back, an
-// absent protocol means openai, and any other spelling is a 400 that
-// saves nothing.
+// absent protocol means openai-responses, and any other spelling is a
+// 400 that saves nothing.
 func TestCreateProviderProtocol(t *testing.T) {
 	anthropicURL, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
@@ -80,17 +80,19 @@ func TestCreateProviderProtocol(t *testing.T) {
 		t.Fatalf("default status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
 	rec = do(t, sqlDB, http.MethodGet, "/providers", "")
-	if want := `"name":"Default","baseUrl":"` + url + `","protocol":"openai"`; !strings.Contains(body(rec), want) {
+	if want := `"name":"Default","baseUrl":"` + url + `","protocol":"openai-responses"`; !strings.Contains(body(rec), want) {
 		t.Errorf("list missing %s (got %s)", want, body(rec))
 	}
 
-	rec = do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Bogus","baseUrl":"`+url+`","protocol":"bogus"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("bogus status = %d, want 400", rec.Code)
-	}
-	if got, want := body(rec), `{"message":"protocol must be openai or anthropic"}`; got != want {
-		t.Errorf("bogus body = %s, want %s", got, want)
+	for _, rejected := range []string{"bogus", "openai"} {
+		rec = do(t, sqlDB, http.MethodPost, "/providers",
+			`{"name":"Bogus","baseUrl":"`+url+`","protocol":"`+rejected+`"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", rejected, rec.Code)
+		}
+		if got, want := body(rec), `{"message":"protocol must be openai-responses or anthropic"}`; got != want {
+			t.Errorf("%s body = %s, want %s", rejected, got, want)
+		}
 	}
 	var n int
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM providers`).Scan(&n); err != nil {

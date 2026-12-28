@@ -84,7 +84,7 @@ func TestRunExecutesEveryRequestedToolCall(t *testing.T) {
 		manyToolCalls("echo_tool", 33),
 		modeldouble.Say("final answer"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -118,7 +118,7 @@ func TestRunSurvivesMoreThanTwentyModelCalls(t *testing.T) {
 	replies = append(replies, modeldouble.Say("final answer"))
 	d := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -151,7 +151,7 @@ func TestRunStopsAtTheModelCallCap(t *testing.T) {
 	}
 	d := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
@@ -188,7 +188,7 @@ func TestFanOutScrubRedactsResult(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"x"}`),
 		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(leaky)})
 
 	c, sc := wsPair(t)
@@ -210,7 +210,7 @@ func TestFanOutScrubRedactsToolError(t *testing.T) {
 		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"x"}`),
 		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(failing)})
 
 	c, sc := wsPair(t)

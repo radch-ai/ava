@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS threads (
     -- unbound — either protocol may start the thread. The protocol, not
     -- the provider, model, or URL, is the binding.
     provider_protocol TEXT
-        CHECK (provider_protocol IN ('openai', 'anthropic')),
+        CHECK (provider_protocol IN ('openai-responses', 'anthropic')),
     -- Which of the two chain-growth ways this boundary is: a plain
     -- /new or a compaction successor, so a divider can label itself
     -- honestly instead of every rotation claiming "New session".

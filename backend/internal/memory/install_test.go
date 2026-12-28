@@ -393,6 +393,119 @@ func TestSaveCancellationKeepsMatchingRuntime(t *testing.T) {
 	}
 }
 
+// A keyless model is refused before resolveEntrypoint: an installIfMissing
+// draft never creates its runtime path, the saved settings stay, and the
+// running saved child is neither stopped nor replaced.
+func TestKeylessModelIsRefusedBeforeTouchingTheRuntime(t *testing.T) {
+	m, _ := newTestManager(t, t.TempDir())
+	if _, err := m.sqlDB.Exec(
+		`INSERT INTO providers (id, name, base_url, protocol) VALUES ('p1', 'P', 'https://llm.example/v1', 'openai-responses')`); err != nil {
+		t.Fatalf("seed provider: %v", err)
+	}
+	root := t.TempDir()
+	writeOwnedHelperRuntime(t, m, root, "1.3.0")
+	saved := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeLocal, RuntimePath: root,
+		Model: &apitypes.ModelEntry{ID: "keyed", ProviderID: "p1"}}
+	if _, err := m.Save(context.Background(), saved); err != nil {
+		t.Fatalf("save keyed: %v", err)
+	}
+	m.mu.Lock()
+	first := m.proc
+	m.mu.Unlock()
+
+	keyed := m.resolve
+	m.resolve = func(_ context.Context, e *apitypes.ModelEntry) (ModelConfig, error) {
+		if e != nil && e.ID == "keyless" {
+			return ModelConfig{BaseURL: "https://llm.example/v1", APIKey: "", Model: "keyless",
+				Protocol: apitypes.ProviderProtocolOpenAIResponses}, nil
+		}
+		return keyed(context.Background(), e)
+	}
+	draft := saved
+	draft.RuntimePath = filepath.Join(t.TempDir(), "fresh-runtime")
+	draft.InstallIfMissing = true
+	draft.Model = &apitypes.ModelEntry{ID: "keyless", ProviderID: "p1"}
+
+	const want = "Local Memory requires an API key on the selected model's provider."
+	result := m.Test(context.Background(), draft)
+	if result.OK || result.Message != want {
+		t.Fatalf("test result = %+v, want ok=false with %q", result, want)
+	}
+	_, err := m.Save(context.Background(), draft)
+	if !IsStateError(err) || err.Error() != want {
+		t.Fatalf("save err = %v, want StateError %q", err, want)
+	}
+	// The provisioning marker's directory is the first thing an install
+	// writes (Manager.writeMarker), before any download: a refused draft
+	// must not have left it behind.
+	if _, err := os.Stat(draft.RuntimePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused draft touched its runtime path: stat err = %v, want %v", err, os.ErrNotExist)
+	}
+	snap, err := m.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap.Config.Model == nil || snap.Config.Model.ID != "keyed" {
+		t.Fatalf("saved model = %+v, want keyed", snap.Config.Model)
+	}
+	m.mu.Lock()
+	same := m.proc == first
+	m.mu.Unlock()
+	if !same || !first.alive() {
+		t.Fatal("the saved runtime was stopped or replaced by a refused draft")
+	}
+}
+
+// A local draft with default routing checks the default model's key too,
+// before the runtime path is examined.
+func TestKeylessDefaultModelIsRefused(t *testing.T) {
+	m, _ := newTestManager(t, t.TempDir())
+	m.resolve = func(context.Context, *apitypes.ModelEntry) (ModelConfig, error) {
+		return ModelConfig{BaseURL: "https://llm.example/v1", APIKey: "", Model: "d",
+			Protocol: apitypes.ProviderProtocolOpenAIResponses}, nil
+	}
+	draft := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeLocal, RuntimePath: t.TempDir()}
+	const want = "Local Memory requires an API key on the selected model's provider."
+	if result := m.Test(context.Background(), draft); result.OK || result.Message != want {
+		t.Fatalf("test result = %+v, want refusal %q", result, want)
+	}
+	if _, err := m.Save(context.Background(), draft); !IsStateError(err) || err.Error() != want {
+		t.Fatalf("save err = %v, want StateError %q", err, want)
+	}
+}
+
+// The resolved model's protocol reaches the launched child through the
+// preparation path itself, not only through startLocal: a Memory model
+// that speaks Anthropic Messages starts Hindsight on that provider.
+func TestLocalRuntimeCarriesTheResolvedModelProtocol(t *testing.T) {
+	m, _ := newTestManager(t, t.TempDir())
+	if _, err := m.sqlDB.Exec(
+		`INSERT INTO providers (id, name, base_url, protocol) VALUES ('p1', 'P', 'https://llm.example', 'anthropic')`); err != nil {
+		t.Fatalf("seed provider: %v", err)
+	}
+	root := t.TempDir()
+	writeOwnedHelperRuntime(t, m, root, PinnedHindsightVersion)
+	m.resolve = func(context.Context, *apitypes.ModelEntry) (ModelConfig, error) {
+		return ModelConfig{BaseURL: "https://llm.example", APIKey: "sk-x", Model: "claude",
+			Protocol: apitypes.ProviderProtocolAnthropic}, nil
+	}
+	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
+		Mode: apitypes.MemoryModeLocal, RuntimePath: root,
+		Model: &apitypes.ModelEntry{ID: "claude", ProviderID: "p1"},
+	}); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	m.mu.Lock()
+	p := m.proc
+	m.mu.Unlock()
+	if p == nil || !p.alive() {
+		t.Fatal("no running local runtime after save")
+	}
+	if got := childEnv(t, p.cmd.Process.Pid)["HINDSIGHT_API_LLM_PROVIDER"]; got != "anthropic" {
+		t.Fatalf("HINDSIGHT_API_LLM_PROVIDER = %q, want anthropic", got)
+	}
+}
+
 // TestApplyUpdateCommitMarkerFailureRollsBack: an update whose commit
 // marker cannot be written is not committed; the previous pair returns
 // and the backup is never deleted behind a missing marker.

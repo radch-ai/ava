@@ -53,7 +53,7 @@ func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
 		modeldouble.Text("tial"),
 		modeldouble.Done()))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, llm, nil)
 
 	c1, sc1 := wsPair(t)
@@ -162,7 +162,7 @@ func TestHandOffChunkContiguity(t *testing.T) {
 	steps = append(steps, modeldouble.Hold("end"), modeldouble.Done())
 	llm := stackLLM(t, modeldouble.Turn(steps...))
 	b := newStackBackend(t)
-	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, llm, nil)
 
 	c1, sc1 := wsPair(t)
@@ -232,7 +232,7 @@ func TestHandOffChunkContiguity(t *testing.T) {
 func TestHandOffAfterPreStartStopCarriesNoPrefix(t *testing.T) {
 	b := contextStack(t, "agent-prestop")
 	d := stackLLM(t)
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	started := make(chan struct{})
 	replay := func(ctx context.Context, _ string, _ string) (backend.AgentThread, error) {

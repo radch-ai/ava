@@ -42,7 +42,7 @@ func TestLatestPromptModelUsesStartOrderAndResolvedDefault(t *testing.T) {
 
 	if _, err := sqlDB.Exec(
 		`INSERT INTO providers (id, name, base_url, protocol, models)
-		 VALUES ('prov-default', 'Default', 'http://127.0.0.1:1', 'openai', '[]')`); err != nil {
+		 VALUES ('prov-default', 'Default', 'http://127.0.0.1:1', 'openai-responses', '[]')`); err != nil {
 		t.Fatalf("insert default provider: %v", err)
 	}
 	if _, err := sqlDB.Exec(

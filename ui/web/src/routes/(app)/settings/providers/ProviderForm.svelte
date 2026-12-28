@@ -45,8 +45,8 @@
 			name: provider?.name ?? '',
 			baseUrl: provider?.baseUrl ?? '',
 			// The protocol selects the listing probe and the run bridge;
-			// a new provider defaults to openai.
-			protocol: provider?.protocol ?? 'openai',
+			// a new provider defaults to openai-responses.
+			protocol: provider?.protocol ?? 'openai-responses',
 			// One box per model: the model id is all a model is. The
 			// window rides the row, so renaming an id keeps its value.
 			models: declared.map((m) => m.id),
@@ -61,7 +61,7 @@
 	let baseUrl = $state(initial.baseUrl)
 	let protocol = $state<ProviderProtocol>(initial.protocol)
 	const protocolOptions: Array<{ value: ProviderProtocol; label: string }> = [
-		{ value: 'openai', label: 'OpenAI-compatible (Responses)' },
+		{ value: 'openai-responses', label: 'OpenAI Responses' },
 		{ value: 'anthropic', label: 'Anthropic-compatible (Messages)' }
 	]
 	function protocolLabel(value: ProviderProtocol): string {

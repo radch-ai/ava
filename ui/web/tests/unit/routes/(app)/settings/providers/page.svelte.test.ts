@@ -38,7 +38,7 @@ const openai: Provider = {
 	id: 'provider-1',
 	name: 'OpenAI',
 	baseUrl: 'https://api.openai.com/v1',
-	protocol: 'openai',
+	protocol: 'openai-responses',
 	hasKey: true,
 	models: [{ id: 'openai/gpt-4' }, { id: 'openai/gpt-4o' }]
 }
@@ -47,7 +47,7 @@ const mistral: Provider = {
 	id: 'provider-2',
 	name: 'Mistral',
 	baseUrl: 'https://api.mistral.ai/v1',
-	protocol: 'openai',
+	protocol: 'openai-responses',
 	hasKey: false,
 	models: []
 }
@@ -67,7 +67,7 @@ const created: Provider = {
 	id: 'provider-3',
 	name: 'Fresh',
 	baseUrl: 'https://api.fresh.test/v1',
-	protocol: 'openai',
+	protocol: 'openai-responses',
 	hasKey: false,
 	models: []
 }
@@ -155,7 +155,7 @@ describe('Providers & Models page', () => {
 		const protocol = page.getByLabelText('Protocol')
 		await expect
 			.element(protocol)
-			.toHaveTextContent('OpenAI-compatible (Responses)')
+			.toHaveTextContent('OpenAI Responses')
 		await protocol.click()
 		await page
 			.getByRole('option', { name: 'Anthropic-compatible (Messages)' })
@@ -182,7 +182,7 @@ describe('Providers & Models page', () => {
 		const protocol = page.getByLabelText('Protocol')
 		await expect
 			.element(protocol)
-			.toHaveTextContent('OpenAI-compatible (Responses)')
+			.toHaveTextContent('OpenAI Responses')
 		await protocol.click()
 		await page
 			.getByRole('option', { name: 'Anthropic-compatible (Messages)' })

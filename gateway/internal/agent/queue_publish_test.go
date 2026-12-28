@@ -27,7 +27,7 @@ import (
 func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 	b := newStackBackend(t)
 	d := stackLLM(t, modeldouble.Say("done"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
@@ -78,7 +78,7 @@ func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	b := newStackBackend(t)
 	d := stackLLM(t, modeldouble.Say("done"))
-	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	hook := &journalHook{
 		LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})},

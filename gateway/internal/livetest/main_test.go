@@ -125,7 +125,7 @@ func bootstrap(logger zerolog.Logger) (stack *liveStack, err error) {
 		name, modelVar string
 		protocol       apitypes.ProviderProtocol
 	}{
-		{"Dev (OpenAI)", "AVA_DEV_OPENAI_MODEL", apitypes.ProviderProtocolOpenAI},
+		{"Dev (OpenAI)", "AVA_DEV_OPENAI_MODEL", apitypes.ProviderProtocolOpenAIResponses},
 		{"Dev (Anthropic)", "AVA_DEV_ANTHROPIC_MODEL", apitypes.ProviderProtocolAnthropic},
 	} {
 		var row *apitypes.Provider

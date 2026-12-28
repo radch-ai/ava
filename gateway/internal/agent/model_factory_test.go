@@ -22,7 +22,7 @@ func TestSummarizeUsesFactory(t *testing.T) {
 	cfg := backend.ResolvedModel{
 		BaseURL:             "http://double",
 		Model:               "m",
-		ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
+		ProviderProtocol:    apitypes.ProviderProtocolOpenAIResponses,
 		ContextWindowTokens: 100_000,
 	}
 	out, err := summarize(context.Background(), d.Factory(), cfg, []*schema.AgenticMessage{schema.UserAgenticMessage("t")}, nil)
@@ -41,7 +41,7 @@ func TestSummarizeUsesFactory(t *testing.T) {
 // A child's bridge comes from the same factory the lane runs through.
 func TestBuildSubagentSetupUsesFactory(t *testing.T) {
 	d := modeldouble.New(modeldouble.Say("child"))
-	cfg := backend.ResolvedModel{BaseURL: "http://double", Model: "m", ProviderProtocol: apitypes.ProviderProtocolOpenAI}
+	cfg := backend.ResolvedModel{BaseURL: "http://double", Model: "m", ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses}
 	source := func(context.Context, string, *apitypes.ModelEntry) (backend.SubagentRuntime, error) {
 		return backend.SubagentRuntime{Model: cfg, Config: subagentConfigForTest()}, nil
 	}

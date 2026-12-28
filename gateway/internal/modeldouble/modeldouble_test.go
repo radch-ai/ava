@@ -20,7 +20,7 @@ func cfg(protocol apitypes.ProviderProtocol) backend.ResolvedModel {
 	return backend.ResolvedModel{BaseURL: "http://double", Model: "test-model", ProviderProtocol: protocol}
 }
 
-func openAI() backend.ResolvedModel    { return cfg(apitypes.ProviderProtocolOpenAI) }
+func openAI() backend.ResolvedModel    { return cfg(apitypes.ProviderProtocolOpenAIResponses) }
 func anthropic() backend.ResolvedModel { return cfg(apitypes.ProviderProtocolAnthropic) }
 
 func bound(t *testing.T, m *modeldouble.Model, c backend.ResolvedModel) model.BaseModel[*schema.AgenticMessage] {

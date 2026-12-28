@@ -1683,7 +1683,7 @@ func stubSetupRuntime() backend.SubagentRuntime {
 			SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 		},
 		Model: backend.ResolvedModel{
-			ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+			ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 			BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 		},
 	}
@@ -1980,7 +1980,7 @@ func TestTaskAndJoinedTurnShareTheExecutionTurnLock(t *testing.T) {
 					SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 				},
 				Model: backend.ResolvedModel{
-					ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+					ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 					BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 				},
 			}, nil
@@ -2134,7 +2134,7 @@ func TestTaskJoinStoreFailureIsReturnedNotTreatedAsSettled(t *testing.T) {
 					SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 				},
 				Model: backend.ResolvedModel{
-					ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+					ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 					BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 				},
 			}, nil
@@ -2160,7 +2160,7 @@ func TestStartJoinedTurnChecksAccessBeforeSetup(t *testing.T) {
 				SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 			},
 			Model: backend.ResolvedModel{
-				ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+				ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 				BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 			},
 		}, nil

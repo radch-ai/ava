@@ -312,8 +312,8 @@ func wireSubagentStackConfigured(t *testing.T, child *childFixture,
 	); err != nil {
 		t.Fatalf("seed subagent: %v", err)
 	}
-	entry := registerLLM(t, b, parent, apitypes.ProviderProtocolOpenAI, "sk-test")
-	childEntry := registerLLM(t, b, childModel, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, parent, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	childEntry := registerLLM(t, b, childModel, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	// A host-started run resolves the default model, as the composer's
 	// saved selection does in production; these tests submit prompts with
 	// an explicit selection.
@@ -329,7 +329,7 @@ func wireSubagentStackConfigured(t *testing.T, child *childFixture,
 	opts := &agent.UserAgentManagerOptions{
 		Tools:           fixedTools(base...),
 		Subagents:       subagents,
-		SubagentRuntime: child.runtime(childEntry.ProviderID, childModel.url, apitypes.ProviderProtocolOpenAI),
+		SubagentRuntime: child.runtime(childEntry.ProviderID, childModel.url, apitypes.ProviderProtocolOpenAIResponses),
 		Tasks:           b.runs,
 		SubagentWake:    20 * time.Millisecond,
 		ResolveModel:    b.runs.ResolveModel,

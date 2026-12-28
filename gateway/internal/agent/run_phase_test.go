@@ -24,7 +24,7 @@ func TestAssistantTextPhaseSurvivesStorageAndReplay(t *testing.T) {
 	p := agent.SSEServer(t, first, agent.OpenAITextStream("resp-2", "final_answer", "continued"))
 
 	b := newStackBackend(t)
-	entry := registerAt(t, b, p.URL(), apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerAt(t, b, p.URL(), apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: b.runs.AgentTools})
 
 	c, sc := wsPair(t)
