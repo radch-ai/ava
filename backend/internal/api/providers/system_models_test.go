@@ -19,41 +19,34 @@ import (
 	"github.com/openai/openai-go/v3/packages/respjson"
 
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // keyedOpenAI is the fixture a keyed OpenAI-compatible provider uses
 // here: key k-1 gets the live list; anything else gets a 401. Live ids
-// are deliberately unsorted to pin the sort.
-func keyedOpenAI(t *testing.T) *testprovidertest.Provider {
+// are deliberately unsorted to pin the sort. It returns the base URL
+// (ending in /v1) and the server's request recording.
+func keyedOpenAI(t *testing.T) (baseURL string, requests *[]string) {
 	t.Helper()
-	return testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol:    testprovider.ProtocolOpenAI,
-		RequiredKey: "k-1",
-		Models:      []testprovider.ModelSpec{{ID: "live-z"}, {ID: "live-a"}},
-	})
+	base, requests := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"live-z"},{"id":"live-a"}]}`})
+	return base + "/v1", requests
 }
 
 // keylessOpenAI is a no-auth OpenAI-compatible fixture — the shape of
-// local servers (Ollama, LM Studio, vLLM).
-func keylessOpenAI(t *testing.T) *testprovidertest.Provider {
+// local servers (Ollama, LM Studio, vLLM). It returns the base URL
+// (ending in /v1) and the server's request recording.
+func keylessOpenAI(t *testing.T) (baseURL string, requests *[]string) {
 	t.Helper()
-	return testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolOpenAI,
-		Models:   []testprovider.ModelSpec{{ID: "local-m2"}, {ID: "local-m1"}},
-	})
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"local-m2"},{"id":"local-m1"}]}`})
+	return base + "/v1", requests
 }
 
-// anthropicFixture is a Messages fixture listing the given models,
-// demanding key through x-api-key when non-empty.
-func anthropicFixture(t *testing.T, key string, models ...testprovider.ModelSpec) *testprovidertest.Provider {
+// anthropicFixture is a Messages fixture answering listing, demanding
+// key through x-api-key when non-empty. The base is the server root (the
+// SDK appends /v1/models and /v1/messages); the caller writes the raw
+// listing, so each entry carries its own max_input_tokens and max_tokens.
+func anthropicFixture(t *testing.T, key, listing string) (baseURL string, requests *[]string) {
 	t.Helper()
-	return testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol:    testprovider.ProtocolAnthropic,
-		RequiredKey: key,
-		Models:      models,
-	})
+	return probeServer(t, probeServerOpts{key: key, listing: listing})
 }
 
 // modelIDs projects a listing to its ids, for id-level pins.
@@ -61,13 +54,13 @@ func modelIDs(models []modelInfo) []string { return systemModelIDs(models) }
 
 // Keyed: live fetch wins, sorted, and the bearer key is sent.
 func TestSystemModelsLiveFetch(t *testing.T) {
-	sess := keyedOpenAI(t)
+	base, requests := keyedOpenAI(t)
 
-	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	models, _ := systemModelsWithSource(t.Context(), base, "k-1", apitypes.ProviderProtocolOpenAI, nil)
 	if got := modelIDs(models); len(got) != 2 || got[0] != "live-a" || got[1] != "live-z" {
 		t.Errorf("systemModels = %v, want [live-a live-z]", got)
 	}
-	if n := len(sess.Requests()); n != 1 {
+	if n := len(*requests); n != 1 {
 		t.Errorf("recorded requests = %d, want 1", n)
 	}
 }
@@ -76,23 +69,26 @@ func TestSystemModelsLiveFetch(t *testing.T) {
 // credential rides the request — neither an empty bearer nor an
 // ambient OPENAI_API_KEY from the server env.
 func TestSystemModelsKeylessSendsNoCredential(t *testing.T) {
-	sess := keylessOpenAI(t)
+	base, requests := keylessOpenAI(t)
 	t.Setenv("OPENAI_API_KEY", "leaked-env-key")
 
-	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "", apitypes.ProviderProtocolOpenAI, nil)
+	models, _ := systemModelsWithSource(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, nil)
 	if got := modelIDs(models); len(got) != 2 || got[0] != "local-m1" || got[1] != "local-m2" {
 		t.Errorf("systemModels keyless = %v, want [local-m1 local-m2]", got)
 	}
 
-	if sent := sess.Requests()[0].Header.Get("Authorization"); sent != "" {
-		t.Errorf("Authorization for an empty key = %q, want none", sent)
+	// auth=no is recorded only when the request carried neither an
+	// Authorization nor an x-api-key header.
+	if got := (*requests)[0]; got != "GET /v1/models auth=no" {
+		t.Errorf("listing request = %q, want GET /v1/models auth=no", got)
 	}
 }
 
 // Keyless against an auth-required endpoint: nil — reads never
 // surface the error.
 func TestSystemModelsKeylessRejectedEmpty(t *testing.T) {
-	if got, _ := systemModelsWithSource(t.Context(), keyedOpenAI(t).URL(), "", apitypes.ProviderProtocolOpenAI, nil); got != nil {
+	base, _ := keyedOpenAI(t)
+	if got, _ := systemModelsWithSource(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, nil); got != nil {
 		t.Errorf("systemModels keyless-rejected = %v, want nil", got)
 	}
 }
@@ -100,7 +96,8 @@ func TestSystemModelsKeylessRejectedEmpty(t *testing.T) {
 // Keyed but the provider rejects the key: nil — reads never surface
 // the error.
 func TestSystemModelsFetchFailureEmpty(t *testing.T) {
-	if got, _ := systemModelsWithSource(t.Context(), keyedOpenAI(t).URL(), "wrong", apitypes.ProviderProtocolOpenAI, nil); got != nil {
+	base, _ := keyedOpenAI(t)
+	if got, _ := systemModelsWithSource(t.Context(), base, "wrong", apitypes.ProviderProtocolOpenAI, nil); got != nil {
 		t.Errorf("systemModels fetch failure = %v, want nil", got)
 	}
 }
@@ -108,14 +105,11 @@ func TestSystemModelsFetchFailureEmpty(t *testing.T) {
 // A successful fetch is cached: a second resolve doesn't hit the
 // server.
 func TestSystemModelsCached(t *testing.T) {
-	sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolOpenAI,
-		Models:   []testprovider.ModelSpec{{ID: "m1"}},
-	})
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
 
-	_, _ = systemModelsWithSource(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI, nil)
-	_, _ = systemModelsWithSource(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI, nil)
-	if n := len(sess.Requests()); n != 1 {
+	_, _ = systemModelsWithSource(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	_, _ = systemModelsWithSource(t.Context(), base+"/v1", "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	if n := len(*requests); n != 1 {
 		t.Errorf("recorded requests = %d, want 1 (second resolve cached)", n)
 	}
 }
@@ -174,12 +168,9 @@ func TestTruncateMessageKeepsRunesWhole(t *testing.T) {
 // A listing that names no capacity yields zero windows — the ids still
 // serve selectors.
 func TestSystemModelsBareListingHasNoWindows(t *testing.T) {
-	sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolOpenAI,
-		Models:   []testprovider.ModelSpec{{ID: "bare-1"}, {ID: "bare-2"}},
-	})
+	base, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"bare-1"},{"id":"bare-2"}]}`})
 
-	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "", apitypes.ProviderProtocolOpenAI, nil)
+	models, _ := systemModelsWithSource(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAI, nil)
 	if got := modelIDs(models); len(got) != 2 {
 		t.Fatalf("systemModels = %v, want two ids", got)
 	}
@@ -192,8 +183,8 @@ func TestSystemModelsBareListingHasNoWindows(t *testing.T) {
 // provider secret rides a digest, so the cache index carries no
 // spelling of the key in process memory.
 func TestModelCacheKeysCarryNoSecret(t *testing.T) {
-	sess := keylessOpenAI(t)
-	if _, err := resolvedModels(t.Context(), sess.URL(), "sk-livetest-secret-123", apitypes.ProviderProtocolOpenAI); err != nil {
+	base, _ := keylessOpenAI(t)
+	if _, err := resolvedModels(t.Context(), base, "sk-livetest-secret-123", apitypes.ProviderProtocolOpenAI); err != nil {
 		t.Fatalf("resolvedModels: %v", err)
 	}
 	modelCacheMu.Lock()
@@ -208,12 +199,12 @@ func TestModelCacheKeysCarryNoSecret(t *testing.T) {
 // An Anthropic listing supplies both limits from the same page, each
 // missing independently of the other.
 func TestSystemModelsAnthropicLimits(t *testing.T) {
-	sess := anthropicFixture(t, "",
-		testprovider.ModelSpec{ID: "claude-both", Context: 200000, Output: 64000},
-		testprovider.ModelSpec{ID: "claude-context-only", Context: 100000},
-		testprovider.ModelSpec{ID: "claude-output-only", Output: 32000},
-	)
-	windows, outputs := ListingLimits(t.Context(), sess.URL(), "",
+	base, _ := anthropicFixture(t, "", `{"data":[`+
+		`{"id":"claude-both","max_input_tokens":200000,"max_tokens":64000},`+
+		`{"id":"claude-context-only","max_input_tokens":100000,"max_tokens":null},`+
+		`{"id":"claude-output-only","max_input_tokens":null,"max_tokens":32000}`+
+		`],"has_more":false}`)
+	windows, outputs := ListingLimits(t.Context(), base, "",
 		apitypes.ProviderProtocolAnthropic)
 	if got := windows["claude-both"]; got != 200000 {
 		t.Errorf("context for claude-both = %d, want 200000", got)
@@ -238,42 +229,42 @@ func TestSystemModelsAnthropicLimits(t *testing.T) {
 // The Anthropic listing asks for the API's largest page: the default
 // page of 20 would silently drop the rest of a provider's models.
 func TestSystemModelsAnthropicListingAsksForOneFullPage(t *testing.T) {
-	models := make([]testprovider.ModelSpec, 0, 25)
+	entries := make([]string, 0, 25)
 	for i := range 25 {
-		models = append(models, testprovider.ModelSpec{
-			ID: fmt.Sprintf("claude-%02d", i), Context: 200000,
-		})
+		entries = append(entries, fmt.Sprintf(
+			`{"id":"claude-%02d","max_input_tokens":200000,"max_tokens":null}`, i))
 	}
-	sess := anthropicFixture(t, "", models...)
-	got, _ := systemModelsWithSource(t.Context(), sess.URL(), "", apitypes.ProviderProtocolAnthropic, nil)
+	base, requests := anthropicFixture(t, "", `{"data":[`+strings.Join(entries, ",")+`],"has_more":false}`)
+	got, _ := systemModelsWithSource(t.Context(), base, "", apitypes.ProviderProtocolAnthropic, nil)
 	if len(got) != 25 {
 		t.Fatalf("listing returned %d models, want 25", len(got))
 	}
-	reqs := sess.Requests()
+	reqs := *requests
 	if len(reqs) != 1 {
 		t.Fatalf("listing made %d requests, want 1", len(reqs))
 	}
-	if reqs[0].RawQuery != "limit=1000" {
-		t.Errorf("listing query = %q, want limit=1000", reqs[0].RawQuery)
+	if !strings.HasPrefix(reqs[0], "GET /v1/models?limit=1000 ") {
+		t.Errorf("listing request = %q, want GET /v1/models?limit=1000", reqs[0])
 	}
 }
 
 // Keyless Anthropic listing sends no credential and no ambient env
 // key: the model service reads no environment variables.
 func TestSystemModelsAnthropicKeylessSendsNoCredential(t *testing.T) {
-	sess := anthropicFixture(t, "",
-		testprovider.ModelSpec{ID: "claude-x", Context: 200000, Output: 32000})
+	base, requests := anthropicFixture(t, "",
+		`{"data":[{"id":"claude-x","max_input_tokens":200000,"max_tokens":32000}],"has_more":false}`)
 	t.Setenv("ANTHROPIC_API_KEY", "leaked-env-key")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "leaked-auth-token")
 
-	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "",
+	models, _ := systemModelsWithSource(t.Context(), base, "",
 		apitypes.ProviderProtocolAnthropic, nil)
 	if got := modelIDs(models); len(got) != 1 || got[0] != "claude-x" {
 		t.Fatalf("systemModels = %v, want [claude-x]", got)
 	}
-	hdr := sess.Requests()[0].Header
-	if sent := hdr.Get("X-Api-Key") + "|" + hdr.Get("Authorization"); sent != "|" {
-		t.Errorf("keyless credentials sent = %q, want none", sent)
+	// auth=no is recorded only when the request carried neither an
+	// x-api-key nor an Authorization header.
+	if got := (*requests)[0]; got != "GET /v1/models?limit=1000 auth=no" {
+		t.Errorf("keyless credentials sent: %s, want GET /v1/models?limit=1000 auth=no", got)
 	}
 }
 

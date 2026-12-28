@@ -5,6 +5,7 @@ package providers
 // fixture that answers listings and probes behind one base URL.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,7 +39,7 @@ type probeServerOpts struct {
 
 // probeServer answers both listings (GET …/models, GET …/v1/models) and
 // the probe (POST …/responses, POST …/v1/messages) behind one base URL.
-// Every request is recorded — "GET /v1/models auth=yes|no" and
+// Every request is recorded — "GET /v1/models[?query] auth=yes|no" and
 // "POST /v1/responses model=<id> auth=yes|no body=<json>" — never a key.
 func probeServer(t *testing.T, o probeServerOpts) (base string, requests *[]string) {
 	t.Helper()
@@ -66,7 +67,11 @@ func probeServer(t *testing.T, o probeServerOpts) (base string, requests *[]stri
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && path == "/v1/models":
-			record(fmt.Sprintf("GET %s auth=%s", path, authLabel))
+			target := path
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			record(fmt.Sprintf("GET %s auth=%s", target, authLabel))
 			if listingStatus != http.StatusOK {
 				w.WriteHeader(listingStatus)
 				_, _ = w.Write([]byte(`{}`))
@@ -187,6 +192,36 @@ func anthropicProbe(t *testing.T) probeFixture {
 	t.Helper()
 	base, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	return probeFixture{url: base}
+}
+
+// saveProvider saves a provider through the providers route table — POST
+// /providers, the route the UI calls under /api — and returns the minted
+// id. A rejected save fails the test with the status and body.
+func saveProvider(t *testing.T, api http.Handler, baseURL, protocol, name, apiKey string) string {
+	t.Helper()
+	// Four strings cannot fail to marshal.
+	payload, _ := json.Marshal(struct {
+		Name     string `json:"name"`
+		BaseURL  string `json:"baseUrl"`
+		Protocol string `json:"protocol"`
+		APIKey   string `json:"apiKey"`
+	}{name, baseURL, protocol, apiKey})
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/providers", bytes.NewReader(payload)))
+	body := strings.TrimSpace(rec.Body.String())
+	var id string
+	if rec.Code == http.StatusCreated {
+		var created struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(body), &created); err == nil {
+			id = created.ID
+		}
+	}
+	if rec.Code != http.StatusCreated || id == "" {
+		t.Fatalf("save provider %q: %d %s", name, rec.Code, body)
+	}
+	return id
 }
 
 func TestProbePromptOpenAIRequestShape(t *testing.T) {

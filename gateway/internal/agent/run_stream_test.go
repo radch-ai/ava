@@ -13,16 +13,15 @@ import (
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestTextAnswerStreamsDeltasInOrder(t *testing.T) {
-	s := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "par ", "tial", " answer"))
+	d := stackLLM(t, modeldouble.Say("par ", "tial", " answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools()})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 	c, sc := wsPair(t)
 	itemID, err := admitItem(t, mgr, "agent-stream", "conn-1", sc, "hello", &entry, "")
@@ -58,17 +57,17 @@ func TestTextAnswerStreamsDeltasInOrder(t *testing.T) {
 // answer text, the call arguments and the reasoning text.
 func TestStoredPayloadCarriesScrubbedCopies(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
-	events := []testprovider.Event{testprovider.CreatedEvent("resp-1")}
-	events = append(events, testprovider.ReasoningItemEvents(0, "rs-1", "enc-1", "thinking about "+secret)...)
-	events = append(events, testprovider.CallItemEvents(1, "fc-1", "call-1", "echo_tool", `{"key":"`+secret+`"}`)...)
-	events = append(events, testprovider.MessageItemEvents(2, "msg-1", "final_answer", "the key is "+secret)...)
-	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
-	s := testprovidertest.Session(t,
-		testprovider.Stream(events...),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+	d := stackLLM(t,
+		modeldouble.Turn(
+			modeldouble.Think("thinking about "+secret, "enc-1"),
+			modeldouble.Tool("call-1", "echo_tool", `{"key":"`+secret+`"}`),
+			modeldouble.Text("the key is "+secret),
+			modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15}),
+		),
+		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"})})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"})})
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-scrub-payload", "conn-1", sc, "hello", &entry, "")

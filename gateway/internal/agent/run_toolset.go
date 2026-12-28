@@ -112,7 +112,7 @@ func (a *UserAgent) resolveRunToolset(ctx context.Context, agentID, trigger stri
 		return base, nil, errors.New("subagents are enabled but the lane has no subagent runtime, task store or registry")
 	}
 	set := &subagentToolset{
-		refs: refs, cache: newSetupCache(a.subagentRuntime), tasks: a.tasks, reg: a.registry,
+		refs: refs, cache: newSetupCache(a.subagentRuntime, a.modelFactory), tasks: a.tasks, reg: a.registry,
 		logger: a.logger,
 	}
 	impls := make([]tool.InvokableTool, 0, len(base.Impls)+4)

@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 )
 
 // TestReportMidRunIsInjectedBeforeNextModelCall: a report landing
@@ -26,12 +27,12 @@ func TestReportMidRunIsInjectedBeforeNextModelCall(t *testing.T) {
 	child := newChildFixture()
 	stall := &gatedTool{name: "stall", entered: make(chan struct{}), release: make(chan struct{})}
 	st := wireSubagentStack(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiTool("call-2", "stall", `{}`),
-			testprovider.Gate("serve3"),
+			modeldouble.Held("serve3", "done"),
 		),
-		openaiSession(t, parked()),
+		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())),
 		stall,
 	)
 	c, sc := wsPair(t)
@@ -42,19 +43,16 @@ func TestReportMidRunIsInjectedBeforeNextModelCall(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the parent never entered the stall tool")
 	}
-	waitForRequests(t, st.parent, 2)
+	waitCalls(t, st.parent, 2)
 	executionID := taskID(t, st, itemID)
 
 	// Release the child while the parent is inside the tool call: its
 	// report becomes ready, but no parent request carries it.
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM subagent_task_runs WHERE finished_ms IS NOT NULL`)
-	require.Equal(t, 2, st.parent.ModelCallCount(), "the report must not start a request of its own")
-	for _, req := range modelRequests(t, st.parent) {
-		for _, item := range req.Items {
-			require.NotContains(t, item.Text, "Provider A wins")
-		}
+	require.Equal(t, 2, st.parent.CallCount(), "the report must not start a request of its own")
+	for _, call := range st.parent.Calls() {
+		require.NotContains(t, conversationText(call), "Provider A wins")
 	}
 	require.Empty(t, hostRows(t, st.sqlDB, "agent-mid"), "the host row cannot commit before the next model call")
 	require.Equal(t, "running", scalar(t, st.sqlDB,
@@ -64,7 +62,7 @@ func TestReportMidRunIsInjectedBeforeNextModelCall(t *testing.T) {
 	// provider, so the write that preceded it is observable before the
 	// request is served.
 	close(stall.release)
-	require.Eventually(t, func() bool { return st.parent.ModelCallCount() >= 3 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return st.parent.CallCount() >= 3 }, 5*time.Second, 10*time.Millisecond)
 	hostText := "[subagent result · Researcher · completed · execution " + executionID + "]\nProvider A wins"
 	hosts := hostRows(t, st.sqlDB, "agent-mid")
 	require.Len(t, hosts, 1)
@@ -73,17 +71,27 @@ func TestReportMidRunIsInjectedBeforeNextModelCall(t *testing.T) {
 	require.Equal(t, "completed", scalar(t, st.sqlDB,
 		`SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
 
-	st.parent.Load(openaiAnswer("done"))
 	st.parent.OpenGate("serve3")
 	require.Equal(t, "done", parentAnswer(t, c))
 
-	reqs := modelRequests(t, st.parent)
-	require.Len(t, reqs, 3)
-	items := reqs[2].Items
+	calls := st.parent.Calls()
+	require.Len(t, calls, 3)
+	items := conversation(calls[2])
 	require.GreaterOrEqual(t, len(items), 2)
-	require.Equal(t, modelItem{Role: "user", Text: hostText}, items[len(items)-1], "the host message is the last item")
-	require.Equal(t, modelItem{Role: "user", Results: []modelResult{{CallID: "call-2", Text: "stalled result"}}},
-		items[len(items)-2], "the host message follows the stall result")
+	last := items[len(items)-1]
+	require.Equal(t, schema.AgenticRoleTypeUser, last.Role)
+	require.Equal(t, hostText, messageText(last), "the host message is the last item")
+	beforeHost := items[len(items)-2]
+	require.Equal(t, schema.AgenticRoleTypeUser, beforeHost.Role)
+	var outcome *schema.FunctionToolResult
+	for _, b := range beforeHost.ContentBlocks {
+		if b != nil && b.FunctionToolResult != nil {
+			outcome = b.FunctionToolResult
+		}
+	}
+	require.NotNil(t, outcome, "the host message follows the stall result")
+	require.Equal(t, "call-2", outcome.CallID)
+	require.Equal(t, "stalled result", toolResultText(outcome))
 }
 
 // TestTwoReportsInOneBatchCommitTogether: two reports landing during
@@ -93,15 +101,18 @@ func TestTwoReportsInOneBatchCommitTogether(t *testing.T) {
 	child := newChildFixture()
 	stall := &gatedTool{name: "stall", entered: make(chan struct{}), release: make(chan struct{})}
 	st := wireSubagentStack(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
 			),
 			openaiTool("call-3", "stall", `{}`),
-			testprovider.Gate("serve3"),
+			modeldouble.Held("serve3", "done"),
 		),
-		openaiSession(t, parked(), parked()),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done()),
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done()),
+		),
 		stall,
 	)
 	c, sc := wsPair(t)
@@ -112,17 +123,16 @@ func TestTwoReportsInOneBatchCommitTogether(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the parent never entered the stall tool")
 	}
-	waitForRequests(t, st.parent, 2)
+	waitCalls(t, st.parent, 2)
 	require.Equal(t, 2, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_tasks WHERE parent_item_id = ?`, itemID))
 
 	// Both children finish during the stall: one answer each.
-	st.child.Load(openaiAnswer("Provider A wins"), openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM subagent_task_runs WHERE finished_ms IS NOT NULL`)
 	require.Empty(t, hostRows(t, st.sqlDB, "agent-batch"))
 
 	close(stall.release)
-	require.Eventually(t, func() bool { return st.parent.ModelCallCount() >= 3 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return st.parent.CallCount() >= 3 }, 5*time.Second, 10*time.Millisecond)
 
 	// One lifecycle event carried both host rows; both share the run id.
 	var hostEvents []apitypes.LifecycleEvent
@@ -145,15 +155,14 @@ func TestTwoReportsInOneBatchCommitTogether(t *testing.T) {
 	require.Equal(t, itemID, hosts[0].RunID)
 	require.Equal(t, itemID, hosts[1].RunID)
 
-	st.parent.Load(openaiAnswer("done"))
 	st.parent.OpenGate("serve3")
 	require.Equal(t, "done", parentAnswer(t, c))
 
-	reqs := modelRequests(t, st.parent)
-	require.Len(t, reqs, 3)
-	items := reqs[2].Items
+	calls := st.parent.Calls()
+	require.Len(t, calls, 3)
+	items := conversation(calls[2])
 	require.GreaterOrEqual(t, len(items), 2)
-	tail := []string{items[len(items)-2].Text, items[len(items)-1].Text}
+	tail := []string{messageText(items[len(items)-2]), messageText(items[len(items)-1])}
 	wantSet := map[string]bool{hosts[0].Text: true, hosts[1].Text: true}
 	require.True(t, wantSet[tail[0]] && wantSet[tail[1]], "both host texts must end the same request: %q", tail)
 	require.Equal(t, 2, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_task_runs WHERE state = 'completed'`))
@@ -165,17 +174,16 @@ func TestTwoReportsInOneBatchCommitTogether(t *testing.T) {
 func TestHostItemRunRowsAreHostRowThenAnswer(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	itemID, answer := st.run(t, "agent-hostitem", "conn-1", "go")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(openaiAnswer("noted"))
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,

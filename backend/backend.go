@@ -328,10 +328,6 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("POST /memory/updates/apply", api.Log(logger, memoryapi.ApplyUpdate(memMgr)))
 	mux.Handle("DELETE /memory/api-key", api.Log(logger, memoryapi.DeleteAPIKey(memMgr)))
 
-	if err := seedProviders(context.Background(), mux, logger); err != nil {
-		return nil, nil, nil, fmt.Errorf("seed providers: %w", err)
-	}
-
 	booted = true
 	return mux, sessions, runs, nil
 }

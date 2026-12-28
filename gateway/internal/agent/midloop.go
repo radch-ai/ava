@@ -79,16 +79,17 @@ func (h laneCompactionHost) scrubCopy(s string) string { return h.lane.scrubCopy
 // task's own thread chain and nothing is broadcast — the parent hears
 // of the child through its registry reports.
 type taskCompactionHost struct {
-	tasks TaskStore
-	task  backend.SubagentTask
-	scrub func(string) string
+	tasks   TaskStore
+	task    backend.SubagentTask
+	scrub   func(string) string
+	factory ModelFactory
 }
 
 func (taskCompactionHost) setCompacting(bool) {}
 
 func (h taskCompactionHost) summarize(ctx context.Context, cfg backend.ResolvedModel,
 	msgs []*schema.AgenticMessage, scrub *backend.Scrubber) (string, error) {
-	return summarize(ctx, cfg, msgs, scrub)
+	return summarize(ctx, h.factory, cfg, msgs, scrub)
 }
 
 func (taskCompactionHost) commit(fn func() (*backend.JournalBatch, error)) error {

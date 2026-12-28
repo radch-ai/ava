@@ -24,6 +24,8 @@ interface AvaSupervisorOptions {
 	port: number
 	uiToken: string
 	masterKey: string
+	/** AVA_DEV_* values the `-tags dev` boot seeds providers from. */
+	devEnv: Record<string, string>
 	home: string
 	tmpDir: string
 	logFile: string
@@ -105,7 +107,9 @@ export class AvaSupervisor {
 			// Set-but-empty disables the models.dev refresh: the embedded
 			// snapshot is enough and no unrelated network call happens.
 			AVA_MODEL_CATALOG_URL: '',
-			AVA_LOG_LEVEL: 'info'
+			AVA_LOG_LEVEL: 'info',
+			// the `-tags dev` boot seeds these providers; nothing else inherits
+			...this.options.devEnv
 		}
 		const proc = spawn(this.options.binaryPath, ['serve'], {
 			cwd: this.options.repoRoot,
@@ -273,55 +277,4 @@ export class AvaSupervisor {
 		await this.start()
 		return { ...stop, restarted: this.running }
 	}
-}
-
-/**
- * Seed the dummy provider row and its declared model through ava's
- * real provider API, authenticating with the same UI token exchange
- * the browser uses.
- */
-export async function seedDummyProvider(
-	backendOrigin: string,
-	uiToken: string,
-	providerOrigin: string,
-	providerKey: string,
-	modelId: string,
-	providerName: string
-): Promise<string> {
-	const exchange = await fetch(`${backendOrigin}/api/auth/exchange`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ token: uiToken })
-	})
-	if (!exchange.ok) throw new Error(`auth exchange failed: ${exchange.status}`)
-	const cookie = exchange.headers
-		.getSetCookie()
-		.map((entry) => entry.split(';')[0])
-		.join('; ')
-	const create = await fetch(`${backendOrigin}/api/providers`, {
-		method: 'POST',
-		headers: { cookie, 'content-type': 'application/json' },
-		body: JSON.stringify({
-			name: providerName,
-			baseUrl: `${providerOrigin}/v1`,
-			apiKey: providerKey
-		})
-	})
-	if (create.status !== 201) {
-		throw new Error(
-			`provider create failed: ${create.status} ${await create.text()}`
-		)
-	}
-	const created = (await create.json()) as { id: string }
-	const patch = await fetch(`${backendOrigin}/api/providers/${created.id}`, {
-		method: 'PATCH',
-		headers: { cookie, 'content-type': 'application/json' },
-		body: JSON.stringify({ models: [{ id: modelId }] })
-	})
-	if (patch.status !== 200) {
-		throw new Error(
-			`provider model declare failed: ${patch.status} ${await patch.text()}`
-		)
-	}
-	return created.id
 }

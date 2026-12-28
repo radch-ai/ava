@@ -16,12 +16,10 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestResponsesModelSendsResponsesAPIOnly(t *testing.T) {
-	s := testprovidertest.Session(t, testprovider.TextStream("resp_1", "final_answer", "Hello"))
+	s := sseServer(t, openaiTextStream("resp_1", "final_answer", "Hello"))
 	model, err := createModel(context.Background(), backend.ResolvedModel{
 		BaseURL: s.URL(), APIKey: "sk-test", Model: "test-model",
 	})
@@ -138,7 +136,7 @@ func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
 // Nothing forces strict and the optional property never becomes
 // required.
 func TestOpenAIToolSchemaLeavesStrictUnset(t *testing.T) {
-	s := testprovidertest.Session(t, testprovider.TextStream("resp_1", "final_answer", "ok"))
+	s := sseServer(t, openaiTextStream("resp_1", "final_answer", "ok"))
 	bridge, err := createModel(context.Background(), backend.ResolvedModel{
 		BaseURL: s.URL(), APIKey: "sk-test", Model: "test-model",
 	})

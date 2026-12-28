@@ -63,6 +63,19 @@ func (t refuseRedirects) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+// ModelFactory connects a resolved endpoint to its model bridge. Nil
+// selects createModel.
+type ModelFactory func(ctx context.Context, cfg backend.ResolvedModel) (model.BaseModel[*schema.AgenticMessage], error)
+
+// buildModel builds the bridge for a resolved endpoint through factory;
+// a nil factory is createModel.
+func buildModel(ctx context.Context, factory ModelFactory, cfg backend.ResolvedModel) (model.BaseModel[*schema.AgenticMessage], error) {
+	if factory != nil {
+		return factory(ctx, cfg)
+	}
+	return createModel(ctx, cfg)
+}
+
 // createModel connects a resolved endpoint to the native Eino bridge
 // for its protocol. Ava sets the fields it resolved plus the shared
 // redirect-refusing client; the SDK defaults carry the retry count and

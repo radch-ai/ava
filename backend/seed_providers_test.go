@@ -1,11 +1,9 @@
-//go:build dev
-
 package backend
 
 // The seeder is exercised against a real New handler and an inline listing
-// server. A dev build seeds inside New, so opening a backend is the first seed:
+// server; newBackend seeds explicitly the way cmd/ava does at boot:
 //
-//	go test -tags dev ./backend/ -run SeedProviders
+//	go test ./backend -run SeedProviders
 
 import (
 	"bytes"
@@ -33,7 +31,7 @@ const seedListing = `{"data":[{"id":"seed-model","max_input_tokens":200000,"max_
 // GET {base}/v1/models for Anthropic — with listing, and 401 once reject
 // is set, and answers the prompt probe (POST …/responses, POST
 // …/v1/messages) with 200, or 401 once probeReject is set. A base URL per
-// protocol and the given keys are bound; a dev build requires all four,
+// protocol and the given keys are bound; the seeder requires all four,
 // so every seed here sets both protocols, with keylessAPIKey standing for
 // "no key". hits counts listing fetches, so a test can prove a probe
 // reached the endpoint. This stands in for a real provider; no fake
@@ -85,13 +83,17 @@ func seedEnv(t *testing.T, listing, openaiKey, anthropicKey string) (hits *atomi
 	return hits, reject, probeReject
 }
 
-// newBackend opens a backend on a fresh database; seedEnv must have run
-// first, since a dev build seeds inside New.
+// newBackend opens a backend on a fresh database and seeds it; seedEnv must
+// have run first.
 func newBackend(t *testing.T) (api http.Handler, sqlDB *sql.DB, err error) {
 	t.Helper()
 	sqlDB = testdb.Open(t, true)
 	api, _, _, err = New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32),
 		DefaultToolLimits(), "", nil, OAuthConfig{}, "")
+	if err != nil {
+		return api, sqlDB, err
+	}
+	err = SeedDevProviders(context.Background(), api, zerolog.Nop())
 	return api, sqlDB, err
 }
 
@@ -101,7 +103,7 @@ func newSeededBackend(t *testing.T) http.Handler {
 	t.Helper()
 	api, _, err := newBackend(t)
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatalf("open backend: %v", err)
 	}
 	return api
 }
@@ -131,8 +133,8 @@ func providerModels(t *testing.T, api http.Handler, id string) []string {
 // seed runs the seeder again and fails the test on an error.
 func seed(t *testing.T, api http.Handler) {
 	t.Helper()
-	if err := seedProviders(context.Background(), api, zerolog.Nop()); err != nil {
-		t.Fatalf("seedProviders: %v", err)
+	if err := SeedDevProviders(context.Background(), api, zerolog.Nop()); err != nil {
+		t.Fatalf("SeedDevProviders: %v", err)
 	}
 }
 
@@ -198,7 +200,7 @@ func TestSeedProvidersReseedPatchesAndReprobes(t *testing.T) {
 
 	reject.Store(true)
 	setSeedKeys(t, "k3", "k3")
-	err := seedProviders(context.Background(), api, zerolog.Nop())
+	err := SeedDevProviders(context.Background(), api, zerolog.Nop())
 	if err == nil {
 		t.Fatal("re-seed whose probe is rejected succeeded, want an error")
 	}
@@ -218,7 +220,7 @@ func TestSeedProvidersProbeFailureLeavesNoRow(t *testing.T) {
 
 	_, sqlDB, err := newBackend(t)
 	if err == nil {
-		t.Fatal("New with a rejected probe succeeded, want an error")
+		t.Fatal("seed with a rejected probe succeeded, want an error")
 	}
 	for _, want := range []string{"Dev (OpenAI)", "400", "rejected"} {
 		if !strings.Contains(err.Error(), want) {
@@ -242,7 +244,7 @@ func TestSeedProvidersEmptyListingFails(t *testing.T) {
 
 	_, _, err := newBackend(t)
 	if err == nil {
-		t.Fatal("New with an empty listing succeeded, want an error")
+		t.Fatal("seed with an empty listing succeeded, want an error")
 	}
 	for _, want := range []string{"Dev (OpenAI)", "lists no models"} {
 		if !strings.Contains(err.Error(), want) {
@@ -264,7 +266,7 @@ func TestSeedProvidersRejectedProbeLeavesRowsUnchanged(t *testing.T) {
 
 	probeReject.Store(true)
 	setSeedKeys(t, "k2", "k2")
-	err := seedProviders(context.Background(), api, zerolog.Nop())
+	err := SeedDevProviders(context.Background(), api, zerolog.Nop())
 	if err == nil {
 		t.Fatal("re-seed whose prompt probe is rejected succeeded, want an error")
 	}
@@ -279,5 +281,24 @@ func TestSeedProvidersRejectedProbeLeavesRowsUnchanged(t *testing.T) {
 	rows = listProviders(t, api)
 	if len(rows) != 2 || rows[0].ID != firstOpenAI || !rows[0].HasKey {
 		t.Errorf("after failed re-seed providers = %+v, want the unchanged keyed row %s", rows, firstOpenAI)
+	}
+}
+
+// New never reads AVA_DEV_*: with all four seed variables naming a
+// live endpoint a backend still opens unseeded and never reaches it;
+// seeding is the caller's explicit call.
+func TestNewOpensWithoutDevSeed(t *testing.T) {
+	hits, _, _ := seedEnv(t, seedListing, "seed-key", "seed-key")
+	sqlDB := testdb.Open(t, true)
+	api, _, _, err := New(sqlDB, zerolog.Nop(), bytes.Repeat([]byte{0x42}, 32),
+		DefaultToolLimits(), "", nil, OAuthConfig{}, "")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if rows := listProviders(t, api); len(rows) != 0 {
+		t.Fatalf("providers = %+v, want none before an explicit seed", rows)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("New fetched the provider listing %d times, want none", n)
 	}
 }

@@ -12,16 +12,15 @@ package agent_test
 import (
 	"context"
 	"database/sql"
-	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // protocolOf reads one thread's stored binding; NULL reads as invalid.
@@ -39,12 +38,16 @@ func protocolOf(t *testing.T, sqlDB *sql.DB, agentID, threadID string) sql.NullS
 // with the pinned message, sends nothing, writes no history row, and
 // keeps the binding.
 func TestFirstPromptBindsThreadProtocol(t *testing.T) {
-	openaiLLM := testprovidertest.Session(t,
-		testprovider.TextStream("resp-1", "final_answer", "first answer"),
-		testprovider.TextStream("resp-2", "final_answer", "second answer"))
+	openaiD := stackLLM(t,
+		modeldouble.Say("first answer"),
+		modeldouble.Say("second answer"))
+	anthropicD := anthropicLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	openaiEntry := registerProvider(t, b, openaiLLM, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
+	anthropicEntry := registerLLM(t, b, anthropicD, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: providerRoute(openaiD, map[string]*double{anthropicEntry.ProviderID: anthropicD}),
+	})
 
 	c, sc := wsPair(t)
 	first, err := admitItem(t, mgr, "agent-bind", "conn-1", sc, "first", &openaiEntry, "")
@@ -62,14 +65,12 @@ func TestFirstPromptBindsThreadProtocol(t *testing.T) {
 	require.NoError(t, err)
 	_, p = readUntilMessage(t, c)
 	require.Equal(t, "second answer", p.Content)
-	require.Len(t, stackRequests(t, openaiLLM, http.MethodPost, "/responses"), 2)
+	require.Equal(t, 2, openaiD.CallCount())
 
 	// A cross-protocol prompt never reaches a model: the check fails
 	// before any history leaves and nothing is written — not even an
 	// error row, because the failure settles exactly like a failed
 	// start.
-	anthropicLLM := anthropicSession(t, testprovider.ClaudeTextStream("resp-a", "never reached"))
-	anthropicEntry := registerProvider(t, b, anthropicLLM, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	c2, sc2 := wsPair(t)
 	cross, err := admitItem(t, mgr, "agent-bind", "conn-2", sc2, "cross protocol", &anthropicEntry, "")
 	require.NoError(t, err)
@@ -79,7 +80,7 @@ func TestFirstPromptBindsThreadProtocol(t *testing.T) {
 	require.Equal(t, cross, failure.RunID)
 	require.Equal(t, wantMsg, failure.Message)
 
-	require.Empty(t, stackRequests(t, anthropicLLM, http.MethodPost, "/v1/messages"),
+	require.Zero(t, anthropicD.CallCount(),
 		"no generation request may leave the host on a mismatch")
 	rows := storedRows(t, b.sqlDB, "agent-bind")
 	require.Len(t, rows, 4, describe(rows)) // the two successful runs' rows only
@@ -95,12 +96,14 @@ func TestFirstPromptBindsThreadProtocol(t *testing.T) {
 // /new starts an unbound thread: the successor's first prompt binds to
 // whatever protocol the user selects then.
 func TestNewThreadStartsUnboundAndRebinds(t *testing.T) {
-	openaiLLM := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "one"))
-	anthropicLLM := anthropicSession(t, testprovider.ClaudeTextStream("resp-2", "two"))
+	openaiD := stackLLM(t, modeldouble.Say("one"))
+	anthropicD := anthropicLLM(t, modeldouble.Say("two"))
 	b := newStackBackend(t)
-	openaiEntry := registerProvider(t, b, openaiLLM, apitypes.ProviderProtocolOpenAI, "sk-test")
-	anthropicEntry := registerProvider(t, b, anthropicLLM, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
+	anthropicEntry := registerLLM(t, b, anthropicD, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: providerRoute(openaiD, map[string]*double{anthropicEntry.ProviderID: anthropicD}),
+	})
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-rebind", "conn-1", sc, "first", &openaiEntry, "")
@@ -132,15 +135,17 @@ func TestNewThreadStartsUnboundAndRebinds(t *testing.T) {
 // so its first prompt binds to whatever protocol is selected then,
 // even the opposite one.
 func TestManualCompactSuccessorIsUnbound(t *testing.T) {
-	openaiLLM := testprovidertest.Session(t,
-		testprovider.TextStream("resp-1", "final_answer", "first answer"),
-		testprovider.CompletedResponse("resp-summary", "the summary"),
-		testprovider.TextStream("resp-2", "final_answer", "after answer"))
-	anthropicLLM := anthropicSession(t, testprovider.ClaudeTextStream("resp-3", "bound fresh"))
+	openaiD := stackLLM(t,
+		modeldouble.Say("first answer"),
+		modeldouble.Say("the summary"),
+		modeldouble.Say("after answer"))
+	anthropicD := anthropicLLM(t, modeldouble.Say("bound fresh"))
 	b := newStackBackend(t)
-	openaiEntry := registerProvider(t, b, openaiLLM, apitypes.ProviderProtocolOpenAI, "sk-test")
-	anthropicEntry := registerProvider(t, b, anthropicLLM, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
+	anthropicEntry := registerLLM(t, b, anthropicD, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: providerRoute(openaiD, map[string]*double{anthropicEntry.ProviderID: anthropicD}),
+	})
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cbind", "conn-1", sc, "run one", &openaiEntry, "")
@@ -174,16 +179,16 @@ func TestManualCompactSuccessorIsUnbound(t *testing.T) {
 // that triggered it runs on without a protocol change.
 func TestAutomaticCompactionInheritsBinding(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 400)
-	openaiLLM := windowedSession(t, 1500,
-		testprovider.CompletedResponse("resp-sum", "auto summary"),
-		testprovider.TextStream("resp-run", "final_answer", "the answer"))
+	openaiD := windowedLLM(t, 1500,
+		modeldouble.Say("auto summary"),
+		modeldouble.Say("the answer"))
 	b := contextStack(t, "agent-abind")
-	openaiEntry := registerProvider(t, b, openaiLLM, apitypes.ProviderProtocolOpenAI, "sk-test")
+	openaiEntry := registerLLM(t, b, openaiD, apitypes.ProviderProtocolOpenAI, "sk-test")
 	seedConversation(t, b.sqlDB, "agent-abind", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	mgr := stackManager(t, b, nil)
+	mgr := llmManager(t, b, openaiD, nil)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-abind", "conn-1", sc, "continue", &openaiEntry, "")

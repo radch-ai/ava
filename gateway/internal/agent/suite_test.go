@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/coder/websocket"
@@ -26,8 +25,6 @@ import (
 	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway/internal/agent"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 var testKey = []byte("0123456789abcdef0123456789abcdef")
@@ -389,60 +386,3 @@ func journaledLane(t *testing.T, opts *agent.UserAgentManagerOptions) (*agent.Us
 	opts.Journal = &lazyJournal{RunService: runs, sqlDB: sqlDB, seen: make(map[string]struct{})}
 	return agent.NewUserAgentManager(zerolog.Nop(), opts), sqlDB
 }
-
-// mockLLM is one fake provider session on the fixture: the scripted replies
-// serve the lane's requests in order, and received reports every model-call
-// body — the assertion surface for what left the host.
-type mockLLM struct {
-	*testprovidertest.Provider
-	t *testing.T
-}
-
-func (s *mockLLM) received() []string {
-	calls := s.ModelCalls()
-	out := make([]string, 0, len(calls))
-	for _, r := range calls {
-		out = append(out, r.Body)
-	}
-	return out
-}
-
-// recorded parses every received body into the input it replayed.
-func (s *mockLLM) recorded() []responsesRequest {
-	raw := s.received()
-	out := make([]responsesRequest, 0, len(raw))
-	for _, body := range raw {
-		var req responsesRequest
-		require.NoError(s.t, json.Unmarshal([]byte(body), &req))
-		out = append(out, req)
-	}
-	return out
-}
-
-// waitForRequests blocks until the session has recorded n model calls.
-func waitForRequests(t *testing.T, llm *mockLLM, n int) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for llm.ModelCallCount() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("the model received %d requests, want %d", llm.ModelCallCount(), n)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// heldText is one text answer whose stream pauses before closing, after its
-// deltas, until the named gate opens — the prefix reaches the client, then
-// the run waits.
-func heldText(gate string, deltas ...string) testprovider.Reply {
-	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-hold")},
-		testprovider.MessageItemEvents(0, "msg_1", "final_answer", deltas...)...)
-	events = append(events, testprovider.CompletedEvent("resp-hold", testprovider.Usage{Input: 12, Output: 3}))
-	events[3+len(deltas)].Hold = gate // the part-done event
-	return testprovider.Stream(events...)
-}
-
-// parkedText is one text answer whose stream never finishes: its last event
-// waits on a gate no test opens, so the stream ends only when the client
-// goes away.
-func parkedText(delta string) testprovider.Reply { return heldText("never", delta) }

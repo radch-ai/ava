@@ -21,20 +21,19 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // toolTurnOnMock wires a lane whose one resolved tool reports through the
 // real journal, and returns the store its rows land in with the
 // selection a prompt submits.
-func toolTurnOnMock(t *testing.T, echo *fakeTool, replies ...testprovider.Reply) (*agent.UserAgentManager, *sql.DB, apitypes.ModelEntry) {
+func toolTurnOnMock(t *testing.T, echo *fakeTool, replies ...modeldouble.Reply) (*agent.UserAgentManager, *sql.DB, apitypes.ModelEntry) {
 	t.Helper()
-	sess := testprovidertest.Session(t, replies...)
+	d := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 	return mgr, b.sqlDB, entry
 }
 
@@ -79,21 +78,6 @@ func toolOrder(t *testing.T, ev wstypes.Event) (stage string, lifecycle apitypes
 	return "", apitypes.LifecycleEvent{}
 }
 
-// toolOutputTexts reads the function_call_output texts one recorded
-// Responses request carries, in order: what the model read as tool
-// results.
-func toolOutputTexts(t *testing.T, req responsesRequest) []string {
-	t.Helper()
-	var out []string
-	for _, in := range req.Input {
-		if in.Type == "function_call_output" {
-			require.Len(t, in.Output, 1)
-			out = append(out, in.Output[0].Text)
-		}
-	}
-	return out
-}
-
 // panickingValueTool panics with the given value.
 type panickingValueTool struct {
 	*fakeTool
@@ -116,8 +100,8 @@ func (t *cancelBoundTool) InvokableRun(ctx context.Context, _ string, _ ...tool.
 func TestToolTurnEmitsWireEventsInOrder(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
 	mgr, _, entry := toolTurnOnMock(t, echo,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "final answer"))
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("final answer"))
 
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, mgr, "agent-capwire", "conn-1", sc, "search for otters", &entry)
@@ -161,8 +145,8 @@ func TestToolTurnEmitsWireEventsInOrder(t *testing.T) {
 func TestToolRowPersistsBetweenUserAndAssistant(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
 	mgr, sqlDB, entry := toolTurnOnMock(t, echo,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "final answer"))
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("final answer"))
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, mgr, "agent-cappersist", "conn-1", sc, "search for otters", &entry)
 	// User row, the native assistant group, its outcome, then the
@@ -247,12 +231,12 @@ func TestToolFailureIsOneStringEverywhere(t *testing.T) {
 	const cause = "search backend down: timeout"
 	echo := &fakeTool{name: "echo_tool",
 		err: fmt.Errorf("search backend down: %w", errors.New("timeout"))}
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "recovered"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-capone", "conn-1", sc, "search for otters", &entry)
@@ -288,7 +272,7 @@ func TestToolFailureIsOneStringEverywhere(t *testing.T) {
 	require.Len(t, rows, 4, describe(rows))
 	require.Equal(t, cause, rows[2].Message.Extra["ava_tool_error"], "the stored marker")
 	require.Empty(t, messageText(rows[2].Message), "the row keeps an empty result")
-	require.Equal(t, []string{cause}, toolOutputTexts(t, stackRecorded(t, sess)[1]), "in the run")
+	require.Equal(t, []string{cause}, callToolOutputs(d.Calls()[1]), "in the run")
 
 	// Replay reads the same thread the next prompt would read.
 	thread, err := b.runs.GetAgentThread(context.Background(), "agent-capone",
@@ -309,19 +293,19 @@ func TestToolFailureIsOneStringEverywhere(t *testing.T) {
 // error, and the row keeps both.
 func TestToolFailureWithPartialResultReadsTheError(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "partial page", err: errors.New("truncated")}
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "recovered"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-cappartial", "conn-1", sc, "search for otters", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "recovered", p.Content)
 
-	require.Equal(t, []string{"truncated"}, toolOutputTexts(t, stackRecorded(t, sess)[1]))
+	require.Equal(t, []string{"truncated"}, callToolOutputs(d.Calls()[1]))
 	rows := storedRows(t, b.sqlDB, "agent-cappartial")
 	require.Len(t, rows, 4, describe(rows))
 	require.Equal(t, "partial page", messageText(rows[2].Message))
@@ -332,12 +316,12 @@ func TestToolFailureWithPartialResultReadsTheError(t *testing.T) {
 // model reads one line, and the run goes on.
 func TestToolPanicIsAResult(t *testing.T) {
 	echo := &panickingValueTool{fakeTool: &fakeTool{name: "echo_tool"}, value: "index out of range"}
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "recovered"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-cappanic", "conn-1", sc, "search for otters", &entry)
@@ -350,7 +334,7 @@ func TestToolPanicIsAResult(t *testing.T) {
 	require.Equal(t, "recovered", p.Content)
 
 	require.Equal(t, []string{"tool panicked: index out of range"},
-		toolOutputTexts(t, stackRecorded(t, sess)[1]))
+		callToolOutputs(d.Calls()[1]))
 	rows := storedRows(t, b.sqlDB, "agent-cappanic")
 	require.Len(t, rows, 4, describe(rows))
 	require.Equal(t, "tool panicked: index out of range", rows[2].Message.Extra["ava_tool_error"])
@@ -382,17 +366,12 @@ func TestToolPanicCauseIsOneLineAndBounded(t *testing.T) {
 			echo := &panickingValueTool{fakeTool: &fakeTool{name: "echo_tool"}, value: tc.value}
 			// Unknown capacity: the model listing reports no context window,
 			// so mid-loop compaction never tokenizes the ceiling-sized cause.
-			sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
-				Protocol: testprovider.ProtocolOpenAI,
-				Models:   []testprovider.ModelSpec{{ID: "test-model"}},
-				Replies: []testprovider.Reply{
-					testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-					testprovider.TextStream("resp-2", "final_answer", "recovered"),
-				},
-			})
+			d := windowedLLM(t, 0,
+				modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+				modeldouble.Say("recovered"))
 			b := newStackBackend(t)
-			entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-			mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 			c, sc := wsPair(t)
 			// The oversized cause rides the event and its stored row in one frame.
@@ -406,7 +385,7 @@ func TestToolPanicCauseIsOneLineAndBounded(t *testing.T) {
 			_, p := readUntilMessage(t, c)
 			require.Equal(t, "recovered", p.Content)
 
-			require.Equal(t, []string{tc.want}, toolOutputTexts(t, stackRecorded(t, sess)[1]))
+			require.Equal(t, []string{tc.want}, callToolOutputs(d.Calls()[1]))
 			rows := storedRows(t, b.sqlDB, "agent-cappaniccause")
 			require.Len(t, rows, 4, describe(rows))
 			require.Equal(t, tc.want, rows[2].Message.Extra["ava_tool_error"])
@@ -439,17 +418,12 @@ func TestUnknownToolCallIsAResult(t *testing.T) {
 			echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
 			// Unknown capacity: the model listing reports no context window,
 			// so mid-loop compaction never tokenizes the ceiling-sized name.
-			sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
-				Protocol: testprovider.ProtocolOpenAI,
-				Models:   []testprovider.ModelSpec{{ID: "test-model"}},
-				Replies: []testprovider.Reply{
-					testprovider.ToolStream("resp-1", "fc-1", "call-1", tc.tool, `{"query":"otters"}`),
-					testprovider.TextStream("resp-2", "final_answer", "recovered"),
-				},
-			})
+			d := windowedLLM(t, 0,
+				modeldouble.ToolCall("call-1", tc.tool, `{"query":"otters"}`),
+				modeldouble.Say("recovered"))
 			b := newStackBackend(t)
-			entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-			mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 			c, sc := wsPair(t)
 			// The oversized cause and its stored row, name included, ride
@@ -470,7 +444,7 @@ func TestUnknownToolCallIsAResult(t *testing.T) {
 			require.Equal(t, "recovered", p.Content)
 			require.Empty(t, echo.ranWith(), "nothing is dispatched")
 
-			require.Equal(t, []string{tc.want}, toolOutputTexts(t, stackRecorded(t, sess)[1]))
+			require.Equal(t, []string{tc.want}, callToolOutputs(d.Calls()[1]))
 			rows := storedRows(t, b.sqlDB, "agent-capunknown")
 			require.Len(t, rows, 4, describe(rows))
 			require.Equal(t, tc.tool, toolResultOf(rows[2]).Name)
@@ -484,15 +458,15 @@ func TestUnknownToolCallIsAResult(t *testing.T) {
 func TestParallelBatchDeliversEveryResult(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", err: errors.New("search backend down")}
 	weather := &fakeTool{name: "weather_tool", result: "sunny"}
-	events := []testprovider.Event{testprovider.CreatedEvent("resp-1")}
-	events = append(events, testprovider.CallItemEvents(0, "fc-1", "call-1", "echo_tool", `{"query":"one"}`)...)
-	events = append(events, testprovider.CallItemEvents(1, "fc-2", "call-2", "weather_tool", `{"query":"two"}`)...)
-	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
-	sess := testprovidertest.Session(t, testprovider.Stream(events...),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+	d := stackLLM(t,
+		modeldouble.Turn(
+			modeldouble.Tool("call-1", "echo_tool", `{"query":"one"}`),
+			modeldouble.Tool("call-2", "weather_tool", `{"query":"two"}`),
+			modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15})),
+		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo, weather)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo, weather)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-cappar", "conn-1", sc, "search twice", &entry)
@@ -502,7 +476,7 @@ func TestParallelBatchDeliversEveryResult(t *testing.T) {
 	require.Equal(t, []string{`{"query":"one"}`}, echo.ranWith())
 	require.Equal(t, []string{`{"query":"two"}`}, weather.ranWith())
 	require.ElementsMatch(t, []string{"search backend down", "sunny"},
-		toolOutputTexts(t, stackRecorded(t, sess)[1]))
+		callToolOutputs(d.Calls()[1]))
 	rows := storedRows(t, b.sqlDB, "agent-cappar")
 	require.Len(t, rows, 5, describe(rows)) // user, group, two outcomes, answer
 	outcomes := map[string]string{}
@@ -518,11 +492,11 @@ func TestParallelBatchDeliversEveryResult(t *testing.T) {
 // row, no second model call.
 func TestStopDuringFailingCallSettlesStopped(t *testing.T) {
 	echo := &cancelBoundTool{&fakeTool{name: "echo_tool", err: errors.New("search backend down")}}
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, mgr, "agent-capstop", "conn-1", sc, "search for otters", &entry)
@@ -533,7 +507,7 @@ func TestStopDuringFailingCallSettlesStopped(t *testing.T) {
 
 	_, settled := readUntilSettled(t, c)
 	require.Equal(t, apitypes.ItemStopped, settled.Event.Outcome)
-	require.Len(t, stackRecorded(t, sess), 1, "the model is not called again")
+	require.Equal(t, 1, d.CallCount(), "the model is not called again")
 
 	rows := storedRows(t, b.sqlDB, "agent-capstop")
 	require.Len(t, rows, 3, describe(rows)) // user, call group, outcome
@@ -548,12 +522,12 @@ func TestStopDuringFailingCallSettlesStopped(t *testing.T) {
 // provider call ids cannot collide.
 func TestToolGroupPreservesDeclaredOrder(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	events := []testprovider.Event{testprovider.CreatedEvent("resp-1")}
-	events = append(events, testprovider.CallItemEvents(0, "fc-1", "call-1", "echo_tool", `{"query":"one"}`)...)
-	events = append(events, testprovider.CallItemEvents(1, "fc-2", "call-2", "echo_tool", `{"query":"two"}`)...)
-	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
-	mgr, sqlDB, entry := toolTurnOnMock(t, echo, testprovider.Stream(events...),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+	mgr, sqlDB, entry := toolTurnOnMock(t, echo,
+		modeldouble.Turn(
+			modeldouble.Tool("call-1", "echo_tool", `{"query":"one"}`),
+			modeldouble.Tool("call-2", "echo_tool", `{"query":"two"}`),
+			modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15})),
+		modeldouble.Say("done"))
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-two", "conn-1", sc, "search twice", &entry)

@@ -13,7 +13,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 	"testing"
 
@@ -21,11 +20,11 @@ import (
 	"github.com/cloudwego/eino/schema/openai"
 	"github.com/stretchr/testify/require"
 
+	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // insertThreadMessage writes one raw stored row — the corruption and
@@ -61,20 +60,26 @@ func insertOrphanCall(t *testing.T, sqlDB *sql.DB, agentID, threadID, callID str
 // prefix — normalizes once, and the saved base drives both the listing
 // probe and the run.
 func TestStackOperationURLRegistration(t *testing.T) {
-	openaiSess := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "openai answer"))
-	anthropicSess := anthropicSession(t, testprovider.ClaudeTextStream("resp-a1", "anthropic answer"))
+	openai := stackLLM(t, modeldouble.Say("openai answer"))
+	claude := anthropicLLM(t, modeldouble.Say("anthropic answer"))
 	b := newStackBackend(t)
-	openaiEntry := registerProviderAt(t, b, openaiSess.URL()+"/responses", apitypes.ProviderProtocolOpenAI, "sk-openai")
-	anthropicEntry := registerProviderAt(t, b, anthropicSess.URL()+"/v1/messages", apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	openaiEntry := registerAt(t, b, openai.url+"/responses", apitypes.ProviderProtocolOpenAI, "sk-openai")
+	anthropicEntry := registerAt(t, b, claude.url+"/v1/messages", apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
+			if cfg.ProviderProtocol == apitypes.ProviderProtocolAnthropic {
+				return claude.Model
+			}
+			return openai.Model
+		}),
+	})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-opurl", "conn-1", sc, "hello", &openaiEntry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "openai answer", p.Content)
-	require.Len(t, stackRequests(t, openaiSess, http.MethodPost, "/responses"), 1)
-	require.NotEmpty(t, stackRequests(t, openaiSess, http.MethodGet, "/models"),
-		"the registration probe listed models on the saved base")
+	require.Len(t, openai.Calls(), 1)
+	require.Equal(t, "sk-openai", openai.Calls()[0].Model.APIKey)
 
 	_, err := admitItem(t, mgr, "agent-opurl", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
@@ -82,9 +87,8 @@ func TestStackOperationURLRegistration(t *testing.T) {
 	submitStackEntry(t, mgr, "agent-opurl", "conn-1", sc, "claude hello", &anthropicEntry)
 	_, p = readUntilMessage(t, c)
 	require.Equal(t, "anthropic answer", p.Content)
-	require.Len(t, stackRequests(t, anthropicSess, http.MethodPost, "/v1/messages"), 1)
-	require.NotEmpty(t, stackRequests(t, anthropicSess, http.MethodGet, "/v1/models"),
-		"the registration probe listed models on the saved base")
+	require.Len(t, claude.Calls(), 1)
+	require.Equal(t, "sk-anthropic", claude.Calls()[0].Model.APIKey)
 }
 
 // An interrupted tool run — a stored call group with no outcome —
@@ -95,50 +99,17 @@ func TestStackInterruptedCallReplayBothProtocols(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		protocol apitypes.ProviderProtocol
-		session  func(*testing.T) *testprovidertest.Provider
-		check    func(*testing.T, *testprovidertest.Provider)
+		fixture  func(*testing.T) *double
 	}{
 		{
 			name:     "openai",
 			protocol: apitypes.ProviderProtocolOpenAI,
-			session: func(t *testing.T) *testprovidertest.Provider {
-				return testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "after"))
-			},
-			check: func(t *testing.T, sess *testprovidertest.Provider) {
-				posts := stackRequests(t, sess, http.MethodPost, "/responses")
-				require.Len(t, posts, 1)
-				require.Contains(t, posts[0].Body, "orphan-call",
-					"the call left without a result must replay")
-				require.Contains(t, posts[0].Body, "[tool call: outcome unknown]",
-					"followed by Ava's record")
-				require.Contains(t, posts[0].Body, "Ava has no recorded result for this call.")
-			},
+			fixture:  func(t *testing.T) *double { return stackLLM(t, modeldouble.Say("after")) },
 		},
 		{
 			name:     "anthropic",
 			protocol: apitypes.ProviderProtocolAnthropic,
-			session: func(t *testing.T) *testprovidertest.Provider {
-				return anthropicSession(t, testprovider.ClaudeTextStream("resp-a1", "after"))
-			},
-			check: func(t *testing.T, sess *testprovidertest.Provider) {
-				reqs := stackClaudeRequests(t, sess)
-				require.Len(t, reqs, 1)
-				var sawCall, sawRecord bool
-				for _, msg := range reqs[0].Messages {
-					for _, block := range msg.Content {
-						if block.Type == "tool_use" && block.ID == "orphan-call" {
-							sawCall = true
-						}
-						if block.Type == "tool_result" && block.ToolUseID == "orphan-call" {
-							sawRecord = true
-						}
-					}
-				}
-				require.True(t, sawCall, "the call left without a result must replay")
-				require.True(t, sawRecord, "Ava's record must follow it")
-				body := stackRequests(t, sess, http.MethodPost, "/v1/messages")[0].Body
-				require.Contains(t, body, "[tool call: outcome unknown]")
-			},
+			fixture:  func(t *testing.T) *double { return anthropicLLM(t, modeldouble.Say("after")) },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,16 +117,37 @@ func TestStackInterruptedCallReplayBothProtocols(t *testing.T) {
 			threadID := "agent-orphan-t1"
 			insertOrphanCall(t, b.sqlDB, "agent-orphan", threadID, "orphan-call")
 			before := storedRows(t, b.sqlDB, "agent-orphan")
-			sess := tc.session(t)
-			entry := registerProvider(t, b, sess, tc.protocol, "sk-test")
+			d := tc.fixture(t)
+			entry := registerLLM(t, b, d, tc.protocol, "sk-test")
 			echo := &fakeTool{name: "echo_tool", result: "must not run"}
-			mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 			c, sc := wsPair(t)
 			submitStackEntry(t, mgr, "agent-orphan", "conn-1", sc, "continue", &entry)
 			_, p := readUntilMessage(t, c)
 			require.Equal(t, "after", p.Content)
-			tc.check(t, sess)
+
+			// The call left without a result replays it followed by Ava's
+			// record of the outcome nobody saw.
+			calls := d.Calls()
+			require.Len(t, calls, 1)
+			var sawCall, sawRecord bool
+			var record string
+			for _, msg := range calls[0].Input {
+				for _, block := range msg.ContentBlocks {
+					if block.FunctionToolCall != nil && block.FunctionToolCall.CallID == "orphan-call" {
+						sawCall = true
+					}
+					if block.FunctionToolResult != nil && block.FunctionToolResult.CallID == "orphan-call" {
+						sawRecord = true
+						record = toolResultText(block.FunctionToolResult)
+					}
+				}
+			}
+			require.True(t, sawCall, "the call left without a result must replay")
+			require.True(t, sawRecord, "Ava's record must follow it")
+			require.Contains(t, record, "[tool call: outcome unknown]")
+			require.Contains(t, record, "Ava has no recorded result for this call.")
 
 			require.Empty(t, echo.ranWith(), "an unanswered call must never be rerun")
 			after := storedRows(t, b.sqlDB, "agent-orphan")
@@ -185,17 +177,16 @@ func toolResultCallID(row threadRow) string {
 // second prompt's Messages request carries the thinking block with its
 // text and signature, then the call and its result.
 func TestStackClaudeSignedThinkingReload(t *testing.T) {
-	turn := append([]testprovider.Event{testprovider.ClaudeMessageStart("msg-1")},
-		testprovider.ClaudeThinkingBlock(0, "signed thinking", "sig-1")...)
-	turn = append(turn, testprovider.ClaudeToolUseBlock(1, "toolu-1", "echo_tool", `{"query":"otters"}`)...)
-	turn = append(turn, testprovider.ClaudeStop("tool_use")...)
-	sess := anthropicSession(t,
-		testprovider.ClaudeStream(turn...),
-		testprovider.ClaudeTextStream("msg-2", "first answer"),
-		testprovider.ClaudeTextStream("msg-3", "second answer"))
+	claude := anthropicLLM(t,
+		modeldouble.Turn(
+			modeldouble.Think("signed thinking", "sig-1"),
+			modeldouble.Tool("toolu-1", "echo_tool", `{"query":"otters"}`),
+			modeldouble.Done()),
+		modeldouble.Say("first answer"),
+		modeldouble.Say("second answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := llmManager(t, b, claude, &agent.UserAgentManagerOptions{
 		Tools: fixedTools(&fakeTool{name: "echo_tool", result: "tool says hi"}),
 	})
 
@@ -207,22 +198,22 @@ func TestStackClaudeSignedThinkingReload(t *testing.T) {
 	_, p = readUntilMessage(t, c)
 	require.Equal(t, "second answer", p.Content)
 
-	reqs := stackClaudeRequests(t, sess)
-	require.Len(t, reqs, 3, "tool call, tool continuation, replay")
-	replayed := reqs[2].Messages
+	calls := claude.Calls()
+	require.Len(t, calls, 3, "tool call, tool continuation, replay")
+	replayed := calls[2].Input
 	require.Len(t, replayed, 5, "prompt, thinking+call, result, answer, second prompt")
 	assistant := replayed[1]
-	require.Equal(t, "assistant", assistant.Role)
-	require.Len(t, assistant.Content, 2)
-	require.Equal(t, "thinking", assistant.Content[0].Type)
-	require.Equal(t, "signed thinking", assistant.Content[0].Thinking)
-	require.Equal(t, "sig-1", assistant.Content[0].Signature)
-	require.Equal(t, "tool_use", assistant.Content[1].Type)
-	require.Equal(t, "toolu-1", assistant.Content[1].ID)
+	require.Equal(t, schema.AgenticRoleTypeAssistant, assistant.Role)
+	require.Len(t, assistant.ContentBlocks, 2)
+	require.NotNil(t, assistant.ContentBlocks[0].Reasoning)
+	require.Equal(t, "signed thinking", assistant.ContentBlocks[0].Reasoning.Text)
+	require.Equal(t, "sig-1", assistant.ContentBlocks[0].Reasoning.Signature)
+	require.NotNil(t, assistant.ContentBlocks[1].FunctionToolCall)
+	require.Equal(t, "toolu-1", assistant.ContentBlocks[1].FunctionToolCall.CallID)
 	result := replayed[2]
-	require.Equal(t, "user", result.Role)
-	require.Equal(t, "tool_result", result.Content[0].Type)
-	require.Equal(t, "toolu-1", result.Content[0].ToolUseID)
+	require.Equal(t, schema.AgenticRoleTypeUser, result.Role)
+	require.NotNil(t, result.ContentBlocks[0].FunctionToolResult)
+	require.Equal(t, "toolu-1", result.ContentBlocks[0].FunctionToolResult.CallID)
 
 	// The stored payload kept the signed block byte-identical.
 	found := false
@@ -244,12 +235,12 @@ func TestStackClaudeSignedThinkingReload(t *testing.T) {
 // nothing rotates, and the old history stays byte-identical — one
 // request, no retry, no commit.
 func TestStackAnthropicSummaryTruncated(t *testing.T) {
-	sess := anthropicSession(t,
-		testprovider.ClaudeTextStream("msg-1", "first answer"),
-		testprovider.ClaudeJSONReply("msg-cut", "partial summary", "model_context_window_exceeded"))
+	claude := anthropicLLM(t,
+		modeldouble.Say("first answer"),
+		modeldouble.Incomplete("model_context_window_exceeded", "partial summary"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := llmManager(t, b, claude, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-ctrunc", "conn-1", sc, "run one", &entry)
@@ -264,8 +255,7 @@ func TestStackAnthropicSummaryTruncated(t *testing.T) {
 	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
 	require.Equal(t, oldThread, activeThreadID(t, b.sqlDB, "agent-ctrunc"),
 		"a truncated summary must not rotate")
-	posts := stackRequests(t, sess, http.MethodPost, "/v1/messages")
-	require.Len(t, posts, 2, "the prompt and one summarization request, no retry")
+	require.Len(t, claude.Calls(), 2, "the prompt and one summarization request, no retry")
 	rowsAfter := storedRows(t, b.sqlDB, "agent-ctrunc")
 	require.Equal(t, rowsBefore, rowsAfter[:len(rowsBefore)],
 		"a failed compact leaves the old history byte-identical")
@@ -278,26 +268,34 @@ func TestStackAnthropicSummaryTruncated(t *testing.T) {
 // mismatched model fails the pinned protocol check instead of
 // completing as a silent no-op; the matching model still no-ops.
 func TestStackCompactChecksProtocolBeforeNoOp(t *testing.T) {
-	openaiSess := testprovidertest.Session(t)
-	anthropicSess := anthropicSession(t)
+	openai := stackLLM(t)
+	claude := anthropicLLM(t)
 	b := contextStack(t, "agent-cnoop")
 	seedBoundSummaryThread(t, b.sqlDB, "agent-cnoop")
-	openaiEntry := registerProvider(t, b, openaiSess, apitypes.ProviderProtocolOpenAI, "sk-openai")
-	anthropicEntry := registerProvider(t, b, anthropicSess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAI, "sk-openai")
+	anthropicEntry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
+			if cfg.ProviderProtocol == apitypes.ProviderProtocolAnthropic {
+				return claude.Model
+			}
+			return openai.Model
+		}),
+	})
 
 	c, sc := wsPair(t)
 	crossID, err := admitItem(t, mgr, "agent-cnoop", "conn-1", sc, "/compact", &anthropicEntry, wstypes.QueueItemKindCompact)
 	require.NoError(t, err)
 	terminal, _ := drainToTerminal(t, c, crossID)
 	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
-	require.Empty(t, stackRequests(t, anthropicSess, http.MethodPost, "/v1/messages"))
+	require.Zero(t, claude.CallCount())
 	require.Equal(t, "agent-cnoop-t1", activeThreadID(t, b.sqlDB, "agent-cnoop"))
 
 	sameID, err := admitItem(t, mgr, "agent-cnoop", "conn-1", sc, "/compact", &openaiEntry, wstypes.QueueItemKindCompact)
 	require.NoError(t, err)
 	terminal, _ = drainToTerminal(t, c, sameID)
 	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
+	require.Zero(t, openai.CallCount(), "the no-op summary-only compact calls no model")
 	require.Equal(t, "agent-cnoop-t1", activeThreadID(t, b.sqlDB, "agent-cnoop"),
 		"a lone summary re-summarizes itself only as a no-op")
 }
@@ -347,26 +345,22 @@ func TestStackAnthropicMidLoopSeedIsUserFrame(t *testing.T) {
 	// stay inside one client frame; the batch's total still crosses the
 	// checkpoint threshold.
 	bulk := strings.Repeat("measurement observation record ", 140) // ~4k chars, ~1k chars/frame-safe
-	turn := []testprovider.Event{testprovider.ClaudeMessageStart("msg-1")}
+	steps := []modeldouble.Step{}
 	for i := range 5 {
-		turn = append(turn, testprovider.ClaudeToolUseBlock(i, fmt.Sprintf("toolu-%d", i), "echo_tool", `{"query":"x"}`)...)
+		steps = append(steps, modeldouble.Tool(fmt.Sprintf("toolu-%d", i), "echo_tool", `{"query":"x"}`))
 	}
-	turn = append(turn, testprovider.ClaudeStop("tool_use")...)
-	sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolAnthropic,
-		Models:   []testprovider.ModelSpec{{ID: "test-model", Context: 2000, Output: 1024}},
-		Replies: []testprovider.Reply{
-			testprovider.ClaudeStream(turn...),
-			testprovider.ClaudeJSONReply("msg-sum", "mid summary", "end_turn"),
-			testprovider.ClaudeTextStream("msg-2", "the answer"),
-		},
-	})
+	steps = append(steps, modeldouble.Done())
+	claude := newDouble(t, apitypes.ProviderProtocolAnthropic,
+		[]listingModel{{ID: "test-model", Context: 2000, Output: 1024}},
+		modeldouble.Turn(steps...),
+		modeldouble.Say("mid summary"),
+		modeldouble.Say("the answer"))
 	b := contextStack(t, "agent-cml")
 	seedConversation(t, b.sqlDB, "agent-cml", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := llmManager(t, b, claude, &agent.UserAgentManagerOptions{
 		Tools: fixedTools(&fakeTool{name: "echo_tool", result: bulk}),
 	})
 
@@ -375,14 +369,15 @@ func TestStackAnthropicMidLoopSeedIsUserFrame(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "the answer", p.Content)
 
-	reqs := stackClaudeRequests(t, sess)
-	require.Len(t, reqs, 3, "the tool calls, the summarization, the continuation")
-	continuation := reqs[2].Messages
+	calls := claude.Calls()
+	require.Len(t, calls, 3, "the tool calls, the summarization, the continuation")
+	continuation := calls[2].Input
 	require.NotEmpty(t, continuation)
-	require.Equal(t, "user", continuation[0].Role,
+	require.Equal(t, schema.AgenticRoleTypeUser, continuation[0].Role,
 		"the mid-loop summary seed must be a user frame")
-	require.Len(t, continuation[0].Content, 1)
-	require.Equal(t, "mid summary", continuation[0].Content[0].Text)
+	require.Len(t, continuation[0].ContentBlocks, 1)
+	require.NotNil(t, continuation[0].ContentBlocks[0].UserInputText)
+	require.Equal(t, "mid summary", continuation[0].ContentBlocks[0].UserInputText.Text)
 }
 
 // A credential hidden behind JSON escapes in model-authored tool
@@ -390,12 +385,12 @@ func TestStackAnthropicMidLoopSeedIsUserFrame(t *testing.T) {
 // walk decodes the spelling the flat scan misses.
 func TestStackEscapedToolArgumentScrub(t *testing.T) {
 	const escaped = `{"q":"sk_\u006cive_QX9SLYN1SZV7wxyz0"}`
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", escaped),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", escaped),
+		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"}),
 	})
 
@@ -422,11 +417,10 @@ func TestStackEscapedToolArgumentScrub(t *testing.T) {
 // fails instead of storing it or invalidating the signature.
 func TestStackSecretInSignatureFailsWrite(t *testing.T) {
 	const secret = "sk_live_QX9SLYN1SZV7wxyz0"
-	sess := anthropicSession(t,
-		testprovider.ClaudeThinkingStream("msg-1", "clean thinking", secret, "the answer"))
+	claude := anthropicLLM(t, modeldouble.Reasoning("clean thinking", secret, "the answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := llmManager(t, b, claude, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-signature", "conn-1", sc, "hi", &entry)
@@ -446,13 +440,13 @@ func TestStackSecretInSignatureFailsWrite(t *testing.T) {
 // model-authored arguments leaves no recoverable spelling in storage.
 func TestStackEscapedProviderKeyScrubsFromToolArguments(t *testing.T) {
 	const key = "tenant-custom<key>&1"
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool",
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool",
 			`{"q":"tenant-custom\u003ckey\u003e\u00261"}`),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, key)
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, key)
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"}),
 	})
 

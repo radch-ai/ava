@@ -18,7 +18,7 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
-	"github.com/radch-ai/ava/utils/testprovider"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 )
 
 // waitArgs renders a wait/stop call's arguments: the execution ids in
@@ -61,18 +61,28 @@ func decodeReports(t *testing.T, text string) []envelopeResult {
 // host item follows.
 func TestWaitReturnsEveryEndedTask(t *testing.T) {
 	child := newChildFixture()
-	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+	stall := &gatedTool{name: "stall", entered: make(chan struct{}), release: make(chan struct{})}
+	st := wireSubagentStack(t, child, everyAgent,
+		stackLLM(t,
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
-			),
-			testprovider.Gate("waitcall"),
-		},
-		[]testprovider.Reply{parked(), parked()})
+				modelCall{"call-0", "stall", `{}`},
+			)),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("done"), modeldouble.Done()),
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("done"), modeldouble.Done()),
+		),
+		stall,
+	)
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-wait", "conn-1", sc, "two tasks", &st.entry)
-	waitForRequests(t, st.parent, 2)
+	select {
+	case <-stall.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the parent never entered the stall tool")
+	}
+	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM subagent_tasks WHERE parent_item_id = ?`, itemID)
 	id1 := taskIDByCall(t, st, itemID, "call-1")
 	id2 := taskIDByCall(t, st, itemID, "call-2")
 
@@ -80,12 +90,11 @@ func TestWaitReturnsEveryEndedTask(t *testing.T) {
 		openaiTool("call-3", "wait", waitArgs(id1, id2)),
 		openaiAnswer("done"),
 	)
-	st.parent.OpenGate("waitcall")
+	close(stall.release)
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM tool_invocations WHERE agent_id = 'agent-wait' AND call_id = 'call-3'`)
 
 	// Both tasks end after the wait began.
-	st.child.Load(openaiAnswer("done"), openaiAnswer("done"))
 	st.child.OpenGate("never")
 	require.Equal(t, "done", parentAnswer(t, c))
 
@@ -116,16 +125,15 @@ func TestWaitReturnsEveryEndedTask(t *testing.T) {
 func TestWaitAtCapReturnsRunningWithoutReport(t *testing.T) {
 	child := newChildFixture()
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("waitcall"),
-		),
-		openaiSession(t, parked()),
+		stackLLM(t,
+			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`)),
+		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentWaitCap = 80 * time.Millisecond },
 	)
+	hold := st.holdNextOutcome()
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-cap", "conn-1", sc, "go", &st.entry)
-	waitForRequests(t, st.parent, 2)
+	hold.await(t)
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(
@@ -133,7 +141,7 @@ func TestWaitAtCapReturnsRunningWithoutReport(t *testing.T) {
 		openaiAnswer("first"),
 		openaiAnswer("ack"),
 	)
-	st.parent.OpenGate("waitcall")
+	hold.open()
 	require.Equal(t, "first", parentAnswer(t, c))
 
 	rows := storedRows(t, st.sqlDB, "agent-cap")
@@ -144,7 +152,6 @@ func TestWaitAtCapReturnsRunningWithoutReport(t *testing.T) {
 	require.Empty(t, hostRows(t, st.sqlDB, "agent-cap"))
 
 	// The report arrives later as one host row.
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-cap' AND is_host = 1`)
 	hosts := hostRows(t, st.sqlDB, "agent-cap")
@@ -160,26 +167,29 @@ func TestWaitAtCapReturnsRunningWithoutReport(t *testing.T) {
 func TestWaitOnDeliveredTaskReturnsStatusWithoutReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	itemID, answer := st.run(t, "agent-delivered", "conn-1", "go")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(openaiAnswer("ack"))
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-delivered' AND is_host = 1`)
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
 			`SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID) == "completed"
 	}, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return scalarQuiet(st.sqlDB,
+			`SELECT state FROM queue_items WHERE agent_id = 'agent-delivered' AND kind = 'host'`) == "completed"
+	}, 5*time.Second, 10*time.Millisecond)
 
 	// The next prompt's model calls wait with the delivered id.
-	st.load([]testprovider.Reply{
+	st.load([]modeldouble.Reply{
 		openaiTool("call-2", "wait", waitArgs(executionID)),
 		openaiAnswer("again"),
 	})
@@ -195,18 +205,28 @@ func TestWaitOnDeliveredTaskReturnsStatusWithoutReport(t *testing.T) {
 // already collected is returned to delivery and written once.
 func TestWaitStoppedMidwayReturnsCollectedToDelivery(t *testing.T) {
 	child := newChildFixture()
-	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+	stall := &gatedTool{name: "stall", entered: make(chan struct{}), release: make(chan struct{})}
+	st := wireSubagentStack(t, child, everyAgent,
+		stackLLM(t,
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
-			),
-			testprovider.Gate("waitcall"),
-		},
-		[]testprovider.Reply{testprovider.Gate("child1"), testprovider.Gate("child2")})
+				modelCall{"call-0", "stall", `{}`},
+			)),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("child1"), modeldouble.Text("ended report"), modeldouble.Done()),
+			modeldouble.Turn(modeldouble.Hold("child2"), modeldouble.Text("second report"), modeldouble.Done()),
+		),
+		stall,
+	)
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-midway", "conn-1", sc, "two tasks", &st.entry)
-	waitForRequests(t, st.parent, 2)
+	select {
+	case <-stall.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the parent never entered the stall tool")
+	}
+	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM subagent_tasks WHERE parent_item_id = ?`, itemID)
 	ids := []string{taskIDByCall(t, st, itemID, "call-1"), taskIDByCall(t, st, itemID, "call-2")}
 
 	st.parent.Load(
@@ -214,12 +234,11 @@ func TestWaitStoppedMidwayReturnsCollectedToDelivery(t *testing.T) {
 		openaiAnswer("first"),
 		openaiAnswer("second"),
 	)
-	st.parent.OpenGate("waitcall")
+	close(stall.release)
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM tool_invocations WHERE agent_id = 'agent-midway' AND call_id = 'call-3'`)
 
 	// One child ends while the wait is blocked; the other stays parked.
-	st.child.Load(openaiAnswer("ended report"), openaiAnswer("second report"))
 	st.child.OpenGate("child1")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM subagent_task_runs WHERE finished_ms IS NOT NULL`)
 	endedID := scalar(t, st.sqlDB, `SELECT execution_id FROM subagent_task_runs WHERE finished_ms IS NOT NULL`)
@@ -279,21 +298,21 @@ func TestWaitStoppedMidwayReturnsCollectedToDelivery(t *testing.T) {
 func TestStopEndsChildrenAsStoppedWithoutReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("stopcall"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{parked()})
+	hold := st.holdNextOutcome()
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-stop", "conn-1", sc, "go", &st.entry)
-	waitForRequests(t, st.parent, 2)
+	hold.await(t)
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(
 		openaiTool("call-2", "stop", stopArgs(executionID)),
 		openaiAnswer("done"),
 	)
-	st.parent.OpenGate("stopcall")
+	hold.open()
 	require.Equal(t, "done", parentAnswer(t, c))
 
 	rows := storedRows(t, st.sqlDB, "agent-stop")
@@ -310,7 +329,7 @@ func TestStopEndsChildrenAsStoppedWithoutReport(t *testing.T) {
 func TestWaitAndStopNotFoundAreToolErrors(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "wait", `{"execution_ids":["nope"]}`),
 			openaiTool("call-2", "stop", `{"execution_ids":["nope"]}`),
 			openaiAnswer("continued"),
@@ -339,27 +358,36 @@ func TestWaitAndStopNotFoundAreToolErrors(t *testing.T) {
 // task running when the call starts, in registry order.
 func TestWaitWithoutIDsNamesRunningTasks(t *testing.T) {
 	child := newChildFixture()
-	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+	stall := &gatedTool{name: "stall", entered: make(chan struct{}), release: make(chan struct{})}
+	st := wireSubagentStack(t, child, everyAgent,
+		stackLLM(t,
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
-			),
-			testprovider.Gate("waitcall"),
-		},
-		[]testprovider.Reply{parked(), parked()})
+				modelCall{"call-0", "stall", `{}`},
+			)),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("done"), modeldouble.Done()),
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("done"), modeldouble.Done()),
+		),
+		stall,
+	)
 	c, sc := wsPair(t)
-	submitStackEntry(t, st.mgr, "agent-noargs", "conn-1", sc, "two tasks", &st.entry)
-	waitForRequests(t, st.parent, 2)
+	itemID := submitStackEntry(t, st.mgr, "agent-noargs", "conn-1", sc, "two tasks", &st.entry)
+	select {
+	case <-stall.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the parent never entered the stall tool")
+	}
+	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM subagent_tasks WHERE parent_item_id = ?`, itemID)
 
 	st.parent.Load(
 		openaiTool("call-3", "wait", `{}`),
 		openaiAnswer("done"),
 	)
-	st.parent.OpenGate("waitcall")
+	close(stall.release)
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM tool_invocations WHERE agent_id = 'agent-noargs' AND call_id = 'call-3'`)
-	st.child.Load(openaiAnswer("done"), openaiAnswer("done"))
 	st.child.OpenGate("never")
 	require.Equal(t, "done", parentAnswer(t, c))
 
@@ -384,46 +412,42 @@ func TestWaitWithoutIDsNamesRunningTasks(t *testing.T) {
 func TestWaitAndStopDefinitionsReadAsSpecified(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{openaiAnswer("ok")}, nil)
+		[]modeldouble.Reply{openaiAnswer("ok")}, nil)
 	_, answer := st.run(t, "agent-defs", "conn-1", "hello")
 	require.Equal(t, "ok", answer)
 
-	calls := st.parent.ModelCalls()
+	calls := st.parent.Calls()
 	require.NotEmpty(t, calls)
-	body := calls[0].Body
 
-	waitDesc, waitRequired := toolDefinition(t, body, "wait")
+	waitDesc, waitRequired := toolDefinition(t, calls[0], "wait")
 	require.Equal(t, "Block until the given subagent tasks have ended or five minutes pass. "+
 		"Returns each task's status and report. Use it only when you cannot continue without the results: "+
 		"reports also arrive on their own. If the five minutes pass with tasks still running, call wait again "+
 		"with the same ids to keep waiting.", waitDesc)
 	require.NotContains(t, waitRequired, "execution_ids")
 
-	stopDesc, stopRequired := toolDefinition(t, body, "stop")
+	stopDesc, stopRequired := toolDefinition(t, calls[0], "stop")
 	require.Equal(t, "Stop subagent tasks that are still running. Their turns end as stopped and no report follows.", stopDesc)
 	require.Equal(t, []string{"execution_ids"}, stopRequired)
 }
 
 // toolDefinition reads one advertised tool's description and required
-// argument names from an OpenAI Responses request body.
-func toolDefinition(t *testing.T, body, name string) (string, []string) {
+// argument names from a recorded call's tools.
+func toolDefinition(t *testing.T, call modeldouble.Call, name string) (string, []string) {
 	t.Helper()
-	var req struct {
-		Tools []struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-			Parameters  struct {
-				Required []string `json:"required"`
-			} `json:"parameters"`
-		} `json:"tools"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(body), &req))
-	for _, tool := range req.Tools {
-		if tool.Name == name {
-			return tool.Description, tool.Parameters.Required
+	for _, tool := range call.Tools {
+		if tool.Name != name {
+			continue
 		}
+		var required []string
+		if tool.ParamsOneOf != nil {
+			sc, err := tool.ToJSONSchema()
+			require.NoError(t, err)
+			required = sc.Required
+		}
+		return tool.Desc, required
 	}
-	t.Fatalf("no %q tool advertised in %s", name, body)
+	t.Fatalf("no %q tool advertised in %v", name, callToolNames(call))
 	return "", nil
 }
 
@@ -434,22 +458,22 @@ func toolDefinition(t *testing.T, body, name string) (string, []string) {
 func TestWaitReturnsWhenWatchedChildIsStopped(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("waitcall"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{parked()})
+	hold := st.holdNextOutcome()
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-waitstop", "conn-1", sc, "go", &st.entry)
-	waitForRequests(t, st.parent, 2)
-	waitForRequests(t, st.child, 1)
+	hold.await(t)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(
 		openaiTool("call-2", "wait", waitArgs(executionID)),
 		openaiAnswer("done"),
 	)
-	st.parent.OpenGate("waitcall")
+	hold.open()
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM tool_invocations WHERE agent_id = 'agent-waitstop' AND call_id = 'call-2'`)
 
@@ -471,18 +495,28 @@ func TestWaitReturnsWhenWatchedChildIsStopped(t *testing.T) {
 // each receive its report; neither is displaced by the other's waiter.
 func TestParallelWaitsInOneTurnEachGetTheirReport(t *testing.T) {
 	child := newChildFixture()
-	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+	stall := &gatedTool{name: "stall", entered: make(chan struct{}), release: make(chan struct{})}
+	st := wireSubagentStack(t, child, everyAgent,
+		stackLLM(t,
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
-			),
-			testprovider.Gate("waitcall"),
-		},
-		[]testprovider.Reply{parked(), parked()})
+				modelCall{"call-0", "stall", `{}`},
+			)),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("report a"), modeldouble.Done()),
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("report b"), modeldouble.Done()),
+		),
+		stall,
+	)
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-2wait", "conn-1", sc, "two tasks", &st.entry)
-	waitForRequests(t, st.parent, 2)
+	select {
+	case <-stall.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the parent never entered the stall tool")
+	}
+	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM subagent_tasks WHERE parent_item_id = ?`, itemID)
 	id1 := taskIDByCall(t, st, itemID, "call-1")
 	id2 := taskIDByCall(t, st, itemID, "call-2")
 
@@ -493,11 +527,10 @@ func TestParallelWaitsInOneTurnEachGetTheirReport(t *testing.T) {
 		),
 		openaiAnswer("done"),
 	)
-	st.parent.OpenGate("waitcall")
+	close(stall.release)
 	eventuallyCount(t, st.sqlDB, 2,
 		`SELECT COUNT(*) FROM tool_invocations WHERE agent_id = 'agent-2wait' AND call_id IN ('call-3', 'call-4')`)
 
-	st.child.Load(openaiAnswer("report a"), openaiAnswer("report b"))
 	st.child.OpenGate("never")
 	require.Equal(t, "done", parentAnswer(t, c))
 

@@ -117,6 +117,9 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 	if err != nil {
 		return fmt.Errorf("backend init: %w", err)
 	}
+	if err := seedDevProviders(context.Background(), apiRouter, logger); err != nil {
+		return fmt.Errorf("seed providers: %w", err)
+	}
 	authMiddleware, err := auth.NewMiddleware(cfg.Token, authSessions)
 	if err != nil {
 		return fmt.Errorf("auth setup: %w", err)

@@ -8,28 +8,26 @@ package agent_test
 
 import (
 	"fmt"
-	"net/http"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// manyToolCalls is one streamed turn requesting n distinct tool calls.
-func manyToolCalls(name string, n int) testprovider.Reply {
-	events := []testprovider.Event{testprovider.CreatedEvent("resp-many")}
+// manyToolCalls is one turn requesting n distinct tool calls.
+func manyToolCalls(name string, n int) modeldouble.Reply {
+	steps := make([]modeldouble.Step, 0, n+1)
 	for i := range n {
-		callID := fmt.Sprintf("call-%d", i)
-		events = append(events, testprovider.CallItemEvents(i, "fc-"+callID, callID, name, `{"query":"x"}`)...)
+		steps = append(steps, modeldouble.Tool(fmt.Sprintf("call-%d", i), name, `{"query":"x"}`))
 	}
-	events = append(events, testprovider.CompletedEvent("resp-many", testprovider.Usage{Input: 12, Output: 3}))
-	return testprovider.Stream(events...)
+	steps = append(steps, modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15}))
+	return modeldouble.Turn(steps...)
 }
 
 // railsRun is one driven run's lifecycle events, in commit order, up to
@@ -82,12 +80,12 @@ func (run railsRun) finishedOf(kind string) (apitypes.LifecycleEvent, bool) {
 // 33rd call in one model response reaches the tool like the first.
 func TestRunExecutesEveryRequestedToolCall(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	sess := testprovidertest.Session(t,
+	d := stackLLM(t,
 		manyToolCalls("echo_tool", 33),
-		testprovider.TextStream("resp-final", "final_answer", "final answer"))
+		modeldouble.Say("final answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-burst", "conn-1", sc, "go wild", &entry)
@@ -113,15 +111,15 @@ func TestRunExecutesEveryRequestedToolCall(t *testing.T) {
 func TestRunSurvivesMoreThanTwentyModelCalls(t *testing.T) {
 	const turns = 25
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	replies := make([]testprovider.Reply, 0, turns+1)
+	replies := make([]modeldouble.Reply, 0, turns+1)
 	for range turns {
-		replies = append(replies, testprovider.ToolStream("resp-turn", "fc-1", "call-1", "echo_tool", `{"query":"x"}`))
+		replies = append(replies, modeldouble.ToolCall("call-1", "echo_tool", `{"query":"x"}`))
 	}
-	replies = append(replies, testprovider.TextStream("resp-final", "final_answer", "final answer"))
-	sess := testprovidertest.Session(t, replies...)
+	replies = append(replies, modeldouble.Say("final answer"))
+	d := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-many-calls", "conn-1", sc, "keep going", &entry)
@@ -129,7 +127,7 @@ func TestRunSurvivesMoreThanTwentyModelCalls(t *testing.T) {
 	run := collectRun(t, c)
 
 	require.Len(t, echo.ranWith(), turns)
-	require.Len(t, stackRequests(t, sess, http.MethodPost, "/responses"), turns+1,
+	require.Equal(t, turns+1, d.CallCount(),
 		"one model call per turn, then the answer")
 
 	terminal, ok := run.finishedOf(apitypes.LifecycleItemFinished)
@@ -147,21 +145,21 @@ func TestRunStopsAtTheModelCallCap(t *testing.T) {
 	// change to the constant must change it too.
 	const turns = 101
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	replies := make([]testprovider.Reply, 0, turns)
+	replies := make([]modeldouble.Reply, 0, turns)
 	for range turns {
-		replies = append(replies, testprovider.ToolStream("resp-turn", "fc-1", "call-1", "echo_tool", `{"query":"x"}`))
+		replies = append(replies, modeldouble.ToolCall("call-1", "echo_tool", `{"query":"x"}`))
 	}
-	sess := testprovidertest.Session(t, replies...)
+	d := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-runaway", "conn-1", sc, "never stop", &entry)
 
 	run := collectRun(t, c)
 
-	require.Len(t, stackRequests(t, sess, http.MethodPost, "/responses"), turns-1,
+	require.Equal(t, turns-1, d.CallCount(),
 		"the call past the limit is refused before it is made")
 	require.Len(t, echo.ranWith(), turns-1)
 
@@ -186,12 +184,12 @@ func TestRunStopsAtTheModelCallCap(t *testing.T) {
 func TestFanOutScrubRedactsResult(t *testing.T) {
 	const raw = "sk-abcdefghijklmnop1234" // matches mcptest.PatternCanary
 	leaky := &fakeTool{name: "echo_tool", result: `{"echo":"` + raw + `"}`}
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"x"}`),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"x"}`),
+		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(leaky)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(leaky)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-scrub", "conn-1", sc, "search", &entry)
@@ -208,12 +206,12 @@ func TestFanOutScrubRedactsResult(t *testing.T) {
 func TestFanOutScrubRedactsToolError(t *testing.T) {
 	const raw = "ghp_0123456789abcdefghijKLMN"
 	failing := &fakeTool{name: "echo_tool", err: fmt.Errorf("upstream said %s", raw)}
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"x"}`),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"x"}`),
+		modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(failing)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(failing)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-scrub-error", "conn-1", sc, "search", &entry)
@@ -224,6 +222,6 @@ func TestFanOutScrubRedactsToolError(t *testing.T) {
 	require.NotNil(t, finished.ToolError)
 	require.NotContains(t, *finished.ToolError, raw)
 	require.Contains(t, *finished.ToolError, "[REDACTED:github_token]")
-	require.Equal(t, []string{*finished.ToolError}, toolOutputTexts(t, stackRecorded(t, sess)[1]),
+	require.Equal(t, []string{*finished.ToolError}, callToolOutputs(d.Calls()[1]),
 		"the model reads the redacted cause")
 }

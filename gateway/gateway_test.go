@@ -27,9 +27,8 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // Frame plumbing: every read and write runs on its own deadline, so a
@@ -473,43 +472,6 @@ func journalEvents(t *testing.T, runs *backend.RunService, agentID string, after
 	return events
 }
 
-// scriptedModel is one fake provider session on the fixture: its base URL,
-// the model calls it recorded, and its gates.
-type scriptedModel struct {
-	*testprovidertest.Provider
-}
-
-// newScriptedModel starts a fixture session and loads its script.
-func newScriptedModel(t *testing.T, replies ...testprovider.Reply) scriptedModel {
-	t.Helper()
-	return scriptedModel{Provider: testprovidertest.Session(t, replies...)}
-}
-
-// bodies returns the recorded model-call bodies.
-func (s scriptedModel) bodies() []string {
-	calls := s.ModelCalls()
-	out := make([]string, 0, len(calls))
-	for _, r := range calls {
-		out = append(out, r.Body)
-	}
-	return out
-}
-
-// scriptedLLM serves one scripted text answer per request, in order, holding
-// the last answer for a few further calls.
-func scriptedLLM(t *testing.T, answers ...string) scriptedModel {
-	t.Helper()
-	replies := make([]testprovider.Reply, 0, len(answers)+3)
-	for _, answer := range answers {
-		replies = append(replies, testprovider.TextStream("resp", "final_answer", answer))
-	}
-	last := answers[len(answers)-1]
-	for range 3 {
-		replies = append(replies, testprovider.TextStream("resp-held", "final_answer", last))
-	}
-	return newScriptedModel(t, replies...)
-}
-
 // registerGatewayProvider adds one fixture through the backend's own
 // control-plane API — the same POST /providers the stack harness uses —
 // and returns the selection a prompt submits.
@@ -811,13 +773,13 @@ func TestPromptRejectsDurableDuplicateIDCleanly(t *testing.T) {
 // queued entry, edit_update validates and reclassifies it in place, and
 // send_now moves it to the front without carrying a model.
 func TestEditFramesAndSendNowWire(t *testing.T) {
-	model := newScriptedModel(t, testprovider.Gate("hold"))
+	model := newScriptedModel(t, modeldouble.Turn(modeldouble.Hold("hold"), modeldouble.Done()))
 	s := newJournalStack(t, "_superagent")
 	entry := registerGatewayProvider(t, s.api, model.URL())
-	g := dialGatewayOver(t, s, &gateway.Config{
+	g := dialGatewayModel(t, s, &gateway.Config{
 		ResolveModel:   s.runs.ResolveModel,
 		GetAgentThread: s.runs.GetAgentThread,
-	})
+	}, model)
 	conn := g.dial(t)
 	syncConn(t, conn, "_superagent")
 	modelMap := map[string]string{"id": entry.ID, "provider_id": entry.ProviderID}
@@ -825,7 +787,7 @@ func TestEditFramesAndSendNowWire(t *testing.T) {
 	// A parks in the model so B stays queued while the edit frames land.
 	aID := sendPrompt(t, conn, "_superagent", "a", "slow", modelMap)
 	deadline := time.Now().Add(5 * time.Second)
-	for model.ModelCallCount() == 0 {
+	for model.CallCount() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the blocking run never reached the model")
 		}
@@ -1150,18 +1112,16 @@ func TestSyncBindsAgentLikePrompt(t *testing.T) {
 func TestInterruptBindsAgentLikePrompt(t *testing.T) {
 	// The model call is held at the mock until the gate opens: the
 	// cross-agent interrupt travels while the model is in flight.
-	model := newScriptedModel(t,
-		testprovider.Gate("go"),
-		testprovider.TextStream("resp", "final_answer", "unstopped"))
+	model := newScriptedModel(t, modeldouble.Turn(modeldouble.Hold("go"), modeldouble.Text("unstopped"), modeldouble.Done()))
 
 	// One registered provider behind the real resolver: the model call
 	// runs the registered endpoint, so the interrupt's timing is real.
 	s := newJournalStack(t, "agent-a", "agent-b")
 	entry := registerGatewayProvider(t, s.api, model.URL())
-	g := dialGatewayOver(t, s, &gateway.Config{
+	g := dialGatewayModel(t, s, &gateway.Config{
 		ResolveModel:   s.runs.ResolveModel,
 		GetAgentThread: s.runs.GetAgentThread,
-	})
+	}, model)
 	// One gateway, two sockets: connA drives agent A's run, connB is
 	// bound to agent B — the cross-agent frame travels one manager.
 	connA := g.dial(t)
@@ -1173,7 +1133,7 @@ func TestInterruptBindsAgentLikePrompt(t *testing.T) {
 	itemID := sendPrompt(t, connA, "agent-a", "r1", "hi",
 		map[string]string{"id": entry.ID, "provider_id": entry.ProviderID})
 	deadline := time.Now().Add(5 * time.Second)
-	for model.ModelCallCount() == 0 {
+	for model.CallCount() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("model call never started")
 		}
@@ -1247,20 +1207,17 @@ func TestPromptContentValidated(t *testing.T) {
 func TestSyncHandshakeMidRunJoinsPrefix(t *testing.T) {
 	// One answer in two deltas; the second waits on a gate, so the
 	// device below joins while "par " is the whole streamed prefix.
-	events := testprovider.MessageItemEvents(0, "msg_1", "final_answer", "par ", "tial")
-	events[3].Hold = "mid" // the second delta
-	model := newScriptedModel(t, testprovider.Stream(
-		append(append([]testprovider.Event{testprovider.CreatedEvent("resp")}, events...),
-			testprovider.CompletedEvent("resp", testprovider.Usage{Input: 12, Output: 3}))...))
+	model := newScriptedModel(t, modeldouble.Turn(
+		modeldouble.Text("par "), modeldouble.Hold("mid"), modeldouble.Text("tial"), modeldouble.Done()))
 
 	// One registered provider behind the real resolver: the run's model
 	// call is the registered endpoint's.
 	s := newJournalStack(t, "_superagent")
 	entry := registerGatewayProvider(t, s.api, model.URL())
-	g := dialGatewayOver(t, s, &gateway.Config{
+	g := dialGatewayModel(t, s, &gateway.Config{
 		ResolveModel:   s.runs.ResolveModel,
 		GetAgentThread: s.runs.GetAgentThread,
-	})
+	}, model)
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
 
@@ -1631,10 +1588,10 @@ func TestSyncHandshakeSnapshotThenBatchesThenReady(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1", "answer-2", "answer-3")
 	s := newJournalStack(t, "_superagent")
 	entry := registerGatewayProvider(t, s.api, llm.URL())
-	g := dialGatewayOver(t, s, &gateway.Config{
+	g := dialGatewayModel(t, s, &gateway.Config{
 		ResolveModel:   s.runs.ResolveModel,
 		GetAgentThread: s.runs.GetAgentThread,
-	})
+	}, llm)
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
 
@@ -1732,10 +1689,10 @@ func TestSecondConnectionReceivesCommittedEventsFromJournal(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1")
 	s := newJournalStack(t, "_superagent")
 	entry := registerGatewayProvider(t, s.api, llm.URL())
-	g := dialGatewayOver(t, s, &gateway.Config{
+	g := dialGatewayModel(t, s, &gateway.Config{
 		ResolveModel:   s.runs.ResolveModel,
 		GetAgentThread: s.runs.GetAgentThread,
-	})
+	}, llm)
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
 	terminal := driveRun(t, conn1, "_superagent", "t1", "hello",
@@ -1848,10 +1805,10 @@ func TestSyncUnusableCursorAnswersSnapshot(t *testing.T) {
 	llm := scriptedLLM(t, "answer-1")
 	s := newJournalStack(t, "_superagent")
 	entry := registerGatewayProvider(t, s.api, llm.URL())
-	g := dialGatewayOver(t, s, &gateway.Config{
+	g := dialGatewayModel(t, s, &gateway.Config{
 		ResolveModel:   s.runs.ResolveModel,
 		GetAgentThread: s.runs.GetAgentThread,
-	})
+	}, llm)
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")
 	driveRun(t, conn1, "_superagent", "t1", "hello",
@@ -1920,11 +1877,11 @@ func TestSyncHandOffClosesCommitGap(t *testing.T) {
 	s := newJournalStack(t, "_superagent")
 	entry := registerGatewayProvider(t, s.api, llm.URL())
 	race := &racingJournal{RunService: s.runs, agentID: "_superagent", atPos: -1}
-	g := dialGatewayOver(t, s, &gateway.Config{
+	g := dialGatewayModel(t, s, &gateway.Config{
 		Journal:        race,
 		ResolveModel:   s.runs.ResolveModel,
 		GetAgentThread: s.runs.GetAgentThread,
-	})
+	}, llm)
 
 	conn1 := g.dial(t)
 	syncConn(t, conn1, "_superagent")

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/coder/websocket"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -19,21 +20,20 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // commandManager wires the lane over the real backend, with no switch
 // override.
-func commandManager(t *testing.T, svc *backend.RunService,
+func commandManager(t *testing.T, svc *backend.RunService, d *double,
 	switchHook func(ctx context.Context, agentID, itemID string) (*backend.ActivatedThread, *backend.JournalBatch, error)) *agent.UserAgentManager {
 	t.Helper()
-	return hookedManager(t, &agent.UserAgentManagerOptions{
+	return hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: svc, switchThread: switchHook})
+	}, d), &journalHook{LifecycleJournal: svc, switchThread: switchHook})
 }
 
 // activeThreadRow reads the pointer straight from the row.
@@ -84,11 +84,10 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 	for _, text := range []string{"/new", "/reset"} {
 		t.Run(text, func(t *testing.T) {
 			b := contextStack(t, "agent-cmd")
-			sess := testprovidertest.Session(t)
-			llm := stackSessionMock(t, sess)
-			registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+			d := stackLLM(t)
+			registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
 			sqlDB := b.sqlDB
-			mgr := commandManager(t, b.runs, nil)
+			mgr := commandManager(t, b.runs, d, nil)
 
 			c, sc := wsPair(t)
 			itemID, err := admitItem(t, mgr, "agent-cmd", "conn-1", sc, text, nil,
@@ -121,7 +120,7 @@ func TestCommandCreatesThreadWithoutModel(t *testing.T) {
 			require.False(t, final.Held)
 			require.Empty(t, final.Items)
 
-			require.Empty(t, llm.recorded(), "a command never calls the model")
+			require.Zero(t, d.CallCount(), "a command never calls the model")
 			require.Empty(t, storedRows(t, sqlDB, "agent-cmd"), "a command stores no message rows")
 			require.Equal(t, payload.ThreadID, activeThreadRow(t, sqlDB, "agent-cmd"))
 
@@ -172,15 +171,10 @@ func TestCommandBypassesModelResolution(t *testing.T) {
 // behind the command sees only the new thread's context.
 func TestCommandQueuedBehindPrompt(t *testing.T) {
 	b := contextStack(t, "agent-cmdq")
-	sess := testprovidertest.Session(t, heldText("mid", "par ", "tial"), testprovider.TextStream("resp-2", "final_answer", "par tial"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t, modeldouble.Held("mid", "par ", "tial"), modeldouble.Say("par tial"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
 	sqlDB := b.sqlDB
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   b.runs.ResolveModel,
-		GetAgentThread: b.runs.GetAgentThread,
-		ActiveThreadID: b.runs.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: b.runs})
+	mgr := commandManager(t, b.runs, d, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-cmdq", "conn-1", sc, "prompt A", &entry)
@@ -191,7 +185,7 @@ func TestCommandQueuedBehindPrompt(t *testing.T) {
 
 	// Release A: it settles, the command switches threads, B answers
 	// in the new one.
-	llm.OpenGate("mid")
+	d.OpenGate("mid")
 	_, first := readUntilMessage(t, c)
 	require.Equal(t, "par tial", first.Content)
 	payload := readUntilCommandCompleted(t, c)
@@ -214,20 +208,18 @@ func TestCommandQueuedBehindPrompt(t *testing.T) {
 // prompt settles as a partial answer, the switch commits, and the
 // prompt behind it runs in the new thread.
 func TestCommandSendNowPromotion(t *testing.T) {
-	stream := testprovider.MessageItemEvents(0, "msg_1", "final_answer", "par ", "tial")
-	stream[3].Hold = "mid" // the second delta waits: only "par " reaches A
-	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, stream...)
-	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
 	b := contextStack(t, "agent-cmdsn")
-	sess := testprovidertest.Session(t, testprovider.Stream(events...), testprovider.TextStream("resp-2", "final_answer", "par tial"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	// The model emits "par ", then waits: only "par " reaches A.
+	d := stackLLM(t,
+		modeldouble.Turn(
+			modeldouble.Text("par "),
+			modeldouble.Hold("mid"),
+			modeldouble.Text("tial"),
+			modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15})),
+		modeldouble.Say("par tial"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
 	sqlDB := b.sqlDB
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
-		ResolveModel:   b.runs.ResolveModel,
-		GetAgentThread: b.runs.GetAgentThread,
-		ActiveThreadID: b.runs.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: b.runs})
+	mgr := commandManager(t, b.runs, d, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-cmdsn", "conn-1", sc, "prompt A", &entry)
@@ -245,7 +237,7 @@ func TestCommandSendNowPromotion(t *testing.T) {
 	_, first := readUntilSettled(t, c)
 	require.Equal(t, "par ", first.Content, "A settles with what streamed before the promotion")
 	require.Equal(t, apitypes.ItemStopped, first.Event.Outcome)
-	llm.OpenGate("mid")
+	d.OpenGate("mid")
 	payload := readUntilCommandCompleted(t, c)
 	_, second := readUntilMessage(t, c)
 	require.NotEmpty(t, second.Content)
@@ -257,13 +249,13 @@ func TestCommandSendNowPromotion(t *testing.T) {
 // different model runs on its own.
 func TestCommandFailureReportsAndKeepsQueueMoving(t *testing.T) {
 	b := contextStack(t, "agent-cmdf")
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "answer B"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t, modeldouble.Say("answer B"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
 	sqlDB := b.sqlDB
 	failing := func(context.Context, string, string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 		return nil, nil, errSink
 	}
-	mgr := commandManager(t, b.runs, failing)
+	mgr := commandManager(t, b.runs, d, failing)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmdf", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
@@ -298,7 +290,7 @@ func TestCommandFailureShowsBackendWrapOnce(t *testing.T) {
 	wrapped := func(context.Context, string, string) (*backend.ActivatedThread, *backend.JournalBatch, error) {
 		return nil, nil, fmt.Errorf("create thread: %w", errSink)
 	}
-	mgr := commandManager(t, b.runs, wrapped)
+	mgr := commandManager(t, b.runs, stackLLM(t), wrapped)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmdw", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
@@ -320,7 +312,7 @@ func TestCommandCancelBeforeCommitIsQuietStop(t *testing.T) {
 		<-ctx.Done()
 		return nil, nil, ctx.Err()
 	}
-	mgr := commandManager(t, b.runs, blocked)
+	mgr := commandManager(t, b.runs, stackLLM(t), blocked)
 
 	c, sc := wsPair(t)
 	itemID, err := admitItem(t, mgr, "agent-cmdc", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
@@ -353,7 +345,7 @@ func TestCommandAfterCommitStopStillReports(t *testing.T) {
 		<-ctx.Done()
 		return res, batch, nil
 	}
-	mgr := commandManager(t, svc, commitThenPark)
+	mgr := commandManager(t, svc, stackLLM(t), commitThenPark)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmda", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
@@ -391,7 +383,7 @@ func TestCommandDrainingAdmitsNothing(t *testing.T) {
 		// the run, not the durability of a claimed switch.
 		return b.runs.ExecuteThreadSwitch(context.Background(), agentID, itemID)
 	}
-	mgr := commandManager(t, b.runs, parked)
+	mgr := commandManager(t, b.runs, stackLLM(t), parked)
 
 	_, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-cmdd", "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)

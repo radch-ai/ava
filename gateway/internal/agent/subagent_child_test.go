@@ -8,6 +8,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,9 +19,39 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 )
+
+// doubleText is a recorded call's input text, every message's visible
+// blocks in order.
+func doubleText(c modeldouble.Call) string {
+	var out strings.Builder
+	for _, m := range c.Input {
+		if m == nil {
+			continue
+		}
+		for _, b := range m.ContentBlocks {
+			if b == nil {
+				continue
+			}
+			switch {
+			case b.UserInputText != nil:
+				out.WriteString(b.UserInputText.Text)
+			case b.AssistantGenText != nil:
+				out.WriteString(b.AssistantGenText.Text)
+			case b.Reasoning != nil:
+				out.WriteString(b.Reasoning.Text)
+			case b.FunctionToolResult != nil:
+				for _, part := range b.FunctionToolResult.Content {
+					if part != nil && part.Text != nil {
+						out.WriteString(part.Text.Text)
+					}
+				}
+			}
+		}
+	}
+	return out.String()
+}
 
 // endFailStore fails only the end write; every other task store call
 // would panic through the nil embedded interface, proving the terminal
@@ -80,15 +111,15 @@ func (s *settlementJoinTasks) savedInvocationCalls() [][]string {
 }
 
 func TestChildSettlementStartsOnlyUnreadJoinedRequests(t *testing.T) {
-	run := func(t *testing.T, queued []joinedRequest) (*joinStubTasks, [][]string, *testprovidertest.Provider) {
+	run := func(t *testing.T, queued []joinedRequest) (*joinStubTasks, [][]string) {
 		t.Helper()
 		ctx := context.Background()
-		session := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "child answer"))
+		d := modeldouble.New(modeldouble.Say("child answer"))
 		modelCfg := backend.ResolvedModel{
 			ProviderProtocol: apitypes.ProviderProtocolOpenAI,
-			BaseURL:          session.URL(), APIKey: "sk-test", Model: "child-model",
+			BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
 		}
-		bridge, err := createModel(ctx, modelCfg)
+		bridge, err := d.Factory()(ctx, modelCfg)
 		require.NoError(t, err)
 		h := &recordingHooks{wake: time.Hour}
 		reg := newTaskRegistry(4, h.hooks())
@@ -121,21 +152,21 @@ func TestChildSettlementStartsOnlyUnreadJoinedRequests(t *testing.T) {
 		}
 		require.NotNil(t, child.Result)
 		require.Equal(t, "completed", child.Result.Status)
-		calls := session.ModelCalls()
+		calls := d.Calls()
 		require.Len(t, calls, 1)
-		require.Contains(t, calls[0].Body, "saved request")
-		return tasks.joinStubTasks, tasks.savedInvocationCalls(), session
+		require.Contains(t, doubleText(calls[0]), "saved request")
+		return tasks.joinStubTasks, tasks.savedInvocationCalls()
 	}
 
 	t.Run("accounted join only", func(t *testing.T) {
-		tasks, _, _ := run(t, []joinedRequest{
+		tasks, _ := run(t, []joinedRequest{
 			{request: "saved request", invocationID: "inv-seen"},
 		})
 		require.Zero(t, tasks.startNextCount(), "a saved join already seen by the completed turn must not start another encounter")
 	})
 
 	t.Run("mixed unread joins", func(t *testing.T) {
-		tasks, calls, _ := run(t, []joinedRequest{
+		tasks, calls := run(t, []joinedRequest{
 			{request: "saved request", invocationID: "inv-seen"},
 			{request: "saved request", invocationID: "inv-new-1"},
 			{request: "second request", invocationID: "inv-new-2"},
@@ -150,12 +181,12 @@ func TestChildSettlementStartsOnlyUnreadJoinedRequests(t *testing.T) {
 // result fills the same SubagentID the boot check's saved results carry.
 func TestRuntimeChildResultCarriesSubagentIdentity(t *testing.T) {
 	ctx := context.Background()
-	session := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "child answer"))
+	d := modeldouble.New(modeldouble.Say("child answer"))
 	modelCfg := backend.ResolvedModel{
 		ProviderProtocol: apitypes.ProviderProtocolOpenAI,
-		BaseURL:          session.URL(), APIKey: "sk-test", Model: "child-model",
+		BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
 	}
-	bridge, err := createModel(ctx, modelCfg)
+	bridge, err := d.Factory()(ctx, modelCfg)
 	require.NoError(t, err)
 	h := &recordingHooks{wake: time.Hour}
 	reg := newTaskRegistry(4, h.hooks())
@@ -187,12 +218,12 @@ func TestRuntimeChildResultCarriesSubagentIdentity(t *testing.T) {
 
 func TestTerminalEndWriteFailureSettlesInterrupted(t *testing.T) {
 	ctx := context.Background()
-	session := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "child answer"))
+	d := modeldouble.New(modeldouble.Say("child answer"))
 	modelCfg := backend.ResolvedModel{
 		ProviderProtocol: apitypes.ProviderProtocolOpenAI,
-		BaseURL:          session.URL(), APIKey: "sk-test", Model: "child-model",
+		BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
 	}
-	bridge, err := createModel(ctx, modelCfg)
+	bridge, err := d.Factory()(ctx, modelCfg)
 	require.NoError(t, err)
 	h := &recordingHooks{wake: time.Hour}
 	reg := newTaskRegistry(4, h.hooks())

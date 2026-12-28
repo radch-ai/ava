@@ -1,5 +1,3 @@
-//go:build dev
-
 package backend
 
 // Dev provider seeding: the AVA_DEV_* providers are seeded on every start
@@ -23,13 +21,13 @@ import (
 // keylessAPIKey is the AVA_DEV_*_API_KEY value for a provider with no key.
 const keylessAPIKey = "xxx"
 
-// seedProviders seeds the AVA_DEV_* providers through api in process. All
+// SeedDevProviders seeds the AVA_DEV_* providers through api in process. All
 // four variables are required, and base URLs are never defaulted. A row with
 // the seed's name is patched, otherwise one is created; both go through the
 // provider API's own probe and key storage. A keyless seed saves no key: a
 // patch leaves apiKey out, a create sends it empty. The live model listing
 // must be non-empty, and any non-2xx answer is an error naming the provider.
-func seedProviders(ctx context.Context, api http.Handler, logger zerolog.Logger) error {
+func SeedDevProviders(ctx context.Context, api http.Handler, logger zerolog.Logger) error {
 	var listed apitypes.GetProvidersResponse
 	if err := seedCall(ctx, api, http.MethodGet, "/providers", nil, &listed); err != nil {
 		return fmt.Errorf("list providers: %w", err)

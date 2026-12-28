@@ -6,8 +6,11 @@ package backend_test
 // directly — the same method values the gateway binds.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,8 +26,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // resolverDB boots a fresh backend over its own seeded database and
@@ -40,29 +41,93 @@ func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, http.Hand
 	return sqlDB, api, svc
 }
 
-// openaiFixture is a keyless OpenAI-compatible fixture listing models.
-func openaiFixture(t *testing.T, models ...testprovider.ModelSpec) *testprovidertest.Provider {
-	t.Helper()
-	return testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolOpenAI,
-		Models:   models,
-	})
+// listingModel is one entry listingFixture's listing reports: Context
+// and Output are the limits the listing states; zero states the limit
+// missing — omitted for OpenAI's context_length, null for Anthropic's
+// max_input_tokens and max_tokens.
+type listingModel struct {
+	ID      string
+	Context int
+	Output  int
 }
 
-// anthropicFixture is a keyless Messages fixture listing models.
-func anthropicFixture(t *testing.T, models ...testprovider.ModelSpec) *testprovidertest.Provider {
+// listingFixture is a keyless provider endpoint behind its own base URL:
+// both listing routes (GET /models, GET /v1/models) answer models in
+// protocol's listing shape, and both probe routes (POST /responses, POST
+// /v1/messages) answer the 200 body a save-time prompt probe reads.
+func listingFixture(t *testing.T, protocol string, models ...listingModel) string {
 	t.Helper()
-	return testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolAnthropic,
-		Models:   models,
-	})
+	entries := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		entry := map[string]any{"id": m.ID}
+		if protocol == string(apitypes.ProviderProtocolAnthropic) {
+			entry["max_input_tokens"], entry["max_tokens"] = nil, nil
+			if m.Context > 0 {
+				entry["max_input_tokens"] = m.Context
+			}
+			if m.Output > 0 {
+				entry["max_tokens"] = m.Output
+			}
+		} else if m.Context > 0 {
+			entry["context_length"] = m.Context
+		}
+		entries = append(entries, entry)
+	}
+	listing := map[string]any{"data": entries, "object": "list"}
+	if protocol == string(apitypes.ProviderProtocolAnthropic) {
+		listing = map[string]any{"data": entries, "has_more": false}
+	}
+	body, _ := json.Marshal(listing)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && (r.URL.Path == "/models" || r.URL.Path == "/v1/models"):
+			_, _ = w.Write(body)
+		case r.Method == http.MethodPost && (r.URL.Path == "/responses" || r.URL.Path == "/v1/messages"):
+			var req struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if r.URL.Path == "/responses" {
+				_, _ = fmt.Fprintf(w, `{"id":"resp_1","object":"response","created_at":0,"model":%q,"status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`, req.Model)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"msg_1","type":"message","role":"assistant","model":%q,"content":[],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}`, req.Model)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
-// saveProvider saves a fixture provider through the real API and returns
-// its minted id.
-func saveProvider(t *testing.T, api http.Handler, sess *testprovidertest.Provider, protocol, key string) string {
+// saveProvider saves a provider pointing at baseURL through the real API
+// and returns its minted id.
+func saveProvider(t *testing.T, api http.Handler, baseURL, protocol, key string) string {
 	t.Helper()
-	return testprovidertest.SaveProvider(t, api, sess.URL(), protocol, "resolver-"+protocol, key)
+	// Four strings cannot fail to marshal.
+	payload, _ := json.Marshal(struct {
+		Name     string `json:"name"`
+		BaseURL  string `json:"baseUrl"`
+		Protocol string `json:"protocol"`
+		APIKey   string `json:"apiKey"`
+	}{"resolver-" + protocol, baseURL, protocol, key})
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/providers", bytes.NewReader(payload)))
+	response := strings.TrimSpace(rec.Body.String())
+	var id string
+	if rec.Code == http.StatusCreated {
+		var created struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(response), &created); err == nil {
+			id = created.ID
+		}
+	}
+	if rec.Code != http.StatusCreated || id == "" {
+		t.Fatalf("save provider %q: %d %s", "resolver-"+protocol, rec.Code, response)
+	}
+	return id
 }
 
 // patchModels replaces the provider's declared models through PATCH.
@@ -125,8 +190,8 @@ func seedProviderKey(t *testing.T, sqlDB *sql.DB, id, key string) {
 
 func TestResolveModelEndpoint(t *testing.T) {
 	_, api, svc := resolverDB(t, nil)
-	sess := openaiFixture(t)
-	id := saveProvider(t, api, sess, "openai", "sk-test")
+	base := listingFixture(t, "openai")
+	id := saveProvider(t, api, base, "openai", "sk-test")
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":200000}]`)
 
 	got, err := svc.ResolveModel(context.Background(),
@@ -136,7 +201,7 @@ func TestResolveModelEndpoint(t *testing.T) {
 	}
 	want := backend.ResolvedModel{
 		ProviderID:          id,
-		BaseURL:             sess.URL(),
+		BaseURL:             base,
 		APIKey:              "sk-test",
 		Model:               "glm-4.7",
 		ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
@@ -156,8 +221,8 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 		"catalog/only": 32000,
 	})
 	_, api, svc := resolverDB(t, catalog)
-	sess := openaiFixture(t)
-	id := saveProvider(t, api, sess, "openai", "sk-test")
+	base := listingFixture(t, "openai")
+	id := saveProvider(t, api, base, "openai", "sk-test")
 	resolve := func(model string) int {
 		t.Helper()
 		got, err := svc.ResolveModel(context.Background(),
@@ -194,12 +259,12 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 func TestResolveModelLearnsWindowFromListing(t *testing.T) {
 	catalog := modelcatalog.NewFromMap(map[string]int{"shared/id": 32000})
 	sqlDB, api, svc := resolverDB(t, catalog)
-	sess := openaiFixture(t,
-		testprovider.ModelSpec{ID: "live/model", Context: 96000},
-		testprovider.ModelSpec{ID: "shared/id", Context: 64000},
-		testprovider.ModelSpec{ID: "input-only"},
+	base := listingFixture(t, "openai",
+		listingModel{ID: "live/model", Context: 96000},
+		listingModel{ID: "shared/id", Context: 64000},
+		listingModel{ID: "input-only"},
 	)
-	id := saveProvider(t, api, sess, "openai", "sk-test")
+	id := saveProvider(t, api, base, "openai", "sk-test")
 
 	window := func(model string) int {
 		t.Helper()
@@ -239,8 +304,8 @@ func TestResolveModelUnknownWindowIsZero(t *testing.T) {
 	// A local listing that states nothing: even the live tier is
 	// exercised and misses without leaving the machine.
 	sqlDB, api, svc := resolverDB(t, nil)
-	sess := openaiFixture(t, testprovider.ModelSpec{ID: "other/model"})
-	id := saveProvider(t, api, sess, "openai", "sk-test")
+	base := listingFixture(t, "openai", listingModel{ID: "other/model"})
+	id := saveProvider(t, api, base, "openai", "sk-test")
 
 	resolved, err := svc.ResolveModel(context.Background(),
 		&apitypes.ModelEntry{ID: "nobody/unknown", ProviderID: id})
@@ -287,8 +352,8 @@ func TestResolveModelNilWithoutDefaultFails(t *testing.T) {
 
 func TestResolveModelNilFollowsDefault(t *testing.T) {
 	sqlDB, api, svc := resolverDB(t, nil)
-	sess := openaiFixture(t)
-	id := saveProvider(t, api, sess, "openai", "sk-test")
+	base := listingFixture(t, "openai")
+	id := saveProvider(t, api, base, "openai", "sk-test")
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":131072}]`)
 	if _, err := sqlDB.ExecContext(context.Background(),
 		`INSERT INTO default_model (id, model, provider_id) VALUES (1, 'glm-4.7', '`+id+`')`,
@@ -302,7 +367,7 @@ func TestResolveModelNilFollowsDefault(t *testing.T) {
 	}
 	want := backend.ResolvedModel{
 		ProviderID:          id,
-		BaseURL:             sess.URL(),
+		BaseURL:             base,
 		APIKey:              "sk-test",
 		Model:               "glm-4.7",
 		ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
@@ -324,8 +389,8 @@ func TestResolveModelUnknownProviderFails(t *testing.T) {
 // A vault entry that cannot open stays a failure.
 func TestResolveModelBrokenVaultEntryFails(t *testing.T) {
 	sqlDB, api, svc := resolverDB(t, nil)
-	sess := openaiFixture(t)
-	id := saveProvider(t, api, sess, "openai", "sk-test")
+	base := listingFixture(t, "openai")
+	id := saveProvider(t, api, base, "openai", "sk-test")
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":8192}]`)
 	// A corrupted envelope is not a state the API can produce: direct
 	// SQL write.
@@ -344,8 +409,8 @@ func TestResolveModelBrokenVaultEntryFails(t *testing.T) {
 // the empty key and the SDK defaults apply.
 func TestResolveModelKeylessProviderResolves(t *testing.T) {
 	_, api, svc := resolverDB(t, nil)
-	sess := openaiFixture(t)
-	id := saveProvider(t, api, sess, "openai", "")
+	base := listingFixture(t, "openai")
+	id := saveProvider(t, api, base, "openai", "")
 	// A declared window keeps resolution local: no listing fetch.
 	patchModels(t, api, id, `[{"id":"glm-4.7","contextWindow":8192}]`)
 	got, err := svc.ResolveModel(context.Background(),
@@ -396,8 +461,8 @@ func TestResolveModelAnthropicCatalogLimits(t *testing.T) {
 // knows neither.
 func TestResolveModelAnthropicListingLimits(t *testing.T) {
 	_, api, svc := resolverDB(t, nil)
-	sess := anthropicFixture(t, testprovider.ModelSpec{ID: "claude-y", Context: 200000, Output: 64000})
-	id := saveProvider(t, api, sess, "anthropic", "")
+	base := listingFixture(t, "anthropic", listingModel{ID: "claude-y", Context: 200000, Output: 64000})
+	id := saveProvider(t, api, base, "anthropic", "")
 
 	got, err := svc.ResolveModel(context.Background(),
 		&apitypes.ModelEntry{ID: "claude-y", ProviderID: id})
@@ -414,8 +479,8 @@ func TestResolveModelAnthropicListingLimits(t *testing.T) {
 // construction applies its fallback; the context still resolves.
 func TestResolveModelAnthropicMissingOutput(t *testing.T) {
 	_, api, svc := resolverDB(t, nil)
-	sess := anthropicFixture(t, testprovider.ModelSpec{ID: "claude-z", Context: 200000})
-	id := saveProvider(t, api, sess, "anthropic", "")
+	base := listingFixture(t, "anthropic", listingModel{ID: "claude-z", Context: 200000})
+	id := saveProvider(t, api, base, "anthropic", "")
 
 	got, err := svc.ResolveModel(context.Background(),
 		&apitypes.ModelEntry{ID: "claude-z", ProviderID: id})
@@ -461,9 +526,10 @@ func TestResolveModelOpenAIOmitsOutput(t *testing.T) {
 // belongs to construction), one listing fetch supplies both limits, and
 // the cache is scoped by protocol.
 func TestResolveModelAnthropicLimits(t *testing.T) {
-	// One base URL must answer both /v1/models and /models here: the
-	// cache is pinned as scoped by protocol on a shared URL, and a
-	// fixture session speaks one protocol. This server stays ad-hoc.
+	// One base URL must answer both /v1/models and /models here with
+	// different content per route: the cache is pinned as scoped by
+	// protocol on a shared URL, and listingFixture answers in one
+	// protocol's shape.
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)

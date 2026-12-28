@@ -19,7 +19,6 @@ import (
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // providerAPI builds the providers route table over the real store: the
@@ -45,14 +44,15 @@ func do(t *testing.T, sqlDB *sql.DB, method, target, body string) *httptest.Resp
 	return rec
 }
 
-// nextMillisecond waits for the wall clock's millisecond to advance.
-// providers.created_at is a millisecond clock and ListProviders orders
-// by created_at, id, so two saves in one millisecond would order by
+// nextMillisecond waits for the wall clock's millisecond to advance by
+// one more than the next: providers.created_at is a millisecond clock
+// computed in SQL, and ListProviders orders by created_at, id, so two
+// saves one millisecond apart can still tie on created_at and order by
 // their random ids.
 func nextMillisecond(t *testing.T) {
 	t.Helper()
 	start := time.Now().UnixMilli()
-	for time.Now().UnixMilli() == start {
+	for time.Now().UnixMilli() <= start+1 {
 	}
 }
 
@@ -96,9 +96,9 @@ func TestGetProvidersListsRows(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	sess := keylessProbe(t)
 	api := providerAPI(t, sqlDB)
-	first := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "OpenRouter", "k")
+	first := saveProvider(t, api, sess.URL(), "openai", "OpenRouter", "k")
 	nextMillisecond(t)
-	second := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "Mistral", "")
+	second := saveProvider(t, api, sess.URL(), "openai", "Mistral", "")
 	for _, patch := range []struct{ id, models string }{
 		{first, `{"models":[{"id":"or/m1"}]}`},
 		{second, `{"models":[{"id":"mistral/m1","contextWindow":32000}]}`},

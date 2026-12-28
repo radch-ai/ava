@@ -17,9 +17,8 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	agent "github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // The committed acceptance is published before the queue snapshot names
@@ -27,9 +26,9 @@ import (
 // positions — replay from the advanced cursor answers nothing new.
 func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 	b := newStackBackend(t)
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "done"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	d := stackLLM(t, modeldouble.Say("done"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 	itemID, err := admitItem(t, mgr, "agent-accept", "conn-1", sc, "hi", &entry, wstypes.QueueItemKindPrompt)
@@ -78,8 +77,8 @@ func TestAdmissionPublishesAcceptedEvent(t *testing.T) {
 // later item may run ahead of an outcome nobody recorded.
 func TestUnrecordedTerminalHaltsLane(t *testing.T) {
 	b := newStackBackend(t)
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "done"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t, modeldouble.Say("done"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
 	sqlDB := b.sqlDB
 	hook := &journalHook{
 		LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})},

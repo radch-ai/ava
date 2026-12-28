@@ -15,16 +15,15 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestDrainInterruptsAndSettlesRuns(t *testing.T) {
 	b := newStackBackend(t)
-	sess := testprovidertest.Session(t, parkedText("par "))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	d := stackLLM(t, modeldouble.Held("never", "par "))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 	sqlDB := b.sqlDB
 
 	c, sc := wsPair(t)
@@ -64,15 +63,15 @@ func TestDrainInterruptsAndSettlesRuns(t *testing.T) {
 func TestDrainStopsAndWaitsForDetachedChildren(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{parked()})
 	itemID, answer := st.run(t, "agent-drainchild", "conn-1", "go")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	st.mgr.Drain(2 * time.Second)
 
@@ -94,7 +93,8 @@ func TestDrainStopsWorkersWithoutRespawn(t *testing.T) {
 	failing := func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 		return backend.ResolvedModel{}, errors.New("no default model set")
 	}
-	mgr := stackLaneManager(t, b, failing)
+	d := stackLLM(t)
+	mgr := llmLaneManager(t, b, d, failing)
 
 	c, sc := wsPair(t)
 

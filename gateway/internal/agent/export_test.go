@@ -76,3 +76,29 @@ func ReduceForSummary(msgs []*schema.AgenticMessage) []*schema.AgenticMessage {
 func OmittedToolNote(size int) string {
 	return omittedToolNote(size)
 }
+
+// Wire fixtures for the external tests: the loopback provider that serves
+// recorded SSE bodies to the production bridges, its frame builders, and
+// the unique mount prefix every fixture registers under.
+var (
+	FixturePrefix                = sseFixturePrefix
+	SSEServer                    = sseServer
+	OpenAITextStream             = openaiTextStream
+	OpenAICreatedFrame           = openaiCreatedFrame
+	OpenAIMessageFrames          = openaiMessageFrames
+	OpenAICompletedFrame         = openaiCompletedFrame
+	ClaudeMessageStartFrame      = claudeMessageStartFrame
+	ClaudeTextStream             = claudeTextStream
+	ClaudeThinkingBlockFrames    = claudeThinkingBlockFrames
+	ClaudeRedactedThinkingFrames = claudeRedactedThinkingFrames
+	ClaudeToolUseBlockFrames     = claudeToolUseBlockFrames
+	ClaudeStopFrames             = claudeStopFrames
+	ClaudeStream                 = claudeStream
+)
+
+type (
+	// SSEProvider is what SSEServer starts: URL, FailNext, Requests.
+	SSEProvider = sseProvider
+	// WireRequest is one recorded generation request.
+	WireRequest = wireRequest
+)

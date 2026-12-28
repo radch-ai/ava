@@ -177,6 +177,9 @@ type UserAgentOptions struct {
 	// ResolveModel maps a selection to a callable endpoint for
 	// every lane; bound by the gateway at boot.
 	ResolveModel ModelResolver
+	// ModelFactory connects the run's resolved endpoint; nil selects
+	// createModel.
+	ModelFactory ModelFactory
 	// Journal is the durable lifecycle feed every transition commits
 	// through; bound by the gateway at boot. An unbound journal fails
 	// every run and command closed.
@@ -241,12 +244,18 @@ type UserAgent struct {
 	runMsgID     string
 	runPrefix    strings.Builder
 	runPrefixGen uint64
-	runSeq       atomic.Int64
-	recorder     *runRecorder
+	// committedGroups counts the run's assistant tool-call groups whose
+	// rows committed: a stream drained after its own group committed
+	// rides the journal and must not extend the prefix. Bumped in the
+	// same critical section as the cut.
+	committedGroups uint64
+	runSeq          atomic.Int64
+	recorder        *runRecorder
 
 	onExit         func(*UserAgent)
 	logger         zerolog.Logger
 	resolveModel   ModelResolver
+	modelFactory   ModelFactory
 	getAgentConfig AgentConfigSource
 	tools          AgentToolsFunc
 	activeThreadID ActiveThreadIDSource
@@ -277,6 +286,7 @@ func newUserAgent(opts UserAgentOptions) *UserAgent {
 		state:           opts.State,
 		logger:          opts.Logger,
 		resolveModel:    opts.ResolveModel,
+		modelFactory:    opts.ModelFactory,
 		getAgentConfig:  opts.GetAgentConfig,
 		tools:           opts.Tools,
 		activeThreadID:  opts.ActiveThreadID,
@@ -649,7 +659,7 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	} else {
 		runInput = append(runInput, schema.UserAgenticMessage(claim.item.content))
 	}
-	bridge, err := createModel(claim.ctx, prepared.cfg)
+	bridge, err := buildModel(claim.ctx, a.modelFactory, prepared.cfg)
 	if err != nil {
 		return a.setupFailure(emitCtx, claim, msgID, "build model", err)
 	}
@@ -753,6 +763,9 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	// system instruction rides the agent, so stale personas never
 	// accumulate in the history itself.
 	iterator := runner.Run(claim.ctx, runInput)
+	// streams counts the assistant stream events drained so far;
+	// streamAnswer compares it with committedGroups.
+	var streams uint64
 	for event, ok := iterator.Next(); ok; event, ok = iterator.Next() {
 		if event.Err != nil {
 			return a.failEvent(emitCtx, claim, msgID, event.Err, &answer, rec)
@@ -768,9 +781,10 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 			continue
 		}
 		if out.MessageStream != nil {
-			if err := a.streamAnswer(emitCtx, out.MessageStream, msgID, &answer); err != nil {
+			if err := a.streamAnswer(emitCtx, out.MessageStream, msgID, &answer, streams); err != nil {
 				return a.failEvent(emitCtx, claim, msgID, err, &answer, rec)
 			}
+			streams++
 			continue
 		}
 		if out.Message != nil {
@@ -1024,6 +1038,7 @@ func (a *UserAgent) beginRun(msgID string) {
 	defer a.mu.Unlock()
 	a.runMsgID = msgID
 	a.runPrefix.Reset()
+	a.committedGroups = 0
 	a.recorder = nil
 	a.runScrub = nil
 	a.runAPIKey = ""
@@ -1054,14 +1069,20 @@ func (a *UserAgent) clearRunPrefix() {
 // prefix: those rows ride the journal now, so a mid-run snapshot must
 // not repeat them. The generation bump also stops the committed turn's
 // own stream — whose drain may still be flushing — from re-extending
-// the prefix after the cut. Same locks as the streaming flush's cut.
-func (a *UserAgent) dropCommittedPrefix() {
+// the prefix after the cut. countGroup marks an assistant tool-call
+// group commit: the count lands atomically with the cut, so a drain
+// starting after its own group committed never extends the prefix.
+// Same locks as the streaming flush's cut.
+func (a *UserAgent) dropCommittedPrefix(countGroup bool) {
 	a.state.snapMu.Lock()
 	defer a.state.snapMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.runPrefix.Reset()
 	a.runPrefixGen++
+	if countGroup {
+		a.committedGroups++
+	}
 }
 
 // noteMidLoopRotation records that the live run's prompt row is
@@ -1081,12 +1102,16 @@ func (a *UserAgent) noteMidLoopRotation() {
 
 // streamAnswer relays one streamed answer in coalesced deltas and
 // accumulates the text for the final message event; each flush also
-// extends the replay prefix mid-run joins receive. Recv blocks, so
-// it runs beside the loop and the flush window can fire while the
-// stream is quiet. A join between a chunk's arrival and its flush is
-// safe: the unflushed text can only enqueue after the join's backlog,
-// so it arrives as subsequent chunks — never lost, never duplicated.
-func (a *UserAgent) streamAnswer(ctx context.Context, stream *schema.StreamReader[*schema.AgenticMessage], msgID string, answer *strings.Builder) error {
+// extends the replay prefix mid-run joins receive. streams is how many
+// assistant stream events the run drained before this one: a drain
+// whose own group already committed (the model node commits before
+// delivering its event) still flows to live connections but never
+// re-extends the prefix. Recv blocks, so it runs beside the loop and
+// the flush window can fire while the stream is quiet. A join between a
+// chunk's arrival and its flush is safe: the unflushed text can only
+// enqueue after the join's backlog, so it arrives as subsequent chunks
+// — never lost, never duplicated.
+func (a *UserAgent) streamAnswer(ctx context.Context, stream *schema.StreamReader[*schema.AgenticMessage], msgID string, answer *strings.Builder, streams uint64) error {
 	defer stream.Close()
 
 	type recvResult struct {
@@ -1114,11 +1139,13 @@ func (a *UserAgent) streamAnswer(ctx context.Context, stream *schema.StreamReade
 
 	var pending strings.Builder
 	// The prefix carries only this turn's text while it is still
-	// uncommitted: a turn whose rows committed mid-drain rides the
-	// journal, so its chunks keep flowing to live connections but stop
-	// extending the replay prefix.
+	// uncommitted: a turn whose rows committed before or during this
+	// drain rides the journal, so its chunks keep flowing to live
+	// connections but stop extending the replay prefix. Both readings
+	// share one lock section with the commit's cut, so neither is stale.
 	a.mu.Lock()
 	gen := a.runPrefixGen
+	extend := a.committedGroups <= streams
 	a.mu.Unlock()
 	flush := func() {
 		if pending.Len() == 0 {
@@ -1133,7 +1160,7 @@ func (a *UserAgent) streamAnswer(ctx context.Context, stream *schema.StreamReade
 		// journal write must never queue behind streaming frames.
 		a.state.snapMu.Lock()
 		a.mu.Lock()
-		if a.runPrefixGen == gen {
+		if extend && a.runPrefixGen == gen {
 			a.runPrefix.WriteString(delta)
 		}
 		a.mu.Unlock()

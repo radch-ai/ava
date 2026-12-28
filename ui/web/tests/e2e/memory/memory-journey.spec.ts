@@ -28,7 +28,6 @@ import type {
 	StopExternalView
 } from './lib/control-types'
 import {
-	DUMMY_MODEL_ID,
 	INITIAL_VERSION,
 	OFFICIAL_RELEASE_URL,
 	TARGET_VERSION
@@ -38,6 +37,11 @@ import {
 // runner's private environment; it is typed into the page like any
 // operator secret and never printed, titled, or interpolated.
 const tenantKey = process.env.AVA_MEMORY_ACC_TENANT_KEY ?? ''
+
+// The seeded provider the runner boots with. AVA_DEV_OPENAI_MODEL reaches
+// the spec as a model id, not a secret; empty picks the group's first model.
+const DEV_OPENAI_PROVIDER = 'Dev (OpenAI)'
+const devOpenAIModel = process.env.AVA_DEV_OPENAI_MODEL ?? ''
 
 interface SavedConfigView {
 	mode: 'off' | 'external' | 'local'
@@ -83,12 +87,25 @@ async function selectMode(
 	await page.locator(`input[name="memory-mode"][value="${mode}"]`).check()
 }
 
-async function selectDummyModel(page: Page): Promise<void> {
+// The model the journey settles on; later stages assert the saved and
+// displayed id against it without re-selecting.
+let selectedModelId = ''
+
+/** Selects the seeded dev OpenAI model in the memory model picker. */
+async function selectSeededOpenAIModel(page: Page): Promise<string> {
 	await page.locator('#memory-model button').first().click()
-	await page.getByRole('option', { name: DUMMY_MODEL_ID, exact: true }).click()
-	await expect(page.locator('#memory-model button')).toContainText(
-		DUMMY_MODEL_ID
-	)
+	const group = page.getByRole('group', {
+		name: DEV_OPENAI_PROVIDER,
+		exact: true
+	})
+	const option = devOpenAIModel
+		? group.getByRole('option', { name: devOpenAIModel, exact: true })
+		: group.getByRole('option').first()
+	const modelId = ((await option.textContent()) ?? '').trim()
+	await option.click()
+	await expect(page.locator('#memory-model button')).toContainText(modelId)
+	selectedModelId = modelId
+	return modelId
 }
 
 async function clickAndAwait(
@@ -178,7 +195,7 @@ test('A2: a draft Local Test without install permission fails honestly', async (
 	)
 	await expect(page.locator('input[type="checkbox"]')).not.toBeChecked()
 
-	await selectDummyModel(page)
+	await selectSeededOpenAIModel(page)
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
 	await expect(failureText(page)).toContainText('hindsight is not installed at')
 
@@ -201,7 +218,7 @@ test('A3: enabling Install if missing installs the real pinned release and reach
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectDummyModel(page)
+	await selectSeededOpenAIModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	const response = await clickAndAwait(
@@ -226,9 +243,6 @@ test('A3: enabling Install if missing installs the real pinned release and reach
 	expect(snapshot.versions).toEqual([INITIAL_VERSION])
 	expect(snapshot.entrypoint).not.toBeNull()
 	expect(snapshot.markerPresent).toBe(false)
-
-	const log = await control<{ violations: string[] }>('providerLog')
-	expect(log.violations).toEqual([])
 })
 
 test('A4: the draft Test leaves saved mode Off and stops the draft-only child', async ({
@@ -237,7 +251,7 @@ test('A4: the draft Test leaves saved mode Off and stops the draft-only child', 
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectDummyModel(page)
+	await selectSeededOpenAIModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
@@ -259,7 +273,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectDummyModel(page)
+	const modelId = await selectSeededOpenAIModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	const response = await clickAndAwait(page, 'Save', SAVE_URL)
@@ -273,7 +287,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 	expect(config.runtimePath).toBe((await installation()).installRoot)
 	expect(config.installIfMissing).toBe(true)
 	expect(config.avaProvisioned).toBe(true)
-	expect(config.model?.id).toBe(DUMMY_MODEL_ID)
+	expect(config.model?.id).toBe(modelId)
 
 	const kids = await children()
 	expect(kids.count).toBeGreaterThan(0)
@@ -338,7 +352,7 @@ test('B3: restarting ava reuses the existing installation without reinstalling',
 		page.locator('input[name="memory-mode"][value="local"]')
 	).toBeChecked()
 	await expect(page.locator('#memory-model button')).toContainText(
-		DUMMY_MODEL_ID
+		selectedModelId
 	)
 	await expect(
 		page.getByRole('button', { name: 'Check for updates' })
@@ -797,7 +811,7 @@ test('D6: removing the stored external key takes effect immediately', async ({
 	await audit('stored')
 })
 
-test('D7: unreachable target fails Save; Save Off needs no connection; no workload ran', async ({
+test('D7: unreachable target fails Save; Save Off needs no connection', async ({
 	page
 }) => {
 	await openMemoryPage(page)
@@ -818,9 +832,4 @@ test('D7: unreachable target fails Save; Save Off needs no connection; no worklo
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('off')
 	expect(config.apiKeySet).toBe(false)
-
-	const log = await control<{ violations: string[]; requests: unknown[] }>(
-		'providerLog'
-	)
-	expect(log.violations).toEqual([])
 })

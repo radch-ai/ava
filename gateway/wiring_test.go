@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend"
@@ -49,13 +51,17 @@ func TestManagerOptionsForwardsEverySeam(t *testing.T) {
 		Tasks:               tasks,
 		SubagentConcurrency: 5,
 	}
-	opts := managerOptions(cfg)
+	factory := agent.ModelFactory(func(context.Context, backend.ResolvedModel) (model.BaseModel[*schema.AgenticMessage], error) {
+		return nil, nil
+	})
+	opts := managerOptions(cfg, factory)
 	funcs := []struct {
 		name string
 		want any
 		got  any
 	}{
 		{"ResolveModel", cfg.ResolveModel, opts.ResolveModel},
+		{"ModelFactory", factory, opts.ModelFactory},
 		{"GetAgentConfig", cfg.GetAgentConfig, opts.GetAgentConfig},
 		{"Tools", cfg.Tools, opts.Tools},
 		{"ActiveThreadID", cfg.ActiveThreadID, opts.ActiveThreadID},

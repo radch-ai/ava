@@ -10,11 +10,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,12 +26,40 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/sqlstore"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 )
 
 // raceMasterKey seals the race test's vault entries.
 var raceMasterKey = []byte("race-master-key-0123456789abcdef")
+
+// raceFixtureSeq hands each fixture a unique mount prefix: the backend's
+// listing cache is keyed by protocol, base URL and key digest, and a
+// recycled loopback port would otherwise answer from a prior listing.
+var raceFixtureSeq atomic.Int64
+
+// raceFixtureURL starts one fixture endpoint answering the OpenAI
+// listing and the save-time probe — every request a registration or
+// resolution needs, since the run itself never leaves the model double.
+func raceFixtureURL(t *testing.T) string {
+	t.Helper()
+	prefix := fmt.Sprintf("/fixture/race-%d", raceFixtureSeq.Add(1))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+prefix+"/models", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"test-model","object":"model","context_length":8192}]}`)
+	})
+	mux.HandleFunc("POST "+prefix+"/responses", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"resp_1","object":"response","created_at":0,"model":%q,"status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`, body.Model)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL + prefix
+}
 
 // registerRaceProvider adds the fixture through the real provider API
 // and returns the selection a prompt submits.
@@ -52,11 +81,11 @@ func registerRaceProvider(t *testing.T, api http.Handler, baseURL string) apityp
 func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
 	// One plain answer per request: every run settles, so the only way
 	// a prompt goes missing is a stranded admission.
-	replies := make([]testprovider.Reply, 64)
+	replies := make([]modeldouble.Reply, 64)
 	for i := range replies {
-		replies[i] = testprovider.TextStream("resp-"+strconv.Itoa(i), "final_answer", "ok")
+		replies[i] = modeldouble.Say("ok")
 	}
-	session := testprovidertest.Session(t, replies...)
+	d := modeldouble.New(replies...)
 
 	// The model path is the production one: the fixture registers
 	// through the same API the UI calls, and resolution runs the real
@@ -67,7 +96,7 @@ func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
 	api, _, runs, err := backend.New(sqlDB, zerolog.Nop(), raceMasterKey,
 		backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
-	entry := registerRaceProvider(t, api, session.URL())
+	entry := registerRaceProvider(t, api, raceFixtureURL(t))
 
 	journal := newFakeJournal()
 
@@ -78,6 +107,7 @@ func TestSubmitRacingWorkerExitNeverStrandsAcceptedItems(t *testing.T) {
 	// m.state and the worker loop the suite builders cannot reach.
 	m := NewUserAgentManager(zerolog.Nop(), &UserAgentManagerOptions{
 		ResolveModel: runs.ResolveModel,
+		ModelFactory: d.Factory(),
 		Journal:      journal,
 		// The thread seams are stubs: this test pins the admission
 		// race, not the history the model replays.

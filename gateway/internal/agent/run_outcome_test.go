@@ -5,51 +5,50 @@ package agent_test
 // fails through the one shared path, and the queue pauses behind it.
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 )
 
 func TestStreamOutcomesOtherThanCompletedFailTheRun(t *testing.T) {
-	text := testprovider.MessageItemEvents(0, "msg_1", "final_answer", "partial answer")
 	cases := []struct {
 		name  string
-		reply testprovider.Reply
+		reply modeldouble.Reply
 		want  string // what the persisted error row must name
 	}{
 		{
 			name:  "failed",
-			reply: testprovider.Stream(append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, append(text, testprovider.FailedEvent("resp-1", "server_error", "provider failed"))...)...),
+			reply: modeldouble.Turn(modeldouble.Text("partial answer"), modeldouble.StopFailed("server_error", "provider failed")),
 			want:  `status "failed"`,
 		},
 		{
 			name:  "incomplete",
-			reply: testprovider.Stream(append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, append(text, testprovider.IncompleteEvent("resp-1", "max_output_tokens", testprovider.Usage{Input: 10, Output: 50}))...)...),
+			reply: modeldouble.Turn(modeldouble.Text("partial answer"), modeldouble.StopIncomplete("max_output_tokens")),
 			want:  `status "incomplete"`,
 		},
 		{
 			name:  "cut",
-			reply: testprovider.Stream(append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, text...)...),
+			reply: modeldouble.Turn(modeldouble.Text("partial answer"), modeldouble.Cut()),
 			want:  `status "in_progress"`,
 		},
 		{
 			name:  "error event",
-			reply: testprovider.ErrorEvent("server_error", "boom"),
+			reply: modeldouble.Fail(errors.New("boom")),
 			want:  "boom",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			agentID := "agent-outcome-" + tc.name
-			s := testprovidertest.Session(t, tc.reply)
+			d := stackLLM(t, tc.reply)
 			b := newStackBackend(t)
-			entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
-			mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools()})
+			entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 			c, sc := wsPair(t)
 			itemID, err := admitItem(t, mgr, agentID, "conn-1", sc, "hello", &entry, "")
@@ -83,13 +82,12 @@ func TestStreamOutcomesOtherThanCompletedFailTheRun(t *testing.T) {
 // recorder refuses it before dispatch.
 func TestIncompleteResponseWithDeclaredCallsRunsNoTool(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "must not run"}
-	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")},
-		testprovider.CallItemEvents(0, "fc-1", "call-1", "echo_tool", `{"query":"x"}`)...)
-	events = append(events, testprovider.IncompleteEvent("resp-1", "max_output_tokens", testprovider.Usage{Input: 10, Output: 50}))
-	s := testprovidertest.Session(t, testprovider.Stream(events...))
+	d := stackLLM(t, modeldouble.Turn(
+		modeldouble.Tool("call-1", "echo_tool", `{"query":"x"}`),
+		modeldouble.StopIncomplete("max_output_tokens")))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAI, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	itemID, err := admitItem(t, mgr, "agent-incomplete-calls", "conn-1", sc, "hello", &entry, "")

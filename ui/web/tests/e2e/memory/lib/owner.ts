@@ -164,9 +164,9 @@ export class CleanupOwner {
 		const failures: string[] = []
 		this.failures.length = 0
 
-		// 1. Graceful steps, LIFO: stop HTTP fixtures, ava, the UI, the
-		//    dummy provider, discovery loops. Each step is guarded so
-		//    one failure cannot hide another.
+		// 1. Graceful steps, LIFO: stop HTTP fixtures, ava, the UI,
+		//    discovery loops. Each step is guarded so one failure
+		//    cannot hide another.
 		const steps = this.steps.splice(0, this.steps.length)
 		for (const step of [...steps].reverse()) {
 			try {

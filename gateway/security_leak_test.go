@@ -35,9 +35,8 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // leakCanary is the credential value no consumer may ever see.
@@ -89,8 +88,8 @@ func scriptedProvider(t *testing.T, name string) scriptedModel {
 func scriptedToolProvider(t *testing.T, name, arguments string) scriptedModel {
 	t.Helper()
 	model := newScriptedModel(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", name, arguments),
-		testprovider.TextStream("resp-2", "final_answer", "done"))
+		modeldouble.ToolCall("call-1", name, arguments),
+		modeldouble.Say("done"))
 	return model
 }
 
@@ -146,12 +145,12 @@ func startLeakPipeline(t *testing.T) *leakPipeline {
 // OpenAI scripted provider.
 func startLeakPipelineWith(t *testing.T, provider func(*testing.T, string) scriptedModel) *leakPipeline {
 	t.Helper()
-	return startLeakPipelineProto(t, testprovider.ProtocolOpenAI, provider)
+	return startLeakPipelineProto(t, apitypes.ProviderProtocolOpenAI, provider)
 }
 
 // startLeakPipelineProto is startLeakPipelineWith over an explicit
 // provider protocol.
-func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testing.T, string) scriptedModel) *leakPipeline {
+func startLeakPipelineProto(t *testing.T, protocol apitypes.ProviderProtocol, provider func(*testing.T, string) scriptedModel) *leakPipeline {
 	t.Helper()
 	sqlDB, err := sqlstore.OpenSQLite(filepath.Join(t.TempDir(), "ava.db"))
 	if err != nil {
@@ -228,7 +227,7 @@ func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testin
 		"baseUrl": %q,
 		"protocol": %q,
 		"apiKey": "test-key"
-	}`, scripted.URL(), protocol))
+	}`, scripted.URL(), string(protocol)))
 	if code != http.StatusCreated {
 		t.Fatalf("register provider = %d: %s", code, body)
 	}
@@ -238,14 +237,14 @@ func startLeakPipelineProto(t *testing.T, protocol string, provider func(*testin
 	}
 	entry := apitypes.ModelEntry{ProviderID: createdProvider.ID, ID: "test-model"}
 
-	gw, err := gateway.New(&gateway.Config{
+	gw, err := gateway.NewWithModelFactory(&gateway.Config{
 		ResolveModel:   runs.ResolveModel,
 		Journal:        runs,
 		GetAgentConfig: runs.GetAgentConfig,
 		Tools:          runs.AgentTools,
 		ActiveThreadID: runs.ActiveThreadID,
 		GetAgentThread: runs.GetAgentThread,
-	}, zerolog.Nop())
+	}, zerolog.Nop(), scripted.Factory())
 	if err != nil {
 		t.Fatalf("gateway.New: %v", err)
 	}
@@ -533,10 +532,10 @@ func failingProvider(t *testing.T, message string) scriptedModel {
 		t.Fatalf("marshal error message: %v", err)
 	}
 	body := fmt.Sprintf(`{"error":{"message":%s,"type":"server_error"}}`, quoted)
-	return newScriptedModel(t,
-		testprovider.JSONReply(http.StatusInternalServerError, body),
-		testprovider.JSONReply(http.StatusInternalServerError, body),
-		testprovider.JSONReply(http.StatusInternalServerError, body))
+	// The provider is a real endpoint answering 500: the production bridge
+	// builds the error text from the body and the SDK retries it itself.
+	base, _ := wireServer(t, apitypes.ProviderProtocolOpenAI, http.StatusInternalServerError, body)
+	return scriptedModel{url: base}
 }
 
 // failingAnthropicProvider is failingProvider for the Messages protocol:
@@ -549,12 +548,8 @@ func failingAnthropicProvider(t *testing.T, message string) scriptedModel {
 		t.Fatalf("marshal error message: %v", err)
 	}
 	body := fmt.Sprintf(`{"type":"error","error":{"type":"api_error","message":%s}}`, quoted)
-	reply := testprovider.JSONReply(http.StatusInternalServerError, body)
-	return scriptedModel{Provider: testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolAnthropic,
-		Models:   []testprovider.ModelSpec{{ID: "test-model", Context: 8192}},
-		Replies:  []testprovider.Reply{reply, reply, reply},
-	})}
+	base, _ := wireServer(t, apitypes.ProviderProtocolAnthropic, http.StatusInternalServerError, body)
+	return scriptedModel{url: base}
 }
 
 // A failed run's error row and broadcasts are scrubbed at the sink:
@@ -563,13 +558,13 @@ func failingAnthropicProvider(t *testing.T, message string) scriptedModel {
 func TestFailedRunErrorRowCarriesNoCredential(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		protocol string
+		protocol apitypes.ProviderProtocol
 		provider func(*testing.T, string) scriptedModel
 	}{
-		{"openai", testprovider.ProtocolOpenAI, func(t *testing.T, _ string) scriptedModel {
+		{"openai", apitypes.ProviderProtocolOpenAI, func(t *testing.T, _ string) scriptedModel {
 			return failingProvider(t, "provider exploded: "+leakCanary)
 		}},
-		{"anthropic", testprovider.ProtocolAnthropic, func(t *testing.T, _ string) scriptedModel {
+		{"anthropic", apitypes.ProviderProtocolAnthropic, func(t *testing.T, _ string) scriptedModel {
 			return failingAnthropicProvider(t, "provider exploded: "+leakCanary)
 		}},
 	} {
@@ -657,19 +652,17 @@ func TestDeniedArgumentCanaryAbsentFromAllCopies(t *testing.T) {
 	}
 
 	// The tool result the model is handed back carries no credential.
-	for _, body := range p.provider.bodies() {
-		var probe struct {
-			Input []struct {
-				Type   string          `json:"type"`
-				Output json.RawMessage `json:"output"`
-			} `json:"input"`
-		}
-		if err := json.Unmarshal([]byte(body), &probe); err != nil {
-			continue
-		}
-		for _, item := range probe.Input {
-			if item.Type == "function_call_output" && strings.Contains(string(item.Output), leakCanary) {
-				t.Fatalf("provider-bound tool result leaked the credential: %s", body)
+	for _, call := range p.provider.Calls() {
+		for _, msg := range call.Input {
+			for _, blk := range msg.ContentBlocks {
+				if blk == nil || blk.FunctionToolResult == nil {
+					continue
+				}
+				for _, c := range blk.FunctionToolResult.Content {
+					if c != nil && c.Text != nil && strings.Contains(c.Text.Text, leakCanary) {
+						t.Fatalf("provider-bound tool result leaked the credential: %s", c.Text.Text)
+					}
+				}
 			}
 		}
 	}

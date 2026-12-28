@@ -5,7 +5,6 @@ package agent
 // cronJobs key. Route mounting is pinned in backend's tests.
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,38 +12,21 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rs/zerolog"
-
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/backend/internal/api"
-	"github.com/radch-ai/ava/backend/internal/api/providers"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/testdb"
-	"github.com/radch-ai/ava/backend/internal/vault"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// saveFixtureProvider starts a fixture session and saves it through the
-// real POST /providers handler, returning the minted id. Jobs and
-// heartbeats take it as their provider reference.
+// saveFixtureProvider seeds one provider row and returns its id. Jobs
+// and heartbeats take it as their provider reference.
 func saveFixtureProvider(t *testing.T, sqlDB *sql.DB) string {
 	t.Helper()
-	sess := testprovidertest.Session(t)
-	master, err := vault.NewMasterAEAD(bytes.Repeat([]byte{0x42}, 32))
-	if err != nil {
-		t.Fatalf("master AEAD: %v", err)
-	}
-	store, err := vault.NewStore(sqlDB, master)
-	if err != nil {
-		t.Fatalf("vault store: %v", err)
-	}
-	mux := http.NewServeMux()
-	mux.Handle("POST /providers", api.Log(zerolog.Nop(), providers.CreateProvider(db.New(sqlDB), sqlDB, store, nil)))
-	return testprovidertest.SaveProvider(t, mux, sess.URL(), "openai", "P1", "")
+	testdb.SeedProvider(t, sqlDB, "p-1", "P1", "http://127.0.0.1:1/v1")
+	return "p-1"
 }
 
 // cronStore opens a fresh store holding one regular agent and one
-// fixture provider jobs can reference.
+// provider row jobs can reference.
 func cronStore(t *testing.T) (*db.Queries, string) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
