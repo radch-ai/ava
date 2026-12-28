@@ -29,7 +29,7 @@ func TestGetModelsEmptyStore(t *testing.T) {
 // dropped from the groups.
 func TestGetModelsMergesLiveAndCustom(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	sess := keyedOpenAI(t)
+	sess := keyedProbe(t)
 	id := testprovidertest.SaveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai", "Fake", "k-1")
 	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+id,
 		`{"models":[{"id":"live-a"},{"id":"custom-1"}]}`); rec.Code != http.StatusOK {
@@ -62,7 +62,7 @@ func TestGetModelsMergesLiveAndCustom(t *testing.T) {
 // Providers sharing a display name merge into one group.
 func TestGetModelsMergesGroupsByName(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	sess := keyedOpenAI(t)
+	sess := keyedProbe(t)
 	api := providerAPI(t, sqlDB)
 	first := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "OpenAI", "k-1")
 	nextMillisecond(t)
@@ -91,7 +91,7 @@ func TestGetModelsMergesGroupsByName(t *testing.T) {
 // The grouped catalog never leaks keys or base URLs.
 func TestGetModelsCarriesNoConfig(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	sess := keyedOpenAI(t)
+	sess := keyedProbe(t)
 	testprovidertest.SaveProvider(t, providerAPI(t, sqlDB), sess.URL(), "openai", "Fake", "k-1")
 	rec := do(t, sqlDB, http.MethodGet, "/models", "")
 	if b := body(rec); strings.Contains(b, `"k-1"`) || strings.Contains(b, sess.URL()) || strings.Contains(b, "baseUrl") {

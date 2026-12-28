@@ -68,11 +68,25 @@ type GetModelsResponse struct {
 	Groups []ModelGroup `json:"groups"`
 }
 
+// ModelSource says where a provider's system models came from.
+type ModelSource string
+
+const (
+	// ModelSourceNone is no models: the listing and the catalog both
+	// came up empty, or the connection failed.
+	ModelSourceNone ModelSource = "none"
+	// ModelSourceLive is the provider's own live model listing.
+	ModelSourceLive ModelSource = "live"
+	// ModelSourceCatalog is the models.dev catalog matched by base URL.
+	ModelSourceCatalog ModelSource = "catalog"
+)
+
 // ProviderModelsResponse is GET /api/providers/{id}/models' body:
-// the provider's live-fetched system model ids — custom ids are not
-// repeated here.
+// the provider's system model ids — custom ids are not repeated here —
+// and where they came from (live listing or catalog fallback).
 type ProviderModelsResponse struct {
-	SystemModels []string `json:"systemModels"`
+	SystemModels []string    `json:"systemModels"`
+	Source       ModelSource `json:"source"`
 }
 
 // CreateProviderResponse is POST /api/providers' 201 body: just the
@@ -95,13 +109,22 @@ type CreateProviderRequest struct {
 	APIKey   string `json:"apiKey"`
 }
 
+// UpdateProviderModel is one entry of a models replace: the stored
+// fields plus isNew, a request-only hint that the entry is not yet
+// stored and must be probed on save. It is never stored or returned.
+type UpdateProviderModel struct {
+	ID            string `json:"id"`
+	ContextWindow int    `json:"contextWindow,omitempty"`
+	IsNew         bool   `json:"isNew,omitempty"`
+}
+
 // UpdateProviderRequest is PATCH /api/providers/{id}'s body: absent
 // fields are no-ops (a withheld apiKey keeps the stored key); models
 // replaces wholesale.
 type UpdateProviderRequest struct {
-	Name     *string          `json:"name"`
-	BaseURL  *string          `json:"baseUrl"`
-	Protocol *string          `json:"protocol"`
-	APIKey   *string          `json:"apiKey"`
-	Models   *[]ProviderModel `json:"models"`
+	Name     *string                `json:"name"`
+	BaseURL  *string                `json:"baseUrl"`
+	Protocol *string                `json:"protocol"`
+	APIKey   *string                `json:"apiKey"`
+	Models   *[]UpdateProviderModel `json:"models"`
 }

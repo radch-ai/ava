@@ -16,8 +16,8 @@ import (
 // not null — when the endpoint rejects it.
 func TestGetProviderModelsUserProvider(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	keyed := keyedOpenAI(t)
-	local := keylessOpenAI(t)
+	keyed := keyedProbe(t)
+	local := keylessProbe(t)
 	api := providerAPI(t, sqlDB)
 	u1 := testprovidertest.SaveProvider(t, api, keyed.URL(), "openai", "Fake", "k-1")
 	if rec := do(t, sqlDB, http.MethodPatch, "/providers/"+u1,
@@ -39,8 +39,9 @@ func TestGetProviderModelsUserProvider(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	// System ids only — custom ids are not repeated here.
-	want := `{"systemModels":["live-a","live-z"]}`
+	// System ids only — custom ids are not repeated here — and the
+	// source the read came from.
+	want := `{"systemModels":["live-a","live-z"],"source":"live"}`
 	if got := body(rec); got != want {
 		t.Errorf("body = %s, want %s", got, want)
 	}
@@ -49,7 +50,7 @@ func TestGetProviderModelsUserProvider(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if got := body(rec); got != `{"systemModels":["local-m1","local-m2"]}` {
+	if got := body(rec); got != `{"systemModels":["local-m1","local-m2"],"source":"live"}` {
 		t.Errorf("body = %s, want the no-auth live list", got)
 	}
 
@@ -57,7 +58,7 @@ func TestGetProviderModelsUserProvider(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if got := body(rec); got != `{"systemModels":[]}` {
+	if got := body(rec); got != `{"systemModels":[],"source":"none"}` {
 		t.Errorf("body = %s, want empty list", got)
 	}
 }

@@ -10,15 +10,15 @@ import (
 	"testing"
 
 	"github.com/radch-ai/ava/backend/internal/testdb"
-	"github.com/radch-ai/ava/utils/testprovider"
 )
 
-// A keyless create still probes: a no-auth endpoint (local
-// OpenAI-compatible server) saves; a dead URL saves nothing.
-func TestCreateProviderKeylessProbes(t *testing.T) {
+// A keyless create probes with the first listed model: a no-auth endpoint
+// (local OpenAI-compatible server) saves; a dead URL saves nothing.
+func TestCreateProviderKeylessProbesWithListModel(t *testing.T) {
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"local-m1"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Ollama","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
+		`{"name":"Ollama","baseUrl":"`+base+`/v1"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("no-auth status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
@@ -29,6 +29,10 @@ func TestCreateProviderKeylessProbes(t *testing.T) {
 	// The id is a minted uuid - nothing derives from the name.
 	if created.ID == "" || created.ID == "ollama" {
 		t.Errorf("id = %q, want a non-empty uuid distinct from the name", created.ID)
+	}
+	if sent := posts(*requests); len(sent) != 1 ||
+		!strings.Contains(sent[0], "POST /v1/responses model=local-m1 auth=no ") {
+		t.Errorf("probe POSTs = %v, want one keyless probe with local-m1", sent)
 	}
 
 	rec = do(t, sqlDB, http.MethodGet, "/providers", "")
@@ -56,7 +60,7 @@ func TestCreateProviderKeylessProbes(t *testing.T) {
 // absent protocol means openai, and any other spelling is a 400 that
 // saves nothing.
 func TestCreateProviderProtocol(t *testing.T) {
-	anthropicURL := anthropicFixture(t, "").URL()
+	anthropicURL, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Claude","baseUrl":"`+anthropicURL+`","protocol":"anthropic"}`)
@@ -68,7 +72,7 @@ func TestCreateProviderProtocol(t *testing.T) {
 		t.Errorf("list missing %s (got %s)", want, body(rec))
 	}
 
-	url := keylessOpenAI(t).URL()
+	url := listOnlyBase(t)
 	sqlDB = testdb.Open(t, true)
 	rec = do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Default","baseUrl":"`+url+`"}`)
@@ -98,12 +102,12 @@ func TestCreateProviderProtocol(t *testing.T) {
 }
 
 // An Anthropic create accepts a full Messages URL, stores the
-// normalized base, and probes the /v1/models route keyless.
+// normalized base, and verifies keyless: one listing read, then one prompt probe.
 func TestCreateProviderAnthropicProbe(t *testing.T) {
-	sess := anthropicFixture(t, "")
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`/v1/messages","protocol":"anthropic"}`)
+		`{"name":"Claude","baseUrl":"`+base+`/v1/messages","protocol":"anthropic"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
@@ -111,18 +115,22 @@ func TestCreateProviderAnthropicProbe(t *testing.T) {
 	if err := sqlDB.QueryRow(`SELECT base_url FROM providers`).Scan(&stored); err != nil {
 		t.Fatalf("read base_url: %v", err)
 	}
-	if stored != sess.URL() {
-		t.Errorf("stored base_url = %q, want normalized %q", stored, sess.URL())
+	if stored != base {
+		t.Errorf("stored base_url = %q, want normalized %q", stored, base)
+	}
+	if sent := posts(*requests); len(sent) != 1 ||
+		!strings.Contains(sent[0], "POST /v1/messages model=claude-m auth=no ") {
+		t.Errorf("probe POSTs = %v, want one keyless anthropic probe with claude-m", sent)
 	}
 }
 
 // An auth-required Anthropic listing rejects a keyless save with the
 // standard connection error and writes nothing; the keyed retry saves.
 func TestCreateProviderAnthropicKeyRequired(t *testing.T) {
-	sess := anthropicFixture(t, "k-1", testprovider.ModelSpec{ID: "claude-both", Context: 200000, Output: 64000})
+	base, _ := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`","protocol":"anthropic"}`)
+		`{"name":"Claude","baseUrl":"`+base+`","protocol":"anthropic"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("keyless status = %d, want 400 (body %s)", rec.Code, body(rec))
 	}
@@ -138,7 +146,7 @@ func TestCreateProviderAnthropicKeyRequired(t *testing.T) {
 	}
 
 	rec = do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`","apiKey":"k-1","protocol":"anthropic"}`)
+		`{"name":"Claude","baseUrl":"`+base+`","apiKey":"k-1","protocol":"anthropic"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("keyed status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
@@ -147,13 +155,18 @@ func TestCreateProviderAnthropicKeyRequired(t *testing.T) {
 // A keyed create probes first: success saves, a rejected key saves
 // nothing.
 func TestCreateProviderProbe(t *testing.T) {
-	url := keyedOpenAI(t).URL()
+	base, requests := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"m1"}]}`})
+	url := base + "/v1"
 
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Fake","baseUrl":"`+url+`","apiKey":"k-1"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ok-key status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if sent := posts(*requests); len(sent) != 1 ||
+		!strings.Contains(sent[0], "POST /v1/responses model=m1 auth=yes ") {
+		t.Errorf("probe POSTs = %v, want one keyed probe with m1", sent)
 	}
 
 	sqlDB = testdb.Open(t, true)
@@ -178,6 +191,44 @@ func TestCreateProviderProbe(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("vault entries after rejected create = %d, want 0 (nothing sealed)", n)
+	}
+}
+
+// A rejected key corrected in the next attempt saves: the cached listing
+// failure is keyed by the key digest, so it cannot mask a retry.
+func TestCreateProviderWrongKeyThenRightKey(t *testing.T) {
+	base, _ := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"m1"}]}`})
+	url := base + "/v1"
+	sqlDB := testdb.Open(t, true)
+
+	rec := do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Fake","baseUrl":"`+url+`","apiKey":"wrong"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong-key status = %d, want 400 (body %s)", rec.Code, body(rec))
+	}
+	rec = do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Fake","baseUrl":"`+url+`","apiKey":"k-1"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("right-key retry status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+}
+
+// No model is known from the listing or the catalog, and a create has no
+// custom models yet: the provider saves as is, without any prompt.
+func TestCreateProviderNoModelSavesWithoutProbe(t *testing.T) {
+	base, requests := probeServer(t, probeServerOpts{
+		key:           "k-1",
+		listingStatus: http.StatusNotFound,
+		probe:         func(string) int { return http.StatusInternalServerError },
+	})
+	sqlDB := testdb.Open(t, true)
+	rec := do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Listless","baseUrl":"`+base+`/v1","apiKey":"k-1"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("listless status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if sent := posts(*requests); len(sent) != 0 {
+		t.Errorf("probe POSTs = %v, want none when no model is known", sent)
 	}
 }
 
@@ -232,22 +283,26 @@ func TestCreateProviderValidation(t *testing.T) {
 }
 
 // A URL that looks like an Anthropic operation but is not one — /models
-// without /v1 — is not repaired: the probe composes /models/v1/models,
-// fails, and writes nothing.
+// without /v1 — is not repaired: the listing composed under it is absent
+// and nothing else knows a model, so the provider saves with the base
+// kept as typed.
 func TestCreateProviderAnthropicNonOperationURLNotRepaired(t *testing.T) {
-	sess := anthropicFixture(t, "")
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`/models","protocol":"anthropic"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 (body %s)", rec.Code, body(rec))
+		`{"name":"Claude","baseUrl":"`+base+`/models","protocol":"anthropic"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
-	var n int
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM providers`).Scan(&n); err != nil {
-		t.Fatalf("count providers: %v", err)
+	var stored string
+	if err := sqlDB.QueryRow(`SELECT base_url FROM providers`).Scan(&stored); err != nil {
+		t.Fatalf("read base_url: %v", err)
 	}
-	if n != 0 {
-		t.Errorf("providers after rejected probe = %d, want 0", n)
+	if stored != base+"/models" {
+		t.Errorf("stored base_url = %q, want the unrepaired %q", stored, base+"/models")
+	}
+	if sent := posts(*requests); len(sent) != 0 {
+		t.Errorf("probe POSTs = %v, want none when no model is known", sent)
 	}
 }
 
@@ -257,7 +312,7 @@ func TestCreateProviderAnthropicNonOperationURLNotRepaired(t *testing.T) {
 func TestProviderVaultReadFailureFailsClosed(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Fake","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
+		`{"name":"Fake","baseUrl":"`+listOnlyBase(t)+`"}`)
 	id := createdID(t, created)
 	if _, err := sqlDB.Exec(
 		`INSERT INTO vault_entries (vault, name, kind, envelope, meta, updated_at)
@@ -270,7 +325,7 @@ func TestProviderVaultReadFailureFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		method, target, body string
 	}{
-		{http.MethodPatch, "/providers/" + id, `{"protocol":"openai"}`},
+		{http.MethodPatch, "/providers/" + id, `{"protocol":"anthropic"}`},
 		{http.MethodGet, "/models", ""},
 		{http.MethodGet, "/providers/" + id + "/models", ""},
 	} {
@@ -287,7 +342,7 @@ func TestProviderVaultReadFailureFailsClosed(t *testing.T) {
 func TestUpdateProviderRepairsTamperedKey(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Fake","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
+		`{"name":"Fake","baseUrl":"`+listOnlyBase(t)+`"}`)
 	id := createdID(t, created)
 	tamper := func() {
 		t.Helper()
@@ -328,7 +383,7 @@ func TestCreateProviderKeyWriteFailureLeavesNoRow(t *testing.T) {
 		t.Fatalf("install trigger: %v", err)
 	}
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Fake","baseUrl":"`+keylessOpenAI(t).URL()+`","apiKey":"k-1"}`)
+		`{"name":"Fake","baseUrl":"`+listOnlyBase(t)+`","apiKey":"k-1"}`)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("create with a failing key write = %d, want 500 (body %s)", rec.Code, body(rec))
 	}

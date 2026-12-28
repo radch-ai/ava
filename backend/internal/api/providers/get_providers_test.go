@@ -29,10 +29,10 @@ func providerAPI(t *testing.T, sqlDB *sql.DB) http.Handler {
 	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
 	mux := http.NewServeMux()
 	mux.Handle("GET /providers", api.Log(zerolog.Nop(), GetProviders(queries, vaultStore)))
-	mux.Handle("GET /providers/{id}/models", api.Log(zerolog.Nop(), GetProviderModels(queries, vaultStore)))
-	mux.Handle("GET /models", api.Log(zerolog.Nop(), GetModels(queries, vaultStore)))
-	mux.Handle("POST /providers", api.Log(zerolog.Nop(), CreateProvider(queries, sqlDB, vaultStore)))
-	mux.Handle("PATCH /providers/{id}", api.Log(zerolog.Nop(), UpdateProvider(queries, sqlDB, vaultStore)))
+	mux.Handle("GET /providers/{id}/models", api.Log(zerolog.Nop(), GetProviderModels(queries, vaultStore, nil)))
+	mux.Handle("GET /models", api.Log(zerolog.Nop(), GetModels(queries, vaultStore, nil)))
+	mux.Handle("POST /providers", api.Log(zerolog.Nop(), CreateProvider(queries, sqlDB, vaultStore, nil)))
+	mux.Handle("PATCH /providers/{id}", api.Log(zerolog.Nop(), UpdateProvider(queries, sqlDB, vaultStore, nil)))
 	mux.Handle("DELETE /providers/{id}", api.Log(zerolog.Nop(), DeleteProvider(queries, vaultStore)))
 	return mux
 }
@@ -94,7 +94,7 @@ func TestGetProvidersEmptyStore(t *testing.T) {
 // key never leaves.
 func TestGetProvidersListsRows(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
-	sess := keylessOpenAI(t)
+	sess := keylessProbe(t)
 	api := providerAPI(t, sqlDB)
 	first := testprovidertest.SaveProvider(t, api, sess.URL(), "openai", "OpenRouter", "k")
 	nextMillisecond(t)

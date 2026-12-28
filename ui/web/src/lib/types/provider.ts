@@ -11,6 +11,7 @@ export type {
 	GetModelsResponse,
 	GetProvidersResponse,
 	ModelGroup,
+	ModelSource,
 	Provider,
 	ProviderModelsResponse,
 	ProviderProtocol,

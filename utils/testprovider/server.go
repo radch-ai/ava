@@ -238,6 +238,41 @@ func (s *Session) authorized(r *http.Request) bool {
 	return presentedKey(r) == s.requiredKey
 }
 
+// probeReply answers a save-time prompt probe — one "ping" prompt with
+// the smallest output cap, not streamed — without consuming the scripted
+// replies. A scripted request is a stream or carries its own shape, so a
+// script is never mistaken for a probe.
+func (s *Session) probeReply(body []byte) (Reply, bool) {
+	var req struct {
+		Input           json.RawMessage `json:"input"`
+		MaxOutputTokens *int            `json:"max_output_tokens"`
+		MaxTokens       *int            `json:"max_tokens"`
+		Stream          bool            `json:"stream"`
+		Messages        []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req.Stream {
+		return Reply{}, false
+	}
+	if s.protocol == ProtocolAnthropic {
+		if req.MaxTokens == nil || *req.MaxTokens != 1 || len(req.Messages) != 1 ||
+			req.Messages[0].Role != "user" || len(req.Messages[0].Content) != 1 ||
+			req.Messages[0].Content[0].Text != "ping" {
+			return Reply{}, false
+		}
+		return ClaudeJSONReply("msg_probe", "ok", "end_turn"), true
+	}
+	if req.MaxOutputTokens == nil || *req.MaxOutputTokens != 16 ||
+		strings.TrimSpace(string(req.Input)) != `"ping"` {
+		return Reply{}, false
+	}
+	return CompletedResponse("resp_probe", "ok"), true
+}
+
 // presentedKey is the credential a request presents, in either
 // protocol's framing: bearer token or x-api-key.
 func presentedKey(r *http.Request) string {
@@ -307,9 +342,19 @@ func (s *Session) reply(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.record(r, body)
+	// A save-time probe is answered from the session itself: it never
+	// consumes a scripted reply and stays out of the recording, which
+	// tests assert the run's own requests against.
+	probe, isProbe := s.probeReply(body)
+	if !isProbe {
+		s.record(r, body)
+	}
 	if !s.authorized(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if isProbe {
+		s.serve(w, r, probe)
 		return
 	}
 

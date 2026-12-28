@@ -35,7 +35,7 @@ export interface ProviderLog {
 	unexpected: string[]
 }
 
-const VALIDATION_PATH = /\/(chat\/)?completions$/
+const VALIDATION_PATH = /\/(responses|(chat\/)?completions)$/
 const WORKLOAD_PATH = /\/embeddings(\/.*)?$|\/rerank(\/.*)?$/
 
 export class DummyProvider {
@@ -108,10 +108,25 @@ export class DummyProvider {
 
 		if (VALIDATION_PATH.test(path) && req.method === 'POST') {
 			// The locked release probes the configured LLM once at
-			// startup; a minimal valid completion answers it. Recorded
+			// startup, and every provider or custom-model save sends one
+			// tiny prompt probe; a minimal valid answer fits both. Recorded
 			// separately so a later real workload still stands out.
 			this.llmValidation.push(`${req.method ?? ''} ${path}`)
 			res.writeHead(200, { 'content-type': 'application/json' })
+			if (path.endsWith('/responses')) {
+				res.end(
+					JSON.stringify({
+						id: 'resp_acceptance',
+						object: 'response',
+						created_at: 0,
+						model: DUMMY_MODEL_ID,
+						status: 'completed',
+						output: [],
+						usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 }
+					})
+				)
+				return
+			}
 			res.end(
 				JSON.stringify({
 					id: 'chatcmpl-acceptance',

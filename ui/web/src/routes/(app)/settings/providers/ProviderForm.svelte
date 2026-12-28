@@ -9,18 +9,33 @@
 		getModelsByProvider,
 		updateProvider
 	} from '#lib/services/providers'
-	import type { Provider, ProviderProtocol } from '#lib/types/provider'
+	import type {
+		ModelSource,
+		Provider,
+		ProviderProtocol
+	} from '#lib/types/provider'
 
 	let {
 		provider,
+		saved = false,
 		onsaved,
 		oncancel
 	}: {
 		/** Undefined = creating a new provider. */
 		provider?: Provider
-		onsaved: () => void
+		/** The parent says this provider was just saved without verification. */
+		saved?: boolean
+		onsaved: (keepOpen?: boolean, id?: string) => void | Promise<void>
 		oncancel: () => void
 	} = $props()
+
+	let savedNote = $state(false)
+	// The parent turns the line on for the form it opens on a row a
+	// create just made; a later save that verified nothing turns it on
+	// from here.
+	$effect(() => {
+		if (saved) savedNote = true
+	})
 
 	// The draft is seeded once per form from the provider being edited;
 	// a later prop change must not overwrite what the user typed.
@@ -64,19 +79,28 @@
 	// System models: fetched when an existing provider's form opens;
 	// read-only, never part of the save payload.
 	let systemModels = $state<string[] | null>(null)
+	let systemModelsSource = $state<ModelSource>('none')
 	let systemModelsError = $state<string | null>(null)
 
+	async function loadModels(id: string): Promise<string[] | null> {
+		try {
+			const { systemModels: ids, source } = await getModelsByProvider(id)
+			// The list is read-only here: the form shows ids.
+			systemModels = ids
+			systemModelsSource = source
+			systemModelsError = null
+			return ids
+		} catch (e: unknown) {
+			systemModelsError =
+				e instanceof Error ? e.message : 'Failed to load models'
+			return null
+		}
+	}
+
 	$effect(() => {
-		if (!provider) return
-		getModelsByProvider(provider.id)
-			.then(({ systemModels: ids }) => {
-				// The list is read-only here: the form shows ids.
-				systemModels = ids
-			})
-			.catch((e: unknown) => {
-				systemModelsError =
-					e instanceof Error ? e.message : 'Failed to load models'
-			})
+		const id = provider?.id
+		if (!id) return
+		void loadModels(id)
 	})
 
 	// Delete is armed on first click, fired on the second.
@@ -94,16 +118,25 @@
 
 	async function save(): Promise<void> {
 		error = null
+		savedNote = false
 		saving = true
 		try {
+			let id: string
 			if (provider) {
 				// Wholesale replace: each row becomes one declared entry,
-				// its window beside the id when one was typed.
+				// its window beside the id when one was typed. An id the
+				// stored list does not hold yet is marked new, so only it
+				// is probed on save.
+				const stored = new Set(provider.models.map((m) => m.id))
 				const entries = models.map((id, index) => {
 					const window = windows[index]
-					return typeof window === 'number' && window > 0
-						? { id, contextWindow: window }
-						: { id }
+					return {
+						id,
+						...(typeof window === 'number' && window > 0
+							? { contextWindow: window }
+							: {}),
+						...(stored.has(id) ? {} : { isNew: true })
+					}
 				})
 				await updateProvider(provider.id, {
 					name,
@@ -114,11 +147,27 @@
 					apiKey: apiKey === '' ? undefined : apiKey,
 					models: entries
 				})
+				id = provider.id
 			} else {
 				// Create carries the key as-is: '' = keyless.
-				await createProvider({ name, baseUrl, protocol, apiKey })
+				const response = await createProvider({
+					name,
+					baseUrl,
+					protocol,
+					apiKey
+				})
+				id = response.id
 			}
-			onsaved()
+			apiKey = ''
+			// A save that verified nothing — no system model and no custom
+			// entry — keeps the form open on the models it now shows.
+			const ids = await loadModels(id)
+			if (ids !== null && ids.length === 0 && models.length === 0) {
+				savedNote = true
+				await onsaved(true, id)
+			} else {
+				await onsaved()
+			}
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to save provider'
 		} finally {
@@ -194,13 +243,7 @@
 		</div>
 	</div>
 
-	<div class="space-y-2">
-		<div class="flex items-center justify-between border-t pt-3">
-			<h3 class="text-sm font-medium">System models</h3>
-			<span class="text-muted-foreground text-xs"
-				>fetched from the provider</span
-			>
-		</div>
+	<div class="space-y-2 border-t pt-3">
 		{#if !provider}
 			<p class="text-muted-foreground text-sm">
 				Listed once the provider is saved.
@@ -210,10 +253,18 @@
 		{:else if systemModels === null}
 			<p class="text-muted-foreground text-sm">Loading…</p>
 		{:else if systemModels.length === 0}
-			<p class="text-muted-foreground text-sm">
-				None found — no key, or the endpoint serves no list.
+			<p
+				class="rounded-md bg-amber-500/10 p-2 text-sm text-amber-700 dark:text-amber-400"
+			>
+				No models found via the endpoint or the catalog — add custom models to
+				use this provider.
 			</p>
 		{:else}
+			<h3 class="text-sm font-medium">
+				{systemModelsSource === 'catalog'
+					? 'Catalog models'
+					: 'Endpoint models'}
+			</h3>
 			<!-- A few rows visible, the rest behind the scroll. -->
 			<ul
 				class="bg-muted/30 max-h-24 space-y-1 overflow-y-auto rounded-md p-2 font-mono text-xs"
@@ -239,9 +290,7 @@
 				Save the provider first, then add custom models.
 			</p>
 		{:else if models.length === 0}
-			<p class="text-muted-foreground text-sm">
-				No custom models — the system list above already serves selectors.
-			</p>
+			<p class="text-muted-foreground text-sm">No custom models.</p>
 		{/if}
 		{#each models as model, index (index)}
 			<div class="flex items-center gap-2">
@@ -281,6 +330,8 @@
 
 	{#if error}
 		<p class="text-destructive text-sm">{error}</p>
+	{:else if savedNote}
+		<p class="text-muted-foreground text-sm">Provider configuration saved.</p>
 	{/if}
 
 	<div class="flex items-center justify-end gap-2 border-t pt-3">

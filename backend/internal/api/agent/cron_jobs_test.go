@@ -39,7 +39,7 @@ func saveFixtureProvider(t *testing.T, sqlDB *sql.DB) string {
 		t.Fatalf("vault store: %v", err)
 	}
 	mux := http.NewServeMux()
-	mux.Handle("POST /providers", api.Log(zerolog.Nop(), providers.CreateProvider(db.New(sqlDB), sqlDB, store)))
+	mux.Handle("POST /providers", api.Log(zerolog.Nop(), providers.CreateProvider(db.New(sqlDB), sqlDB, store, nil)))
 	return testprovidertest.SaveProvider(t, mux, sess.URL(), "openai", "P1", "")
 }
 

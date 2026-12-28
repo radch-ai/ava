@@ -30,20 +30,42 @@ const seedListing = `{"data":[{"id":"seed-model","max_input_tokens":200000,"max_
 
 // seedEnv points all four AVA_DEV_* variables at one inline server that
 // answers both protocols' listing routes — GET {base}/models for OpenAI,
-// GET {base}/v1/models for Anthropic — with listing, and 401 once reject is
-// set. Both protocols are always set, since a dev build requires all four
-// variables; pass keylessAPIKey for a keyless one. hits counts listing
-// fetches.
-func seedEnv(t *testing.T, listing, openaiKey, anthropicKey string) (hits *atomic.Int32, reject *atomic.Bool) {
+// GET {base}/v1/models for Anthropic — with listing, and 401 once reject
+// is set, and answers the prompt probe (POST …/responses, POST
+// …/v1/messages) with 200, or 401 once probeReject is set. A base URL per
+// protocol and the given keys are bound; a dev build requires all four,
+// so every seed here sets both protocols, with keylessAPIKey standing for
+// "no key". hits counts listing fetches, so a test can prove a probe
+// reached the endpoint. This stands in for a real provider; no fake
+// provider package is involved.
+func seedEnv(t *testing.T, listing, openaiKey, anthropicKey string) (hits *atomic.Int32, reject, probeReject *atomic.Bool) {
 	t.Helper()
-	hits, reject = &atomic.Int32{}, &atomic.Bool{}
+	hits, reject, probeReject = &atomic.Int32{}, &atomic.Bool{}, &atomic.Bool{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost &&
+			(strings.HasSuffix(r.URL.Path, "/responses") || strings.HasSuffix(r.URL.Path, "/v1/messages")) {
+			if probeReject.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":{"message":"probe rejected"}}`))
+				return
+			}
+			var body struct {
+				Model string `json:"model"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if strings.HasSuffix(r.URL.Path, "/responses") {
+				_, _ = fmt.Fprintf(w, `{"id":"resp_1","object":"response","created_at":0,"model":%q,"status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`, body.Model)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"msg_1","type":"message","role":"assistant","model":%q,"content":[],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}`, body.Model)
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "/models") {
 			http.NotFound(w, r)
 			return
 		}
 		hits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
 		if reject.Load() {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`))
@@ -60,7 +82,7 @@ func seedEnv(t *testing.T, listing, openaiKey, anthropicKey string) (hits *atomi
 	t.Setenv("AVA_DEV_OPENAI_API_KEY", openaiKey)
 	t.Setenv("AVA_DEV_ANTHROPIC_BASE_URL", fmt.Sprintf("%s/anthropic-%s", srv.URL, unique))
 	t.Setenv("AVA_DEV_ANTHROPIC_API_KEY", anthropicKey)
-	return hits, reject
+	return hits, reject, probeReject
 }
 
 // newBackend opens a backend on a fresh database; seedEnv must have run
@@ -122,7 +144,7 @@ func setSeedKeys(t *testing.T, openaiKey, anthropicKey string) {
 }
 
 func TestSeedProvidersKeyedAndKeyless(t *testing.T) {
-	hits, _ := seedEnv(t, seedListing, "seed-key", keylessAPIKey)
+	hits, _, _ := seedEnv(t, seedListing, "seed-key", keylessAPIKey)
 	api := newSeededBackend(t)
 
 	rows := listProviders(t, api)
@@ -145,7 +167,7 @@ func TestSeedProvidersKeyedAndKeyless(t *testing.T) {
 }
 
 func TestSeedProvidersReseedPatchesAndReprobes(t *testing.T) {
-	hits, reject := seedEnv(t, seedListing, "k1", keylessAPIKey)
+	hits, reject, _ := seedEnv(t, seedListing, "k1", keylessAPIKey)
 	api := newSeededBackend(t)
 	rows := listProviders(t, api)
 	if len(rows) != 2 {
@@ -191,7 +213,7 @@ func TestSeedProvidersReseedPatchesAndReprobes(t *testing.T) {
 }
 
 func TestSeedProvidersProbeFailureLeavesNoRow(t *testing.T) {
-	_, reject := seedEnv(t, seedListing, "seed-key", "seed-key")
+	_, reject, _ := seedEnv(t, seedListing, "seed-key", "seed-key")
 	reject.Store(true)
 
 	_, sqlDB, err := newBackend(t)
@@ -226,5 +248,36 @@ func TestSeedProvidersEmptyListingFails(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to name %q", err, want)
 		}
+	}
+}
+
+// The listing stays healthy but the prompt probe is rejected: the
+// re-seed fails on the probe and the rows keep what they had.
+func TestSeedProvidersRejectedProbeLeavesRowsUnchanged(t *testing.T) {
+	hits, _, probeReject := seedEnv(t, seedListing, "k1", "k1")
+	api := newSeededBackend(t)
+	rows := listProviders(t, api)
+	if len(rows) != 2 {
+		t.Fatalf("after boot seed providers = %+v, want two rows", rows)
+	}
+	firstOpenAI, firstHits := rows[0].ID, hits.Load()
+
+	probeReject.Store(true)
+	setSeedKeys(t, "k2", "k2")
+	err := seedProviders(context.Background(), api, zerolog.Nop())
+	if err == nil {
+		t.Fatal("re-seed whose prompt probe is rejected succeeded, want an error")
+	}
+	for _, want := range []string{"Dev (OpenAI)", "HTTP 401", "probe rejected"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err, want)
+		}
+	}
+	if hits.Load() == firstHits {
+		t.Error("re-seed did not re-probe the listing")
+	}
+	rows = listProviders(t, api)
+	if len(rows) != 2 || rows[0].ID != firstOpenAI || !rows[0].HasKey {
+		t.Errorf("after failed re-seed providers = %+v, want the unchanged keyed row %s", rows, firstOpenAI)
 	}
 }

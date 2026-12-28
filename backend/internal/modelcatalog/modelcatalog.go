@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -51,12 +52,28 @@ type Limits struct {
 	Output  int `json:"output,omitempty"`
 }
 
-// Catalog is a model id → limits map plus a suffix index for bare ids.
-// A nil catalog is usable: it knows nothing.
+// Provider is one models.dev provider as the catalog keeps it: the API
+// base URL its models are served under and the model ids it lists.
+type Provider struct {
+	API    string   `json:"api"`
+	Models []string `json:"models"`
+}
+
+// snapshot is the shape the embedded catalog, a fetched one and the
+// cache file share: model id → limits, plus provider → api and ids.
+type snapshot struct {
+	Limits    map[string]Limits   `json:"limits"`
+	Providers map[string]Provider `json:"providers"`
+}
+
+// Catalog is a model id → limits map plus a suffix index for bare ids
+// and a provider index for base URLs. A nil catalog is usable: it knows
+// nothing.
 type Catalog struct {
 	mu          sync.Mutex
 	exact       map[string]Limits
 	suffix      map[string]Limits
+	providers   map[string]Provider
 	url         string
 	cachePath   string
 	logger      zerolog.Logger
@@ -68,12 +85,12 @@ type Catalog struct {
 // cachePath (empty skips persistence), failure logs and prefers a
 // readable cache over the embedded copy. An empty url never fetches.
 func Load(url, cachePath string, logger zerolog.Logger) (*Catalog, error) {
-	exact, err := decodeFlat(embeddedCatalog)
+	snap, err := decodeSnapshot(embeddedCatalog)
 	if err != nil {
 		return nil, fmt.Errorf("parse embedded model catalog: %w", err)
 	}
 	c := &Catalog{url: url, cachePath: cachePath, logger: logger}
-	c.set(exact)
+	c.set(snap)
 	if url == "" {
 		return c, nil
 	}
@@ -89,7 +106,7 @@ func Load(url, cachePath string, logger zerolog.Logger) (*Catalog, error) {
 		// invariant, so drift cannot discard a good snapshot. The next
 		// successful fetch replaces both.
 		c.stampRefresh()
-		if cached, cacheErr := readCache(cachePath); cacheErr == nil && len(cached) > 0 {
+		if cached, cacheErr := readCache(cachePath); cacheErr == nil && len(cached.Limits) > 0 {
 			c.set(cached)
 		}
 		return c, nil
@@ -111,7 +128,15 @@ func NewFromMap(m map[string]int) *Catalog {
 		exact[id] = Limits{Context: window}
 	}
 	c := &Catalog{}
-	c.set(exact)
+	c.set(snapshot{Limits: exact})
+	return c
+}
+
+// NewFromProviderIndex builds a catalog carrying only a provider index —
+// tests, no I/O. It knows no model limits.
+func NewFromProviderIndex(providers map[string]Provider) *Catalog {
+	c := &Catalog{}
+	c.set(snapshot{Limits: map[string]Limits{}, Providers: providers})
 	return c
 }
 
@@ -143,12 +168,59 @@ func (c *Catalog) Lookup(id string) (Limits, bool) {
 	return Limits{}, false
 }
 
-func (c *Catalog) set(exact map[string]Limits) {
-	suffix := buildSuffix(exact)
+func (c *Catalog) set(snap snapshot) {
+	suffix := buildSuffix(snap.Limits)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.exact = exact
+	c.exact = snap.Limits
 	c.suffix = suffix
+	c.providers = snap.Providers
+}
+
+// Provider answers the catalog provider whose api base URL is the given
+// base URL or a path prefix of it; the longest api wins, the lowest
+// provider key among equals. A nil catalog matches nothing.
+func (c *Catalog) Provider(baseURL string) (Provider, bool) {
+	if c == nil {
+		return Provider{}, false
+	}
+	base, ok := normalizeAPIBase(baseURL)
+	if !ok {
+		return Provider{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var best Provider
+	bestAPI := ""
+	bestName := ""
+	found := false
+	for name, p := range c.providers {
+		api, ok := normalizeAPIBase(p.API)
+		if !ok || (base != api && !strings.HasPrefix(base, api+"/")) {
+			continue
+		}
+		if !found || len(api) > len(bestAPI) || (len(api) == len(bestAPI) && name < bestName) {
+			best, bestAPI, bestName, found = p, api, name, true
+		}
+	}
+	return best, found
+}
+
+// normalizeAPIBase reduces a base URL to scheme://host/path for matching:
+// userinfo, query and fragment dropped, host lowercased, trailing slash
+// removed. Anything that is not an http(s) URL with a host is rejected.
+func normalizeAPIBase(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", false
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	return u.String(), true
 }
 
 // stampRefresh records a fetch attempt as this process's last refresh.
@@ -235,46 +307,54 @@ func mergeSuffixField(prev, next int) int {
 	return -1
 }
 
-// decodeFlat parses the snapshot shape: model id → limits. Entries may
-// be the object form {"context":N,"output":M} or the legacy flat number
-// form (context only) older caches carry. Values that cannot be a limit
-// (non-positive, or past the exported ceiling) are dropped so no
-// consumer ever sees them as a hit.
-func decodeFlat(body []byte) (map[string]Limits, error) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, err
+// decodeSnapshot parses the snapshot shape: limits (model id → object
+// limit form) plus the optional providers map. A body without a limits
+// section — a pre-provider flat catalog — is refused, so an old cache
+// file is a miss rather than a silently empty catalog. Values that
+// cannot be a limit (non-positive, or past the exported ceiling) are
+// dropped so no consumer ever sees them as a hit.
+func decodeSnapshot(body []byte) (snapshot, error) {
+	var sections map[string]json.RawMessage
+	if err := json.Unmarshal(body, &sections); err != nil {
+		return snapshot{}, err
 	}
-	filtered := make(map[string]Limits, len(raw))
+	rawLimits, ok := sections["limits"]
+	if !ok {
+		return snapshot{}, errors.New("snapshot has no limits section")
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rawLimits, &raw); err != nil {
+		return snapshot{}, err
+	}
+	snap := snapshot{Limits: make(map[string]Limits, len(raw)), Providers: map[string]Provider{}}
 	for id, value := range raw {
 		limits, ok := decodeLimits(value)
 		if !ok {
 			continue
 		}
-		filtered[id] = limits
+		snap.Limits[id] = limits
 	}
-	return filtered, nil
+	if rawProviders, ok := sections["providers"]; ok {
+		if err := json.Unmarshal(rawProviders, &snap.Providers); err != nil {
+			return snapshot{}, fmt.Errorf("decode providers: %w", err)
+		}
+	}
+	return snap, nil
 }
 
-// decodeLimits reads one entry: the object limit shape, or the legacy
-// number form (a context window, no output cap).
+// decodeLimits reads one entry: the object limit shape.
 func decodeLimits(raw json.RawMessage) (Limits, bool) {
 	var object struct {
 		Context *int `json:"context"`
 		Output  *int `json:"output"`
 	}
-	if err := json.Unmarshal(raw, &object); err == nil {
-		limits := Limits{
-			Context: validLimit(object.Context),
-			Output:  validLimit(object.Output),
-		}
-		return limits, limits != Limits{}
-	}
-	var window int
-	if err := json.Unmarshal(raw, &window); err != nil {
+	if err := json.Unmarshal(raw, &object); err != nil {
 		return Limits{}, false
 	}
-	limits := Limits{Context: validLimit(&window)}
+	limits := Limits{
+		Context: validLimit(object.Context),
+		Output:  validLimit(object.Output),
+	}
 	return limits, limits != Limits{}
 }
 
@@ -290,6 +370,7 @@ func validLimit(value *int) int {
 // modelsDevProvider is models.dev's per-provider shape, pruned to the
 // limit fields resolution reads.
 type modelsDevProvider struct {
+	API    string `json:"api"`
 	Models map[string]struct {
 		Limit struct {
 			Context *int `json:"context"`
@@ -298,20 +379,24 @@ type modelsDevProvider struct {
 	} `json:"models"`
 }
 
-// prune flattens models.dev's provider → models → limit tree. Each
-// limit is validated independently, and a model id two providers
-// disagree about keeps the smallest per field — the tightest stated
-// bound governs, matching the listing rule. A snapshot with no limits
-// at all is schema drift, not an empty catalog — refusing it keeps a
-// good snapshot in place.
-func prune(body []byte) (map[string]Limits, error) {
+// prune flattens models.dev's provider → models → limit tree and keeps
+// a provider index for base-URL matching. Each limit is validated
+// independently, and a model id two providers disagree about keeps the
+// smallest per field — the tightest stated bound governs, matching the
+// listing rule. A provider is indexed when it states an api and at
+// least one model. A snapshot with no limits at all is schema drift,
+// not an empty catalog — refusing it keeps a good snapshot in place.
+func prune(body []byte) (snapshot, error) {
 	var providers map[string]modelsDevProvider
 	if err := json.Unmarshal(body, &providers); err != nil {
-		return nil, fmt.Errorf("parse catalog: %w", err)
+		return snapshot{}, fmt.Errorf("parse catalog: %w", err)
 	}
 	flat := make(map[string]Limits, len(providers)*8)
-	for _, provider := range providers {
+	index := make(map[string]Provider, len(providers))
+	for name, provider := range providers {
+		ids := make([]string, 0, len(provider.Models))
 		for id, model := range provider.Models {
+			ids = append(ids, id)
 			context := validLimit(model.Limit.Context)
 			output := validLimit(model.Limit.Output)
 			if context == 0 && output == 0 {
@@ -326,38 +411,42 @@ func prune(body []byte) (map[string]Limits, error) {
 			}
 			flat[id] = prev
 		}
+		if provider.API != "" && len(ids) > 0 {
+			sort.Strings(ids)
+			index[name] = Provider{API: provider.API, Models: ids}
+		}
 	}
 	if len(flat) == 0 {
-		return nil, errors.New("catalog snapshot carried no model limits")
+		return snapshot{}, errors.New("catalog snapshot carried no model limits")
 	}
-	return flat, nil
+	return snapshot{Limits: flat, Providers: index}, nil
 }
 
-func fetch(url string) (map[string]Limits, error) {
+func fetch(url string) (snapshot, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 	defer cancel()
 	return fetchContext(ctx, url)
 }
 
-func fetchContext(ctx context.Context, url string) (map[string]Limits, error) {
+func fetchContext(ctx context.Context, url string) (snapshot, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return snapshot{}, err
 	}
 	resp, err := (&http.Client{Timeout: fetchTimeout}).Do(req)
 	if err != nil {
-		return nil, err
+		return snapshot{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("catalog endpoint returned HTTP %d", resp.StatusCode)
+		return snapshot{}, fmt.Errorf("catalog endpoint returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, catalogMaxBytes+1))
 	if err != nil {
-		return nil, err
+		return snapshot{}, err
 	}
 	if len(body) > catalogMaxBytes {
-		return nil, errors.New("catalog body exceeds the size cap")
+		return snapshot{}, errors.New("catalog body exceeds the size cap")
 	}
 	return prune(body)
 }
@@ -365,32 +454,32 @@ func fetchContext(ctx context.Context, url string) (map[string]Limits, error) {
 // readCache parses the persisted snapshot; no path is a miss. The
 // cache directory is operator-owned, so a symlink here is the
 // operator's own file; the read is capped like the download.
-func readCache(path string) (map[string]Limits, error) {
+func readCache(path string) (snapshot, error) {
 	if path == "" {
-		return nil, errors.New("no cache path")
+		return snapshot{}, errors.New("no cache path")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return snapshot{}, err
 	}
 	defer func() { _ = file.Close() }()
 	body, err := io.ReadAll(io.LimitReader(file, catalogMaxBytes+1))
 	if err != nil {
-		return nil, err
+		return snapshot{}, err
 	}
 	if len(body) > catalogMaxBytes {
-		return nil, errors.New("catalog cache exceeds the size cap")
+		return snapshot{}, errors.New("catalog cache exceeds the size cap")
 	}
-	return decodeFlat(body)
+	return decodeSnapshot(body)
 }
 
 // writeCache persists the snapshot atomically: a reader never sees a
 // half-written file, and an empty path skips persistence.
-func writeCache(path string, flat map[string]Limits) error {
+func writeCache(path string, snap snapshot) error {
 	if path == "" {
 		return nil
 	}
-	body, err := json.Marshal(flat)
+	body, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}

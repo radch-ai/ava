@@ -110,6 +110,54 @@ func TestExhaustedScriptAnswers404AndIsRecorded(t *testing.T) {
 	}
 }
 
+// A save-time probe — one "ping" prompt with the smallest output cap,
+// not streamed — is answered without consuming the scripted replies.
+func TestProbeRequestAnsweredWithoutConsumingScript(t *testing.T) {
+	sess, ts := startSession(t, SessionConfig{Replies: []Reply{
+		TextStream("resp_1", "final_answer", "Hel"),
+	}})
+
+	probe := `{"model":"m","input":"ping","max_output_tokens":16,"stream":false}`
+	res := do(t, ts, http.MethodPost, "/fixture/responses", probe, nil)
+	body := readBody(t, res)
+	if res.StatusCode != http.StatusOK || !strings.Contains(body, `"status":"completed"`) {
+		t.Fatalf("probe reply = %d %s, want a completed 200", res.StatusCode, body)
+	}
+
+	run := readBody(t, do(t, ts, http.MethodPost, "/fixture/responses",
+		`{"model":"m","input":"hi","stream":true}`, nil))
+	if !strings.Contains(run, `"delta":"Hel"`) {
+		t.Fatalf("next run reply = %s, want the first scripted reply", run)
+	}
+	if got := len(sess.Requests()); got != 1 {
+		t.Errorf("recorded %d requests, want 1 (the probe is not recorded)", got)
+	}
+}
+
+// The Anthropic probe shape (one "ping" message, max_tokens 1) is
+// answered the same way, without consuming the script.
+func TestAnthropicProbeRequestAnsweredWithoutConsumingScript(t *testing.T) {
+	sess, ts := startSession(t, SessionConfig{Protocol: ProtocolAnthropic, Replies: []Reply{
+		ClaudeTextStream("msg_1", "Hi"),
+	}})
+
+	probe := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"ping"}]}]}`
+	res := do(t, ts, http.MethodPost, "/fixture/v1/messages", probe, nil)
+	body := readBody(t, res)
+	if res.StatusCode != http.StatusOK || !strings.Contains(body, `"type":"message"`) {
+		t.Fatalf("probe reply = %d %s, want a message 200", res.StatusCode, body)
+	}
+
+	run := readBody(t, do(t, ts, http.MethodPost, "/fixture/v1/messages",
+		`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil))
+	if !strings.Contains(run, `"text":"Hi"`) {
+		t.Fatalf("next run reply = %s, want the first scripted reply", run)
+	}
+	if got := len(sess.Requests()); got != 1 {
+		t.Errorf("recorded %d requests, want 1 (the probe is not recorded)", got)
+	}
+}
+
 func TestRecordingHoldsMethodPathHeaderBody(t *testing.T) {
 	sess, ts := startSession(t, SessionConfig{Replies: []Reply{
 		TextStream("resp_1", "final_answer", "Hel"),

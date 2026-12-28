@@ -305,12 +305,12 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 
 	// Providers.
 	mux.Handle("GET /providers", api.Log(logger, providers.GetProviders(queries, vaultStore)))
-	mux.Handle("GET /models", api.Log(logger, providers.GetModels(queries, vaultStore)))
+	mux.Handle("GET /models", api.Log(logger, providers.GetModels(queries, vaultStore, catalog)))
 	mux.Handle("GET /providers/{id}/models",
-		api.Log(logger, providers.GetProviderModels(queries, vaultStore)))
-	mux.Handle("POST /providers", api.Log(logger, providers.CreateProvider(queries, sqlDB, vaultStore)))
+		api.Log(logger, providers.GetProviderModels(queries, vaultStore, catalog)))
+	mux.Handle("POST /providers", api.Log(logger, providers.CreateProvider(queries, sqlDB, vaultStore, catalog)))
 	mux.Handle("PATCH /providers/{id}",
-		api.Log(logger, providers.UpdateProvider(queries, sqlDB, vaultStore)))
+		api.Log(logger, providers.UpdateProvider(queries, sqlDB, vaultStore, catalog)))
 	mux.Handle("DELETE /providers/{id}",
 		api.Log(logger, providers.DeleteProvider(queries, vaultStore)))
 

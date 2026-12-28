@@ -9,12 +9,13 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
 // GetModels answers the catalog: one group per stored provider
 // (rows in creation order), entries per ModelGroup's rule.
-func GetModels(queries *db.Queries, vaultStore *vault.Store) api.Handler {
+func GetModels(queries *db.Queries, vaultStore *vault.Store, catalog *modelcatalog.Catalog) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		rows, err := queries.ListProviders(r.Context())
 		if err != nil {
@@ -35,8 +36,8 @@ func GetModels(queries *db.Queries, vaultStore *vault.Store) api.Handler {
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 				return err
 			}
-			models := systemModels(r.Context(), row.BaseUrl, key,
-				apitypes.ProviderProtocol(row.Protocol))
+			models, _ := systemModelsWithSource(r.Context(), row.BaseUrl, key,
+				apitypes.ProviderProtocol(row.Protocol), catalog)
 			entries := mergeEntries(row.ID, custom, systemModelIDs(models))
 			if len(entries) == 0 {
 				continue

@@ -15,14 +15,15 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
 // UpdateProvider applies absent-keeps patch semantics: name,
 // baseUrl, apiKey, and the wholesale models replace. Every check
-// (shape, ownership, connection) runs before any write, so a
-// rejected patch changes nothing.
-func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store) api.Handler {
+// (shape, ownership, connection and each custom model, with one prompt
+// probe) runs before any write, so a rejected patch changes nothing.
+func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store, catalog *modelcatalog.Catalog) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 		r.Body = http.MaxBytesReader(w, r.Body, maxProviderBodyBytes)
@@ -54,8 +55,17 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store)
 					"protocol must be openai or anthropic")
 			}
 		}
+		var submitted []apitypes.UpdateProviderModel
+		var candidates []apitypes.ProviderModel
+		var newEntry bool
 		if req.Models != nil {
-			if problem := modelListProblem(*req.Models); problem != "" {
+			submitted = *req.Models
+			candidates = make([]apitypes.ProviderModel, len(submitted))
+			for i, m := range submitted {
+				candidates[i] = apitypes.ProviderModel{ID: m.ID, ContextWindow: m.ContextWindow}
+				newEntry = newEntry || m.IsNew
+			}
+			if problem := modelListProblem(candidates); problem != "" {
 				return api.WriteError(w, http.StatusBadRequest, problem)
 			}
 		}
@@ -70,20 +80,7 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store)
 		}
 		name, baseURL, modelsJSON := row.Name, row.BaseUrl, row.Models
 		protocol := apitypes.ProviderProtocol(row.Protocol)
-		// Only a probe that reuses the stored key needs it: a supplied
-		// key overrides it, and a patch that touches no connection
-		// field never probes. Reading it unconditionally would let a
-		// corrupt vault entry block replacing or removing that very
-		// key, and block name-only edits.
-		probed := req.BaseURL != nil || req.APIKey != nil || req.Protocol != nil
 		var apiKey string
-		if probed && req.APIKey == nil {
-			apiKey, err = providerKey(r.Context(), vaultStore, id)
-			if err != nil {
-				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
-				return err
-			}
-		}
 		custom, err := DecodeModels(modelsJSON)
 		if err != nil {
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
@@ -104,8 +101,27 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store)
 		if req.APIKey != nil {
 			apiKey = *req.APIKey
 		}
+		// The effective connection is saved normalized; a patch that
+		// leaves it unchanged is not re-verified, so a name or model-list
+		// edit costs no connection prompt.
+		baseURL = NormalizeBaseURL(protocol, baseURL)
+		changed := baseURL != row.BaseUrl || protocol != apitypes.ProviderProtocol(row.Protocol) || req.APIKey != nil
+		// Only a verification that reuses the stored key needs it: a
+		// supplied key overrides it, and a patch that verifies nothing
+		// never reads it: a list replace that marks no entry new probes
+		// nothing. Reading it only then keeps a corrupt vault entry from
+		// blocking replacing or removing that very key, from blocking
+		// name-only edits, and from blocking a list edit that probes
+		// nothing.
+		if (changed || newEntry) && req.APIKey == nil {
+			apiKey, err = providerKey(r.Context(), vaultStore, id)
+			if err != nil {
+				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
+				return err
+			}
+		}
 		if req.Models != nil {
-			problem, err := ownershipProblem(r.Context(), queries, id, *req.Models)
+			problem, err := ownershipProblem(r.Context(), queries, id, candidates)
 			if err != nil {
 				_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 				return err
@@ -113,17 +129,34 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store)
 			if problem != "" {
 				return api.WriteError(w, http.StatusConflict, problem)
 			}
-			custom = *req.Models
+			custom = candidates
 		}
 
-		// A patch touching the connection re-verifies the effective
-		// configuration — keyed or keyless — before saving, and saves
-		// the SDK base URL normalized for the effective protocol.
-		if probed {
-			baseURL = NormalizeBaseURL(protocol, baseURL)
-			if err := probeConnection(r.Context(), baseURL, apiKey, protocol); err != nil {
+		// A patch changing the effective connection re-verifies it —
+		// keyed or keyless — with one prompt probe when a model is known.
+		// A models replace is verified per model below, so the connection
+		// check's custom fallback is only the list the row already holds.
+		if changed {
+			var existing []apitypes.ProviderModel
+			if req.Models == nil {
+				existing = custom
+			}
+			if err := verifySave(r.Context(), baseURL, apiKey, protocol, catalog, existing); err != nil {
 				return api.WriteError(w, http.StatusBadRequest,
 					"Connection check failed: "+err.Error())
+			}
+		}
+		// Every new custom model — the entries the form marked isNew —
+		// is probed with the provider's base URL and key as stored.
+		if req.Models != nil {
+			for _, m := range submitted {
+				if !m.IsNew {
+					continue
+				}
+				if err := probePrompt(r.Context(), baseURL, apiKey, protocol, m.ID); err != nil {
+					return api.WriteError(w, http.StatusBadRequest,
+						"Connection check failed: "+err.Error())
+				}
 			}
 		}
 

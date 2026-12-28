@@ -63,8 +63,8 @@ func modelIDs(models []modelInfo) []string { return systemModelIDs(models) }
 func TestSystemModelsLiveFetch(t *testing.T) {
 	sess := keyedOpenAI(t)
 
-	got := modelIDs(systemModels(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI))
-	if len(got) != 2 || got[0] != "live-a" || got[1] != "live-z" {
+	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	if got := modelIDs(models); len(got) != 2 || got[0] != "live-a" || got[1] != "live-z" {
 		t.Errorf("systemModels = %v, want [live-a live-z]", got)
 	}
 	if n := len(sess.Requests()); n != 1 {
@@ -79,8 +79,8 @@ func TestSystemModelsKeylessSendsNoCredential(t *testing.T) {
 	sess := keylessOpenAI(t)
 	t.Setenv("OPENAI_API_KEY", "leaked-env-key")
 
-	got := modelIDs(systemModels(t.Context(), sess.URL(), "", apitypes.ProviderProtocolOpenAI))
-	if len(got) != 2 || got[0] != "local-m1" || got[1] != "local-m2" {
+	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "", apitypes.ProviderProtocolOpenAI, nil)
+	if got := modelIDs(models); len(got) != 2 || got[0] != "local-m1" || got[1] != "local-m2" {
 		t.Errorf("systemModels keyless = %v, want [local-m1 local-m2]", got)
 	}
 
@@ -92,7 +92,7 @@ func TestSystemModelsKeylessSendsNoCredential(t *testing.T) {
 // Keyless against an auth-required endpoint: nil — reads never
 // surface the error.
 func TestSystemModelsKeylessRejectedEmpty(t *testing.T) {
-	if got := systemModels(t.Context(), keyedOpenAI(t).URL(), "", apitypes.ProviderProtocolOpenAI); got != nil {
+	if got, _ := systemModelsWithSource(t.Context(), keyedOpenAI(t).URL(), "", apitypes.ProviderProtocolOpenAI, nil); got != nil {
 		t.Errorf("systemModels keyless-rejected = %v, want nil", got)
 	}
 }
@@ -100,7 +100,7 @@ func TestSystemModelsKeylessRejectedEmpty(t *testing.T) {
 // Keyed but the provider rejects the key: nil — reads never surface
 // the error.
 func TestSystemModelsFetchFailureEmpty(t *testing.T) {
-	if got := systemModels(t.Context(), keyedOpenAI(t).URL(), "wrong", apitypes.ProviderProtocolOpenAI); got != nil {
+	if got, _ := systemModelsWithSource(t.Context(), keyedOpenAI(t).URL(), "wrong", apitypes.ProviderProtocolOpenAI, nil); got != nil {
 		t.Errorf("systemModels fetch failure = %v, want nil", got)
 	}
 }
@@ -113,8 +113,8 @@ func TestSystemModelsCached(t *testing.T) {
 		Models:   []testprovider.ModelSpec{{ID: "m1"}},
 	})
 
-	systemModels(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI)
-	systemModels(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI)
+	_, _ = systemModelsWithSource(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI, nil)
+	_, _ = systemModelsWithSource(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI, nil)
 	if n := len(sess.Requests()); n != 1 {
 		t.Errorf("recorded requests = %d, want 1 (second resolve cached)", n)
 	}
@@ -144,6 +144,7 @@ func TestSystemModelsReportedWindow(t *testing.T) {
 		{"context_length", map[string]any{"context_length": 128000}, 128000},
 		{"max_context_length", map[string]any{"max_context_length": 200000}, 200000},
 		{"max_model_len", map[string]any{"max_model_len": 8192}, 8192},
+		{"context_window", map[string]any{"context_window": 262144}, 262144},
 		{"smallest wins", map[string]any{"context_length": 128000, "max_model_len": 8192}, 8192},
 		{"absent", map[string]any{}, 0},
 		{"null", map[string]any{"context_length": nil}, 0},
@@ -160,6 +161,16 @@ func TestSystemModelsReportedWindow(t *testing.T) {
 	}
 }
 
+func TestTruncateMessageKeepsRunesWhole(t *testing.T) {
+	if got := truncateMessage("short"); got != "short" {
+		t.Errorf("short message = %q, want unchanged", got)
+	}
+	// 100 three-byte runes are 300 bytes: the cut lands inside a rune.
+	if got := truncateMessage(strings.Repeat("错", 100)); got != strings.Repeat("错", 66) {
+		t.Errorf("long message = %q (%d bytes), want 66 whole runes", got, len(got))
+	}
+}
+
 // A listing that names no capacity yields zero windows — the ids still
 // serve selectors.
 func TestSystemModelsBareListingHasNoWindows(t *testing.T) {
@@ -168,44 +179,12 @@ func TestSystemModelsBareListingHasNoWindows(t *testing.T) {
 		Models:   []testprovider.ModelSpec{{ID: "bare-1"}, {ID: "bare-2"}},
 	})
 
-	models := systemModels(t.Context(), sess.URL(), "", apitypes.ProviderProtocolOpenAI)
+	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "", apitypes.ProviderProtocolOpenAI, nil)
 	if got := modelIDs(models); len(got) != 2 {
 		t.Fatalf("systemModels = %v, want two ids", got)
 	}
 	if windows := reportedWindows(models); len(windows) != 0 {
 		t.Errorf("reported windows = %v, want none", windows)
-	}
-}
-
-// Probe: nil on success; the failure names the cause.
-func TestProbe(t *testing.T) {
-	sess := keyedOpenAI(t)
-
-	if err := probeConnection(t.Context(), sess.URL(), "k-1", apitypes.ProviderProtocolOpenAI); err != nil {
-		t.Errorf("probe ok-case err = %v, want nil", err)
-	}
-	err := probeConnection(t.Context(), sess.URL(), "wrong", apitypes.ProviderProtocolOpenAI)
-	if err == nil {
-		t.Fatal("probe bad-key err = nil, want failure")
-	}
-	if want := "401"; !strings.Contains(err.Error(), want) {
-		t.Errorf("probe bad-key err = %v, want it to mention %q", err, want)
-	}
-	err = probeConnection(t.Context(), sess.URL(), "", apitypes.ProviderProtocolOpenAI)
-	if err == nil {
-		t.Fatal("probe keyless-against-auth err = nil, want failure")
-	}
-	if want := "key missing or invalid"; !strings.Contains(err.Error(), want) {
-		t.Errorf("probe keyless-against-auth err = %v, want it to mention %q", err, want)
-	}
-	// An unreachable host is a state the fixture cannot serve: the
-	// closed port is the probe's transport failure.
-	err = probeConnection(t.Context(), "http://127.0.0.1:1/v1", "k-1", apitypes.ProviderProtocolOpenAI)
-	if err == nil {
-		t.Fatal("probe unreachable err = nil, want failure")
-	}
-	if want := "could not reach"; !strings.Contains(err.Error(), want) {
-		t.Errorf("probe unreachable err = %v, want it to mention %q", err, want)
 	}
 }
 
@@ -266,7 +245,7 @@ func TestSystemModelsAnthropicListingAsksForOneFullPage(t *testing.T) {
 		})
 	}
 	sess := anthropicFixture(t, "", models...)
-	got := systemModels(t.Context(), sess.URL(), "", apitypes.ProviderProtocolAnthropic)
+	got, _ := systemModelsWithSource(t.Context(), sess.URL(), "", apitypes.ProviderProtocolAnthropic, nil)
 	if len(got) != 25 {
 		t.Fatalf("listing returned %d models, want 25", len(got))
 	}
@@ -279,26 +258,6 @@ func TestSystemModelsAnthropicListingAsksForOneFullPage(t *testing.T) {
 	}
 }
 
-// The Anthropic probe rides x-api-key when a key exists, and a
-// keyless probe against an auth-required listing is the standard
-// rejection.
-func TestProbeAnthropic(t *testing.T) {
-	sess := anthropicFixture(t, "k-1",
-		testprovider.ModelSpec{ID: "claude-both", Context: 200000, Output: 64000})
-	if err := probeConnection(t.Context(), sess.URL(), "k-1",
-		apitypes.ProviderProtocolAnthropic); err != nil {
-		t.Errorf("probe ok-case err = %v, want nil", err)
-	}
-	err := probeConnection(t.Context(), sess.URL(), "",
-		apitypes.ProviderProtocolAnthropic)
-	if err == nil {
-		t.Fatal("probe keyless-against-auth err = nil, want failure")
-	}
-	if want := "key missing or invalid"; !strings.Contains(err.Error(), want) {
-		t.Errorf("probe keyless-against-auth err = %v, want it to mention %q", err, want)
-	}
-}
-
 // Keyless Anthropic listing sends no credential and no ambient env
 // key: the model service reads no environment variables.
 func TestSystemModelsAnthropicKeylessSendsNoCredential(t *testing.T) {
@@ -307,8 +266,8 @@ func TestSystemModelsAnthropicKeylessSendsNoCredential(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "leaked-env-key")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "leaked-auth-token")
 
-	models := systemModels(t.Context(), sess.URL(), "",
-		apitypes.ProviderProtocolAnthropic)
+	models, _ := systemModelsWithSource(t.Context(), sess.URL(), "",
+		apitypes.ProviderProtocolAnthropic, nil)
 	if got := modelIDs(models); len(got) != 1 || got[0] != "claude-x" {
 		t.Fatalf("systemModels = %v, want [claude-x]", got)
 	}
@@ -346,7 +305,7 @@ func TestSystemModelsCachesFetchFailures(t *testing.T) {
 	}
 }
 
-// The listing client never follows a redirect: the probe judges the
+// The listing client never follows a redirect: the listing judges the
 // connection the operator entered, and a redirected request would
 // carry the provider key to whatever host the answer names.
 func TestSystemModelsRedirectNotFollowed(t *testing.T) {
@@ -362,9 +321,9 @@ func TestSystemModelsRedirectNotFollowed(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	err := probeConnection(t.Context(), srv.URL, "sk-test", apitypes.ProviderProtocolOpenAI)
+	_, err := listOpenAIModels(t.Context(), srv.URL, "sk-test")
 	if err == nil {
-		t.Fatal("probe followed the redirect; want the 302 reported as a failure")
+		t.Fatal("listing followed the redirect; want the 302 reported as a failure")
 	}
 	if got := redirected.Load(); got != 0 {
 		t.Errorf("redirect target hit %d times, want 0", got)
@@ -400,5 +359,145 @@ func TestListingErrorOmitsURLUsername(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("listing error lost its cause: %q", err)
+	}
+}
+
+// listingServer answers every GET under a per-test base URL with status
+// and body, so the listing cache cannot answer across tests.
+func listingServer(t *testing.T, status int, body string) (baseURL string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return fmt.Sprintf("%s/%s-%d", srv.URL, strings.ReplaceAll(t.Name(), "/", "-"), listingServerSeq.Add(1))
+}
+
+var listingServerSeq atomic.Int64
+
+func TestListOpenAIModelsReadsAlternateEnvelope(t *testing.T) {
+	base := listingServer(t, http.StatusOK,
+		`{"models":[{"slug":"glm-5.4","context_window":1048576},{"slug":"glm-5.3","context_window":1048576}]}`)
+	models, err := listOpenAIModels(t.Context(), base, "k-1")
+	if err != nil {
+		t.Fatalf("listOpenAIModels: %v", err)
+	}
+	if got := modelIDs(models); len(got) != 2 || got[0] != "glm-5.3" || got[1] != "glm-5.4" {
+		t.Fatalf("ids = %v, want [glm-5.3 glm-5.4]", got)
+	}
+	for _, model := range models {
+		if model.Window != 1048576 {
+			t.Errorf("%s window = %d, want 1048576", model.ID, model.Window)
+		}
+	}
+}
+
+func TestListOpenAIModelsReadsStringArray(t *testing.T) {
+	base := listingServer(t, http.StatusOK, `{"models":["b-model","a-model"]}`)
+	models, err := listOpenAIModels(t.Context(), base, "")
+	if err != nil {
+		t.Fatalf("listOpenAIModels: %v", err)
+	}
+	if got := modelIDs(models); len(got) != 2 || got[0] != "a-model" || got[1] != "b-model" {
+		t.Fatalf("ids = %v, want [a-model b-model]", got)
+	}
+	for _, model := range models {
+		if model.Window != 0 {
+			t.Errorf("%s window = %d, want 0", model.ID, model.Window)
+		}
+	}
+}
+
+func TestListOpenAIModelsReadsSlugNameModel(t *testing.T) {
+	base := listingServer(t, http.StatusOK,
+		`{"models":[{"name":"n"},{"model":"m"},{"slug":"s"},{"display_name":"x"}]}`)
+	models, err := listOpenAIModels(t.Context(), base, "")
+	if err != nil {
+		t.Fatalf("listOpenAIModels: %v", err)
+	}
+	if got := modelIDs(models); len(got) != 3 || got[0] != "m" || got[1] != "n" || got[2] != "s" {
+		t.Fatalf("ids = %v, want [m n s]", got)
+	}
+}
+
+func TestListOpenAIModelsRejectsErrorBodyWithOKStatus(t *testing.T) {
+	base := listingServer(t, http.StatusOK,
+		`{"code":1001,"msg":"Authentication parameter not received in Header","success":false}`)
+	_, err := listOpenAIModels(t.Context(), base, "")
+	if err == nil {
+		t.Fatal("an error body with a 200 status read as an empty listing")
+	}
+	for _, want := range []string{"error instead of a model list", "Authentication parameter not received in Header"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to name %q", err, want)
+		}
+	}
+}
+
+func TestListAnthropicModelsRejectsErrorBodyWithOKStatus(t *testing.T) {
+	base := listingServer(t, http.StatusOK, `{"error":{"type":"authentication_error","message":"no key"}}`)
+	_, err := listAnthropicModels(t.Context(), base, "")
+	if err == nil {
+		t.Fatal("an error body with a 200 status read as an empty listing")
+	}
+	if st := listingStatus(err); st != http.StatusOK || !strings.Contains(err.Error(), "error instead of a model list") ||
+		!strings.Contains(err.Error(), "no key") {
+		t.Fatalf("error = %v (status %d), want a 200 error-body rejection naming the message", err, st)
+	}
+}
+
+func TestListOpenAIModelsIgnoresCodeMsgWithoutSuccessFalse(t *testing.T) {
+	base := listingServer(t, http.StatusOK, `{"code":0,"msg":"ok","data":[]}`)
+	models, err := listOpenAIModels(t.Context(), base, "")
+	if err != nil || len(models) != 0 {
+		t.Fatalf("listOpenAIModels = (%v, %v), want an empty listing and no error", modelIDs(models), err)
+	}
+}
+
+func TestListOpenAIModelsEmptyObjectIsEmptyListing(t *testing.T) {
+	base := listingServer(t, http.StatusOK, `{}`)
+	models, err := listOpenAIModels(t.Context(), base, "")
+	if err != nil {
+		t.Fatalf("listOpenAIModels: %v", err)
+	}
+	if len(models) != 0 {
+		t.Fatalf("models = %v, want none", models)
+	}
+}
+
+func TestListOpenAIModelsPrefersDataEnvelope(t *testing.T) {
+	base := listingServer(t, http.StatusOK, `{"data":[{"id":"d1"}],"models":[{"slug":"m1"}]}`)
+	models, err := listOpenAIModels(t.Context(), base, "")
+	if err != nil {
+		t.Fatalf("listOpenAIModels: %v", err)
+	}
+	if got := modelIDs(models); len(got) != 1 || got[0] != "d1" {
+		t.Fatalf("ids = %v, want [d1]", got)
+	}
+}
+
+func TestListingStatus(t *testing.T) {
+	base := listingServer(t, http.StatusNotFound, `{}`)
+	_, err := listOpenAIModels(t.Context(), base, "")
+	if st := listingStatus(err); st != http.StatusNotFound || err == nil || !strings.Contains(err.Error(), "provider returned HTTP 404") {
+		t.Fatalf("404 -> (%v, %d), want provider returned HTTP 404", err, st)
+	}
+	base = listingServer(t, http.StatusUnauthorized, `{}`)
+	_, err = listOpenAIModels(t.Context(), base, "")
+	if st := listingStatus(err); st != http.StatusUnauthorized || err == nil || !strings.Contains(err.Error(), "key missing or invalid") {
+		t.Fatalf("401 -> (%v, %d), want key missing or invalid", err, st)
+	}
+	_, err = listOpenAIModels(t.Context(), "http://127.0.0.1:1/v1", "")
+	if st := listingStatus(err); st != 0 || err == nil || !strings.Contains(err.Error(), "could not reach") {
+		t.Fatalf("unreachable -> (%v, %d), want could not reach with status 0", err, st)
+	}
+	// A 2xx body carrying an error is an answer, not a transport failure:
+	// its status is the 200 that delivered it.
+	base = listingServer(t, http.StatusOK, `{"success":false,"msg":"bad key"}`)
+	_, err = listOpenAIModels(t.Context(), base, "")
+	if st := listingStatus(err); st != http.StatusOK || err == nil || !strings.Contains(err.Error(), "provider answered with an error") {
+		t.Fatalf("2xx error body -> (%v, %d), want an answered error with status 200", err, st)
 	}
 }
