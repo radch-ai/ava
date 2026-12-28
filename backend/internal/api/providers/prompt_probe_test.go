@@ -101,6 +101,9 @@ func probeServer(t *testing.T, o probeServerOpts) (base string, requests *[]stri
 				_, _ = w.Write([]byte(`{"error":{"message":"probe rejected"}}`))
 				return
 			}
+			if status != http.StatusOK {
+				w.WriteHeader(status)
+			}
 			if o.probeBody != "" {
 				_, _ = w.Write([]byte(o.probeBody))
 				return
@@ -493,5 +496,40 @@ func TestProbePromptRejectsFailedResponse(t *testing.T) {
 				t.Errorf("%s: error = %q, want it to name %q", tc.name, err, want)
 			}
 		}
+	}
+}
+
+// The typed Responses error is upstream text too: it is capped like the
+// other messages.
+func TestProbePromptFailedResponseMessageIsCapped(t *testing.T) {
+	body := fmt.Sprintf(`{"id":"resp_1","object":"response","created_at":0,"model":"m1","status":"failed","error":{"code":"server_error","message":%q},"output":[]}`,
+		strings.Repeat("x", 400))
+	base := probeBase(t, apitypes.ProviderProtocolOpenAI, probeServerOpts{probeBody: body})
+
+	err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, "m1")
+
+	if err == nil {
+		t.Fatalf("probe on a failed response = nil, want failure")
+	}
+	prefix := `model "m1": provider answered with an error instead of a response: `
+	if cause := strings.TrimPrefix(err.Error(), prefix); !strings.HasPrefix(err.Error(), prefix) || len(cause) > 200 {
+		t.Errorf("error = %q, want a cause capped at 200 bytes", err)
+	}
+}
+
+// An empty answer on another 2xx status names that status, not 200.
+func TestProbePromptEmptyAnswerNamesItsStatus(t *testing.T) {
+	base := probeBase(t, apitypes.ProviderProtocolOpenAI, probeServerOpts{
+		probe:     func(string) int { return http.StatusCreated },
+		probeBody: `{}`,
+	})
+
+	err := probePrompt(t.Context(), base, "", apitypes.ProviderProtocolOpenAI, "m1")
+
+	if err == nil {
+		t.Fatalf("probe on HTTP 201 with an empty answer = nil, want failure")
+	}
+	if want := "provider answered HTTP 201 without a response"; !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %q, want it to name %q", err, want)
 	}
 }

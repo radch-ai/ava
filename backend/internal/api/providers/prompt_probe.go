@@ -119,13 +119,13 @@ func probePrompt(ctx context.Context, baseURL, apiKey string, protocol apitypes.
 		}
 		text, ok := errorBody(extra)
 		if !ok && declared != "" {
-			text, ok = withoutKey(declared, apiKey), true
+			text, ok = truncateMessage(withoutKey(declared, apiKey)), true
 		}
 		if ok {
 			return fmt.Errorf("model %q: provider answered with an error instead of a response: %s", model, text)
 		}
 		if !answer {
-			return fmt.Errorf("model %q: provider answered HTTP 200 without a response", model)
+			return fmt.Errorf("model %q: provider answered HTTP %d without a response", model, httpResp.StatusCode)
 		}
 		return nil
 	}
