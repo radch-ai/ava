@@ -146,7 +146,7 @@ test-ui-unit:
 # Run Playwright only against the owned real e2e stack.
 test-ui-e2e: sqlc-generate
     @just require_tool process-compose
-    exec process-compose up -f ui/web/tests/e2e/fixtures/process-compose.yaml --tui=false --no-server --disable-dotenv
+    exec process-compose up -f ui/web/tests/e2e/fixtures/process-compose.yaml --tui=false --no-server
 
 # Opt-in real-runtime Memory acceptance (minutes long, several GB):
 # builds the acceptance binary, drives a real browser through a

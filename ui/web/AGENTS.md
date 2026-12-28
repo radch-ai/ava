@@ -16,16 +16,16 @@ Run from `ui/web/` with [bun](https://bun.sh):
 - `bun run build` — production build
 - `bun run check` — svelte-check
 - `bun run biome-check` — biome (lint + format check; `bun run biome-write` auto-fixes)
-- `bun run test:unit` — backend-free Vitest (unit + component); prefer `just test-ui-unit` from the repo root — see `docs/vitest.md`
-- `bun run test:e2e` — Playwright against the owned real stack; use `just test-ui-e2e` — see `docs/playwright.md`
+- `bun run test:unit` — prefer `just test-ui-unit` from the repo root
+- `bun run test:e2e` — use `just test-ui-e2e` from the repo root
 
 ### UI tests
 
-From the repository root, `just` owns the public test commands; the e2e Process Compose config owns the coordinated test stack and supplies its fixed test inputs, ignoring `.env` files but not scrubbing inherited environment variables:
+Run UI tests from the repository root:
 
-- `just test-ui-unit` — backend-free Vitest only; starts neither ava nor the registry and needs no Process Compose on `PATH`
-- `just test-ui-e2e` — real ava (`-tags dev`, `:memory:`, fixed test token/key and `/tmp` scratch paths), owned registry stub on `127.0.0.1:13519`, built preview on `127.0.0.1:4173`, Playwright, owned readiness checks, and ordered teardown on success, failure, partial startup, or signals. ava seeds providers from inherited `AVA_DEV_*` (see `.env.example`); a seed that cannot complete exits ava at boot, so the whole stack fails readiness.
-- `just test-ui` — Vitest first; starts the e2e stack only if Vitest passes
+- `just test-ui-unit` — backend-free Vitest. Read [docs/vitest.md](docs/vitest.md) first.
+- `just test-ui-e2e` — Playwright against the real backend. Read [docs/playwright.md](docs/playwright.md) first.
+- `just test-ui` — runs both in that order. Read both guides first.
 
 Fixed ports fail rather than reuse another server. The MCP OAuth spec needs no origin setting: the preview's `/api` proxy preserves the browser's Host, so each sign-in's callback follows the page the test drives, and the stack points ava at the committed loopback fixture certificate through `SSL_CERT_FILE`. The OAuth spec starts its own TLS authorization server and Bearer-protected MCP resource (`ui/web/tests/e2e/fixtures/oauth-provider.ts`, ephemeral ports) and installs it with "Allow non-public destinations", the approval ava requires before reaching a loopback sign-in provider. The certificate is loopback-only test material, committed on purpose so ava can trust it at launch; regenerate it with the `openssl` command in the fixture's header.
 

@@ -6,6 +6,7 @@ environment:
   - "AVA_DB=:memory:"
   - "AVA_DATA_DIR=/tmp/ava-ui-test-data"
   - "AVA_ADDR=127.0.0.1:18080"
+  - "AVA_LOG_LEVEL=info"
   - "AVA_MCP_REGISTRY_URL=http://127.0.0.1:13519"
   - "AVA_MODEL_CATALOG_URL="
   - "AVA_SECRETS_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
