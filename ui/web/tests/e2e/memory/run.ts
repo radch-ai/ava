@@ -82,8 +82,10 @@ interface Credentials {
 
 interface DevEnv {
 	baseUrl: string
-	/** "xxx" = keyless. */
+	/** Raw AVA_DEV_*_API_KEY, forwarded to ava unchanged. */
 	apiKey: string
+	/** apiKey with the keyless sentinel replaced by ''. */
+	key: string
 }
 
 /** The AVA_DEV_* values the `-tags dev` boot seeds; see devSeeds(). */
@@ -113,9 +115,8 @@ function sanitizedLogTail(
 			creds.uiToken,
 			creds.tenantKey,
 			creds.controlToken,
-			// "xxx" is the keyless seed value, not a secret.
-			seeds.openai.apiKey === 'xxx' ? '' : seeds.openai.apiKey,
-			seeds.anthropic.apiKey === 'xxx' ? '' : seeds.anthropic.apiKey
+			seeds.openai.key,
+			seeds.anthropic.key
 		]) {
 			if (secret) out = out.split(secret).join('[redacted]')
 		}
@@ -379,6 +380,9 @@ async function runPlaywright(options: {
 /** The provider row the dev boot seeds from AVA_DEV_OPENAI_*. */
 const DEV_OPENAI_PROVIDER = 'Dev (OpenAI)'
 
+/** AVA_DEV_*_API_KEY value for a provider with no key. */
+const KEYLESS_API_KEY = 'xxx'
+
 /**
  * The four AVA_DEV_* values the `-tags dev` boot seeds, read before
  * anything is built or started so a missing variable fails the run
@@ -391,14 +395,18 @@ function devSeeds(): DevSeeds {
 		if (!value) missing.push(name)
 		return value
 	}
+	const openaiKey = required('AVA_DEV_OPENAI_API_KEY')
+	const anthropicKey = required('AVA_DEV_ANTHROPIC_API_KEY')
 	const seeds: DevSeeds = {
 		openai: {
 			baseUrl: required('AVA_DEV_OPENAI_BASE_URL'),
-			apiKey: required('AVA_DEV_OPENAI_API_KEY')
+			apiKey: openaiKey,
+			key: openaiKey === KEYLESS_API_KEY ? '' : openaiKey
 		},
 		anthropic: {
 			baseUrl: required('AVA_DEV_ANTHROPIC_BASE_URL'),
-			apiKey: required('AVA_DEV_ANTHROPIC_API_KEY')
+			apiKey: anthropicKey,
+			key: anthropicKey === KEYLESS_API_KEY ? '' : anthropicKey
 		},
 		model: process.env.AVA_DEV_OPENAI_MODEL ?? ''
 	}
@@ -533,7 +541,7 @@ async function main(): Promise<number> {
 		llmBaseUrl: '',
 		llmModel: '',
 		llmProvider: '',
-		llmApiKey: seeds.openai.apiKey === 'xxx' ? '' : seeds.openai.apiKey
+		llmApiKey: seeds.openai.key
 	}
 
 	async function currentExternal(
@@ -594,8 +602,7 @@ async function main(): Promise<number> {
 						baseUrl: childExpectations.llmBaseUrl,
 						model: childExpectations.llmModel,
 						provider: childExpectations.llmProvider,
-						apiKey:
-							seeds.openai.apiKey === 'xxx' ? undefined : seeds.openai.apiKey
+						apiKey: seeds.openai.key || undefined
 					},
 					logFile: join(paths.artifacts, `external-${mode}.log`)
 				})
@@ -668,9 +675,7 @@ async function main(): Promise<number> {
 					masterKey: creds.masterKey,
 					expectKey: expectation === 'stored' ? creds.tenantKey : '',
 					providerKey:
-						withProviderKey && seeds.openai.apiKey !== 'xxx'
-							? seeds.openai.apiKey
-							: undefined,
+						withProviderKey && seeds.openai.key ? seeds.openai.key : undefined,
 					logFile: join(paths.artifacts, `vault-audit-${auditCounter}.log`)
 				})
 				return { ...result, expectation, withProviderKey }
