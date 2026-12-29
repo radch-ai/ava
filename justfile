@@ -126,6 +126,14 @@ run-dev: sqlc-generate
 run-preview: (build "ava")
     AVA_DB="${AVA_DB:-:memory:}" exec ./bin/ava web
 
+# Run the native client with the shared web frontend.
+tauri-dev:
+    cd ui/tauri && exec cargo tauri dev
+
+# Package the native client with the shared web frontend.
+tauri-build:
+    cd ui/tauri && exec cargo tauri build --bundles app
+
 ## --- test ---
 
 # Run unit tests with race + coverage. Usage: just test [test_path]
@@ -168,6 +176,12 @@ validate:
     golangci-lint run --fix ./...
     go fmt ./...
     goimports -w -local github.com/radch-ai/ava .
+
+# Check formatting, compilation, and lints for the native client.
+tauri-check:
+    cd ui/tauri && cargo fmt --check
+    cd ui/tauri && cargo check
+    cd ui/tauri && cargo clippy --all-targets
 
 ## --- clean ---
 

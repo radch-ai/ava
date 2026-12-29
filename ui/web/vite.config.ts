@@ -20,14 +20,16 @@ const backendProxy = {
 }
 const proxy = unitTest ? {} : { proxy: backendProxy }
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
 	envDir: false,
 	plugins: [
 		tailwindcss(),
 		sveltekit({
-			adapter: adapter({
-				fallback: '200.html'
-			}),
+			adapter: adapter(
+				mode === 'tauri'
+					? { pages: 'build-tauri', fallback: 'index.html' }
+					: { fallback: '200.html' }
+			),
 			compilerOptions: {
 				runes: ({ filename }) =>
 					filename.includes('node_modules') ? undefined : true
@@ -70,4 +72,4 @@ export default defineConfig({
 			}
 		]
 	}
-})
+}))

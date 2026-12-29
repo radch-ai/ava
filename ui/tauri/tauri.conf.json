@@ -4,10 +4,16 @@
   "version": "0.1.0",
   "identifier": "ai.radch.ava",
   "build": {
-    "beforeDevCommand": "bun run dev",
+    "beforeDevCommand": {
+      "script": "bun run dev --port 1420 --strictPort",
+      "cwd": "../web"
+    },
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "bun run build",
-    "frontendDist": "../build"
+    "beforeBuildCommand": {
+      "script": "bun run build --mode tauri",
+      "cwd": "../web"
+    },
+    "frontendDist": "../web/build-tauri"
   },
   "app": {
     "windows": [
