@@ -128,11 +128,11 @@ run-preview: (build "ava")
 
 # Run the native client with the shared web frontend.
 tauri-dev:
-    cd ui/tauri && exec cargo tauri dev
+    cd ui/web && exec bun run --bun tauri dev
 
 # Package the native client with the shared web frontend.
 tauri-build:
-    cd ui/tauri && exec cargo tauri build --bundles app
+    cd ui/web && exec bun run --bun tauri build --bundles app
 
 ## --- test ---
 
