@@ -5,6 +5,8 @@ package livetest
 // package is untagged — `go test ./gateway/internal/livetest` runs it
 // whenever the four AVA_DEV_* variables are set and skips cleanly when
 // none is.
+// The over-window check compiles only under the liveoverflow tag:
+// `go test -tags liveoverflow ./gateway/internal/livetest/`.
 
 import (
 	"bytes"

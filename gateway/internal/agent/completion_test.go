@@ -98,26 +98,26 @@ func TestRequireCompleted(t *testing.T) {
 // The bridge follows the resolved protocol; a blank key is a supported
 // keyless state for both, and the Anthropic output cap falls back to
 // the request limit (pinned on the wire by the bridge test).
-func TestCreateModelProtocolAndKeyless(t *testing.T) {
+func TestNewModelProtocolAndKeyless(t *testing.T) {
 	ctx := context.Background()
 	for _, protocol := range []apitypes.ProviderProtocol{
 		apitypes.ProviderProtocolOpenAIResponses,
 		apitypes.ProviderProtocolAnthropic,
 	} {
-		if _, err := createModel(ctx, backend.ResolvedModel{
+		if _, err := NewModel(ctx, backend.ResolvedModel{
 			BaseURL: "https://api.example.com/v1", Model: "m",
 			ProviderProtocol: protocol, APIKey: "",
 		}); err != nil {
 			t.Errorf("%s keyless construction: %v", protocol, err)
 		}
-		if _, err := createModel(ctx, backend.ResolvedModel{
+		if _, err := NewModel(ctx, backend.ResolvedModel{
 			BaseURL: "https://api.example.com/v1", Model: "m",
 			ProviderProtocol: protocol, MaxOutputTokens: 0,
 		}); err != nil {
 			t.Errorf("%s zero output cap construction: %v", protocol, err)
 		}
 	}
-	if _, err := createModel(ctx, backend.ResolvedModel{
+	if _, err := NewModel(ctx, backend.ResolvedModel{
 		BaseURL: "https://api.example.com", Model: "claude",
 		ProviderProtocol: apitypes.ProviderProtocolAnthropic,
 		MaxOutputTokens:  64000,

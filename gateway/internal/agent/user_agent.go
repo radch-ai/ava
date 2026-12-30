@@ -178,7 +178,7 @@ type UserAgentOptions struct {
 	// every lane; bound by the gateway at boot.
 	ResolveModel ModelResolver
 	// ModelFactory connects the run's resolved endpoint; nil selects
-	// createModel.
+	// NewModel.
 	ModelFactory ModelFactory
 	// Journal is the durable lifecycle feed every transition commits
 	// through; bound by the gateway at boot. An unbound journal fails

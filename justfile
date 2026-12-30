@@ -124,6 +124,7 @@ run-preview: (build "ava")
 ## --- test ---
 
 # Run unit tests with race + coverage. Usage: just test [test_path]
+# The live over-window check is behind a build tag: go test -tags liveoverflow ./gateway/internal/livetest/
 test test_path="./...": sqlc-generate
     CGO_ENABLED=1 go test -race -coverprofile="coverage.out" "$1"
     go tool cover -html="coverage.out" -o "coverage.html"

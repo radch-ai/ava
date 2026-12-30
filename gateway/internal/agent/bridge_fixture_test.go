@@ -1,7 +1,7 @@
 package agent
 
 // Inline provider fixtures for the SDK bridge wire tests, shared with
-// the external tests through export_test.go: createModel talks to a
+// the external tests through export_test.go: NewModel talks to a
 // loopback handler serving scripted SSE or JSON bodies. The bodies are
 // transcribed from the Responses and Messages wire shapes the pinned
 // bridges decode.

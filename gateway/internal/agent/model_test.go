@@ -20,7 +20,7 @@ import (
 
 func TestResponsesModelSendsResponsesAPIOnly(t *testing.T) {
 	s := sseServer(t, openaiTextStream("resp_1", "final_answer", "Hello"))
-	model, err := createModel(context.Background(), backend.ResolvedModel{
+	model, err := NewModel(context.Background(), backend.ResolvedModel{
 		BaseURL: s.URL(), APIKey: "sk-test", Model: "test-model",
 	})
 	if err != nil {
@@ -104,7 +104,7 @@ func TestResponsesModelSendsResponsesAPIOnly(t *testing.T) {
 	}
 }
 
-func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
+func TestNewModelRejectsEmptyEndpoints(t *testing.T) {
 	cases := []struct {
 		name string
 		cfg  backend.ResolvedModel
@@ -120,7 +120,7 @@ func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(string(protocol)+"/"+tc.name, func(t *testing.T) {
 				tc.cfg.ProviderProtocol = protocol
-				bridge, err := createModel(context.Background(), tc.cfg)
+				bridge, err := NewModel(context.Background(), tc.cfg)
 				if err == nil || err.Error() != tc.want {
 					t.Fatalf("error = %v, want %q", err, tc.want)
 				}
@@ -137,7 +137,7 @@ func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
 // required.
 func TestOpenAIToolSchemaLeavesStrictUnset(t *testing.T) {
 	s := sseServer(t, openaiTextStream("resp_1", "final_answer", "ok"))
-	bridge, err := createModel(context.Background(), backend.ResolvedModel{
+	bridge, err := NewModel(context.Background(), backend.ResolvedModel{
 		BaseURL: s.URL(), APIKey: "sk-test", Model: "test-model",
 	})
 	if err != nil {
@@ -263,7 +263,7 @@ func TestBridgeRefusesRedirects(t *testing.T) {
 			}))
 			defer redirector.Close()
 
-			m, err := createModel(context.Background(), backend.ResolvedModel{
+			m, err := NewModel(context.Background(), backend.ResolvedModel{
 				BaseURL: redirector.URL, APIKey: "sk-test", Model: "test-model",
 				ProviderProtocol: protocol,
 			})

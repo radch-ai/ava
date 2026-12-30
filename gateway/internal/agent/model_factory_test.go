@@ -16,7 +16,7 @@ func subagentConfigForTest() *apitypes.SubagentConfigWithIdentity {
 }
 
 // The compaction summary builds its bridge through the lane's factory,
-// and a nil factory is createModel.
+// and a nil factory is NewModel.
 func TestSummarizeUsesFactory(t *testing.T) {
 	d := modeldouble.New(modeldouble.Say("summary"))
 	cfg := backend.ResolvedModel{
@@ -34,7 +34,7 @@ func TestSummarizeUsesFactory(t *testing.T) {
 	}
 	nilCfg := backend.ResolvedModel{ContextWindowTokens: 100_000}
 	if _, err := summarize(context.Background(), nil, nilCfg, nil, nil); err == nil || err.Error() != "base URL cannot be empty" {
-		t.Fatalf("nil factory err = %v, want createModel's", err)
+		t.Fatalf("nil factory err = %v, want NewModel's", err)
 	}
 }
 

@@ -13,12 +13,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/cloudwego/eino/schema"
+	"github.com/openai/openai-go/v3"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
@@ -259,6 +263,33 @@ func TestReduceForSummaryNeutralOmission(t *testing.T) {
 	require.Equal(t, big, outcomeText(records[0]), "the reduction is a copy: input untouched")
 }
 
+// openAIOverflow is the typed over-window rejection of a Responses
+// request, as the SDK hands it to the bridge. Request and response are
+// filled because the lane formats a final failure's cause, and the
+// SDK's Error() dereferences them.
+func openAIOverflow() error {
+	return &openai.Error{
+		Code:     "context_length_exceeded",
+		Message:  "This model's maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens.",
+		Request:  httptest.NewRequest(http.MethodPost, "https://provider.test/responses", nil),
+		Response: &http.Response{StatusCode: http.StatusBadRequest},
+	}
+}
+
+// anthropicOverflow is the canonical Messages one, decoded from the
+// recorded body the way the SDK's client fills it, with the request and
+// response the SDK's Error() reads.
+func anthropicOverflow() error {
+	var e anthropic.Error
+	if err := json.Unmarshal([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 32000 tokens > 8192 maximum"}}`), &e); err != nil {
+		panic(err)
+	}
+	e.StatusCode = http.StatusBadRequest
+	e.Request = httptest.NewRequest(http.MethodPost, "https://provider.test/messages", nil)
+	e.Response = &http.Response{StatusCode: http.StatusBadRequest}
+	return &e
+}
+
 // An over-window rejection is recoverable once: the lane re-projects
 // the in-range reduction and retries. The number the error quotes is
 // never adopted — the retry is sized by the resolved window, so a
@@ -267,7 +298,7 @@ func TestReduceForSummaryNeutralOmission(t *testing.T) {
 func TestCompactLaneRecoversFromOverflow(t *testing.T) {
 	b := contextStack(t, "agent-overflow")
 	llm := windowedLLM(t, 128<<10,
-		modeldouble.Fail(errors.New("context window exceeded: 9000 tokens sent; limit 8192")),
+		modeldouble.Fail(openAIOverflow()),
 		modeldouble.Say("the summary"))
 	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
@@ -311,12 +342,12 @@ func TestCompactLaneRecoversFromOverflow(t *testing.T) {
 		activeThreadID(t, sqlDB, "agent-overflow"))[0][1])
 }
 
-// Anthropic's canonical over-window phrasing triggers the same one
-// reduced recovery.
-func TestCompactLaneRecoversFromOverflowPhrase(t *testing.T) {
+// Anthropic's typed over-window rejection triggers the same one reduced
+// recovery.
+func TestCompactLaneRecoversFromAnthropicOverflow(t *testing.T) {
 	b := contextStack(t, "agent-overflow3")
 	llm := windowedLLM(t, 128<<10,
-		modeldouble.Fail(errors.New("prompt is too long: 32000 tokens > 8192 maximum")),
+		modeldouble.Fail(anthropicOverflow()),
 		modeldouble.Say("the summary"))
 	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
@@ -341,7 +372,7 @@ func TestCompactLaneRecoversFromOverflowPhrase(t *testing.T) {
 // A second over-window rejection is final: the lane already reduced
 // everything it may, so the compact fails through the one shared path.
 func TestCompactLaneOverflowAfterReductionFails(t *testing.T) {
-	overflow := modeldouble.Fail(errors.New("maximum context length is 4096 tokens"))
+	overflow := modeldouble.Fail(openAIOverflow())
 	b := contextStack(t, "agent-overflow2")
 	llm := windowedLLM(t, 128<<10, overflow, overflow)
 	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")

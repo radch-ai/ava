@@ -243,7 +243,7 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 // and the child entry — runs this; only their durable framing differs.
 // The provider key is added to the scrubber here, so every caller gets
 // it; scrub may be nil, and the pattern battery is the fallback.
-// factory builds the summary bridge; nil is createModel.
+// factory builds the summary bridge; nil is NewModel.
 func summarize(ctx context.Context, factory ModelFactory, cfg backend.ResolvedModel,
 	msgs []*schema.AgenticMessage, scrub *backend.Scrubber) (string, error) {
 	// The summary's scrubber knows the request key whatever the caller
@@ -462,34 +462,4 @@ func reduceForSummary(msgs []*schema.AgenticMessage) []*schema.AgenticMessage {
 		out[i] = &mc
 	}
 	return out
-}
-
-// overflowPhrases are the provider-agnostic shapes an over-window
-// rejection takes. A compact failure that matches one is re-tried once
-// against the reduced projection instead of failing outright.
-var overflowPhrases = [...]string{
-	"context length",
-	"maximum context",
-	"too many tokens",
-	"context window",
-	"prompt is too long",
-	"exceed total limit",
-	"input length",
-}
-
-// IsContextOverflow reports whether a model call failed because the
-// request exceeded the model's context window (rather than for any
-// other reason — a bad key, an outage). The live suite matches real
-// provider wording against it.
-func IsContextOverflow(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToLower(err.Error())
-	for _, phrase := range overflowPhrases {
-		if strings.Contains(message, phrase) {
-			return true
-		}
-	}
-	return false
 }

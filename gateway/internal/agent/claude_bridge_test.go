@@ -1,7 +1,7 @@
 package agent
 
 // Claude bridge pins: the wire the pinned Messages bridge emits through
-// createModel — persona hoisting, the completion gate in both modes, the
+// NewModel — persona hoisting, the completion gate in both modes, the
 // tool loop, the max_tokens request cap, the unset thinking mode, strict
 // left to the provider, and keyless auth headers.
 
@@ -22,7 +22,7 @@ import (
 
 func claudeBridge(t *testing.T, p *sseProvider, apiKey string, maxOutput int) model.BaseModel[*schema.AgenticMessage] {
 	t.Helper()
-	bridge, err := createModel(context.Background(), backend.ResolvedModel{
+	bridge, err := NewModel(context.Background(), backend.ResolvedModel{
 		BaseURL: p.URL(), APIKey: apiKey, Model: "test-model",
 		ProviderProtocol: apitypes.ProviderProtocolAnthropic,
 		MaxOutputTokens:  maxOutput,
@@ -297,7 +297,7 @@ func TestClaudeNonStreamingCap(t *testing.T) {
 		BaseURL: s.URL(), APIKey: "sk-test", Model: "claude-opus-4-20250514",
 		ProviderProtocol: apitypes.ProviderProtocolAnthropic, MaxOutputTokens: 64000,
 	})
-	bridge, err := createModel(context.Background(), cfg)
+	bridge, err := NewModel(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("create model: %v", err)
 	}

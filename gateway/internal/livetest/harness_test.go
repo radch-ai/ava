@@ -342,25 +342,6 @@ func lifecycleEvents(t *testing.T, ev wstypes.Event) []apitypes.LifecycleEvent {
 	return out
 }
 
-// zeroWindow resolves like the run service but reports no context
-// window, which skips the pre-prompt and mid-loop compaction policy.
-func zeroWindow(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
-	resolved, err := live.runs.ResolveModel(ctx, entry)
-	resolved.ContextWindowTokens = 0
-	return resolved, err
-}
-
-// giantThread answers every thread read with one user message of huge
-// text under the given protocol — an over-window history.
-func giantThread(proto apitypes.ProviderProtocol, huge string) agent.AgentThreadSource {
-	return func(context.Context, string, string) (backend.AgentThread, error) {
-		return backend.AgentThread{
-			ProviderProtocol: &proto,
-			Messages:         []*schema.AgenticMessage{schema.UserAgenticMessage(huge)},
-		}, nil
-	}
-}
-
 // lookupCode answers one project's access code: the tool a live tool
 // loop calls.
 type lookupCode struct{}
