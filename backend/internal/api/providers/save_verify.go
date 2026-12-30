@@ -12,21 +12,38 @@ import (
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 )
 
-// catalogFetchTimeout bounds the catalog fetch a provider save runs
-// before its connection check. The save must not wait on models.dev:
-// the server's write deadline is 15 s and the UI abandons a request
-// after 30 s, while the map download alone may take 60 s. A timed-out
-// fetch saves the provider with no document; a resolver miss then
-// schedules the background refresh that completes it.
+// catalogFetchTimeout bounds how long a provider save waits for its
+// missing catalog documents. The save must not wait on models.dev: the
+// server's write deadline is 15 s and the UI abandons a request after
+// 30 s. The fetch itself runs under catalogFetchBudget.
 var catalogFetchTimeout = 5 * time.Second
 
-// ensureCatalog fetches the connection's catalog documents within the
-// save path's budget. Failures are the store's to log and never block
-// the save.
-func ensureCatalog(ctx context.Context, catalog *modelcatalog.Store, baseURL string) {
-	ctx, cancel := context.WithTimeout(ctx, catalogFetchTimeout)
-	defer cancel()
-	_ = catalog.Ensure(ctx, baseURL)
+// catalogFetchBudget bounds the detached document fetch a save starts:
+// it outlives the request, so it needs a deadline of its own.
+const catalogFetchBudget = 60 * time.Second
+
+// fetchCatalogDocuments starts the save's document fetch and waits at
+// most catalogFetchTimeout for it. The stored map names the claimants
+// and only a missing document is downloaded; a base URL the map does
+// not know fetches nothing. The fetch is detached from the request, so
+// a slow models.dev never costs the save more than the wait and is
+// never cancelled by it. Failures are the store's to log and never
+// block the save.
+func fetchCatalogDocuments(catalog *modelcatalog.Store, baseURL string) {
+	if catalog == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), catalogFetchBudget)
+		defer cancel()
+		_ = catalog.FetchMissing(ctx, baseURL)
+	}()
+	select {
+	case <-done:
+	case <-time.After(catalogFetchTimeout):
+	}
 }
 
 // verifySave is the save-time verification of a provider connection. A

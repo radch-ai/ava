@@ -44,7 +44,8 @@ import (
 type ModelCatalog = modelcatalog.Store
 
 // NewModelCatalog builds the store over dir; it fetches the models.dev
-// catalog through client. Nothing is fetched or loaded at boot.
+// catalog through client and loads nothing itself — New starts the
+// refresh loop that keeps it current.
 func NewModelCatalog(dir string, client *http.Client, logger zerolog.Logger) *ModelCatalog {
 	return modelcatalog.NewStore(dir, client, logger)
 }
@@ -83,7 +84,8 @@ func NewModelCatalog(dir string, client *http.Client, logger zerolog.Logger) *Mo
 // generated from it (`just typegen`).
 //
 // catalog is the per-provider models.dev document store the resolver
-// reads; nil disables that tier.
+// reads; nil disables that tier. When non-nil, New starts the refresh
+// loop that keeps it current: one pass at boot, then one every 24 h.
 //
 // registryURL overrides the MCP Registry the plugins catalog resolves
 // against; empty takes the official registry.
@@ -328,6 +330,11 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("POST /memory/updates/check", api.Log(logger, memoryapi.CheckUpdates(memMgr)))
 	mux.Handle("POST /memory/updates/apply", api.Log(logger, memoryapi.ApplyUpdate(memMgr)))
 	mux.Handle("DELETE /memory/api-key", api.Log(logger, memoryapi.DeleteAPIKey(memMgr)))
+
+	// Started last, so no later boot failure can leak it.
+	if catalog != nil {
+		runs.stopCatalog = runs.startCatalogRefresh(catalogRefreshInterval)
+	}
 
 	booted = true
 	return mux, sessions, runs, nil

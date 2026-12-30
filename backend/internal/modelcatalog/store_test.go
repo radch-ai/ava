@@ -3,14 +3,12 @@ package modelcatalog
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/rs/zerolog"
 
@@ -28,17 +26,6 @@ func offlineClient(t *testing.T) *http.Client {
 	})}
 }
 
-// writeURLMapFile seeds <dir>/urls.json directly: the store reads the map
-// from disk without any network.
-func writeURLMapFile(t *testing.T, dir string, urls map[string][]string) {
-	t.Helper()
-	body, err := json.Marshal(urlMap{FetchedAt: time.Now().UTC(), URLs: urls})
-	if err != nil {
-		t.Fatalf("marshal urls: %v", err)
-	}
-	writeDoc(t, dir, "urls.json", string(body))
-}
-
 func writeDoc(t *testing.T, dir, name, body string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), cacheFileMode); err != nil {
@@ -48,7 +35,7 @@ func writeDoc(t *testing.T, dir, name, body string) {
 
 func TestStoreLimitsUseFirstClaimantStatingTheModel(t *testing.T) {
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a-only":{"type":"chat","limit":{"context":2000}}}}`)
 	writeDoc(t, dir, "b.json", `{"id":"b","models":{"shared":{"type":"chat","limit":{"context":1000}}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
@@ -67,7 +54,7 @@ func TestStoreLimitsUseFirstClaimantStatingTheModel(t *testing.T) {
 
 func TestStoreChatModelsUseLargestClaimant(t *testing.T) {
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a1":{"type":"chat"}}}`)
 	writeDoc(t, dir, "b.json", `{"id":"b","models":{"b2":{"type":"chat"},"b1":{"type":"chat"},"img":{"type":"image"}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
@@ -80,7 +67,7 @@ func TestStoreChatModelsUseLargestClaimant(t *testing.T) {
 
 func TestStoreForAnthropicPrefersV1(t *testing.T) {
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
 	writeDoc(t, dir, "plain.json", `{"id":"plain","models":{"m":{"type":"chat","limit":{"context":2000}},"plain-only":{"type":"chat","limit":{"context":3000}}}}`)
 	writeDoc(t, dir, "v1.json", `{"id":"v1","models":{"m":{"type":"chat","limit":{"context":1000}}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
@@ -103,7 +90,7 @@ func TestStoreForAnthropicPrefersV1(t *testing.T) {
 
 func TestStoreForOpenAIUsesConfiguredBaseOnly(t *testing.T) {
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{"https://h/api/v1": {"a"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api/v1": {"a"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000}}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
@@ -133,11 +120,17 @@ func TestNilStoreKnowsNothing(t *testing.T) {
 		t.Errorf("nil store Claimants = %v, want nil", got)
 	}
 	s.Remove("a") // must not panic
+	if err := s.Refresh(t.Context()); err != nil {
+		t.Errorf("nil store Refresh = %v, want nil", err)
+	}
+	if err := s.FetchMissing(t.Context(), "https://h/api"); err != nil {
+		t.Errorf("nil store FetchMissing = %v, want nil", err)
+	}
 }
 
 func TestStoreRemoveDeletesFiles(t *testing.T) {
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a-only":{"type":"chat","limit":{"context":2000}}}}`)
 	writeDoc(t, dir, "b.json", `{"id":"b","models":{"shared":{"type":"chat","limit":{"context":1000}}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
@@ -165,7 +158,7 @@ func TestEnsureAttemptsEveryClaimant(t *testing.T) {
 		Docs: map[string]string{"plain": `{"id":"plain","models":{"m":{"type":"chat","limit":{"context":1000}}}}`},
 	})
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{base: {"plain"}, base + "/v1": {"v1"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"plain"}, base + "/v1": {"v1"}})
 	store := NewStore(dir, server.Client(), zerolog.Nop())
 
 	if err := store.Ensure(t.Context(), base); err == nil {
@@ -189,7 +182,11 @@ func TestEnsureSpentContextEndsThePass(t *testing.T) {
 		Docs: map[string]string{"a": docWithContext("a", 1000, 100), "b": docWithContext("b", 1000, 100)},
 	})
 	dir := t.TempDir()
-	if err := NewStore(dir, server.Client(), zerolog.Nop()).Ensure(t.Context(), base); err != nil {
+	seed := NewStore(dir, server.Client(), zerolog.Nop())
+	if err := seed.Refresh(t.Context()); err != nil {
+		t.Fatalf("seed Refresh: %v", err)
+	}
+	if err := seed.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("seed Ensure: %v", err)
 	}
 	spent, cancel := context.WithCancel(t.Context())
@@ -217,7 +214,7 @@ func TestEnsureSpentContextEndsThePass(t *testing.T) {
 
 func TestStoreClaimantsCoverBothForms(t *testing.T) {
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	if got := store.Claimants("https://h/api"); !slices.Equal(got, []string{"v1", "plain"}) {
@@ -227,7 +224,7 @@ func TestStoreClaimantsCoverBothForms(t *testing.T) {
 
 func TestStoreClaimantsNeedOnlyTheMap(t *testing.T) {
 	dir := t.TempDir()
-	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a"}})
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a"}})
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	if got := store.Claimants("https://h/api"); !slices.Equal(got, []string{"a"}) {

@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -165,6 +167,22 @@ func write(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body))
+}
+
+// SeedURLMap writes a stored URL map into dir: what a refresh pass
+// leaves behind, so a store resolves claimants without any network.
+func SeedURLMap(t *testing.T, dir string, urls map[string][]string) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"urls": urls})
+	if err != nil {
+		t.Fatalf("marshal urls.json: %v", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "urls.json"), body, 0o600); err != nil {
+		t.Fatalf("write urls.json: %v", err)
+	}
 }
 
 // RoundTripFunc adapts a function to http.RoundTripper, so a test can

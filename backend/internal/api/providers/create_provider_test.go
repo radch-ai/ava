@@ -4,8 +4,11 @@ package providers
 // the save-time connection check.
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -407,17 +410,18 @@ func TestCreateProviderKeyWriteFailureLeavesNoRow(t *testing.T) {
 	}
 }
 
-// Saving a provider fetches its models.dev document before the
+// Saving a provider fetches its missing models.dev document before the
 // connection check, so the probe model can come from the document even
-// when the endpoint has no listing route.
+// when the endpoint has no listing route. The map is read from disk.
 func TestCreateProviderFetchesCatalogBeforeSaving(t *testing.T) {
 	root, _ := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
 	base := root + "/v1"
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
-		API:  `{"a":{"id":"a","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"` + base + `"}}}}}}`,
 		Docs: map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`},
 	})
-	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, server.Client(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 
 	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
@@ -426,10 +430,40 @@ func TestCreateProviderFetchesCatalogBeforeSaving(t *testing.T) {
 		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
 	if server.DocHits("a") != 1 {
-		t.Errorf("DocHits(a) = %d, want 1 (the add path Ensures the document)", server.DocHits("a"))
+		t.Errorf("DocHits(a) = %d, want 1 (the add path fetches the missing document)", server.DocHits("a"))
+	}
+	if server.APIHits() != 0 || server.IndexHits() != 0 {
+		t.Errorf("hits = (api %d, index %d), want (0, 0): the save never fetches the map or index",
+			server.APIHits(), server.IndexHits())
 	}
 	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (modelcatalog.Limits{Context: 1000, Output: 100}) {
 		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true)", got, ok)
+	}
+}
+
+// A base URL the stored map does not know: nothing is fetched, the
+// provider saves, and the next refresh pass picks it up.
+func TestCreateProviderUnknownBaseURLFetchesNothing(t *testing.T) {
+	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	base := root + "/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		Docs: map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`},
+	})
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://known.example/v1": {"a"}})
+	store := modelcatalog.NewStore(dir, server.Client(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Unknown","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if server.APIHits() != 0 || server.IndexHits() != 0 || server.DocHits("a") != 0 {
+		t.Errorf("hits = (api %d, index %d, doc a %d), want all 0", server.APIHits(), server.IndexHits(), server.DocHits("a"))
+	}
+	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+		t.Error("For after an unknown base URL = found, want no document")
 	}
 }
 
@@ -438,8 +472,13 @@ func TestCreateProviderFetchesCatalogBeforeSaving(t *testing.T) {
 func TestCreateProviderSavesWhenCatalogFetchFails(t *testing.T) {
 	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
 	base := root + "/v1"
-	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{APIStatus: http.StatusInternalServerError})
-	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		Docs:      map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat"}}}`},
+		DocStatus: map[string]int{"a": http.StatusInternalServerError},
+	})
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, server.Client(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 
 	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
@@ -447,12 +486,15 @@ func TestCreateProviderSavesWhenCatalogFetchFails(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
+	if server.DocHits("a") != 1 {
+		t.Errorf("DocHits(a) = %d, want 1 (the save tried)", server.DocHits("a"))
+	}
 	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
 		t.Error("For after a failed catalog fetch = found, want no document")
 	}
 }
 
-// shortCatalogBudget shrinks the save path's catalog budget so a hanging
+// shortCatalogBudget shrinks the save path's catalog wait so a hanging
 // models.dev costs the test milliseconds, not seconds.
 func shortCatalogBudget(t *testing.T) {
 	t.Helper()
@@ -461,14 +503,15 @@ func shortCatalogBudget(t *testing.T) {
 	t.Cleanup(func() { catalogFetchTimeout = previous })
 }
 
-// A hanging models.dev must not stall the save: the catalog fetch is
-// bounded, the connection check runs, and the provider is stored with
-// no document.
+// A hanging models.dev must not stall the save: the wait is bounded, the
+// connection check runs, and the provider is stored with no document.
 func TestCreateProviderBoundsCatalogFetch(t *testing.T) {
 	shortCatalogBudget(t)
 	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
 	base := root + "/v1"
-	store := modelcatalog.NewStore(t.TempDir(), modelcatalogtest.HangingClient(), zerolog.Nop())
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, modelcatalogtest.HangingClient(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 
 	start := time.Now()
@@ -483,4 +526,55 @@ func TestCreateProviderBoundsCatalogFetch(t *testing.T) {
 	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
 		t.Error("For after a hung catalog fetch = found, want no document")
 	}
+}
+
+// The document fetch is detached from the request: the save waits its
+// budget, the request context ends with the handler, and the fetch still
+// runs to completion on its own context.
+func TestCreateProviderFetchOutlivesTheRequest(t *testing.T) {
+	shortCatalogBudget(t)
+	root, _ := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
+	base := root + "/v1"
+	release := make(chan struct{})
+	client := &http.Client{Transport: modelcatalogtest.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-release
+		if err := r.Context().Err(); err != nil {
+			t.Errorf("document request context ended before the fetch: %v", err)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`)),
+			Request:    r,
+		}, nil
+	})}
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, client, zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	req := httptest.NewRequest(http.MethodPost, "/providers",
+		strings.NewReader(`{"name":"Slow","baseUrl":"`+base+`"}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	providerAPIWithCatalog(t, sqlDB, store).ServeHTTP(rec, req)
+	cancel()
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	close(release)
+	waitForStored(t, store, base)
+}
+
+// waitForStored polls until the store holds a document for base.
+func waitForStored(t *testing.T, store *modelcatalog.Store, base string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("document not stored within 5s")
 }

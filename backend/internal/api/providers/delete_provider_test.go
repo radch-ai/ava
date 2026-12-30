@@ -36,7 +36,11 @@ func documentCatalog(t *testing.T, baseID map[string]string, contextByID map[str
 		Docs: docs,
 	})
 	dir := t.TempDir()
-	return modelcatalog.NewStore(dir, server.Client(), zerolog.Nop()), dir
+	store := modelcatalog.NewStore(dir, server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	return store, dir
 }
 
 // Deleting a provider removes its documents unless another stored row

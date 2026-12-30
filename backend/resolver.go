@@ -84,11 +84,7 @@ func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntr
 		// Last tier: the endpoint's own listing, fetched live and
 		// cached briefly. One fetch supplies both limits. A failed or
 		// windowless fetch is a miss — the compact lane names the
-		// model, prompt runs continue on zero. A provider with no
-		// stored document schedules the background refresh.
-		if !docs.Found() {
-			s.refreshCatalog()
-		}
+		// model, prompt runs continue on zero.
 		windows, outputs := providers.ListingLimits(ctx, row.BaseUrl, string(key), protocol)
 		if window <= 0 {
 			// Last context tier: the listing must name this exact id.

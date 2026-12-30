@@ -825,11 +825,13 @@ func TestUpdateProviderDropsDocumentsOfOldBaseURL(t *testing.T) {
 }
 
 // A key-only patch re-verifies the connection, so it meets the same
-// catalog budget: a hanging models.dev changes nothing about the save.
+// catalog wait: a hanging models.dev changes nothing about the save.
 func TestUpdateProviderBoundsCatalogFetch(t *testing.T) {
 	shortCatalogBudget(t)
 	base := keyedProbe(t).URL()
-	store := modelcatalog.NewStore(t.TempDir(), modelcatalogtest.HangingClient(), zerolog.Nop())
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, modelcatalogtest.HangingClient(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 	created := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
 		`{"name":"Fake","baseUrl":"`+base+`","apiKey":"k-1"}`)

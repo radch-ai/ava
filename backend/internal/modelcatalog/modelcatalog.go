@@ -30,9 +30,6 @@ const (
 	// the largest provider document is under a MB, so anything larger
 	// is an attack or corruption, not a catalog.
 	catalogMaxBytes = 32 << 20
-	// refreshInterval spaces the map, index and document refreshes: a
-	// miss is rare, and providers publish models at model-release pace.
-	refreshInterval = 24 * time.Hour
 	// cacheFileMode keeps the stored catalog private to this process.
 	cacheFileMode = 0o600
 )

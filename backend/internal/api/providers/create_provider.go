@@ -47,12 +47,13 @@ func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store,
 
 		// The saved value is the SDK base URL: the one candidate is
 		// normalized for the protocol and verified before saving. A
-		// rejected key or URL writes nothing. The catalog documents are
-		// fetched best effort within a short budget first, so the probe
-		// model can come from the stored document; a failed fetch never
-		// blocks the save.
+		// rejected key or URL writes nothing. The provider's missing
+		// catalog documents are fetched before the connection check —
+		// the save waits a short budget for them, the fetch itself is
+		// detached — so the probe model can come from the stored
+		// document; a failed or slow fetch never blocks the save.
 		baseURL := NormalizeBaseURL(protocol, req.BaseURL)
-		ensureCatalog(r.Context(), catalog, baseURL)
+		fetchCatalogDocuments(catalog, baseURL)
 		if err := verifySave(r.Context(), baseURL, req.APIKey, protocol, catalog, nil); err != nil {
 			return api.WriteError(w, http.StatusBadRequest,
 				"Connection check failed: "+err.Error())

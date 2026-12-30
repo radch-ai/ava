@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/rs/zerolog"
 
@@ -41,8 +41,7 @@ func storableProviderID(id string) bool {
 // experimental/v2.0/index.json: a document whose stored bytes hash to
 // the indexed value is not downloaded again.
 type indexCache struct {
-	FetchedAt time.Time         `json:"fetchedAt"`
-	Hashes    map[string]string `json:"hashes"`
+	Hashes map[string]string `json:"hashes"`
 }
 
 // Store keeps the models.dev provider documents under one directory:
@@ -54,16 +53,15 @@ type Store struct {
 	dir    string
 	logger zerolog.Logger
 
-	mu          sync.Mutex
-	urls        *urlMap
-	index       *indexCache
-	docs        map[string]*document
-	lastAttempt time.Time
+	mu    sync.Mutex
+	urls  *urlMap
+	index *indexCache
+	docs  map[string]*document
 }
 
 // NewStore builds a store over dir that fetches the models.dev catalog
 // through client. Boot loads nothing: files are read lazily and nothing
-// is fetched until Ensure runs.
+// is fetched until Refresh or Ensure runs.
 func NewStore(dir string, client *http.Client, logger zerolog.Logger) *Store {
 	return &Store{
 		client: client,
@@ -105,8 +103,8 @@ func (s *Store) Claimants(baseURL string) []string {
 // while the catalog states messages endpoints with it, so Anthropic
 // looks up the /v1 form first and falls back to the base. OpenAI bases
 // already include /v1 and are read as configured. protocol "" (map-only
-// callers: Ensure, Claimants) does not know the row's protocol, so it
-// answers every id either form claims, /v1 ids first.
+// callers: Ensure, FetchMissing, Claimants) does not know the row's
+// protocol, so it answers every id either form claims, /v1 ids first.
 func (s *Store) claimantsFor(baseURL string, protocol apitypes.ProviderProtocol) []string {
 	if s == nil {
 		return nil
@@ -156,31 +154,51 @@ func (s *Store) Remove(ids ...string) {
 }
 
 // Ensure makes the stored documents for one configured base URL
-// current: refresh the URL map and index when stale, then download each
-// claimant document the index hash says changed. Every claimant is
-// attempted: each failure is logged at Warn and the first is returned
-// once the pass ends, so one claimant's failure never keeps the others
-// back; a spent context ends the pass. What is stored stays. Unknown
-// URLs, unsafe provider ids and unchanged hashes download nothing. A nil
-// store does nothing.
+// current: each claimant document that is missing or whose stored bytes
+// no longer hash to the index is downloaded. The stored map and index
+// are read, never fetched. Every claimant is attempted: each failure is
+// logged at Warn and the first is returned once the pass ends, so one
+// claimant's failure never keeps the others back; a spent context ends
+// the pass without logging the cancellation. What is stored stays.
+// Unknown URLs, unsafe provider ids and unchanged hashes download
+// nothing. A nil store does nothing.
 func (s *Store) Ensure(ctx context.Context, baseURL string) error {
+	return s.downloadDocuments(ctx, baseURL, false)
+}
+
+// FetchMissing downloads only the claimant documents of one configured
+// base URL that are not stored: a stored document answers as is and its
+// freshness is the refresh pass's business. Failure handling is
+// Ensure's.
+func (s *Store) FetchMissing(ctx context.Context, baseURL string) error {
+	return s.downloadDocuments(ctx, baseURL, true)
+}
+
+// downloadDocuments fetches the claimant documents of one configured
+// base URL that need downloading: the missing ones, and the hash-changed
+// ones unless missingOnly is set.
+func (s *Store) downloadDocuments(ctx context.Context, baseURL string, missingOnly bool) error {
 	if s == nil {
 		return nil
 	}
-	if _, err := s.urlMapFor(ctx); err != nil {
-		return err
-	}
-	idx, err := s.indexFor(ctx)
-	if err != nil {
-		return err
-	}
+	idx := s.currentIndex()
 	var firstErr error
 	for _, id := range s.claimantsFor(baseURL, "") {
 		if !storableProviderID(id) {
 			continue
 		}
-		if s.docUpToDate(id, idx.Hashes[id]) {
-			continue
+		if missingOnly {
+			if s.loadDocument(id) != nil {
+				continue
+			}
+		} else {
+			want := ""
+			if idx != nil {
+				want = idx.Hashes[id]
+			}
+			if s.docUpToDate(id, want) {
+				continue
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			if firstErr == nil {
@@ -190,7 +208,9 @@ func (s *Store) Ensure(ctx context.Context, baseURL string) error {
 		}
 		body, err := get(ctx, s.client, providerEndpoint(id), fetchTimeout)
 		if err != nil {
-			s.logger.Warn().Err(err).Str("provider", id).Msg("model catalog document fetch failed")
+			if !errors.Is(err, context.Canceled) {
+				s.logger.Warn().Err(err).Str("provider", id).Msg("model catalog document fetch failed")
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -218,22 +238,36 @@ func (s *Store) Ensure(ctx context.Context, baseURL string) error {
 	return firstErr
 }
 
-// urlMapFor answers a fresh URL map: the cached or on-disk map when it
-// is younger than refreshInterval, otherwise a rebuilt one. A failed
-// download keeps a stale map when one exists and returns the error only
-// when none does.
-func (s *Store) urlMapFor(ctx context.Context) (*urlMap, error) {
-	m := s.currentMap()
-	if m != nil && time.Since(m.FetchedAt) < refreshInterval {
-		return m, nil
+// Refresh rebuilds the URL map and fetches the hash index, storing each.
+// A failed download keeps what is stored; the error is non-nil only when
+// no map is usable afterwards, since nothing can be looked up without
+// one. An index that fails with none stored leaves every document to be
+// downloaded on the next Ensure. A cancelled fetch is a stopped pass and
+// logs nothing. A nil store does nothing.
+func (s *Store) Refresh(ctx context.Context) error {
+	if s == nil {
+		return nil
 	}
+	if err := s.refreshMap(ctx); err != nil {
+		return err
+	}
+	s.refreshIndex(ctx)
+	return nil
+}
+
+// refreshMap rebuilds the URL map from the whole catalog and writes
+// urls.json. A failed download keeps the stored map and returns the error
+// only when none exists.
+func (s *Store) refreshMap(ctx context.Context) error {
 	built, err := buildURLMap(ctx, s.client)
 	if err != nil {
-		s.logger.Warn().Err(err).Str("url", apiEndpoint).Msg("model catalog map refresh failed")
-		if m != nil {
-			return m, nil
+		if !errors.Is(err, context.Canceled) {
+			s.logger.Warn().Err(err).Str("url", apiEndpoint).Msg("model catalog map refresh failed")
 		}
-		return nil, err
+		if s.currentMap() != nil {
+			return nil
+		}
+		return err
 	}
 	raw, err := json.Marshal(built)
 	if err == nil {
@@ -245,25 +279,19 @@ func (s *Store) urlMapFor(ctx context.Context) (*urlMap, error) {
 	s.mu.Lock()
 	s.urls = built
 	s.mu.Unlock()
-	return built, nil
+	return nil
 }
 
-// indexFor answers a fresh hash index: the cached or on-disk index when
-// it is younger than refreshInterval, otherwise a fetched one. A failed
-// fetch keeps a stale index when one exists and returns the error only
-// when none does.
-func (s *Store) indexFor(ctx context.Context) (*indexCache, error) {
-	idx := s.currentIndex()
-	if idx != nil && time.Since(idx.FetchedAt) < refreshInterval {
-		return idx, nil
-	}
+// refreshIndex fetches the hash index and writes index.json. A failure
+// logs at Warn and keeps the stored index; a cancelled fetch is a stopped
+// pass and logs nothing.
+func (s *Store) refreshIndex(ctx context.Context) {
 	body, err := get(ctx, s.client, indexEndpoint, fetchTimeout)
 	if err != nil {
-		s.logger.Warn().Err(err).Str("url", indexEndpoint).Msg("model catalog index refresh failed")
-		if idx != nil {
-			return idx, nil
+		if !errors.Is(err, context.Canceled) {
+			s.logger.Warn().Err(err).Str("url", indexEndpoint).Msg("model catalog index refresh failed")
 		}
-		return nil, err
+		return
 	}
 	var parsed struct {
 		Providers map[string]struct {
@@ -272,12 +300,9 @@ func (s *Store) indexFor(ctx context.Context) (*indexCache, error) {
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		s.logger.Warn().Err(err).Msg("model catalog index invalid")
-		if idx != nil {
-			return idx, nil
-		}
-		return nil, err
+		return
 	}
-	fresh := &indexCache{FetchedAt: time.Now().UTC(), Hashes: make(map[string]string, len(parsed.Providers))}
+	fresh := &indexCache{Hashes: make(map[string]string, len(parsed.Providers))}
 	for id, entry := range parsed.Providers {
 		fresh.Hashes[id] = entry.Hash
 	}
@@ -291,7 +316,6 @@ func (s *Store) indexFor(ctx context.Context) (*indexCache, error) {
 	s.mu.Lock()
 	s.index = fresh
 	s.mu.Unlock()
-	return fresh, nil
 }
 
 // currentIndex answers the cached index, loading index.json from disk on
@@ -327,22 +351,6 @@ func (s *Store) docUpToDate(id, want string) bool {
 	}
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])[:16] == want
-}
-
-// Due reports whether a refresh pass may start now, stamping the
-// attempt so the next one waits a full refreshInterval. A nil store is
-// never due.
-func (s *Store) Due() bool {
-	if s == nil {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.lastAttempt.IsZero() && time.Since(s.lastAttempt) < refreshInterval {
-		return false
-	}
-	s.lastAttempt = time.Now()
-	return true
 }
 
 func (s *Store) docPath(id string) string {

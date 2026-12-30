@@ -1,8 +1,8 @@
 package modelcatalog
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -51,30 +51,6 @@ func docWithContext(id string, context, output int) string {
 	return fmt.Sprintf(`{"id":%q,"models":{"m":{"type":"chat","limit":{"context":%d,"output":%d}}}}`, id, context, output)
 }
 
-// ageIndex rewrites <dir>/index.json's fetchedAt into the past, so the
-// next store (a later process) refreshes the index instead of reusing
-// it.
-func ageIndex(t *testing.T, dir string, age time.Duration) {
-	t.Helper()
-	path := filepath.Join(dir, "index.json")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read index.json: %v", err)
-	}
-	var idx indexCache
-	if err := json.Unmarshal(raw, &idx); err != nil {
-		t.Fatalf("parse index.json: %v", err)
-	}
-	idx.FetchedAt = time.Now().Add(-age)
-	body, err := json.Marshal(idx)
-	if err != nil {
-		t.Fatalf("marshal index.json: %v", err)
-	}
-	if err := os.WriteFile(path, body, cacheFileMode); err != nil {
-		t.Fatalf("write index.json: %v", err)
-	}
-}
-
 func TestBuildURLMapReducesEveryEndpointURL(t *testing.T) {
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: apiFixture})
 	m, err := buildURLMap(t.Context(), server.Client())
@@ -94,30 +70,22 @@ func TestBuildURLMapReducesEveryEndpointURL(t *testing.T) {
 	}
 }
 
-func TestEnsureFetchesMapIndexAndDocumentsOnce(t *testing.T) {
+func TestRefreshFetchesMapAndIndex(t *testing.T) {
 	const base = "https://provider.example/v1"
-	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
-		API:  apiFor(base, "a"),
-		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
-	})
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: apiFor(base, "a")})
 	// Fresh directory: the store creates it, so its mode is the store's.
 	dir := filepath.Join(t.TempDir(), "model-catalog")
 	store := NewStore(dir, server.Client(), zerolog.Nop())
-	if err := store.Ensure(t.Context(), base); err != nil {
-		t.Fatalf("Ensure: %v", err)
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
 	}
-	if server.APIHits() != 1 || server.IndexHits() != 1 || server.DocHits("a") != 1 {
-		t.Errorf("hits = (api %d, index %d, doc a %d), want (1, 1, 1)",
-			server.APIHits(), server.IndexHits(), server.DocHits("a"))
-	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (Limits{Context: 1000, Output: 100}) {
-		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true)", got, ok)
+	if server.APIHits() != 1 || server.IndexHits() != 1 {
+		t.Errorf("hits = (api %d, index %d), want (1, 1)", server.APIHits(), server.IndexHits())
 	}
 	for name, want := range map[string]fs.FileMode{
 		".":          0o700,
 		"urls.json":  cacheFileMode,
 		"index.json": cacheFileMode,
-		"a.json":     cacheFileMode,
 	} {
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
@@ -128,101 +96,185 @@ func TestEnsureFetchesMapIndexAndDocumentsOnce(t *testing.T) {
 		}
 	}
 
-	if err := store.Ensure(t.Context(), base); err != nil {
-		t.Fatalf("second Ensure: %v", err)
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("second Refresh: %v", err)
 	}
-	if server.APIHits() != 1 || server.IndexHits() != 1 || server.DocHits("a") != 1 {
-		t.Errorf("hits after second Ensure = (api %d, index %d, doc a %d), want unchanged (1, 1, 1)",
-			server.APIHits(), server.IndexHits(), server.DocHits("a"))
+	if server.APIHits() != 2 || server.IndexHits() != 2 {
+		t.Errorf("hits after second Refresh = (api %d, index %d), want (2, 2): every pass refetches both",
+			server.APIHits(), server.IndexHits())
+	}
+	if got := store.Claimants(base); !slices.Equal(got, []string{"a"}) {
+		t.Errorf("Claimants = %v, want [a]", got)
 	}
 }
 
-func TestEnsureRefetchesDocumentOnHashChange(t *testing.T) {
+func TestEnsureFetchesMissingAndChangedDocuments(t *testing.T) {
 	const base = "https://provider.example/v1"
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
 		API:  apiFor(base, "a"),
 		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
 	})
 	dir := t.TempDir()
-	if err := NewStore(dir, server.Client(), zerolog.Nop()).Ensure(t.Context(), base); err != nil {
-		t.Fatalf("first Ensure: %v", err)
+	store := NewStore(dir, server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if err := store.Ensure(t.Context(), base); err != nil {
+		t.Fatalf("Ensure: %v", err)
 	}
 	if server.DocHits("a") != 1 {
 		t.Fatalf("DocHits after first Ensure = %d, want 1", server.DocHits("a"))
 	}
+	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (Limits{Context: 1000, Output: 100}) {
+		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true)", got, ok)
+	}
+	if info, err := os.Stat(filepath.Join(dir, "a.json")); err != nil {
+		t.Fatalf("stat a.json: %v", err)
+	} else if got := info.Mode().Perm(); got != cacheFileMode {
+		t.Errorf("a.json mode = %o, want %o", got, cacheFileMode)
+	}
 
-	// A day later the stale index refreshes; an unchanged hash skips
-	// the document download.
-	ageIndex(t, dir, 48*time.Hour)
-	store := NewStore(dir, server.Client(), zerolog.Nop())
+	// An unchanged hash skips the document download.
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("second Refresh: %v", err)
+	}
 	if err := store.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("unchanged Ensure: %v", err)
 	}
-	if server.IndexHits() != 2 || server.DocHits("a") != 1 {
-		t.Errorf("hits after unchanged index refresh = (index %d, doc a %d), want (2, 1)",
-			server.IndexHits(), server.DocHits("a"))
+	if server.DocHits("a") != 1 {
+		t.Errorf("DocHits after unchanged Ensure = %d, want 1", server.DocHits("a"))
 	}
 
 	// The document changes upstream: the refreshed index carries a new
 	// hash and that one document downloads again.
 	server.SetDoc("a", docWithContext("a", 2000, 100))
-	ageIndex(t, dir, 48*time.Hour)
-	store = NewStore(dir, server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("third Refresh: %v", err)
+	}
 	if err := store.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("changed Ensure: %v", err)
 	}
-	if server.IndexHits() != 3 || server.DocHits("a") != 2 {
-		t.Errorf("hits after hash change = (index %d, doc a %d), want (3, 2)",
-			server.IndexHits(), server.DocHits("a"))
+	if server.DocHits("a") != 2 {
+		t.Errorf("DocHits after hash change = %d, want 2", server.DocHits("a"))
 	}
 	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 2000 {
 		t.Errorf("Limits(m) = (%+v, %v), want context 2000 after the refetch", got, ok)
 	}
 }
 
-func TestEnsureKeepsStaleMapWhenDownloadFails(t *testing.T) {
+func TestFetchMissingDownloadsOnlyUnstoredDocuments(t *testing.T) {
 	const base = "https://provider.example/v1"
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
-		APIStatus: http.StatusInternalServerError,
-		Docs:      map[string]string{"a": docWithContext("a", 1000, 100)},
+		API:  apiFor(base, "a"),
+		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
 	})
 	dir := t.TempDir()
-	stale := time.Now().Add(-48 * time.Hour).UTC().Truncate(time.Second)
-	seedURLMap(t, dir, stale, map[string][]string{base: {"a"}})
 	store := NewStore(dir, server.Client(), zerolog.Nop())
-
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 	if err := store.Ensure(t.Context(), base); err != nil {
-		t.Fatalf("Ensure with a stale map = %v, want nil (the stale map is kept)", err)
+		t.Fatalf("Ensure: %v", err)
+	}
+	// Upstream changes: a stored document answers as is, whatever the
+	// index says.
+	server.SetDoc("a", docWithContext("a", 2000, 100))
+	if err := store.FetchMissing(t.Context(), base); err != nil {
+		t.Fatalf("FetchMissing with a stored document: %v", err)
 	}
 	if server.DocHits("a") != 1 {
-		t.Errorf("DocHits(a) = %d, want 1 (the kept map still resolves the document)", server.DocHits("a"))
+		t.Errorf("DocHits(a) after FetchMissing = %d, want 1 (the stored document is kept)", server.DocHits("a"))
 	}
-	var onDisk urlMap
-	raw, err := os.ReadFile(filepath.Join(dir, "urls.json"))
-	if err != nil {
-		t.Fatalf("read urls.json: %v", err)
+	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 1000 {
+		t.Errorf("Limits(m) = (%+v, %v), want the stored context 1000", got, ok)
 	}
-	if err := json.Unmarshal(raw, &onDisk); err != nil {
-		t.Fatalf("parse urls.json: %v", err)
+	// A later process finds the document gone: only that one downloads.
+	if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
+		t.Fatal(err)
 	}
-	if !onDisk.FetchedAt.Equal(stale) {
-		t.Errorf("urls.json fetchedAt = %v, want the seeded stale %v unchanged", onDisk.FetchedAt, stale)
+	store = NewStore(dir, server.Client(), zerolog.Nop())
+	if err := store.FetchMissing(t.Context(), base); err != nil {
+		t.Fatalf("FetchMissing with a missing document: %v", err)
+	}
+	if server.DocHits("a") != 2 {
+		t.Errorf("DocHits(a) = %d, want 2 (the missing document downloads)", server.DocHits("a"))
+	}
+	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 2000 {
+		t.Errorf("Limits(m) = (%+v, %v), want context 2000 from the downloaded document", got, ok)
 	}
 }
 
-// A later process meets a failing index: the stale index is kept, the
-// stored document still answers, and nothing is downloaded again.
-func TestEnsureKeepsStaleIndexWhenFetchFails(t *testing.T) {
+// No index at all — the first fetch fails and none is stored — leaves
+// every claimant to download: nothing is known current.
+func TestRefreshWithoutIndexDownloadsEveryClaimant(t *testing.T) {
+	const base = "https://provider.example/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:         apiFor(base, "a", "b"),
+		Docs:        map[string]string{"a": docWithContext("a", 1000, 100), "b": docWithContext("b", 2000, 100)},
+		IndexStatus: http.StatusInternalServerError,
+	})
+	store := NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh with no index = %v, want nil", err)
+	}
+	if err := store.Ensure(t.Context(), base); err != nil {
+		t.Fatalf("Ensure with no index = %v", err)
+	}
+	if server.DocHits("a") != 1 || server.DocHits("b") != 1 {
+		t.Errorf("doc hits = (a %d, b %d), want (1, 1)", server.DocHits("a"), server.DocHits("b"))
+	}
+}
+
+func TestRefreshKeepsStoredMapWhenDownloadFails(t *testing.T) {
 	const base = "https://provider.example/v1"
 	dir := t.TempDir()
 	healthy := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
 		API:  apiFor(base, "a"),
 		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
 	})
-	if err := NewStore(dir, healthy.Client(), zerolog.Nop()).Ensure(t.Context(), base); err != nil {
+	seed := NewStore(dir, healthy.Client(), zerolog.Nop())
+	if err := seed.Refresh(t.Context()); err != nil {
+		t.Fatalf("first Refresh: %v", err)
+	}
+	if err := seed.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("first Ensure: %v", err)
 	}
-	ageIndex(t, dir, 48*time.Hour)
+	sick := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		APIStatus: http.StatusInternalServerError,
+		Docs:      map[string]string{"a": docWithContext("a", 1000, 100)},
+	})
+	store := NewStore(dir, sick.Client(), zerolog.Nop())
+
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh with a failing map = %v, want nil (the stored map is kept)", err)
+	}
+	if err := store.Ensure(t.Context(), base); err != nil {
+		t.Fatalf("Ensure with a kept map = %v, want nil", err)
+	}
+	if sick.IndexHits() != 1 || sick.DocHits("a") != 0 {
+		t.Errorf("hits = (index %d, doc a %d), want (1, 0)", sick.IndexHits(), sick.DocHits("a"))
+	}
+	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (Limits{Context: 1000, Output: 100}) {
+		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true) from the stored document", got, ok)
+	}
+}
+
+// A later process meets a failing index: the stored index is kept, the
+// stored document still answers, and nothing is downloaded again.
+func TestRefreshKeepsStoredIndexWhenFetchFails(t *testing.T) {
+	const base = "https://provider.example/v1"
+	dir := t.TempDir()
+	healthy := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  apiFor(base, "a"),
+		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
+	})
+	seed := NewStore(dir, healthy.Client(), zerolog.Nop())
+	if err := seed.Refresh(t.Context()); err != nil {
+		t.Fatalf("first Refresh: %v", err)
+	}
+	if err := seed.Ensure(t.Context(), base); err != nil {
+		t.Fatalf("first Ensure: %v", err)
+	}
 	sick := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
 		API:         apiFor(base, "a"),
 		Docs:        map[string]string{"a": docWithContext("a", 1000, 100)},
@@ -230,8 +282,11 @@ func TestEnsureKeepsStaleIndexWhenFetchFails(t *testing.T) {
 	})
 	store := NewStore(dir, sick.Client(), zerolog.Nop())
 
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh with a failing index = %v, want nil (the stored index is kept)", err)
+	}
 	if err := store.Ensure(t.Context(), base); err != nil {
-		t.Fatalf("Ensure with a failing index = %v, want nil (the stale index is kept)", err)
+		t.Fatalf("Ensure with a kept index = %v, want nil", err)
 	}
 	if sick.IndexHits() != 1 || sick.DocHits("a") != 0 {
 		t.Errorf("hits = (index %d, doc a %d), want (1, 0)", sick.IndexHits(), sick.DocHits("a"))
@@ -250,10 +305,13 @@ func TestEnsureKeepsStoredDocumentWhenRefetchFails(t *testing.T) {
 		API:  apiFor(base, "a"),
 		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
 	})
-	if err := NewStore(dir, healthy.Client(), zerolog.Nop()).Ensure(t.Context(), base); err != nil {
+	seed := NewStore(dir, healthy.Client(), zerolog.Nop())
+	if err := seed.Refresh(t.Context()); err != nil {
+		t.Fatalf("first Refresh: %v", err)
+	}
+	if err := seed.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("first Ensure: %v", err)
 	}
-	ageIndex(t, dir, 48*time.Hour)
 	// Upstream changed the document, but serving it fails.
 	sick := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
 		API:       apiFor(base, "a"),
@@ -261,6 +319,9 @@ func TestEnsureKeepsStoredDocumentWhenRefetchFails(t *testing.T) {
 		DocStatus: map[string]int{"a": http.StatusInternalServerError},
 	})
 	store := NewStore(dir, sick.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("second Refresh: %v", err)
+	}
 
 	if err := store.Ensure(t.Context(), base); err == nil {
 		t.Fatal("Ensure with a failing document = nil, want an error")
@@ -270,13 +331,13 @@ func TestEnsureKeepsStoredDocumentWhenRefetchFails(t *testing.T) {
 	}
 }
 
-func TestEnsureWithoutMapFailsWhenDownloadFails(t *testing.T) {
+func TestRefreshFailsWhenNoMapCanBeBuilt(t *testing.T) {
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{APIStatus: http.StatusInternalServerError})
 	dir := t.TempDir()
 	store := NewStore(dir, server.Client(), zerolog.Nop())
 
-	if err := store.Ensure(t.Context(), "https://provider.example/v1"); err == nil {
-		t.Fatal("Ensure with no map and a failing download = nil, want an error")
+	if err := store.Refresh(t.Context()); err == nil {
+		t.Fatal("Refresh with no map and a failing download = nil, want an error")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "urls.json")); !os.IsNotExist(err) {
 		t.Errorf("urls.json after a failed first map fetch: %v, want not-exist", err)
@@ -289,6 +350,9 @@ func TestEnsureSkipsUnsafeProviderIDs(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(dir, server.Client(), zerolog.Nop())
 
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 	if err := store.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
@@ -325,6 +389,9 @@ func TestEnsureUnknownBaseURLFetchesNoDocument(t *testing.T) {
 		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
 	})
 	store := NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 
 	if err := store.Ensure(t.Context(), "https://nowhere.example"); err != nil {
 		t.Fatalf("Ensure(unknown URL) = %v, want nil", err)
@@ -339,9 +406,9 @@ func TestEnsureUnknownBaseURLFetchesNoDocument(t *testing.T) {
 
 // The catalog source is models.dev and nothing else, pinned as a literal
 // rather than through the store's own constant: whatever client the store
-// is given, Ensure requests the fixed endpoints — an unreachable catalog
+// is given, Refresh requests the fixed endpoints — an unreachable catalog
 // on the map download ends the pass, so that URL alone is asked.
-func TestEnsureFetchesModelsDev(t *testing.T) {
+func TestRefreshFetchesModelsDev(t *testing.T) {
 	var reqs []string
 	client := &http.Client{Transport: modelcatalogtest.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		reqs = append(reqs, r.URL.String())
@@ -349,11 +416,74 @@ func TestEnsureFetchesModelsDev(t *testing.T) {
 	})}
 	store := NewStore(t.TempDir(), client, zerolog.Nop())
 
-	if err := store.Ensure(t.Context(), "https://provider.example/v1"); err == nil {
-		t.Fatal("Ensure with an unreachable catalog = nil, want an error")
+	if err := store.Refresh(t.Context()); err == nil {
+		t.Fatal("Refresh with an unreachable catalog = nil, want an error")
 	}
 	if want := []string{"https://models.dev/experimental/v2.0/api.json"}; !slices.Equal(reqs, want) {
 		t.Errorf("requests = %v, want %v", reqs, want)
+	}
+}
+
+// A cancelled fetch is a stopped pass, not a failure: the map, the index
+// and a document request it aborts log nothing. A deadline is a failure
+// and still logs.
+func TestCancelledFetchLogsNothing(t *testing.T) {
+	const base = "https://provider.example/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  apiFor(base, "a"),
+		Docs: map[string]string{"a": docWithContext("a", 1000, 100)},
+	})
+	dir := t.TempDir()
+	seed := NewStore(dir, server.Client(), zerolog.Nop())
+	if err := seed.Refresh(t.Context()); err != nil {
+		t.Fatalf("seed Refresh: %v", err)
+	}
+	healthy := server.Client()
+	var logs bytes.Buffer
+
+	// The stop lands while the map request is in flight: the stored map
+	// and index are kept.
+	mapCtx, stopMap := context.WithCancel(t.Context())
+	defer stopMap()
+	store := NewStore(dir, &http.Client{Transport: modelcatalogtest.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		stopMap()
+		return nil, r.Context().Err()
+	})}, zerolog.New(&logs))
+	if err := store.Refresh(mapCtx); err != nil {
+		t.Errorf("Refresh stopped = %v, want nil (the stored map and index are kept)", err)
+	}
+
+	// The stop lands while the document request is in flight.
+	docCtx, stopDoc := context.WithCancel(t.Context())
+	defer stopDoc()
+	store = NewStore(dir, &http.Client{Transport: modelcatalogtest.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/providers/") {
+			stopDoc()
+			return nil, r.Context().Err()
+		}
+		return healthy.Transport.RoundTrip(r)
+	})}, zerolog.New(&logs))
+	if err := store.Ensure(docCtx, base); !errors.Is(err, context.Canceled) {
+		t.Errorf("Ensure stopped = %v, want context.Canceled", err)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("a stopped pass must log nothing, got:\n%s", logs.String())
+	}
+
+	// A deadline is a failure: the same requests that run out of time log.
+	deadline, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	store = NewStore(dir, modelcatalogtest.HangingClient(), zerolog.New(&logs))
+	if err := store.Ensure(deadline, base); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Ensure past the deadline = %v, want context.DeadlineExceeded", err)
+	}
+	if err := store.Refresh(deadline); err != nil {
+		t.Errorf("Refresh past the deadline = %v, want nil (the stored map is kept)", err)
+	}
+	for _, want := range []string{"model catalog document fetch failed", "model catalog map refresh failed", "model catalog index refresh failed"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("a fetch past its deadline must log %q, got:\n%s", want, logs.String())
+		}
 	}
 }
 
@@ -391,31 +521,4 @@ func (zeroReader) Read(p []byte) (int, error) {
 		p[i] = 'x'
 	}
 	return len(p), nil
-}
-
-func TestDueStampsOncePerInterval(t *testing.T) {
-	store := NewStore(t.TempDir(), offlineClient(t), zerolog.Nop())
-	if !store.Due() {
-		t.Fatal("first Due = false, want true")
-	}
-	if store.Due() {
-		t.Fatal("second Due = true, want false")
-	}
-	store.mu.Lock()
-	store.lastAttempt = time.Now().Add(-refreshInterval)
-	store.mu.Unlock()
-	if !store.Due() {
-		t.Error("Due after refreshInterval = false, want true")
-	}
-}
-
-// seedURLMap writes urls.json with an explicit fetchedAt, simulating a
-// map stored by an earlier process.
-func seedURLMap(t *testing.T, dir string, fetchedAt time.Time, urls map[string][]string) {
-	t.Helper()
-	body, err := json.Marshal(urlMap{FetchedAt: fetchedAt, URLs: urls})
-	if err != nil {
-		t.Fatalf("marshal urls.json: %v", err)
-	}
-	writeDoc(t, dir, "urls.json", string(body))
 }

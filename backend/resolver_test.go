@@ -41,13 +41,14 @@ func resolverDB(t *testing.T, catalog *modelcatalog.Store) (*sql.DB, http.Handle
 	if err != nil {
 		t.Fatalf("backend.New: %v", err)
 	}
+	t.Cleanup(svc.CloseTools)
 	return sqlDB, api, svc
 }
 
 // catalogStore builds a per-provider document store: each base URL gets
 // a provider document listing its models as chat models with the given
-// context windows, served by the fake models.dev catalog and Ensured
-// for every URL.
+// context windows, served by the fake models.dev catalog, refreshed once
+// and Ensured for every URL.
 func catalogStore(t *testing.T, docs map[string]map[string]int) *modelcatalog.Store {
 	t.Helper()
 	bases := make([]string, 0, len(docs))
@@ -83,6 +84,9 @@ func catalogStore(t *testing.T, docs map[string]map[string]int) *modelcatalog.St
 	}
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: string(apiBody), Docs: docBodies})
 	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 	for _, base := range bases {
 		if err := store.Ensure(t.Context(), base); err != nil {
 			t.Fatalf("Ensure(%q): %v", base, err)
@@ -116,6 +120,9 @@ func limitsStore(t *testing.T, base string, limits map[string][2]int) *modelcata
 		Docs: map[string]string{"p": string(docBody)},
 	})
 	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 	if err := store.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("Ensure(%q): %v", base, err)
 	}
@@ -603,19 +610,23 @@ func TestResolveModelOpenAIOmitsOutput(t *testing.T) {
 	}
 }
 
-// A lookup that finds no stored document schedules one background
-// refresh pass, at most once per refreshInterval; the call itself never
-// waits on the catalog and answers zero.
-func TestResolveModelMissSchedulesOneCatalogRefresh(t *testing.T) {
+// A lookup that finds no stored document answers zero and fetches
+// nothing: only the refresh loop touches the catalog.
+func TestResolveModelMissFetchesNoCatalog(t *testing.T) {
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
 		API:  `{"p":{"id":"p","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"https://known.example/v1"}}}}}}`,
 		Docs: map[string]string{"p": `{"id":"p","models":{"m":{"type":"chat","limit":{"context":1000}}}}`},
 	})
 	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 	sqlDB, _, svc := resolverDB(t, store)
-	// A dead local base the map does not know: both the catalog and the
-	// live listing miss without leaving the machine.
+	// A dead local base the map does not know: the catalog and the
+	// live listing both miss without leaving the machine.
 	seedProvider(t, sqlDB, "prov-miss", "http://127.0.0.1:1")
+	waitFor(t, func() bool { return server.APIHits() == 2 && server.IndexHits() == 2 }) // the boot pass
+	svc.CloseTools()
 
 	for range 3 {
 		got, err := svc.ResolveModel(context.Background(), &apitypes.ModelEntry{ID: "m", ProviderID: "prov-miss"})
@@ -626,10 +637,42 @@ func TestResolveModelMissSchedulesOneCatalogRefresh(t *testing.T) {
 			t.Fatalf("window = %d, want 0", got.ContextWindowTokens)
 		}
 	}
-	waitFor(t, func() bool { return server.IndexHits() == 1 })
-	if got := server.IndexHits(); got != 1 {
-		t.Errorf("IndexHits = %d, want 1 (one refresh pass per interval)", got)
+	time.Sleep(50 * time.Millisecond)
+	if server.APIHits() != 2 || server.IndexHits() != 2 || server.DocHits("p") != 0 {
+		t.Errorf("hits after the misses = (api %d, index %d, doc p %d), want (2, 2, 0): a miss fetches nothing",
+			server.APIHits(), server.IndexHits(), server.DocHits("p"))
 	}
+}
+
+// backend.New starts the refresh loop: the boot pass refreshes every
+// provider row's document by hash, so an existing provider is current
+// without a run having missed.
+func TestBootPassRefreshesExistingProviderDocument(t *testing.T) {
+	const base = "https://provider.example/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  `{"a":{"id":"a","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"` + base + `"}}}}}}`,
+		Docs: map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000}}}}`},
+	})
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if err := store.Ensure(t.Context(), base); err != nil { // the document an earlier boot stored
+		t.Fatalf("Ensure: %v", err)
+	}
+	server.SetDoc("a", `{"id":"a","models":{"m":{"type":"chat","limit":{"context":2000}}}}`)
+	sqlDB := testdb.Open(t, true)
+	seedProvider(t, sqlDB, "prov", base)
+
+	_, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", store, backend.OAuthConfig{}, "")
+	if err != nil {
+		t.Fatalf("backend.New: %v", err)
+	}
+	defer svc.CloseTools()
+	waitFor(t, func() bool {
+		got, _ := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m")
+		return got.Context == 2000
+	})
 }
 
 // Anthropic limits: the declared context override never touches the

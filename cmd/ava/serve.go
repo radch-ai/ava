@@ -102,7 +102,8 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 	defer func() { _ = sqlDB.Close() }()
 
 	// The catalog's per-provider documents live under the data
-	// directory; the store fetches nothing at boot.
+	// directory; backend.New starts the refresh loop that fetches them
+	// — one pass at boot, then one every 24 h.
 	// AVA_MODEL_CATALOG_DISABLE=true turns the catalog tier off entirely.
 	var catalog *backend.ModelCatalog
 	if !cfg.ModelCatalogDisabled {

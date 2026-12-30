@@ -271,9 +271,13 @@ func (s *RunService) CancelSubagentToolCalls(subagentID, serverID, toolID string
 	return s.admitter.Registry().CancelSubagentTool(subagentID, serverID, toolID)
 }
 
-// CloseTools tears down the MCP client manager and the audit retention
-// ticker on shutdown.
+// CloseTools tears down the MCP client manager, the audit retention
+// ticker and the catalog refresh loop on shutdown.
 func (s *RunService) CloseTools() {
+	if s.stopCatalog != nil {
+		s.stopCatalog()
+		s.stopCatalog = nil
+	}
 	if s.stopPrune != nil {
 		s.stopPrune()
 		s.stopPrune = nil

@@ -137,10 +137,10 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store,
 		// A models replace is verified per model below, so the connection
 		// check's custom fallback is only the list the row already holds.
 		if changed {
-			// The new connection's catalog documents are fetched best
-			// effort within a short budget before the check; a failed
-			// fetch never blocks it.
-			ensureCatalog(r.Context(), catalog, baseURL)
+			// The new connection's missing catalog documents are fetched
+			// before the check, within the same short wait; a failed or
+			// slow fetch never blocks it.
+			fetchCatalogDocuments(catalog, baseURL)
 			var existing []apitypes.ProviderModel
 			if req.Models == nil {
 				existing = custom

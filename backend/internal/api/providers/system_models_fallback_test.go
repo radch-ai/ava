@@ -25,7 +25,7 @@ import (
 
 // catalogStore builds a per-provider document store: each URL gets its
 // own provider document listing the given ids as chat models, served by
-// the fake models.dev catalog and Ensured for every URL.
+// the fake models.dev catalog, refreshed once and Ensured for every URL.
 func catalogStore(t *testing.T, urls map[string][]string) *modelcatalog.Store {
 	t.Helper()
 	bases := make([]string, 0, len(urls))
@@ -57,6 +57,9 @@ func catalogStore(t *testing.T, urls map[string][]string) *modelcatalog.Store {
 	}
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: string(apiBody), Docs: docs})
 	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 	for _, base := range bases {
 		if err := store.Ensure(t.Context(), base); err != nil {
 			t.Fatalf("Ensure(%q): %v", base, err)
@@ -66,7 +69,9 @@ func catalogStore(t *testing.T, urls map[string][]string) *modelcatalog.Store {
 }
 
 // docStore builds a store holding one provider document for base: the
-// document body states provider id "p" and its own models/limits.
+// document body states provider id "p" and its own models/limits,
+// served by the fake models.dev catalog, refreshed once and Ensured for
+// base.
 func docStore(t *testing.T, base, doc string) *modelcatalog.Store {
 	t.Helper()
 	api := `{"p":{"id":"p","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"` + base + `"}}}}}}`
@@ -75,6 +80,9 @@ func docStore(t *testing.T, base, doc string) *modelcatalog.Store {
 		Docs: map[string]string{"p": doc},
 	})
 	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
+	if err := store.Refresh(t.Context()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 	if err := store.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("Ensure(%q): %v", base, err)
 	}

@@ -8,16 +8,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 )
 
 // urlMap is the persisted URL → provider-ids index: every endpoint
 // base_url the v2 catalog states, mapped to the provider ids claiming
-// it. FetchedAt is the fetch attempt the map was built from, so a stale
-// map refreshes at most once a day.
+// it.
 type urlMap struct {
-	FetchedAt time.Time           `json:"fetchedAt"`
-	URLs      map[string][]string `json:"urls"`
+	URLs map[string][]string `json:"urls"`
 }
 
 // claimants answers the provider ids claiming one configured base URL:
@@ -83,5 +80,5 @@ func buildURLMap(ctx context.Context, client *http.Client) (*urlMap, error) {
 		sort.Strings(ids)
 		urls[key] = ids
 	}
-	return &urlMap{FetchedAt: time.Now().UTC(), URLs: urls}, nil
+	return &urlMap{URLs: urls}, nil
 }
