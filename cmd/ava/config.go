@@ -22,8 +22,8 @@ type config struct {
 	MasterKey  []byte
 	Token      string
 	ToolLimits backend.ToolLimits
-	// ModelCatalogURL is the models.dev snapshot the context-window
-	// catalog refreshes from; empty disables refresh.
+	// ModelCatalogURL is the base URL of models.dev's provider-catalog
+	// endpoints; empty disables the catalog entirely.
 	ModelCatalogURL string
 	// RegistryURL overrides the MCP Registry the catalog service
 	// resolves against; empty takes the official registry.
@@ -54,11 +54,10 @@ type config struct {
 // bindings are the invocation capacity budget: operator-set limits that
 // neither a model nor a server can raise.
 //
-// AVA_MODEL_CATALOG_URL: the models.dev snapshot the context-window
-// catalog refreshes from. Unset takes the upstream default; set but
-// empty disables refresh, leaving the embedded snapshot — the switch
-// has to be expressible, so this read bypasses GetEnv's
-// empty-as-unset rule.
+// AVA_MODEL_CATALOG_URL: the base URL of models.dev's provider-catalog
+// endpoints. Unset takes the upstream default; set but empty disables
+// the catalog entirely — the switch has to be expressible, so this read
+// bypasses GetEnv's empty-as-unset rule.
 //
 // AVA_MCP_REGISTRY_URL: the MCP Registry the plugins catalog resolves
 // listing, detail and install lookups against. Unset (or empty) takes
@@ -105,11 +104,11 @@ func dataDir(logger zerolog.Logger) string {
 	return abs
 }
 
-// defaultModelCatalogURL is the vendored snapshot's upstream.
-const defaultModelCatalogURL = "https://models.dev/api.json"
+// defaultModelCatalogURL is models.dev's provider-catalog base URL.
+const defaultModelCatalogURL = "https://models.dev"
 
 // modelCatalogURL answers the catalog source: unset takes the upstream
-// default, set-but-empty disables refresh.
+// default, set-but-empty disables the catalog entirely.
 func modelCatalogURL() string {
 	if raw, ok := os.LookupEnv("AVA_MODEL_CATALOG_URL"); ok {
 		return raw

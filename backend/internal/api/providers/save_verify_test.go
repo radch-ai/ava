@@ -40,7 +40,7 @@ func TestVerifySaveProbesWithCatalogModelOn404(t *testing.T) {
 	base, requests := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
 
 	if err := verifySave(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses,
-		providerIndex(base+"/v1", "c2", "c1"), nil); err != nil {
+		catalogStore(t, map[string][]string{base + "/v1": {"c2", "c1"}}), nil); err != nil {
 		t.Fatalf("verifySave: %v", err)
 	}
 	sent := posts(*requests)
@@ -129,7 +129,7 @@ func TestResolveModelsReturnsTheLiveError(t *testing.T) {
 
 	base, _ = probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
 	models, source, err = resolveModels(t.Context(), base+"/v1", "", apitypes.ProviderProtocolOpenAIResponses,
-		providerIndex(base+"/v1", "c1"))
+		catalogStore(t, map[string][]string{base + "/v1": {"c1"}}))
 	if listingStatus(err) != http.StatusNotFound {
 		t.Fatalf("listingStatus(err) = %d, want 404 (err %v)", listingStatus(err), err)
 	}

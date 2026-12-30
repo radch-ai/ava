@@ -6,9 +6,16 @@ package providers
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
+
+	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog/modelcatalogtest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
@@ -398,5 +405,94 @@ func TestCreateProviderKeyWriteFailureLeavesNoRow(t *testing.T) {
 	}
 	if providers != 0 || keys != 0 {
 		t.Fatalf("after a failed key write providers=%d keys=%d, want 0/0", providers, keys)
+	}
+}
+
+// Saving a provider fetches its models.dev document before the
+// connection check, so the probe model can come from the document even
+// when the endpoint has no listing route.
+func TestCreateProviderFetchesCatalogBeforeSaving(t *testing.T) {
+	root, _ := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
+	base := root + "/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  `{"a":{"id":"a","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"` + base + `"}}}}}}`,
+		Docs: map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`},
+	})
+	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Catalog","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if server.DocHits("a") != 1 {
+		t.Errorf("DocHits(a) = %d, want 1 (the add path Ensures the document)", server.DocHits("a"))
+	}
+	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (modelcatalog.Limits{Context: 1000, Output: 100}) {
+		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true)", got, ok)
+	}
+}
+
+// A failed catalog fetch never blocks the save: the provider is stored
+// with no document, and its live listing keeps working.
+func TestCreateProviderSavesWhenCatalogFetchFails(t *testing.T) {
+	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	base := root + "/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{APIStatus: http.StatusInternalServerError})
+	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Catalog","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+		t.Error("For after a failed catalog fetch = found, want no document")
+	}
+}
+
+// hangingCatalog is a models.dev that never answers: every request
+// blocks until the client gives up.
+func hangingCatalog(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// shortCatalogBudget shrinks the save path's catalog budget so a hanging
+// models.dev costs the test milliseconds, not seconds.
+func shortCatalogBudget(t *testing.T) {
+	t.Helper()
+	previous := catalogFetchTimeout
+	catalogFetchTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { catalogFetchTimeout = previous })
+}
+
+// A hanging models.dev must not stall the save: the catalog fetch is
+// bounded, the connection check runs, and the provider is stored with
+// no document.
+func TestCreateProviderBoundsCatalogFetch(t *testing.T) {
+	shortCatalogBudget(t)
+	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	base := root + "/v1"
+	store := modelcatalog.NewStore(hangingCatalog(t), t.TempDir(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	start := time.Now()
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Slow catalog","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("save took %s with a hanging catalog, want within the budget", elapsed)
+	}
+	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+		t.Error("For after a hung catalog fetch = found, want no document")
 	}
 }

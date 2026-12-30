@@ -23,7 +23,7 @@ import (
 // probe when a model is known, before anything is written, and answers
 // 201 with the minted uuid id. The row and its sealed key commit in one
 // transaction: a failed key write leaves no provider behind.
-func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store, catalog *modelcatalog.Catalog) api.Handler {
+func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store, catalog *modelcatalog.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		r.Body = http.MaxBytesReader(w, r.Body, maxProviderBodyBytes)
 		var req apitypes.CreateProviderRequest
@@ -47,8 +47,12 @@ func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store,
 
 		// The saved value is the SDK base URL: the one candidate is
 		// normalized for the protocol and verified before saving. A
-		// rejected key or URL writes nothing.
+		// rejected key or URL writes nothing. The catalog documents are
+		// fetched best effort within a short budget first, so the probe
+		// model can come from the stored document; a failed fetch never
+		// blocks the save.
 		baseURL := NormalizeBaseURL(protocol, req.BaseURL)
+		ensureCatalog(r.Context(), catalog, baseURL)
 		if err := verifySave(r.Context(), baseURL, req.APIKey, protocol, catalog, nil); err != nil {
 			return api.WriteError(w, http.StatusBadRequest,
 				"Connection check failed: "+err.Error())

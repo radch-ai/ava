@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/radch-ai/ava/backend/internal/api/providers"
 	mem "github.com/radch-ai/ava/backend/internal/memory"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog/modelcatalogtest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -31,7 +34,7 @@ import (
 // resolverDB boots a fresh backend over its own seeded database and
 // hands back its store, its API handler and its run service; catalog
 // is the resolver's middle tier (the listing is the last).
-func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, http.Handler, *backend.RunService) {
+func resolverDB(t *testing.T, catalog *modelcatalog.Store) (*sql.DB, http.Handler, *backend.RunService) {
 	t.Helper()
 	sqlDB := testdb.Open(t, true)
 	api, _, svc, err := backend.New(sqlDB, zerolog.Nop(), testMasterKey, backend.DefaultToolLimits(), "", catalog, backend.OAuthConfig{}, "")
@@ -39,6 +42,96 @@ func resolverDB(t *testing.T, catalog *modelcatalog.Catalog) (*sql.DB, http.Hand
 		t.Fatalf("backend.New: %v", err)
 	}
 	return sqlDB, api, svc
+}
+
+// catalogStore builds a per-provider document store: each base URL gets
+// a provider document listing its models as chat models with the given
+// context windows, served by the fake models.dev catalog and Ensured
+// for every URL.
+func catalogStore(t *testing.T, docs map[string]map[string]int) *modelcatalog.Store {
+	t.Helper()
+	bases := make([]string, 0, len(docs))
+	for base := range docs {
+		bases = append(bases, base)
+	}
+	slices.Sort(bases)
+	api := map[string]any{}
+	docBodies := map[string]string{}
+	for i, base := range bases {
+		id := fmt.Sprintf("p%d", i)
+		models := map[string]any{}
+		for modelID, context := range docs[base] {
+			model := map[string]any{
+				"type": "chat",
+				"api":  map[string]any{"chat-completions": map[string]any{"base_url": base}},
+			}
+			if context > 0 {
+				model["limit"] = map[string]any{"context": context}
+			}
+			models[modelID] = model
+		}
+		api[id] = map[string]any{"id": id, "models": models}
+		body, err := json.Marshal(map[string]any{"id": id, "models": models})
+		if err != nil {
+			t.Fatalf("marshal document %s: %v", id, err)
+		}
+		docBodies[id] = string(body)
+	}
+	apiBody, err := json.Marshal(api)
+	if err != nil {
+		t.Fatalf("marshal api.json: %v", err)
+	}
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: string(apiBody), Docs: docBodies})
+	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	for _, base := range bases {
+		if err := store.Ensure(t.Context(), base); err != nil {
+			t.Fatalf("Ensure(%q): %v", base, err)
+		}
+	}
+	return store
+}
+
+// limitsStore builds a store holding one provider document for base
+// with the given per-model {context, output} limits.
+func limitsStore(t *testing.T, base string, limits map[string][2]int) *modelcatalog.Store {
+	t.Helper()
+	models := map[string]any{}
+	for modelID, l := range limits {
+		models[modelID] = map[string]any{
+			"type":  "chat",
+			"limit": map[string]any{"context": l[0], "output": l[1]},
+			"api":   map[string]any{"chat-completions": map[string]any{"base_url": base}},
+		}
+	}
+	apiBody, err := json.Marshal(map[string]any{"p": map[string]any{"id": "p", "models": models}})
+	if err != nil {
+		t.Fatalf("marshal api.json: %v", err)
+	}
+	docBody, err := json.Marshal(map[string]any{"id": "p", "models": models})
+	if err != nil {
+		t.Fatalf("marshal document: %v", err)
+	}
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  string(apiBody),
+		Docs: map[string]string{"p": string(docBody)},
+	})
+	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	if err := store.Ensure(t.Context(), base); err != nil {
+		t.Fatalf("Ensure(%q): %v", base, err)
+	}
+	return store
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition not met within 5s")
 }
 
 // listingModel is one entry listingFixture's listing reports: Context
@@ -216,12 +309,11 @@ func TestResolveModelEndpoint(t *testing.T) {
 // answers a model the declaration misses. Listing-stated windows are
 // covered by TestResolveModelLearnsWindowFromListing.
 func TestResolveModelContextWindowChain(t *testing.T) {
-	catalog := modelcatalog.NewFromMap(map[string]int{
-		"glm-4.7":      500000,
-		"catalog/only": 32000,
+	base := listingFixture(t, "openai-responses")
+	catalog := catalogStore(t, map[string]map[string]int{
+		base: {"glm-4.7": 500000, "catalog/only": 32000},
 	})
 	_, api, svc := resolverDB(t, catalog)
-	base := listingFixture(t, "openai-responses")
 	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 	resolve := func(model string) int {
 		t.Helper()
@@ -240,8 +332,10 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 	if got := resolve("catalog/only"); got != 32000 {
 		t.Errorf("catalog window = %d, want 32000", got)
 	}
-	if got := resolve("bare/only"); got != 32000 {
-		t.Errorf("catalog suffix window = %d, want 32000", got)
+	// The suffix index is gone: a bare id the listing does not state
+	// and the document does not name is unknown.
+	if got := resolve("bare/only"); got != 0 {
+		t.Errorf("bare/only window = %d, want 0 (no suffix guess, the listing states nothing)", got)
 	}
 
 	// A zero declared window is not a declaration: the catalog answers.
@@ -257,13 +351,13 @@ func TestResolveModelContextWindowChain(t *testing.T) {
 // cannot be reached, or states only an input cap, is simply one more
 // tier that knows nothing.
 func TestResolveModelLearnsWindowFromListing(t *testing.T) {
-	catalog := modelcatalog.NewFromMap(map[string]int{"shared/id": 32000})
-	sqlDB, api, svc := resolverDB(t, catalog)
 	base := listingFixture(t, "openai-responses",
 		listingModel{ID: "live/model", Context: 96000},
 		listingModel{ID: "shared/id", Context: 64000},
 		listingModel{ID: "input-only"},
 	)
+	catalog := catalogStore(t, map[string]map[string]int{base: {"shared/id": 32000}})
+	sqlDB, api, svc := resolverDB(t, catalog)
 	id := saveProvider(t, api, base, "openai-responses", "sk-test")
 
 	window := func(model string) int {
@@ -429,18 +523,12 @@ func TestResolveModelKeylessProviderResolves(t *testing.T) {
 // Anthropic limits: the catalog's context and output answer without a
 // listing fetch, and the protocol rides the result.
 func TestResolveModelAnthropicCatalogLimits(t *testing.T) {
-	snapshot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"p":{"models":{"claude-x":{"limit":{"context":200000,"output":64000}}}}}`))
-	}))
-	t.Cleanup(snapshot.Close)
-	catalog, err := modelcatalog.Load(snapshot.URL, "", zerolog.Nop())
-	if err != nil {
-		t.Fatalf("catalog Load: %v", err)
-	}
+	const base = "http://127.0.0.1:1/v1"
+	catalog := limitsStore(t, base, map[string][2]int{"claude-x": {200000, 64000}})
 	sqlDB, _, svc := resolverDB(t, catalog)
-	// Unreachable on purpose: the catalog must answer before any fetch.
+	// Unreachable on purpose: the document must answer before any fetch.
 	// A dead base URL must be stored without a probe: direct insert.
-	seedProvider(t, sqlDB, "prov-3", "http://127.0.0.1:1/v1")
+	seedProvider(t, sqlDB, "prov-3", base)
 	seedProviderProtocol(t, sqlDB, "prov-3", "anthropic")
 
 	got, err := svc.ResolveModel(context.Background(),
@@ -497,16 +585,10 @@ func TestResolveModelAnthropicMissingOutput(t *testing.T) {
 
 // OpenAI never carries an output cap, even when the catalog states one.
 func TestResolveModelOpenAIOmitsOutput(t *testing.T) {
-	snapshot := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"p":{"models":{"openai/gpt-4o":{"limit":{"context":128000,"output":16384}}}}}`))
-	}))
-	t.Cleanup(snapshot.Close)
-	catalog, err := modelcatalog.Load(snapshot.URL, "", zerolog.Nop())
-	if err != nil {
-		t.Fatalf("catalog Load: %v", err)
-	}
+	const base = "http://127.0.0.1:1/v1"
+	catalog := limitsStore(t, base, map[string][2]int{"openai/gpt-4o": {128000, 16384}})
 	sqlDB, _, svc := resolverDB(t, catalog)
-	seedProvider(t, sqlDB, "prov-6", "http://127.0.0.1:1/v1")
+	seedProvider(t, sqlDB, "prov-6", base)
 
 	got, err := svc.ResolveModel(context.Background(),
 		&apitypes.ModelEntry{ID: "openai/gpt-4o", ProviderID: "prov-6"})
@@ -518,6 +600,35 @@ func TestResolveModelOpenAIOmitsOutput(t *testing.T) {
 	}
 	if got.MaxOutputTokens != 0 {
 		t.Errorf("output = %d, want 0 (OpenAI leaves max_output_tokens unset)", got.MaxOutputTokens)
+	}
+}
+
+// A lookup that finds no stored document schedules one background
+// refresh pass, at most once per refreshInterval; the call itself never
+// waits on the catalog and answers zero.
+func TestResolveModelMissSchedulesOneCatalogRefresh(t *testing.T) {
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  `{"p":{"id":"p","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"https://known.example/v1"}}}}}}`,
+		Docs: map[string]string{"p": `{"id":"p","models":{"m":{"type":"chat","limit":{"context":1000}}}}`},
+	})
+	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	sqlDB, _, svc := resolverDB(t, store)
+	// A dead local base the map does not know: both the catalog and the
+	// live listing miss without leaving the machine.
+	seedProvider(t, sqlDB, "prov-miss", "http://127.0.0.1:1")
+
+	for range 3 {
+		got, err := svc.ResolveModel(context.Background(), &apitypes.ModelEntry{ID: "m", ProviderID: "prov-miss"})
+		if err != nil {
+			t.Fatalf("ResolveModel: %v", err)
+		}
+		if got.ContextWindowTokens != 0 {
+			t.Fatalf("window = %d, want 0", got.ContextWindowTokens)
+		}
+	}
+	waitFor(t, func() bool { return server.IndexHits() == 1 })
+	if got := server.IndexHits(); got != 1 {
+		t.Errorf("IndexHits = %d, want 1 (one refresh pass per interval)", got)
 	}
 }
 

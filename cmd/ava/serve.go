@@ -101,16 +101,12 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 	// exits only after the defers have unwound.
 	defer func() { _ = sqlDB.Close() }()
 
-	// The catalog's cache lives beside the database: the directory is
-	// the one this process owns and already exists for a file-backed
-	// store. An in-memory database has no such directory.
-	catalogCache := ""
-	if cfg.DBPath != ":memory:" {
-		catalogCache = filepath.Join(filepath.Dir(cfg.DBPath), "model-catalog.json")
-	}
-	catalog, err := backend.LoadModelCatalog(cfg.ModelCatalogURL, catalogCache, logger)
-	if err != nil {
-		return fmt.Errorf("model catalog load: %w", err)
+	// The catalog's per-provider documents live under the data
+	// directory; the store fetches nothing at boot. An empty
+	// AVA_MODEL_CATALOG_URL disables the catalog entirely.
+	var catalog *backend.ModelCatalog
+	if cfg.ModelCatalogURL != "" {
+		catalog = backend.NewModelCatalog(cfg.ModelCatalogURL, filepath.Join(cfg.DataDir, "model-catalog"), logger)
 	}
 
 	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth, cfg.DataDir)

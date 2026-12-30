@@ -33,9 +33,9 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-// The catalog source has three states: unset takes the upstream
-// default, a value overrides it, and an explicit empty value disables
-// refresh — the kill switch GetEnv could not express.
+// The catalog source has three states: unset takes the upstream base
+// URL, a value overrides it, and an explicit empty value disables the
+// catalog entirely — the kill switch GetEnv could not express.
 func TestModelCatalogURL(t *testing.T) {
 	master := bytes.Repeat([]byte{0x42}, 32)
 	t.Setenv("AVA_DB", "/tmp/some-ava.db")
@@ -48,9 +48,9 @@ func TestModelCatalogURL(t *testing.T) {
 		value string
 		want  string
 	}{
-		{name: "unset takes the upstream default", set: false, want: defaultModelCatalogURL},
-		{name: "override", set: true, value: "http://catalog.internal/api.json", want: "http://catalog.internal/api.json"},
-		{name: "explicit empty disables refresh", set: true, value: "", want: ""},
+		{name: "unset takes the upstream default", set: false, want: "https://models.dev"},
+		{name: "override", set: true, value: "http://catalog.internal", want: "http://catalog.internal"},
+		{name: "explicit empty disables the catalog", set: true, value: "", want: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

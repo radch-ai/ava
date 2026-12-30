@@ -15,11 +15,11 @@ import (
 )
 
 // GetProviderModels answers the provider's system model ids and where
-// they came from: the live list, keyed or keyless, or the models.dev
-// catalog matched by base URL when the listing was empty or absent —
-// none when nothing is known or the endpoint rejects us. Custom ids
-// are not repeated. Unknown id is a 404.
-func GetProviderModels(queries *db.Queries, vaultStore *vault.Store, catalog *modelcatalog.Catalog) api.Handler {
+// they came from: the live list, keyed or keyless, or the provider's
+// stored models.dev document matched by base URL when the listing was
+// empty or absent — none when nothing is known or the endpoint rejects
+// us. Custom ids are not repeated. Unknown id is a 404.
+func GetProviderModels(queries *db.Queries, vaultStore *vault.Store, catalog *modelcatalog.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 

@@ -17,6 +17,7 @@ import (
 
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
@@ -25,14 +26,21 @@ import (
 // routes the UI's provider pages call, mount-relative and without auth.
 func providerAPI(t *testing.T, sqlDB *sql.DB) http.Handler {
 	t.Helper()
+	return providerAPIWithCatalog(t, sqlDB, nil)
+}
+
+// providerAPIWithCatalog is providerAPI with the given per-provider
+// document store wired into the routes that read or refresh the catalog.
+func providerAPIWithCatalog(t *testing.T, sqlDB *sql.DB, catalog *modelcatalog.Store) http.Handler {
+	t.Helper()
 	queries, vaultStore := db.New(sqlDB), newTestStore(t, sqlDB)
 	mux := http.NewServeMux()
 	mux.Handle("GET /providers", api.Log(zerolog.Nop(), GetProviders(queries, vaultStore)))
-	mux.Handle("GET /providers/{id}/models", api.Log(zerolog.Nop(), GetProviderModels(queries, vaultStore, nil)))
-	mux.Handle("GET /models", api.Log(zerolog.Nop(), GetModels(queries, vaultStore, nil)))
-	mux.Handle("POST /providers", api.Log(zerolog.Nop(), CreateProvider(queries, sqlDB, vaultStore, nil)))
-	mux.Handle("PATCH /providers/{id}", api.Log(zerolog.Nop(), UpdateProvider(queries, sqlDB, vaultStore, nil)))
-	mux.Handle("DELETE /providers/{id}", api.Log(zerolog.Nop(), DeleteProvider(queries, vaultStore)))
+	mux.Handle("GET /providers/{id}/models", api.Log(zerolog.Nop(), GetProviderModels(queries, vaultStore, catalog)))
+	mux.Handle("GET /models", api.Log(zerolog.Nop(), GetModels(queries, vaultStore, catalog)))
+	mux.Handle("POST /providers", api.Log(zerolog.Nop(), CreateProvider(queries, sqlDB, vaultStore, catalog)))
+	mux.Handle("PATCH /providers/{id}", api.Log(zerolog.Nop(), UpdateProvider(queries, sqlDB, vaultStore, catalog)))
+	mux.Handle("DELETE /providers/{id}", api.Log(zerolog.Nop(), DeleteProvider(queries, vaultStore, catalog)))
 	return mux
 }
 
@@ -41,6 +49,14 @@ func do(t *testing.T, sqlDB *sql.DB, method, target, body string) *httptest.Resp
 	t.Helper()
 	rec := httptest.NewRecorder()
 	providerAPI(t, sqlDB).ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
+	return rec
+}
+
+// doWithCatalog runs one route with a per-provider document store wired in.
+func doWithCatalog(t *testing.T, sqlDB *sql.DB, catalog *modelcatalog.Store, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	providerAPIWithCatalog(t, sqlDB, catalog).ServeHTTP(rec, httptest.NewRequest(method, target, strings.NewReader(body)))
 	return rec
 }
 

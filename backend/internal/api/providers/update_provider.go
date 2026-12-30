@@ -23,7 +23,7 @@ import (
 // baseUrl, apiKey, and the wholesale models replace. Every check
 // (shape, ownership, connection and each custom model, with one prompt
 // probe) runs before any write, so a rejected patch changes nothing.
-func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store, catalog *modelcatalog.Catalog) api.Handler {
+func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store, catalog *modelcatalog.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 		r.Body = http.MaxBytesReader(w, r.Body, maxProviderBodyBytes)
@@ -137,6 +137,10 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store,
 		// A models replace is verified per model below, so the connection
 		// check's custom fallback is only the list the row already holds.
 		if changed {
+			// The new connection's catalog documents are fetched best
+			// effort within a short budget before the check; a failed
+			// fetch never blocks it.
+			ensureCatalog(r.Context(), catalog, baseURL)
 			var existing []apitypes.ProviderModel
 			if req.Models == nil {
 				existing = custom
@@ -205,9 +209,11 @@ func UpdateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store,
 			return fmt.Errorf("commit provider update %q: %w", id, err)
 		}
 		// A moved connection leaves no cached listing under the old
-		// protocol and URL.
+		// protocol and URL, and drops the documents of the old base URL
+		// once no stored row claims them.
 		if baseURL != row.BaseUrl || protocol != apitypes.ProviderProtocol(row.Protocol) {
 			evictModelCache(apitypes.ProviderProtocol(row.Protocol), row.BaseUrl)
+			dropUnclaimed(r.Context(), queries, catalog, row.BaseUrl)
 		}
 
 		provider, err := buildProvider(r.Context(), queries, vaultStore, id)

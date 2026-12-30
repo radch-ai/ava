@@ -38,15 +38,15 @@ import (
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
-// ModelCatalog is the models.dev context-window snapshot the resolver's
-// last tier reads. The binary builds one at boot; nil knows nothing.
-type ModelCatalog = modelcatalog.Catalog
+// ModelCatalog is the per-provider models.dev document store the
+// resolver and the model picker read. The binary builds one at boot;
+// nil disables that tier.
+type ModelCatalog = modelcatalog.Store
 
-// LoadModelCatalog builds the context-window catalog: the embedded
-// snapshot, fetched fresh from url when one is configured and cached at
-// cachePath. Only a broken embedded snapshot fails.
-func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatalog, error) {
-	return modelcatalog.Load(url, cachePath, logger)
+// NewModelCatalog builds the store over dir, reading the catalog
+// endpoints under baseURL. Nothing is fetched or loaded at boot.
+func NewModelCatalog(baseURL, dir string, logger zerolog.Logger) *ModelCatalog {
+	return modelcatalog.NewStore(baseURL, dir, logger)
 }
 
 // New builds the backend's route table over an already-open,
@@ -82,8 +82,8 @@ func LoadModelCatalog(url, cachePath string, logger zerolog.Logger) (*ModelCatal
 // Wire types live in backend/apitypes — the UI's TypeScript types are
 // generated from it (`just typegen`).
 //
-// catalog is the vendored models.dev snapshot the resolver falls back
-// to; nil disables that tier.
+// catalog is the per-provider models.dev document store the resolver
+// reads; nil disables that tier.
 //
 // registryURL overrides the MCP Registry the plugins catalog resolves
 // against; empty takes the official registry.
@@ -313,7 +313,7 @@ func New(sqlDB *sql.DB, logger zerolog.Logger, masterKey []byte, limits ToolLimi
 	mux.Handle("PATCH /providers/{id}",
 		api.Log(logger, providers.UpdateProvider(queries, sqlDB, vaultStore, catalog)))
 	mux.Handle("DELETE /providers/{id}",
-		api.Log(logger, providers.DeleteProvider(queries, vaultStore)))
+		api.Log(logger, providers.DeleteProvider(queries, vaultStore, catalog)))
 
 	// User secrets.
 	mux.Handle("GET /vault", api.Log(logger, vaults.GetVault(vaultStore)))

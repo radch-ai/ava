@@ -476,12 +476,12 @@ func smallestWindow(raws map[string]string) int {
 
 // resolveModels returns a provider's system models, where they came
 // from, and the live listing's error: the live listing (cached briefly,
-// sorted by id) when it served any; otherwise the models.dev catalog
-// matched by base URL when the listing was empty or its route absent
-// (404/405) and the catalog knows the base. A rejected key — 401/403
-// or an error body — or any other failure never falls back. A nil
-// catalog matches nothing.
-func resolveModels(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol, catalog *modelcatalog.Catalog) ([]modelInfo, apitypes.ModelSource, error) {
+// sorted by id) when it served any; otherwise the provider's stored
+// models.dev document matched by base URL when the listing was empty or
+// its route absent (404/405) and a claimant document is stored — its
+// chat models, sorted by id. A rejected key — 401/403 or an error body
+// — or any other failure never falls back. A nil store matches nothing.
+func resolveModels(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol, catalog *modelcatalog.Store) ([]modelInfo, apitypes.ModelSource, error) {
 	models, err := resolvedModels(ctx, baseURL, apiKey, protocol)
 	if len(models) > 0 {
 		return models, apitypes.ModelSourceLive, nil
@@ -491,26 +491,20 @@ func resolveModels(ctx context.Context, baseURL, apiKey string, protocol apitype
 			return nil, apitypes.ModelSourceNone, err
 		}
 	}
-	provider, ok := catalog.Provider(baseURL)
-	if !ok && protocol == apitypes.ProviderProtocolAnthropic {
-		// NormalizeBaseURL strips /v1 from an Anthropic base; the
-		// catalog's anthropic-shaped apis keep it.
-		provider, ok = catalog.Provider(strings.TrimSuffix(baseURL, "/") + "/v1")
-	}
+	ids, ok := catalog.For(baseURL, protocol).ChatModels()
 	if !ok {
 		return nil, apitypes.ModelSourceNone, err
 	}
-	out := make([]modelInfo, len(provider.Models))
-	for i, id := range provider.Models {
+	out := make([]modelInfo, len(ids))
+	for i, id := range ids {
 		out[i] = modelInfo{ID: id}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, apitypes.ModelSourceCatalog, err
 }
 
 // systemModelsWithSource is the read paths' view: the models and where
 // they came from, never the live error.
-func systemModelsWithSource(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol, catalog *modelcatalog.Catalog) ([]modelInfo, apitypes.ModelSource) {
+func systemModelsWithSource(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol, catalog *modelcatalog.Store) ([]modelInfo, apitypes.ModelSource) {
 	models, source, _ := resolveModels(ctx, baseURL, apiKey, protocol, catalog)
 	return models, source
 }

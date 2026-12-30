@@ -1,13 +1,15 @@
 package providers
 
 // Catalog fallback: when a provider's own listing is empty or absent
-// (404/405), the models.dev catalog matched by base URL supplies the
+// (404/405), the provider's stored models.dev document supplies the
 // system models; a rejected key never falls back.
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,13 +19,66 @@ import (
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog/modelcatalogtest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
-func providerIndex(base string, ids ...string) *modelcatalog.Catalog {
-	return modelcatalog.NewFromProviderIndex(map[string]modelcatalog.Provider{
-		"a": {API: base, Models: ids},
+// catalogStore builds a per-provider document store: each URL gets its
+// own provider document listing the given ids as chat models, served by
+// the fake models.dev catalog and Ensured for every URL.
+func catalogStore(t *testing.T, urls map[string][]string) *modelcatalog.Store {
+	t.Helper()
+	bases := make([]string, 0, len(urls))
+	for base := range urls {
+		bases = append(bases, base)
+	}
+	slices.Sort(bases)
+	api := map[string]any{}
+	docs := map[string]string{}
+	for i, base := range bases {
+		id := fmt.Sprintf("p%d", i)
+		models := map[string]any{}
+		for _, modelID := range urls[base] {
+			models[modelID] = map[string]any{
+				"type": "chat",
+				"api":  map[string]any{"chat-completions": map[string]any{"base_url": base}},
+			}
+		}
+		api[id] = map[string]any{"id": id, "models": models}
+		body, err := json.Marshal(map[string]any{"id": id, "models": models})
+		if err != nil {
+			t.Fatalf("marshal document %s: %v", id, err)
+		}
+		docs[id] = string(body)
+	}
+	apiBody, err := json.Marshal(api)
+	if err != nil {
+		t.Fatalf("marshal api.json: %v", err)
+	}
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: string(apiBody), Docs: docs})
+	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	for _, base := range bases {
+		if err := store.Ensure(t.Context(), base); err != nil {
+			t.Fatalf("Ensure(%q): %v", base, err)
+		}
+	}
+	return store
+}
+
+// docStore builds a store holding one provider document for base: the
+// document body states provider id "p" and its own models/limits.
+func docStore(t *testing.T, base, doc string) *modelcatalog.Store {
+	t.Helper()
+	api := `{"p":{"id":"p","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"` + base + `"}}}}}}`
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  api,
+		Docs: map[string]string{"p": doc},
 	})
+	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	if err := store.Ensure(t.Context(), base); err != nil {
+		t.Fatalf("Ensure(%q): %v", base, err)
+	}
+	return store
 }
 
 func TestSystemModelsFallsBackToCatalogOnAbsentRoute(t *testing.T) {
@@ -31,7 +86,7 @@ func TestSystemModelsFallsBackToCatalogOnAbsentRoute(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			base := listingServer(t, status, `{}`)
 			models, source := systemModelsWithSource(t.Context(), base, "",
-				apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c2", "c1"))
+				apitypes.ProviderProtocolOpenAIResponses, catalogStore(t, map[string][]string{base: {"c2", "c1"}}))
 			if source != apitypes.ModelSourceCatalog {
 				t.Fatalf("source = %q, want catalog", source)
 			}
@@ -45,7 +100,7 @@ func TestSystemModelsFallsBackToCatalogOnAbsentRoute(t *testing.T) {
 func TestSystemModelsFallsBackToCatalogOnEmptyList(t *testing.T) {
 	base := listingServer(t, http.StatusOK, `{"data":[]}`)
 	models, source := systemModelsWithSource(t.Context(), base, "",
-		apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c2", "c1"))
+		apitypes.ProviderProtocolOpenAIResponses, catalogStore(t, map[string][]string{base: {"c2", "c1"}}))
 	if source != apitypes.ModelSourceCatalog {
 		t.Fatalf("source = %q, want catalog", source)
 	}
@@ -57,7 +112,7 @@ func TestSystemModelsFallsBackToCatalogOnEmptyList(t *testing.T) {
 func TestSystemModelsPrefersLiveListing(t *testing.T) {
 	base := listingServer(t, http.StatusOK, `{"data":[{"id":"live"}]}`)
 	models, source := systemModelsWithSource(t.Context(), base, "",
-		apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c1"))
+		apitypes.ProviderProtocolOpenAIResponses, catalogStore(t, map[string][]string{base: {"c1"}}))
 	if source != apitypes.ModelSourceLive {
 		t.Fatalf("source = %q, want live", source)
 	}
@@ -81,7 +136,7 @@ func TestSystemModelsNeverFallsBackOnRejection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := listingServer(t, tc.status, tc.body)
 			models, source := systemModelsWithSource(t.Context(), base, "",
-				apitypes.ProviderProtocolOpenAIResponses, providerIndex(base, "c1"))
+				apitypes.ProviderProtocolOpenAIResponses, catalogStore(t, map[string][]string{base: {"c1"}}))
 			if len(models) != 0 || source != apitypes.ModelSourceNone {
 				t.Fatalf("(models=%v, source=%q), want (none, none)", modelIDs(models), source)
 			}
@@ -91,9 +146,7 @@ func TestSystemModelsNeverFallsBackOnRejection(t *testing.T) {
 
 func TestSystemModelsNoneWhenCatalogDoesNotKnowBase(t *testing.T) {
 	base := listingServer(t, http.StatusOK, `{"data":[]}`)
-	catalog := modelcatalog.NewFromProviderIndex(map[string]modelcatalog.Provider{
-		"x": {API: "https://elsewhere.example/v1", Models: []string{"c1"}},
-	})
+	catalog := catalogStore(t, map[string][]string{"https://elsewhere.example/v1": {"c1"}})
 	models, source := systemModelsWithSource(t.Context(), base, "",
 		apitypes.ProviderProtocolOpenAIResponses, catalog)
 	if len(models) != 0 || source != apitypes.ModelSourceNone {
@@ -102,9 +155,9 @@ func TestSystemModelsNoneWhenCatalogDoesNotKnowBase(t *testing.T) {
 }
 
 // An Anthropic base is stored without /v1 (NormalizeBaseURL strips it)
-// while the catalog's anthropic-shaped apis keep it: a miss retries with
-// /v1. A /v1-less api still matches as a prefix, and the OpenAI protocol
-// never gains the retry.
+// while the provider document's messages endpoint keeps it: a miss
+// retries with /v1. A /v1-less endpoint still matches as a prefix, and
+// the OpenAI protocol never gains the retry.
 func TestSystemModelsAnthropicBaseReachesV1CatalogAPI(t *testing.T) {
 	base := listingServer(t, http.StatusNotFound, `{}`)
 	for _, tc := range []struct {
@@ -118,7 +171,8 @@ func TestSystemModelsAnthropicBaseReachesV1CatalogAPI(t *testing.T) {
 		{"openai never gains /v1", apitypes.ProviderProtocolOpenAIResponses, base + "/v1", apitypes.ModelSourceNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			models, source := systemModelsWithSource(t.Context(), base, "", tc.protocol, providerIndex(tc.api, "c1"))
+			catalog := catalogStore(t, map[string][]string{tc.api: {"c1"}})
+			models, source := systemModelsWithSource(t.Context(), base, "", tc.protocol, catalog)
 			wantIDs := []string(nil)
 			if tc.want == apitypes.ModelSourceCatalog {
 				wantIDs = []string{"c1"}
@@ -137,9 +191,9 @@ func TestGetProviderModelsReportsSource(t *testing.T) {
 	base404 += "/v1"
 	baseLive, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"live"}]}`})
 	baseLive += "/v1"
-	catalog := modelcatalog.NewFromProviderIndex(map[string]modelcatalog.Provider{
-		"a": {API: base404, Models: []string{"c2", "c1"}},
-		"b": {API: baseLive, Models: []string{"c9"}},
+	catalog := catalogStore(t, map[string][]string{
+		base404:  {"c2", "c1"},
+		baseLive: {"c9"},
 	})
 
 	mux := http.NewServeMux()
@@ -184,5 +238,36 @@ func TestGetProviderModelsReportsSource(t *testing.T) {
 	if got := modelsOf(t, liveID); got.Source != apitypes.ModelSourceLive ||
 		len(got.SystemModels) != 1 || got.SystemModels[0] != "live" {
 		t.Errorf("live provider response = %+v, want source live and [live]", got)
+	}
+}
+
+func TestResolveWindowReadsTheProviderDocument(t *testing.T) {
+	const base = "https://provider.example/v1"
+	docs := docStore(t, base, `{"id":"p","models":{
+		"m":{"type":"chat","limit":{"context":1000,"output":100}},
+		"doc-only":{"type":"chat","limit":{"context":1000,"output":100}}
+	}}`)
+	declared := []apitypes.ProviderModel{{ID: "m", ContextWindow: 200000}}
+
+	if got, source := ResolveWindow(declared, docs.For(base, apitypes.ProviderProtocolOpenAIResponses), "m"); got != 200000 || source != WindowSourceDeclared {
+		t.Errorf("ResolveWindow(m) = (%d, %q), want (200000, declared)", got, source)
+	}
+	if got, source := ResolveWindow(declared, docs.For(base, apitypes.ProviderProtocolOpenAIResponses), "doc-only"); got != 1000 || source != WindowSourceCatalog {
+		t.Errorf("ResolveWindow(doc-only) = (%d, %q), want (1000, catalog)", got, source)
+	}
+	if got, source := ResolveWindow(declared, docs.For(base, apitypes.ProviderProtocolOpenAIResponses), "unknown"); got != 0 || source != "" {
+		t.Errorf("ResolveWindow(unknown) = (%d, %q), want (0, \"\")", got, source)
+	}
+}
+
+func TestResolveOutputWindowPrefersDocumentOverListing(t *testing.T) {
+	const base = "https://provider.example/v1"
+	docs := docStore(t, base, `{"id":"p","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`)
+
+	if got := ResolveOutputWindow(map[string]int{"m": 500}, docs.For(base, apitypes.ProviderProtocolAnthropic), "m"); got != 100 {
+		t.Errorf("ResolveOutputWindow with document = %d, want 100 (the document outranks the listing)", got)
+	}
+	if got := ResolveOutputWindow(map[string]int{"m": 500}, nil, "m"); got != 500 {
+		t.Errorf("ResolveOutputWindow without document = %d, want the listing's 500", got)
 	}
 }

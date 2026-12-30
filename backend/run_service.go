@@ -1,8 +1,10 @@
 package backend
 
 import (
+	"context"
 	"database/sql"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -32,9 +34,9 @@ type RunService struct {
 	// grants resolves the managed OAuth grants of oauth-mode server
 	// rows; backend.New shares the same store with the MCP routes.
 	grants mcpserver.GrantResolver
-	// catalog is the last tier of context-window resolution: the
-	// vendored models.dev snapshot. nil knows nothing.
-	catalog *modelcatalog.Catalog
+	// catalog is the middle tier of context-window resolution: the
+	// provider's stored models.dev document. nil knows nothing.
+	catalog *modelcatalog.Store
 	// stopPrune ends the audit retention ticker on shutdown.
 	stopPrune func()
 	// supervisor owns every ava-owned child process; the binary closes it
@@ -60,4 +62,32 @@ type RunService struct {
 	// appendCounts counts events appended per agent since the last
 	// retention pass; guarded by persistMu.
 	appendCounts map[string]int
+}
+
+// catalogRefreshTimeout bounds one background catalog refresh pass:
+// the map download, the index and each configured provider's document.
+const catalogRefreshTimeout = 5 * time.Minute
+
+// refreshCatalog schedules the catalog refresh a miss triggers: one
+// background pass, at most once per refreshInterval, that Ensures every
+// provider row's documents. The pass runs in a goroutine and is never
+// waited on.
+func (s *RunService) refreshCatalog() {
+	if s.catalog == nil || !s.catalog.Due() {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), catalogRefreshTimeout)
+		defer cancel()
+		rows, err := s.queries.ListProviders(ctx)
+		if err != nil {
+			s.logger.Warn().Err(err).Msg("model catalog refresh: list providers failed")
+			return
+		}
+		for _, row := range rows {
+			if err := s.catalog.Ensure(ctx, row.BaseUrl); err != nil {
+				s.logger.Warn().Err(err).Str("provider", row.ID).Msg("model catalog refresh failed")
+			}
+		}
+	}()
 }

@@ -15,7 +15,7 @@ import (
 
 // GetModels answers the catalog: one group per stored provider
 // (rows in creation order), entries per ModelGroup's rule.
-func GetModels(queries *db.Queries, vaultStore *vault.Store, catalog *modelcatalog.Catalog) api.Handler {
+func GetModels(queries *db.Queries, vaultStore *vault.Store, catalog *modelcatalog.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		rows, err := queries.ListProviders(r.Context())
 		if err != nil {

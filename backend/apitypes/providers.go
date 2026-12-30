@@ -79,7 +79,8 @@ const (
 	ModelSourceNone ModelSource = "none"
 	// ModelSourceLive is the provider's own live model listing.
 	ModelSourceLive ModelSource = "live"
-	// ModelSourceCatalog is the models.dev catalog matched by base URL.
+	// ModelSourceCatalog is the provider's stored models.dev document
+	// matched by base URL.
 	ModelSourceCatalog ModelSource = "catalog"
 )
 

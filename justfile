@@ -72,11 +72,6 @@ typegen:
     @just require_tool tygo
     tygo generate
 
-# Refresh the embedded models.dev snapshot (id -> {context, output} limits, provider -> api + model ids).
-vendor-model-catalog:
-    @bin=$(command -v jq || command -v jaq) && test -n "$bin" && tmp=$(mktemp) && curl -fsSL https://models.dev/api.json | "$bin" -c '{limits: (reduce to_entries[] as $p ({}; reduce ($p.value.models // {} | to_entries[]) as $m (. ; (.[$m.key] // {"context":0,"output":0}) as $prev | ($m.value.limit.context // 0) as $c | ($m.value.limit.output // 0) as $o | if ($c <= 0 and $o <= 0) then . else .[$m.key] = {"context": (if $c > 0 then (if $prev.context > 0 then ([$prev.context, $c] | min) else $c end) else $prev.context end), "output": (if $o > 0 then (if $prev.output > 0 then ([$prev.output, $o] | min) else $o end) else $prev.output end)} end))), providers: (reduce to_entries[] as $p ({}; ($p.value.api // "") as $a | ($p.value.models // {} | keys) as $ids | if ($a != "" and ($ids | length) > 0) then .[$p.key] = {api: $a, models: $ids} else . end))}' > "$tmp" && mv "$tmp" backend/internal/modelcatalog/catalog.json
-    @wc -c backend/internal/modelcatalog/catalog.json
-
 # Regenerate the committed featured catalog snapshot from the curated
 # manifest (backend/internal/api/catalog/featured.json →
 # featured.snapshot.json) by resolving every reference against the

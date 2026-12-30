@@ -10,11 +10,17 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
@@ -786,5 +792,57 @@ func TestUpdateProviderKeyWriteFailureLeavesRowUnchanged(t *testing.T) {
 	if name != "Fake" || gotBase != base || envelope != oldEnvelope {
 		t.Fatalf("after a failed key write name=%q base=%q envelopeChanged=%v, want the old row",
 			name, gotBase, envelope != oldEnvelope)
+	}
+}
+
+// Moving a provider to another base URL fetches the new base's document
+// and drops the old base's document once no row claims it.
+func TestUpdateProviderDropsDocumentsOfOldBaseURL(t *testing.T) {
+	root1, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	root2, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	base1, base2 := root1+"/v1", root2+"/v1"
+	store, dir := documentCatalog(t,
+		map[string]string{base1: "a", base2: "b"},
+		map[string]int{"a": 1000, "b": 2000})
+	sqlDB := testdb.Open(t, true)
+	api := providerAPIWithCatalog(t, sqlDB, store)
+	id := saveProvider(t, api, base1, "openai-responses", "Moved", "")
+
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPatch, "/providers/"+id, `{"baseUrl":"`+base2+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch baseUrl: %d %s", rec.Code, body(rec))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.json")); !os.IsNotExist(err) {
+		t.Errorf("a.json after moving off base1: %v, want not-exist", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "b.json")); err != nil {
+		t.Errorf("b.json after moving to base2: %v, want present", err)
+	}
+	if got, ok := store.For(base2, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 2000 {
+		t.Errorf("Limits(m) on base2 = (%+v, %v), want context 2000", got, ok)
+	}
+}
+
+// A key-only patch re-verifies the connection, so it meets the same
+// catalog budget: a hanging models.dev changes nothing about the save.
+func TestUpdateProviderBoundsCatalogFetch(t *testing.T) {
+	shortCatalogBudget(t)
+	base := keyedProbe(t).URL()
+	store := modelcatalog.NewStore(hangingCatalog(t), t.TempDir(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+	created := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Fake","baseUrl":"`+base+`","apiKey":"k-1"}`)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", created.Code, body(created))
+	}
+	id := createdID(t, created)
+
+	start := time.Now()
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPatch, "/providers/"+id, `{"apiKey":"k-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("key-only patch: %d %s", rec.Code, body(rec))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("patch took %s with a hanging catalog, want within the budget", elapsed)
 	}
 }
