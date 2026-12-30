@@ -1,6 +1,8 @@
 mod http;
 mod socket;
 
+use super::ConnectionError;
+use super::credentials::Credentials;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -14,13 +16,60 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 
 pub(crate) fn http_client() -> reqwest::Client {
     crate::connection::http::build_client().expect("reqwest client")
+}
+
+#[derive(Default)]
+pub struct MemoryCredentials {
+    entries: Mutex<HashMap<String, String>>,
+    fail_saves: AtomicBool,
+}
+
+impl MemoryCredentials {
+    pub fn entries(&self) -> HashMap<String, String> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    pub fn insert(&self, origin: &str, session: &str) {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(origin.to_owned(), session.to_owned());
+    }
+
+    pub fn fail_saves(&self) {
+        self.fail_saves.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Credentials for MemoryCredentials {
+    fn load(&self, origin: &str) -> Option<String> {
+        self.entries.lock().unwrap().get(origin).cloned()
+    }
+
+    fn save(&self, origin: &str, session: &str) -> Result<(), ConnectionError> {
+        if self.fail_saves.load(Ordering::SeqCst) {
+            return Err(ConnectionError::new(
+                "storage_error",
+                "Could not save the session.",
+            ));
+        }
+        self.insert(origin, session);
+        Ok(())
+    }
+
+    fn delete(&self, origin: &str) {
+        self.entries.lock().unwrap().remove(origin);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

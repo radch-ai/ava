@@ -30,7 +30,6 @@
 
 	let serverOrigin = $state<string | null>(null)
 	let serverLoading = $state(showPicker)
-	let serverError = $state<string | null>(null)
 	let addressOpen = $state(false)
 	let draftAddress = $state('')
 	let addressError = $state<string | null>(null)
@@ -51,14 +50,7 @@
 	async function loadServerOrigin(): Promise<void> {
 		serverLoading = true
 		try {
-			serverOrigin = await getServerOrigin()
-			serverError = null
-		} catch (e) {
-			serverOrigin = null
-			serverError =
-				e instanceof Error
-					? e.message
-					: 'Could not read the saved server address.'
+			serverOrigin = await getServerOrigin().catch(() => null)
 		} finally {
 			serverLoading = false
 		}
@@ -112,7 +104,6 @@
 		try {
 			const selection = await saveServerOrigin(draftAddress.trim())
 			serverOrigin = selection.origin
-			serverError = null
 			addressOpen = false
 			if (hadOrigin && selection.changed) {
 				clearModelOverrides()
@@ -199,14 +190,6 @@
 				</DropdownMenu.Content>
 			</DropdownMenu.Portal>
 		</DropdownMenu.Root>
-		{#if serverError}
-			<p
-				role="alert"
-				class="bg-destructive/10 text-destructive max-w-sm rounded-lg p-2 text-center text-xs"
-			>
-				{serverError}
-			</p>
-		{/if}
 	</div>
 
 	<Dialog.Root bind:open={addressOpen}>

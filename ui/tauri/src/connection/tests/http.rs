@@ -1,18 +1,20 @@
-use super::{ExchangeMode, ProbeMode, TestServer};
+use super::{ExchangeMode, MemoryCredentials, ProbeMode, TestServer, http_client};
 use crate::connection::http::ApiRequest;
 use crate::connection::{Connection, ConnectionError};
 use serde_json::json;
+use std::fs;
 use std::sync::Arc;
 use tempfile::tempdir;
 
-fn connection() -> (tempfile::TempDir, Arc<Connection>) {
+fn connection_with(credentials: &Arc<MemoryCredentials>) -> (tempfile::TempDir, Arc<Connection>) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("server-origin");
-    let connection = Arc::new(Connection::open(
-        path,
-        crate::connection::tests::http_client(),
-    ));
+    let connection = Arc::new(Connection::open(path, http_client(), credentials.clone()));
     (dir, connection)
+}
+
+fn connection() -> (tempfile::TempDir, Arc<Connection>) {
+    connection_with(&Arc::new(MemoryCredentials::default()))
 }
 
 fn select(connection: &Connection, origin: &str) {
@@ -278,7 +280,8 @@ async fn switch_invalidates_inflight_get_and_does_not_reuse_old_cookie() {
 async fn switch_during_exchange_rejects_late_cookie() {
     let server_a = TestServer::start("token-a", "session-a").await;
     let server_b = TestServer::start("token-b", "session-b").await;
-    let (_dir, connection) = connection();
+    let credentials = Arc::new(MemoryCredentials::default());
+    let (_dir, connection) = connection_with(&credentials);
     select(&connection, &server_a.origin);
     server_a.set_hold("/api/auth/exchange");
 
@@ -292,6 +295,7 @@ async fn switch_during_exchange_rejects_late_cookie() {
     let result = in_flight.await.unwrap();
     assert_eq!(code(result), "session_changed");
     assert!(server_b.requests().is_empty());
+    assert!(credentials.entries().is_empty());
 
     connection.api_request(exchange("token-b")).await.unwrap();
     let probe = connection.api_request(get("/api/auth/me")).await.unwrap();
@@ -345,4 +349,154 @@ async fn exchange_unreachable_leaves_client_signed_out() {
     );
     let probe = connection.api_request(get("/api/auth/me")).await.unwrap();
     assert_eq!(probe.status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relaunch_resumes_the_stored_session() {
+    let server = TestServer::start("good-token", "session-a").await;
+    let credentials = Arc::new(MemoryCredentials::default());
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("server-origin");
+    {
+        let connection = Arc::new(Connection::open(
+            path.clone(),
+            http_client(),
+            credentials.clone(),
+        ));
+        select(&connection, &server.origin);
+        connection
+            .api_request(exchange("good-token"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        credentials
+            .entries()
+            .get(&server.origin)
+            .map(String::as_str),
+        Some("session-a")
+    );
+
+    let relaunched = Arc::new(Connection::open(path, http_client(), credentials));
+    let response = relaunched.api_request(get("/api/auth/me")).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        server.requests().last().unwrap().cookie.as_deref(),
+        Some("session-a")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_session_deletes_the_stored_credential() {
+    let server = TestServer::start("good-token", "session-a").await;
+    let credentials = Arc::new(MemoryCredentials::default());
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("server-origin");
+    let connection = Arc::new(Connection::open(
+        path.clone(),
+        http_client(),
+        credentials.clone(),
+    ));
+    select(&connection, &server.origin);
+    connection
+        .api_request(exchange("good-token"))
+        .await
+        .unwrap();
+    server.clear_sessions();
+
+    let relaunched = Arc::new(Connection::open(
+        path.clone(),
+        http_client(),
+        credentials.clone(),
+    ));
+    let response = relaunched.api_request(get("/api/auth/me")).await.unwrap();
+    assert_eq!(response.status, 401);
+    assert!(credentials.entries().is_empty());
+
+    let recorded = server.requests().len();
+    let again = Arc::new(Connection::open(path, http_client(), credentials));
+    let response = again.api_request(get("/api/auth/me")).await.unwrap();
+    assert_eq!(response.status, 401);
+    assert_eq!(server.requests().len(), recorded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logout_and_server_switch_delete_the_stored_credential() {
+    let server = TestServer::start("good-token", "session-a").await;
+    let credentials = Arc::new(MemoryCredentials::default());
+    let (_dir, connection) = connection_with(&credentials);
+    select(&connection, &server.origin);
+    connection
+        .api_request(exchange("good-token"))
+        .await
+        .unwrap();
+    connection.api_request(logout()).await.unwrap();
+    assert!(credentials.entries().is_empty());
+
+    connection
+        .api_request(exchange("good-token"))
+        .await
+        .unwrap();
+    select(&connection, "https://other.example");
+    assert!(credentials.entries().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_credential_save_keeps_the_session_for_this_launch() {
+    let server = TestServer::start("good-token", "session-a").await;
+    let credentials = Arc::new(MemoryCredentials::default());
+    credentials.fail_saves();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("server-origin");
+    let connection = Arc::new(Connection::open(
+        path.clone(),
+        http_client(),
+        credentials.clone(),
+    ));
+    select(&connection, &server.origin);
+    connection
+        .api_request(exchange("good-token"))
+        .await
+        .unwrap();
+    let response = connection.api_request(get("/api/auth/me")).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert!(credentials.entries().is_empty());
+
+    let relaunched = Arc::new(Connection::open(path, http_client(), credentials));
+    let response = relaunched.api_request(get("/api/auth/me")).await.unwrap();
+    assert_eq!(response.status, 401);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_stored_for_another_origin_is_not_loaded() {
+    let server = TestServer::start("good-token", "session-a").await;
+    let credentials = Arc::new(MemoryCredentials::default());
+    credentials.insert("https://other.example", "session-b");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("server-origin");
+    fs::write(&path, &server.origin).unwrap();
+    let connection = Arc::new(Connection::open(path, http_client(), credentials.clone()));
+
+    let response = connection.api_request(get("/api/auth/me")).await.unwrap();
+    assert_eq!(response.status, 401);
+    assert!(server.requests().is_empty());
+    assert_eq!(credentials.entries().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_saved_address_counts_as_no_selection() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("server-origin");
+    fs::write(&path, "not a url").unwrap();
+    let connection = Arc::new(Connection::open(
+        path,
+        http_client(),
+        Arc::new(MemoryCredentials::default()),
+    ));
+
+    assert_eq!(connection.server_origin(), None);
+    assert_eq!(
+        code(connection.api_request(get("/api/auth/me")).await),
+        "origin_not_selected"
+    );
 }

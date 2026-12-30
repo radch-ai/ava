@@ -10,7 +10,11 @@ pub fn run() {
         .setup(|app| {
             let config_file = app.path().app_config_dir()?.join("server-origin");
             let http = connection::http::build_client()?;
-            let connection = Arc::new(connection::Connection::open(config_file, http));
+            let connection = Arc::new(connection::Connection::open(
+                config_file,
+                http,
+                connection::credentials::platform(),
+            ));
             app.manage(connection);
             Ok(())
         })

@@ -183,40 +183,16 @@ describe('login server picker', () => {
 		expect(localStorage.getItem('other')).toBe('keep')
 		expect(mocks.submitToken).not.toHaveBeenCalled()
 	})
-	it('recovers from a stored-address read error by saving a new server', async () => {
-		mocks.getServerOrigin.mockRejectedValue(
-			new Error('The saved server address is invalid. Choose a server URL.')
-		)
+	it('shows Not set without an error when the saved address cannot be read', async () => {
+		mocks.getServerOrigin.mockRejectedValue(new Error('bridge unavailable'))
 		renderLogin()
 		await expect
 			.element(
 				page.getByRole('button', { name: /Logging into server: Not set/ })
 			)
 			.toBeVisible()
-		await expect
-			.element(
-				page.getByText(
-					'The saved server address is invalid. Choose a server URL.'
-				)
-			)
-			.toBeVisible()
-		await page
-			.getByRole('button', { name: /Logging into server: Not set/ })
-			.click()
-		await page.getByRole('menuitem', { name: 'Enter server URL…' }).click()
-		await page.getByLabelText('Server URL').fill('http://127.0.0.1:8080')
-		await page.getByRole('button', { name: 'Save' }).click()
-		await expect
-			.element(
-				page.getByRole('button', {
-					name: /Logging into server: http:\/\/127\.0\.0\.1:8080/
-				})
-			)
-			.toBeVisible()
-		expect(
-			page
-				.getByText('The saved server address is invalid. Choose a server URL.')
-				.query()
-		).toBeNull()
+		expect(page.getByRole('alert').query()).toBeNull()
+		await page.getByLabelText('Access token').fill('secret-token')
+		await expect.element(await signInButton()).toBeDisabled()
 	})
 })

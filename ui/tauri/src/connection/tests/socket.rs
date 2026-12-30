@@ -1,4 +1,4 @@
-use super::TestServer;
+use super::{MemoryCredentials, TestServer};
 use crate::connection::Connection;
 use crate::connection::http::ApiRequest;
 use crate::connection::socket::{CloseReason, SocketEvent, connect_first};
@@ -12,14 +12,19 @@ use tempfile::tempdir;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
-fn connection() -> (tempfile::TempDir, Arc<Connection>) {
+fn connection_with(credentials: &Arc<MemoryCredentials>) -> (tempfile::TempDir, Arc<Connection>) {
     let dir = tempdir().unwrap();
     let path = dir.path().join("server-origin");
     let connection = Arc::new(Connection::open(
         path,
         crate::connection::tests::http_client(),
+        credentials.clone(),
     ));
     (dir, connection)
+}
+
+fn connection() -> (tempfile::TempDir, Arc<Connection>) {
+    connection_with(&Arc::new(MemoryCredentials::default()))
 }
 
 fn select(connection: &Connection, origin: &str) {

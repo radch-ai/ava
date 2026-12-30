@@ -1,9 +1,11 @@
+pub(crate) mod credentials;
 pub(crate) mod http;
 mod origin;
 pub(crate) mod socket;
 #[cfg(test)]
 mod tests;
 
+use credentials::Credentials;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
@@ -47,7 +49,7 @@ struct SocketHandle {
 struct ConnectionState {
     origin: Option<ServerOrigin>,
     http: reqwest::Client,
-    load_error: Option<ConnectionError>,
+    credentials: Arc<dyn Credentials>,
     session: Option<String>,
     generation: u64,
     sockets: HashMap<String, SocketHandle>,
@@ -61,6 +63,9 @@ impl ConnectionState {
     }
 
     fn rotate(&mut self) {
+        if let Some(origin) = &self.origin {
+            self.credentials.delete(origin.as_str());
+        }
         self.generation = self.generation.wrapping_add(1);
         self.session = None;
         self.cancel_sockets();
@@ -73,33 +78,27 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn open(config_file: PathBuf, http: reqwest::Client) -> Self {
+    pub fn open(
+        config_file: PathBuf,
+        http: reqwest::Client,
+        credentials: Arc<dyn Credentials>,
+    ) -> Self {
         let mut state = ConnectionState {
             origin: None,
             http,
-            load_error: None,
+            credentials,
             session: None,
             generation: 0,
             sockets: HashMap::new(),
         };
-        match fs::read_to_string(&config_file) {
-            Ok(contents) => match ServerOrigin::parse(&contents) {
-                Ok(origin) => state.origin = Some(origin),
-                Err(_) => {
-                    state.load_error = Some(ConnectionError::new(
-                        "invalid_origin",
-                        "The saved server address is invalid. Choose a server URL.",
-                    ));
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                state.load_error = Some(ConnectionError::new(
-                    "storage_error",
-                    "Could not read the saved server address.",
-                ));
-            }
-        }
+        state.origin = fs::read_to_string(&config_file)
+            .ok()
+            .and_then(|contents| ServerOrigin::parse(&contents).ok());
+        let session = state
+            .origin
+            .as_ref()
+            .and_then(|origin| state.credentials.load(origin.as_str()));
+        state.session = session;
         Self {
             config_file,
             state: Mutex::new(state),
@@ -111,15 +110,12 @@ impl Connection {
         state.cancel_sockets();
     }
 
-    pub fn server_origin(&self) -> Result<Option<String>, ConnectionError> {
+    pub fn server_origin(&self) -> Option<String> {
         let state = self.state.lock().expect("connection state lock");
-        if let Some(error) = &state.load_error {
-            return Err(error.clone());
-        }
-        Ok(state
+        state
             .origin
             .as_ref()
-            .map(|origin| origin.as_str().to_owned()))
+            .map(|origin| origin.as_str().to_owned())
     }
 
     pub fn set_server_origin(&self, address: &str) -> Result<Selection, ConnectionError> {
@@ -136,7 +132,6 @@ impl Connection {
 
         state.rotate();
         state.origin = Some(parsed.clone());
-        state.load_error = None;
         Ok(Selection {
             origin: parsed.as_str().to_owned(),
             changed: true,
@@ -145,9 +140,7 @@ impl Connection {
 }
 
 #[tauri::command]
-pub fn server_origin(
-    connection: TauriState<'_, Arc<Connection>>,
-) -> Result<Option<String>, ConnectionError> {
+pub fn server_origin(connection: TauriState<'_, Arc<Connection>>) -> Option<String> {
     connection.server_origin()
 }
 

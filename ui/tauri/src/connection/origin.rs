@@ -123,7 +123,14 @@ mod tests {
     use super::ServerOrigin;
     use crate::connection::Connection;
     use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
     use tempfile::tempdir;
+
+    fn open_connection(path: PathBuf) -> Connection {
+        let credentials = Arc::new(crate::connection::tests::MemoryCredentials::default());
+        Connection::open(path, crate::connection::tests::http_client(), credentials)
+    }
 
     #[test]
     fn parses_canonical_origin_and_derives_transport_urls() {
@@ -215,8 +222,8 @@ mod tests {
     fn persists_only_the_selected_origin_and_ignores_invalid_edits() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("server-origin");
-        let connection = Connection::open(path.clone(), crate::connection::tests::http_client());
-        assert_eq!(connection.server_origin().unwrap(), None);
+        let connection = open_connection(path.clone());
+        assert_eq!(connection.server_origin(), None);
         let selected = connection
             .set_server_origin("https://ava.example.com:8443/")
             .unwrap();
@@ -228,12 +235,12 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            connection.server_origin().unwrap().as_deref(),
+            connection.server_origin().as_deref(),
             Some("https://ava.example.com:8443")
         );
-        let reopened = Connection::open(path.clone(), crate::connection::tests::http_client());
+        let reopened = open_connection(path.clone());
         assert_eq!(
-            reopened.server_origin().unwrap().as_deref(),
+            reopened.server_origin().as_deref(),
             Some("https://ava.example.com:8443")
         );
         assert_eq!(
@@ -241,10 +248,10 @@ mod tests {
             "https://ava.example.com:8443"
         );
         fs::remove_file(&path).unwrap();
-        let cleared = Connection::open(path, crate::connection::tests::http_client());
-        assert_eq!(cleared.server_origin().unwrap(), None);
+        let cleared = open_connection(path);
+        assert_eq!(cleared.server_origin(), None);
         let nested = dir.path().join("nested/server-origin");
-        Connection::open(nested.clone(), crate::connection::tests::http_client())
+        open_connection(nested.clone())
             .set_server_origin("http://127.0.0.1:8080")
             .unwrap();
         assert_eq!(
@@ -254,30 +261,23 @@ mod tests {
     }
 
     #[test]
-    fn reports_an_invalid_stored_origin_and_allows_replacement() {
+    fn treats_an_invalid_stored_origin_as_no_selection_and_allows_replacement() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("server-origin");
         fs::write(&path, "not a server URL").unwrap();
-        let connection = Connection::open(path.clone(), crate::connection::tests::http_client());
-        assert!(connection.server_origin().is_err());
-        assert_eq!(
-            connection.server_origin().unwrap_err().code,
-            "invalid_origin"
-        );
+        let connection = open_connection(path.clone());
+        assert_eq!(connection.server_origin(), None);
         let selected = connection
             .set_server_origin("http://127.0.0.1:8080")
             .unwrap();
         assert_eq!(selected.origin, "http://127.0.0.1:8080");
         assert!(selected.changed);
         assert_eq!(
-            connection.server_origin().unwrap().as_deref(),
+            connection.server_origin().as_deref(),
             Some("http://127.0.0.1:8080")
         );
         assert_eq!(
-            Connection::open(path, crate::connection::tests::http_client())
-                .server_origin()
-                .unwrap()
-                .as_deref(),
+            open_connection(path).server_origin().as_deref(),
             Some("http://127.0.0.1:8080")
         );
     }

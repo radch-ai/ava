@@ -9,6 +9,8 @@ Reuse one sign-in page. The browser form is unchanged. In Tauri, a bottom-center
 - **Enter server URL…** opens an editor on the same sign-in page. Accept one Ava Server origin: scheme, host, and optional port, with no credentials, path prefix, query, or fragment. Require HTTPS for non-loopback addresses, including LAN and VPN addresses. Save the validated address across app launches and show it in the footer. Saving selects the destination; it does not sign in.
 - **Embedded server · Coming soon** is visible but disabled. It cannot change the destination.
 
+A missing, unreadable, or invalid saved address counts as no selection: the footer shows **Not set**, sign-in waits for a URL, and no error is shown.
+
 Native **Sign in** requires a selected address and sends the token to that server through Rust. There is no separate server-selection page.
 
 ## Browser origin and native transport
@@ -23,12 +25,35 @@ Derive both destinations from the selected address. For `https://ava.example.com
 
 The adapter sends `POST /api/auth/exchange` and `GET /api/auth/me` to the selected origin. The exchange must return an empty `200 OK` and the `ava_session` cookie; the session probe still requires an empty `200 OK`.
 
-Rust keeps the session credential in memory and attaches it to API requests and the WebSocket handshake without exposing it to the WebView. Reloading the UI can restore the session through the probe; relaunching the app requires sign-in again. Do not persist the sign-in token or session credential.
+Rust keeps the session credential in the OS keychain for the selected origin and attaches it to API requests and the WebSocket handshake without exposing it to the WebView. The stored credential is the `ava_session` cookie value. Relaunching the app resumes the session; a rejected session discards the stored credential and returns to sign-in. Never persist the sign-in token.
 
-One connection context owns the destination and session for both transports. Never forward credentials to a different server, including on redirects. On server switch, discard the old credential, cancel or invalidate old requests, close old sockets, and clear server-specific UI state. On logout, revoke the server session, discard the in-memory credential, and close associated sockets. Return to the same sign-in page without automatically reconnecting.
+The server does not expire sessions today, so a saved session lasts until sign-out or server-side revocation.
+
+One connection context owns the destination and session for both transports. Never forward credentials to a different server, including on redirects. On server switch, delete the stored credential, cancel or invalidate old requests, close old sockets, and clear server-specific UI state. On logout, revoke the server session, delete the stored credential, and close associated sockets. Return to the same sign-in page without automatically reconnecting.
+
+## Credential store
+
+One shared credential store adapter backs every platform: depend on `keyring-core` directly and add one store crate per target under `[target.'cfg(...)'.dependencies]` in `ui/tauri/Cargo.toml`. Never use the `keyring` umbrella crate or its `v1`/`cli` features: `v1` rejects iOS and Android at compile time, and `cli`'s `use_native_store` falls back to the non-secure sample store on iOS. Target-gated dependencies keep non-matching stores out of builds and packages for other operating systems.
+
+| Target | Store crate | Feature |
+|---|---|---|
+| macOS | `apple-native-keyring-store` | `keychain` |
+| iOS | `apple-native-keyring-store` | `protected` |
+| Android | `android-native-keyring-store` | — |
+| Windows | `windows-native-keyring-store` | — |
+| Linux | `zbus-secret-service-keyring-store` | `crypto-rust` |
+
+The store is created once at startup and wrapped by the `Credentials` trait object (`load`, `save`, `delete`), keyed by service `ai.radch.ava` and the selected origin. When the store cannot be created or a write fails, sign-in still succeeds for the current launch and the session is not persisted. Adding a target follows `docs/dev/credential-store.md`.
+
+Platform notes:
+
+- macOS uses the legacy keychain store. The protected data store on macOS needs sandboxing and a provisioning profile.
+- iOS has only the protected data store. `Store::new()` selects the local store (no iCloud sync). Items live in the app's access group; full features need a provisioning profile; the default access policy is accessible while the device is unlocked.
+- Android encrypts a SharedPreferences file with an Android Keystore key and needs an application context (`Store::new_with_context`, or an initialized `ndk-context`).
+- Linux talks to the Secret Service over D-Bus, so a running GNOME Keyring or KWallet is required.
 
 ## Acceptance before iOS
 
 1. **Tauri dev:** Save and change the server address, reject an invalid address without changing the selection, and confirm **Embedded server** is disabled. Sign in to the selected Ava Server, verify `GET /api/auth/me`, and stream a reply over the native WebSocket. An invalid token, an HTML fallback, or an unreachable server must leave the user signed out.
-2. **Packaged Mac app, Vite stopped:** Open to sign-in when disconnected and remember the selected address after relaunch. Sign in, stream a reply, load Activity, save a settings change, reload a nested route, and sign out.
+2. **Packaged Mac app, Vite stopped:** Relaunch resumes the saved session without sign-in. A rejected session returns to sign-in with the address still selected. Stream a reply, load Activity, save a settings change, reload a nested route, and sign out. After sign-out, relaunch shows sign-in with the address selected.
 3. **Browser:** Sign-in and session restore still work. No server picker appears.

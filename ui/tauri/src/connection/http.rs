@@ -210,9 +210,6 @@ async fn send(builder: reqwest::RequestBuilder) -> Result<RawResponse, Connectio
 impl Connection {
     fn snapshot(&self) -> Result<Snapshot, ConnectionError> {
         let state = self.state.lock().expect("connection state lock");
-        if let Some(error) = &state.load_error {
-            return Err(error.clone());
-        }
         let origin = state.origin.clone().ok_or_else(|| {
             ConnectionError::new("origin_not_selected", "Select an Ava Server first.")
         })?;
@@ -284,9 +281,6 @@ impl Connection {
     async fn exchange(&self, build: BuiltRequest<'_>) -> Result<ApiResponse, ConnectionError> {
         let (origin, http, generation) = {
             let mut state = self.state.lock().expect("connection state lock");
-            if let Some(error) = &state.load_error {
-                return Err(error.clone());
-            }
             let origin = state.origin.clone().ok_or_else(|| {
                 ConnectionError::new("origin_not_selected", "Select an Ava Server first.")
             })?;
@@ -327,7 +321,9 @@ impl Connection {
                 "Unexpected response from the server",
             ));
         }
-        state.session = Some(cookie.expect("checked above"));
+        let cookie = cookie.expect("checked above");
+        state.session = Some(cookie.clone());
+        let _ = state.credentials.save(origin.as_str(), &cookie);
         drop(state);
         Ok(response_from_parts(
             status,
@@ -340,9 +336,6 @@ impl Connection {
     async fn logout(&self) -> Result<ApiResponse, ConnectionError> {
         let detached = {
             let mut state = self.state.lock().expect("connection state lock");
-            if let Some(error) = &state.load_error {
-                return Err(error.clone());
-            }
             let Some(origin) = state.origin.clone() else {
                 return Err(ConnectionError::new(
                     "origin_not_selected",

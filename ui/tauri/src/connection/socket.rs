@@ -53,9 +53,6 @@ impl Connection {
     ) -> Result<(), ConnectionError> {
         let context = {
             let mut state = self.state.lock().expect("connection state lock");
-            if let Some(error) = &state.load_error {
-                return Err(error.clone());
-            }
             let origin = state.origin.clone().ok_or_else(|| {
                 ConnectionError::new("origin_not_selected", "Select an Ava Server first.")
             })?;

@@ -45,7 +45,7 @@ interface NativeApiResponse {
 
 /**
  * Native fetch for the shared ky client. Rust addresses the path and query
- * against the selected server and attaches the in-memory session. Only the
+ * against the selected server and attaches the session credential. Only the
  * method, path and query, the content-type and accept request headers, a
  * UTF-8 text body, and the response status, content-type and text body cross
  * the bridge; AbortSignal and every other header are ignored.
@@ -103,12 +103,8 @@ export interface ServerSelection {
 	changed: boolean
 }
 
-export async function getServerOrigin(): Promise<string | null> {
-	try {
-		return await invoke<string | null>('server_origin')
-	} catch (error) {
-		throw nativeError(error)
-	}
+export function getServerOrigin(): Promise<string | null> {
+	return invoke<string | null>('server_origin')
 }
 
 export async function saveServerOrigin(

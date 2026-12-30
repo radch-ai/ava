@@ -63,7 +63,7 @@ export const api = ky.create(
 	nativeTransport
 		? {
 				// Same /api prefix as the browser; Rust addresses it against the
-				// selected server and attaches the in-memory session.
+				// selected server and attaches the session credential.
 				prefixUrl: '/api',
 				fetch: nativeFetch,
 				timeout: false,
