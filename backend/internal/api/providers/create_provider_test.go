@@ -6,7 +6,6 @@ package providers
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -418,7 +417,7 @@ func TestCreateProviderFetchesCatalogBeforeSaving(t *testing.T) {
 		API:  `{"a":{"id":"a","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"` + base + `"}}}}}}`,
 		Docs: map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`},
 	})
-	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 
 	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
@@ -440,7 +439,7 @@ func TestCreateProviderSavesWhenCatalogFetchFails(t *testing.T) {
 	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
 	base := root + "/v1"
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{APIStatus: http.StatusInternalServerError})
-	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 
 	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
@@ -451,17 +450,6 @@ func TestCreateProviderSavesWhenCatalogFetchFails(t *testing.T) {
 	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
 		t.Error("For after a failed catalog fetch = found, want no document")
 	}
-}
-
-// hangingCatalog is a models.dev that never answers: every request
-// blocks until the client gives up.
-func hangingCatalog(t *testing.T) string {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
 }
 
 // shortCatalogBudget shrinks the save path's catalog budget so a hanging
@@ -480,7 +468,7 @@ func TestCreateProviderBoundsCatalogFetch(t *testing.T) {
 	shortCatalogBudget(t)
 	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
 	base := root + "/v1"
-	store := modelcatalog.NewStore(hangingCatalog(t), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), modelcatalogtest.HangingClient(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 
 	start := time.Now()

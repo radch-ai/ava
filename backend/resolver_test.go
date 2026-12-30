@@ -82,7 +82,7 @@ func catalogStore(t *testing.T, docs map[string]map[string]int) *modelcatalog.St
 		t.Fatalf("marshal api.json: %v", err)
 	}
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: string(apiBody), Docs: docBodies})
-	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
 	for _, base := range bases {
 		if err := store.Ensure(t.Context(), base); err != nil {
 			t.Fatalf("Ensure(%q): %v", base, err)
@@ -115,7 +115,7 @@ func limitsStore(t *testing.T, base string, limits map[string][2]int) *modelcata
 		API:  string(apiBody),
 		Docs: map[string]string{"p": string(docBody)},
 	})
-	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
 	if err := store.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("Ensure(%q): %v", base, err)
 	}
@@ -611,7 +611,7 @@ func TestResolveModelMissSchedulesOneCatalogRefresh(t *testing.T) {
 		API:  `{"p":{"id":"p","models":{"m":{"type":"chat","api":{"chat-completions":{"base_url":"https://known.example/v1"}}}}}}`,
 		Docs: map[string]string{"p": `{"id":"p","models":{"m":{"type":"chat","limit":{"context":1000}}}}`},
 	})
-	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
 	sqlDB, _, svc := resolverDB(t, store)
 	// A dead local base the map does not know: both the catalog and the
 	// live listing miss without leaving the machine.

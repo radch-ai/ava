@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -55,8 +56,8 @@ func (m *urlMap) claimants(baseURL string) []string {
 // endpoint URL → provider ids claiming it: every models[*].api.*.base_url
 // normalized, the body discarded. A URL that does not normalize is
 // skipped; ids are sorted ascending.
-func buildURLMap(ctx context.Context, baseURL string) (*urlMap, error) {
-	body, err := get(ctx, baseURL+"/experimental/v2.0/api.json", mapFetchTimeout)
+func buildURLMap(ctx context.Context, client *http.Client) (*urlMap, error) {
+	body, err := get(ctx, client, apiEndpoint, mapFetchTimeout)
 	if err != nil {
 		return nil, err
 	}

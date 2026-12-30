@@ -33,10 +33,10 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-// The catalog source has three states: unset takes the upstream base
-// URL, a value overrides it, and an explicit empty value disables the
-// catalog entirely — the kill switch GetEnv could not express.
-func TestModelCatalogURL(t *testing.T) {
+// The catalog switch is one boolean: unset or empty keeps the models.dev
+// catalog on, "true" turns it off, and a value that is not a bool takes
+// the fatal path — a typo in an off switch must not leave the catalog on.
+func TestModelCatalogDisabled(t *testing.T) {
 	master := bytes.Repeat([]byte{0x42}, 32)
 	t.Setenv("AVA_DB", "/tmp/some-ava.db")
 	t.Setenv("AVA_SECRETS_MASTER_KEY", hex.EncodeToString(master))
@@ -46,28 +46,40 @@ func TestModelCatalogURL(t *testing.T) {
 		name  string
 		set   bool
 		value string
-		want  string
+		want  bool
 	}{
-		{name: "unset takes the upstream default", set: false, want: "https://models.dev"},
-		{name: "override", set: true, value: "http://catalog.internal", want: "http://catalog.internal"},
-		{name: "explicit empty disables the catalog", set: true, value: "", want: ""},
+		{name: "unset keeps the catalog on", set: false, want: false},
+		{name: "empty keeps the catalog on", set: true, value: "", want: false},
+		{name: "true disables the catalog", set: true, value: "true", want: true},
+		{name: "false keeps the catalog on", set: true, value: "false", want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// t.Setenv restores after the subtest; unsetting needs its
 			// own restore so the cases cannot leak into each other.
-			if prior, ok := os.LookupEnv("AVA_MODEL_CATALOG_URL"); ok {
-				t.Cleanup(func() { _ = os.Setenv("AVA_MODEL_CATALOG_URL", prior) })
+			if prior, ok := os.LookupEnv("AVA_MODEL_CATALOG_DISABLE"); ok {
+				t.Cleanup(func() { _ = os.Setenv("AVA_MODEL_CATALOG_DISABLE", prior) })
 			}
 			if tc.set {
-				t.Setenv("AVA_MODEL_CATALOG_URL", tc.value)
-			} else if err := os.Unsetenv("AVA_MODEL_CATALOG_URL"); err != nil {
+				t.Setenv("AVA_MODEL_CATALOG_DISABLE", tc.value)
+			} else if err := os.Unsetenv("AVA_MODEL_CATALOG_DISABLE"); err != nil {
 				t.Fatalf("unset: %v", err)
 			}
-			if got := loadConfig(zerolog.Nop()).ModelCatalogURL; got != tc.want {
-				t.Errorf("ModelCatalogURL = %q, want %q", got, tc.want)
+			if got := loadConfig(zerolog.Nop()).ModelCatalogDisabled; got != tc.want {
+				t.Errorf("ModelCatalogDisabled = %v, want %v", got, tc.want)
 			}
 		})
+	}
+
+	// "yes" is not a bool: the malformed-value fatal path answers.
+	t.Setenv("AVA_MODEL_CATALOG_DISABLE", "yes")
+	prev := zerolog.FatalExitFunc
+	fatal := false
+	zerolog.FatalExitFunc = func() { fatal = true }
+	t.Cleanup(func() { zerolog.FatalExitFunc = prev })
+	_ = loadConfig(zerolog.New(&bytes.Buffer{}))
+	if !fatal {
+		t.Error("AVA_MODEL_CATALOG_DISABLE=yes did not take the malformed-value fatal path")
 	}
 }
 

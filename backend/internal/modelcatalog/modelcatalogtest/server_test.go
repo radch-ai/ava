@@ -45,3 +45,24 @@ func TestServerDerivesIndexHashFromDocBytes(t *testing.T) {
 		t.Errorf("unknown provider status = %d, want 404", resp.StatusCode)
 	}
 }
+
+// The store always requests models.dev; Client routes every such request
+// to the fake whatever host it names, and the counters still see it.
+func TestClientRoutesEveryRequestToTheFake(t *testing.T) {
+	server := NewServer(t, Fixture{})
+	client := server.Client()
+
+	for _, url := range []string{"https://models.dev/experimental/v2.0/index.json", "https://other.example/experimental/v2.0/api.json"} {
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s: %v", url, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s status = %d, want 200", url, resp.StatusCode)
+		}
+	}
+	if server.IndexHits() != 1 || server.APIHits() != 1 {
+		t.Errorf("hits = (index %d, api %d), want (1, 1)", server.IndexHits(), server.APIHits())
+	}
+}

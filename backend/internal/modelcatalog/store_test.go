@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,16 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog/modelcatalogtest"
 )
+
+// offlineClient answers a client no store may use: these tests read
+// only what is on disk, so any request is a failure.
+func offlineClient(t *testing.T) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: modelcatalogtest.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected catalog request %s", r.URL)
+		return nil, errors.New("unexpected catalog request")
+	})}
+}
 
 // writeURLMapFile seeds <dir>/urls.json directly: the store reads the map
 // from disk without any network.
@@ -40,7 +51,7 @@ func TestStoreLimitsUseFirstClaimantStatingTheModel(t *testing.T) {
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a-only":{"type":"chat","limit":{"context":2000}}}}`)
 	writeDoc(t, dir, "b.json", `{"id":"b","models":{"shared":{"type":"chat","limit":{"context":1000}}}}`)
-	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	docs := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses)
 	if got, ok := docs.Limits("shared"); !ok || got != (Limits{Context: 1000}) {
@@ -59,7 +70,7 @@ func TestStoreChatModelsUseLargestClaimant(t *testing.T) {
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a1":{"type":"chat"}}}`)
 	writeDoc(t, dir, "b.json", `{"id":"b","models":{"b2":{"type":"chat"},"b1":{"type":"chat"},"img":{"type":"image"}}}`)
-	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	ids, ok := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels()
 	if !ok || !slices.Equal(ids, []string{"b1", "b2"}) {
@@ -72,7 +83,7 @@ func TestStoreForAnthropicPrefersV1(t *testing.T) {
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
 	writeDoc(t, dir, "plain.json", `{"id":"plain","models":{"m":{"type":"chat","limit":{"context":2000}},"plain-only":{"type":"chat","limit":{"context":3000}}}}`)
 	writeDoc(t, dir, "v1.json", `{"id":"v1","models":{"m":{"type":"chat","limit":{"context":1000}}}}`)
-	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	got, ok := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).Limits("m")
 	if !ok || got.Context != 1000 {
@@ -94,7 +105,7 @@ func TestStoreForOpenAIUsesConfiguredBaseOnly(t *testing.T) {
 	dir := t.TempDir()
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api/v1": {"a"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000}}}}`)
-	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	if docs := store.For("https://h/api", apitypes.ProviderProtocolAnthropic); !docs.Found() {
 		t.Error("anthropic base without /v1 must reach the /v1 claimant")
@@ -129,7 +140,7 @@ func TestStoreRemoveDeletesFiles(t *testing.T) {
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a-only":{"type":"chat","limit":{"context":2000}}}}`)
 	writeDoc(t, dir, "b.json", `{"id":"b","models":{"shared":{"type":"chat","limit":{"context":1000}}}}`)
-	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 	store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses)
 
 	store.Remove("a")
@@ -155,7 +166,7 @@ func TestEnsureAttemptsEveryClaimant(t *testing.T) {
 	})
 	dir := t.TempDir()
 	writeURLMapFile(t, dir, map[string][]string{base: {"plain"}, base + "/v1": {"v1"}})
-	store := NewStore(server.URL(), dir, zerolog.Nop())
+	store := NewStore(dir, server.Client(), zerolog.Nop())
 
 	if err := store.Ensure(t.Context(), base); err == nil {
 		t.Fatal("Ensure with one missing document = nil, want the /v1 fetch error")
@@ -178,21 +189,21 @@ func TestEnsureSpentContextEndsThePass(t *testing.T) {
 		Docs: map[string]string{"a": docWithContext("a", 1000, 100), "b": docWithContext("b", 1000, 100)},
 	})
 	dir := t.TempDir()
-	if err := NewStore(server.URL(), dir, zerolog.Nop()).Ensure(t.Context(), base); err != nil {
+	if err := NewStore(dir, server.Client(), zerolog.Nop()).Ensure(t.Context(), base); err != nil {
 		t.Fatalf("seed Ensure: %v", err)
 	}
 	spent, cancel := context.WithCancel(t.Context())
 	cancel()
 	var logs bytes.Buffer
 
-	store := NewStore(server.URL(), dir, zerolog.New(&logs))
+	store := NewStore(dir, server.Client(), zerolog.New(&logs))
 	if err := store.Ensure(spent, base); err != nil {
 		t.Errorf("Ensure with nothing stale = %v, want nil", err)
 	}
 	if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
 		t.Fatal(err)
 	}
-	store = NewStore(server.URL(), dir, zerolog.New(&logs))
+	store = NewStore(dir, server.Client(), zerolog.New(&logs))
 	if err := store.Ensure(spent, base); !errors.Is(err, context.Canceled) {
 		t.Errorf("Ensure with a stale document = %v, want context.Canceled", err)
 	}
@@ -207,7 +218,7 @@ func TestEnsureSpentContextEndsThePass(t *testing.T) {
 func TestStoreClaimantsCoverBothForms(t *testing.T) {
 	dir := t.TempDir()
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
-	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	if got := store.Claimants("https://h/api"); !slices.Equal(got, []string{"v1", "plain"}) {
 		t.Errorf("Claimants = %v, want [v1 plain]: map-only callers get both forms", got)
@@ -217,7 +228,7 @@ func TestStoreClaimantsCoverBothForms(t *testing.T) {
 func TestStoreClaimantsNeedOnlyTheMap(t *testing.T) {
 	dir := t.TempDir()
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"a"}})
-	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	if got := store.Claimants("https://h/api"); !slices.Equal(got, []string{"a"}) {
 		t.Errorf("Claimants = %v, want [a]", got)

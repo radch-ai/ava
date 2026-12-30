@@ -14,6 +14,15 @@ import (
 )
 
 const (
+	// catalogBaseURL is models.dev, the catalog's only source: the store
+	// reads its v2 document shapes, which no other host serves.
+	catalogBaseURL = "https://models.dev"
+	// The v2 catalog endpoints under catalogBaseURL: the whole catalog
+	// the URL map is reduced from, the per-provider hash index, and the
+	// provider documents by id (providerEndpoint appends <id>.json).
+	apiEndpoint       = catalogBaseURL + "/experimental/v2.0/api.json"
+	indexEndpoint     = catalogBaseURL + "/experimental/v2.0/index.json"
+	providersEndpoint = catalogBaseURL + "/experimental/v2.0/providers/"
 	// fetchTimeout bounds one catalog GET of the index or a provider
 	// document.
 	fetchTimeout = 10 * time.Second
@@ -27,6 +36,11 @@ const (
 	// cacheFileMode keeps the stored catalog private to this process.
 	cacheFileMode = 0o600
 )
+
+// providerEndpoint is one provider document's URL.
+func providerEndpoint(id string) string {
+	return providersEndpoint + id + ".json"
+}
 
 // Limits are the two token limits a model entry can state: the input
 // context window and the output cap. Zero means the entry did not
@@ -61,14 +75,4 @@ func normalizeAPIBase(raw string) (string, bool) {
 	u.Fragment = ""
 	u.Path = strings.TrimSuffix(u.Path, "/")
 	return u.String(), true
-}
-
-// redactURL strips userinfo from a configured catalog URL before it
-// reaches a log line.
-func redactURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	return u.Redacted()
 }

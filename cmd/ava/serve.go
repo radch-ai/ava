@@ -102,11 +102,11 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 	defer func() { _ = sqlDB.Close() }()
 
 	// The catalog's per-provider documents live under the data
-	// directory; the store fetches nothing at boot. An empty
-	// AVA_MODEL_CATALOG_URL disables the catalog entirely.
+	// directory; the store fetches nothing at boot.
+	// AVA_MODEL_CATALOG_DISABLE=true turns the catalog tier off entirely.
 	var catalog *backend.ModelCatalog
-	if cfg.ModelCatalogURL != "" {
-		catalog = backend.NewModelCatalog(cfg.ModelCatalogURL, filepath.Join(cfg.DataDir, "model-catalog"), logger)
+	if !cfg.ModelCatalogDisabled {
+		catalog = backend.NewModelCatalog(filepath.Join(cfg.DataDir, "model-catalog"), http.DefaultClient, logger)
 	}
 
 	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth, cfg.DataDir)

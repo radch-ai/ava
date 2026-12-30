@@ -21,6 +21,7 @@ import (
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog/modelcatalogtest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
 )
 
@@ -828,7 +829,7 @@ func TestUpdateProviderDropsDocumentsOfOldBaseURL(t *testing.T) {
 func TestUpdateProviderBoundsCatalogFetch(t *testing.T) {
 	shortCatalogBudget(t)
 	base := keyedProbe(t).URL()
-	store := modelcatalog.NewStore(hangingCatalog(t), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), modelcatalogtest.HangingClient(), zerolog.Nop())
 	sqlDB := testdb.Open(t, true)
 	created := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
 		`{"name":"Fake","baseUrl":"`+base+`","apiKey":"k-1"}`)

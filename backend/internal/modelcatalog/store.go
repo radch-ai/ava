@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,9 +50,9 @@ type indexCache struct {
 // and <provider-id>.json (each document as fetched). A nil store knows
 // nothing: every method is nil-safe.
 type Store struct {
-	baseURL string
-	dir     string
-	logger  zerolog.Logger
+	client *http.Client
+	dir    string
+	logger zerolog.Logger
 
 	mu          sync.Mutex
 	urls        *urlMap
@@ -60,15 +61,15 @@ type Store struct {
 	lastAttempt time.Time
 }
 
-// NewStore builds a store over dir reading baseURL's catalog endpoints.
-// A trailing slash on baseURL is trimmed. Boot loads nothing: files are
-// read lazily and nothing is fetched until Ensure runs.
-func NewStore(baseURL, dir string, logger zerolog.Logger) *Store {
+// NewStore builds a store over dir that fetches the models.dev catalog
+// through client. Boot loads nothing: files are read lazily and nothing
+// is fetched until Ensure runs.
+func NewStore(dir string, client *http.Client, logger zerolog.Logger) *Store {
 	return &Store{
-		baseURL: strings.TrimSuffix(baseURL, "/"),
-		dir:     dir,
-		logger:  logger,
-		docs:    map[string]*document{},
+		client: client,
+		dir:    dir,
+		logger: logger,
+		docs:   map[string]*document{},
 	}
 }
 
@@ -187,7 +188,7 @@ func (s *Store) Ensure(ctx context.Context, baseURL string) error {
 			}
 			break
 		}
-		body, err := get(ctx, s.baseURL+"/experimental/v2.0/providers/"+id+".json", fetchTimeout)
+		body, err := get(ctx, s.client, providerEndpoint(id), fetchTimeout)
 		if err != nil {
 			s.logger.Warn().Err(err).Str("provider", id).Msg("model catalog document fetch failed")
 			if firstErr == nil {
@@ -226,9 +227,9 @@ func (s *Store) urlMapFor(ctx context.Context) (*urlMap, error) {
 	if m != nil && time.Since(m.FetchedAt) < refreshInterval {
 		return m, nil
 	}
-	built, err := buildURLMap(ctx, s.baseURL)
+	built, err := buildURLMap(ctx, s.client)
 	if err != nil {
-		s.logger.Warn().Err(err).Str("url", redactURL(s.baseURL)).Msg("model catalog map refresh failed")
+		s.logger.Warn().Err(err).Str("url", apiEndpoint).Msg("model catalog map refresh failed")
 		if m != nil {
 			return m, nil
 		}
@@ -256,9 +257,9 @@ func (s *Store) indexFor(ctx context.Context) (*indexCache, error) {
 	if idx != nil && time.Since(idx.FetchedAt) < refreshInterval {
 		return idx, nil
 	}
-	body, err := get(ctx, s.baseURL+"/experimental/v2.0/index.json", fetchTimeout)
+	body, err := get(ctx, s.client, indexEndpoint, fetchTimeout)
 	if err != nil {
-		s.logger.Warn().Err(err).Str("url", redactURL(s.baseURL)).Msg("model catalog index refresh failed")
+		s.logger.Warn().Err(err).Str("url", indexEndpoint).Msg("model catalog index refresh failed")
 		if idx != nil {
 			return idx, nil
 		}

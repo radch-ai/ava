@@ -104,9 +104,9 @@ export class AvaSupervisor {
 			AVA_DATA_DIR: this.options.dataDir,
 			AVA_UI_TOKEN: this.options.uiToken,
 			AVA_SECRETS_MASTER_KEY: this.options.masterKey,
-			// Set-but-empty disables the models.dev refresh: the embedded
-			// snapshot is enough and no unrelated network call happens.
-			AVA_MODEL_CATALOG_URL: '',
+			// `true` disables the models.dev catalog: no unrelated network
+			// call happens.
+			AVA_MODEL_CATALOG_DISABLE: 'true',
 			AVA_LOG_LEVEL: 'info',
 			// the `-tags dev` boot seeds these providers; nothing else inherits
 			...this.options.devEnv

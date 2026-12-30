@@ -64,8 +64,19 @@ func NewServer(t *testing.T, f Fixture) *Server {
 	return s
 }
 
-// URL is the base URL to configure as the catalog source.
+// URL is the fake's base URL, for requests a test makes itself.
 func (s *Server) URL() string { return s.srv.URL }
+
+// Client answers an http.Client whose transport routes every request to
+// the fake, whatever host it names: the store always requests
+// models.dev, and the path and query are all the fake reads.
+func (s *Server) Client() *http.Client {
+	return &http.Client{Transport: RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		clone := r.Clone(r.Context())
+		clone.URL.Scheme, clone.URL.Host = "http", s.srv.Listener.Addr().String()
+		return http.DefaultTransport.RoundTrip(clone)
+	})}
+}
 
 // SetDoc replaces one document; the derived index hash changes with it.
 func (s *Server) SetDoc(id, body string) {
@@ -154,4 +165,20 @@ func write(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(body))
+}
+
+// RoundTripFunc adapts a function to http.RoundTripper, so a test can
+// answer the store's requests itself.
+type RoundTripFunc func(*http.Request) (*http.Response, error)
+
+// RoundTrip implements http.RoundTripper.
+func (f RoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// HangingClient never answers: every request blocks until its context
+// ends — a models.dev that hangs.
+func HangingClient() *http.Client {
+	return &http.Client{Transport: RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
 }

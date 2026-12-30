@@ -43,10 +43,10 @@ import (
 // nil disables that tier.
 type ModelCatalog = modelcatalog.Store
 
-// NewModelCatalog builds the store over dir, reading the catalog
-// endpoints under baseURL. Nothing is fetched or loaded at boot.
-func NewModelCatalog(baseURL, dir string, logger zerolog.Logger) *ModelCatalog {
-	return modelcatalog.NewStore(baseURL, dir, logger)
+// NewModelCatalog builds the store over dir; it fetches the models.dev
+// catalog through client. Nothing is fetched or loaded at boot.
+func NewModelCatalog(dir string, client *http.Client, logger zerolog.Logger) *ModelCatalog {
+	return modelcatalog.NewStore(dir, client, logger)
 }
 
 // New builds the backend's route table over an already-open,

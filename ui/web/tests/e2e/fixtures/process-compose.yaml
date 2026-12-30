@@ -8,7 +8,7 @@ environment:
   - "AVA_ADDR=127.0.0.1:18080"
   - "AVA_LOG_LEVEL=info"
   - "AVA_MCP_REGISTRY_URL=http://127.0.0.1:13519"
-  - "AVA_MODEL_CATALOG_URL="
+  - "AVA_MODEL_CATALOG_DISABLE=true"
   - "AVA_SECRETS_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   - "AVA_UI_TOKEN=e2e-test-token"
   - "SSL_CERT_FILE=${PWD}/ui/web/tests/e2e/fixtures/oauth-provider.crt"

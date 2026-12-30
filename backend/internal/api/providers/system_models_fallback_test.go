@@ -56,7 +56,7 @@ func catalogStore(t *testing.T, urls map[string][]string) *modelcatalog.Store {
 		t.Fatalf("marshal api.json: %v", err)
 	}
 	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{API: string(apiBody), Docs: docs})
-	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
 	for _, base := range bases {
 		if err := store.Ensure(t.Context(), base); err != nil {
 			t.Fatalf("Ensure(%q): %v", base, err)
@@ -74,7 +74,7 @@ func docStore(t *testing.T, base, doc string) *modelcatalog.Store {
 		API:  api,
 		Docs: map[string]string{"p": doc},
 	})
-	store := modelcatalog.NewStore(server.URL(), t.TempDir(), zerolog.Nop())
+	store := modelcatalog.NewStore(t.TempDir(), server.Client(), zerolog.Nop())
 	if err := store.Ensure(t.Context(), base); err != nil {
 		t.Fatalf("Ensure(%q): %v", base, err)
 	}
