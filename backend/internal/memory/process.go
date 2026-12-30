@@ -390,9 +390,6 @@ const (
 	// close a stop proof: a dying parent that forks after the scan is
 	// caught by the second look.
 	settleRecheck = 100 * time.Millisecond
-	// pidStartTolerance absorbs the one-second floor of /proc stat
-	// start times and postmaster.pid's integer start seconds.
-	pidStartTolerance = 5 * time.Second
 )
 
 // settleTermWait and settleKillWait bound settle's two forced phases.

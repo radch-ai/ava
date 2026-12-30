@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// pidStartTolerance absorbs the one-second floor of /proc stat start
+// times and postmaster.pid's integer start seconds.
+const pidStartTolerance = 5 * time.Second
+
 // launchVerificationSupported reports whether this platform can prove
 // leftover ownership from process environments.
 func launchVerificationSupported() bool { return true }
