@@ -14,6 +14,7 @@
  * cursor instead of displaying torn text.
  */
 
+import { authStore } from '#lib/auth'
 import type { ModelSelection } from '#lib/models'
 import {
 	type ConnectedEvent,
@@ -47,6 +48,12 @@ import {
 	type SyncReadyEvent,
 	type SyncSnapshotEvent
 } from '#lib/types/gen/wstypes.gen'
+import {
+	type ChatCloseReason,
+	type ChatTransport,
+	nativeTransport,
+	openNativeSocket
+} from '../tauri'
 
 export type { LaneStatus, QueueStateEvent }
 
@@ -207,12 +214,32 @@ function decodeEvent(frame: unknown): DecodedEvent | undefined {
 	return { type: typed.type, data: typed.data } as DecodedEvent
 }
 
+function openBrowserSocket(
+	onMessage: (text: string) => void,
+	onClose: (reason: ChatCloseReason) => void
+): ChatTransport {
+	const ws = new WebSocket('/ws')
+	ws.onmessage = (message) => onMessage(String(message.data))
+	ws.onclose = () => onClose('lost')
+	return {
+		get open() {
+			return ws.readyState === WebSocket.OPEN
+		},
+		send(text: string) {
+			ws.send(text)
+		},
+		close() {
+			ws.close()
+		}
+	}
+}
+
 export function createAgentSocket(
 	agentId: string,
 	onEvent: (event: AgentSocketEvent) => void,
 	onState?: (state: AgentSocketState) => void
 ): AgentSocket {
-	let socket: WebSocket | undefined
+	let transport: ChatTransport | undefined
 	let closedByUs = false
 	let reconnectAttempts = 0
 	let reconnectTimer: ReturnType<typeof setTimeout> | undefined
@@ -262,8 +289,8 @@ export function createAgentSocket(
 	}
 
 	function sendFrame(msg: ClientMessage) {
-		if (socket && socket.readyState === WebSocket.OPEN) {
-			socket.send(JSON.stringify(msg))
+		if (transport?.open) {
+			transport.send(JSON.stringify(msg))
 		}
 	}
 
@@ -304,113 +331,6 @@ export function createAgentSocket(
 		return 'apply'
 	}
 
-	function connect() {
-		// Same-origin /ws like the api client's /api: proxied by the
-		// vite dev/preview servers; prod serves it from the single
-		// binary.
-		setState(reconnectAttempts > 0 ? 'reconnecting' : 'connecting')
-		try {
-			socket = new WebSocket('/ws')
-		} catch (err) {
-			// The constructor throws when the URL is unusable or the
-			// browser refuses the connection outright: treat it like any
-			// other drop and retry on the backoff schedule.
-			socket = undefined
-			console.warn('agent socket: connect failed', err)
-			scheduleReconnect()
-			return
-		}
-		socket.onmessage = (message) => {
-			// A socket closed by its owner stops consuming: late frames
-			// from a replaced or stale connection never mutate the
-			// current projection.
-			if (closedByUs) {
-				return
-			}
-			try {
-				const event = decodeEvent(JSON.parse(message.data))
-				if (!event) {
-					return
-				}
-				if (event.type === 'connected') {
-					// The greeting is not readiness: the surface stays
-					// non-live until the committed state has been
-					// replayed, and the retry budget is not spent yet —
-					// a server that greets and dies before sync still
-					// counts.
-					// The socket consumes it here — no surface consumes
-					// a connected frame.
-					setState('syncing')
-					requestSync()
-					return
-				}
-				if (event.type === 'queue_result') {
-					settleOp(event.data.item_id ?? '', {
-						accepted: event.data.accepted,
-						itemId: event.data.item_id || undefined,
-						error: event.data.error || undefined
-					})
-					return
-				}
-				if (event.type === 'message_chunk') {
-					const verdict = classifyChunk(event.data.id, event.data.seq)
-					if (verdict === 'gap') {
-						// A gap: never display incomplete text. The
-						// reconnect replays from the durable cursor and
-						// the prefix snapshot restores the stream.
-						lastChunkItemId = undefined
-						socket?.close()
-						return
-					}
-					if (verdict === 'drop') return
-				}
-				// Apply before checkpointing: the cursor advances only
-				// past frames the surface actually reduced. A frame that
-				// fails application closes the socket instead of being
-				// skipped — the reconnect resynchronizes from the last
-				// applied cursor rather than silently falling behind.
-				try {
-					onEvent(event)
-				} catch (err) {
-					console.warn('agent socket: frame not applied', event.type, err)
-					lastChunkItemId = undefined
-					socket?.close()
-					return
-				}
-				if ('cursor' in event.data) {
-					lastCursor = event.data.cursor
-				}
-				if (event.type === 'sync_snapshot' || event.type === 'sync_batch') {
-					// One step at a time: the next request decides between
-					// more replay and the runtime hand-off.
-					requestSync()
-				}
-				if (event.type === 'sync_ready') {
-					lastChunkItemId = event.data.prefix?.item_id
-					lastChunkSeq = event.data.prefix?.last_seq ?? 0
-					// Readiness is the first confirmed round trip: only
-					// now does a later drop reconnect with a fresh
-					// budget.
-					reconnectAttempts = 0
-					setState('live')
-				}
-			} catch {
-				console.warn('agent socket: unparseable frame', message.data)
-			}
-		}
-		socket.onclose = () => {
-			socket = undefined
-			// A mutation that never heard back is unconfirmed, not
-			// rejected: the handshake's snapshot is the truth, so no
-			// frame ever replays from here.
-			settleUnconfirmed('connection lost before the gateway answered')
-			if (closedByUs) {
-				return
-			}
-			scheduleReconnect()
-		}
-	}
-
 	function scheduleReconnect() {
 		const delay =
 			Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_CAP_MS) *
@@ -425,10 +345,147 @@ export function createAgentSocket(
 		setState('reconnecting')
 		reconnectTimer = setTimeout(() => {
 			reconnectTimer = undefined
-			if (!socket) {
+			if (!transport) {
 				connect()
 			}
 		}, delay)
+	}
+
+	function restartTransport() {
+		const current = transport
+		if (!current) return
+		transport = undefined
+		current.close()
+		settleUnconfirmed('connection lost before the gateway answered')
+		if (!closedByUs) {
+			scheduleReconnect()
+		}
+	}
+
+	function handleTransportClose(
+		instance: ChatTransport,
+		reason: ChatCloseReason
+	) {
+		if (transport !== instance) return
+		transport = undefined
+		settleUnconfirmed('connection lost before the gateway answered')
+		if (closedByUs) return
+		if (reason === 'lost') {
+			scheduleReconnect()
+			return
+		}
+		closedByUs = true
+		if (reconnectTimer) {
+			clearTimeout(reconnectTimer)
+			reconnectTimer = undefined
+		}
+		if (reason === 'unauthorized') {
+			authStore.handleSessionExpired()
+		}
+		setState('failed')
+	}
+
+	function handleMessage(instance: ChatTransport, data: string) {
+		if (closedByUs || transport !== instance) {
+			return
+		}
+		try {
+			const event = decodeEvent(JSON.parse(data))
+			if (!event) {
+				return
+			}
+			if (event.type === 'connected') {
+				// The greeting is not readiness: the surface stays
+				// non-live until the committed state has been
+				// replayed, and the retry budget is not spent yet —
+				// a server that greets and dies before sync still
+				// counts.
+				// The socket consumes it here — no surface consumes
+				// a connected frame.
+				setState('syncing')
+				requestSync()
+				return
+			}
+			if (event.type === 'queue_result') {
+				settleOp(event.data.item_id ?? '', {
+					accepted: event.data.accepted,
+					itemId: event.data.item_id || undefined,
+					error: event.data.error || undefined
+				})
+				return
+			}
+			if (event.type === 'message_chunk') {
+				const verdict = classifyChunk(event.data.id, event.data.seq)
+				if (verdict === 'gap') {
+					// A gap: never display incomplete text. The
+					// reconnect replays from the durable cursor and
+					// the prefix snapshot restores the stream.
+					lastChunkItemId = undefined
+					restartTransport()
+					return
+				}
+				if (verdict === 'drop') return
+			}
+			// Apply before checkpointing: the cursor advances only
+			// past frames the surface actually reduced. A frame that
+			// fails application closes the socket instead of being
+			// skipped — the reconnect resynchronizes from the last
+			// applied cursor rather than silently falling behind.
+			try {
+				onEvent(event)
+			} catch (err) {
+				console.warn('agent socket: frame not applied', event.type, err)
+				lastChunkItemId = undefined
+				restartTransport()
+				return
+			}
+			if ('cursor' in event.data) {
+				lastCursor = event.data.cursor
+			}
+			if (event.type === 'sync_snapshot' || event.type === 'sync_batch') {
+				// One step at a time: the next request decides between
+				// more replay and the runtime hand-off.
+				requestSync()
+			}
+			if (event.type === 'sync_ready') {
+				lastChunkItemId = event.data.prefix?.item_id
+				lastChunkSeq = event.data.prefix?.last_seq ?? 0
+				// Readiness is the first confirmed round trip: only
+				// now does a later drop reconnect with a fresh
+				// budget.
+				reconnectAttempts = 0
+				setState('live')
+			}
+		} catch {
+			console.warn('agent socket: unparseable frame', data)
+		}
+	}
+
+	function connect() {
+		// Browser builds use same-origin /ws through the dev/preview proxy or
+		// the single Go binary; Tauri builds use the session-bound Rust
+		// transport beneath the same protocol.
+		setState(reconnectAttempts > 0 ? 'reconnecting' : 'connecting')
+		let instance: ChatTransport | undefined
+		try {
+			const onMessage = (text: string) => {
+				if (instance) handleMessage(instance, text)
+			}
+			const onClose = (reason: ChatCloseReason) => {
+				if (instance) handleTransportClose(instance, reason)
+			}
+			instance = nativeTransport
+				? openNativeSocket(onMessage, onClose)
+				: openBrowserSocket(onMessage, onClose)
+			transport = instance
+		} catch (err) {
+			// The constructor throws when the connection is unusable or the
+			// browser refuses it outright: treat it like any other drop and
+			// retry on the backoff schedule.
+			transport = undefined
+			console.warn('agent socket: connect failed', err)
+			scheduleReconnect()
+		}
 	}
 
 	/** Mutations require a live connection; they are never buffered,
@@ -438,7 +495,7 @@ export function createAgentSocket(
 		itemId: string,
 		build: (itemId: string) => ClientMessage
 	): Promise<QueueOperation> {
-		if (closedByUs || !socket || socket.readyState !== WebSocket.OPEN) {
+		if (closedByUs || !transport || !transport.open) {
 			return Promise.reject(new Error('not connected'))
 		}
 		if (state !== 'live') {
@@ -462,12 +519,12 @@ export function createAgentSocket(
 			})
 		}, ACK_TIMEOUT_MS)
 		pendingOps.set(itemId, { settle: resolve, timer })
-		socket.send(JSON.stringify(build(itemId)))
+		transport.send(JSON.stringify(build(itemId)))
 		return promise
 	}
 
 	function ensureConnected() {
-		if (!closedByUs && !socket && !reconnectTimer) {
+		if (!closedByUs && !transport && !reconnectTimer) {
 			connect()
 		}
 	}
@@ -550,8 +607,9 @@ export function createAgentSocket(
 				clearTimeout(reconnectTimer)
 				reconnectTimer = undefined
 			}
-			socket?.close()
-			socket = undefined
+			const current = transport
+			transport = undefined
+			current?.close()
 		}
 	}
 }

@@ -20,56 +20,60 @@ const backendProxy = {
 }
 const proxy = unitTest ? {} : { proxy: backendProxy }
 
-export default defineConfig(({ mode }) => ({
-	envDir: false,
-	plugins: [
-		tailwindcss(),
-		sveltekit({
-			adapter: adapter(
-				mode === 'tauri'
-					? { pages: 'build-tauri', fallback: 'index.html' }
-					: { fallback: '200.html' }
-			),
-			compilerOptions: {
-				runes: ({ filename }) =>
-					filename.includes('node_modules') ? undefined : true
-			}
-		})
-	],
-	server: proxy,
-	preview: {
-		host: '127.0.0.1',
-		port: 4173,
-		strictPort: true,
-		...proxy
-	},
-	test: {
-		expect: { requireAssertions: true },
-		projects: [
-			{
-				extends: './vite.config.ts',
-				test: {
-					name: 'client',
-					browser: {
-						enabled: true,
-						viewport: { width: 1280, height: 720 },
-						provider: playwright(),
-						instances: [{ browser: 'chromium', headless: true }]
-					},
-					include: ['tests/unit/**/*.svelte.{test,spec}.{js,ts}']
+export default defineConfig(({ mode }) => {
+	const useProxy = !unitTest && mode !== 'tauri'
+	const runtimeProxy = useProxy ? proxy : {}
+	return {
+		envDir: false,
+		plugins: [
+			tailwindcss(),
+			sveltekit({
+				adapter: adapter(
+					mode === 'tauri'
+						? { pages: 'build-tauri', fallback: 'index.html' }
+						: { fallback: '200.html' }
+				),
+				compilerOptions: {
+					runes: ({ filename }) =>
+						filename.includes('node_modules') ? undefined : true
 				}
-			},
+			})
+		],
+		server: runtimeProxy,
+		preview: {
+			host: '127.0.0.1',
+			port: 4173,
+			strictPort: true,
+			...runtimeProxy
+		},
+		test: {
+			expect: { requireAssertions: true },
+			projects: [
+				{
+					extends: './vite.config.ts',
+					test: {
+						name: 'client',
+						browser: {
+							enabled: true,
+							viewport: { width: 1280, height: 720 },
+							provider: playwright(),
+							instances: [{ browser: 'chromium', headless: true }]
+						},
+						include: ['tests/unit/**/*.svelte.{test,spec}.{js,ts}']
+					}
+				},
 
-			{
-				extends: './vite.config.ts',
-				test: {
-					name: 'server',
-					environment: 'node',
-					setupFiles: ['tests/setup/fetch-base.ts'],
-					include: ['tests/unit/**/*.{test,spec}.{js,ts}'],
-					exclude: ['tests/unit/**/*.svelte.{test,spec}.{js,ts}']
+				{
+					extends: './vite.config.ts',
+					test: {
+						name: 'server',
+						environment: 'node',
+						setupFiles: ['tests/setup/fetch-base.ts'],
+						include: ['tests/unit/**/*.{test,spec}.{js,ts}'],
+						exclude: ['tests/unit/**/*.svelte.{test,spec}.{js,ts}']
+					}
 				}
-			}
-		]
+			]
+		}
 	}
-}))
+})

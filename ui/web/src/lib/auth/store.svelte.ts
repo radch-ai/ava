@@ -15,6 +15,8 @@ async function requestSessionProof(
 	send: (signal: AbortSignal) => Promise<Response>
 ): Promise<boolean> {
 	const controller = new AbortController()
+	// Native requests enforce the deadline in Rust; this abort is a no-op there
+	// because the native fetch ignores the signal.
 	const timer = setTimeout(() => controller.abort(), AUTH_RESPONSE_DEADLINE_MS)
 	try {
 		const response = await send(controller.signal)

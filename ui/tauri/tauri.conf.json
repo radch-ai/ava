@@ -5,7 +5,7 @@
   "identifier": "ai.radch.ava",
   "build": {
     "beforeDevCommand": {
-      "script": "bun run dev --port 1420 --strictPort",
+      "script": "bun run dev --mode tauri --port 1420 --strictPort",
       "cwd": "../web"
     },
     "devUrl": "http://localhost:1420",
