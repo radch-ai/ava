@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -73,8 +74,9 @@ func NewStore(baseURL, dir string, logger zerolog.Logger) *Store {
 
 // For answers the claimant documents for one configured base URL. An
 // Anthropic base is stored without /v1 (NormalizeBaseURL strips it)
-// while messages endpoints state it, so an Anthropic lookup that misses
-// retries with /v1 appended; the OpenAI protocol never gains the retry.
+// while messages endpoints state it, so Anthropic has two forms to try:
+// the base with /v1 appended first, then the base. OpenAI bases already
+// include /v1 and are matched as configured.
 func (s *Store) For(baseURL string, protocol apitypes.ProviderProtocol) *Documents {
 	docs := &Documents{}
 	if s == nil {
@@ -89,16 +91,21 @@ func (s *Store) For(baseURL string, protocol apitypes.ProviderProtocol) *Documen
 }
 
 // Claimants answers the provider ids the URL map attributes to a base
-// URL. Only the map is read — no document is required, and nothing is
+// URL through either form — the base with /v1 appended, then the base
+// itself — so whichever protocol the row uses, its document is among
+// them. Only the map is read — no document is required, and nothing is
 // fetched.
 func (s *Store) Claimants(baseURL string) []string {
 	return s.claimantsFor(baseURL, "")
 }
 
-// claimantsFor resolves the claimant ids from the loaded map. protocol
-// "" (map-only callers: Ensure, Claimants) shares the /v1 retry with
-// Anthropic, so a provider stored without /v1 still reaches the
-// document its messages endpoint claims.
+// claimantsFor resolves the claimant ids from the loaded map. An
+// Anthropic base is stored without /v1 (NormalizeBaseURL strips it)
+// while the catalog states messages endpoints with it, so Anthropic
+// looks up the /v1 form first and falls back to the base. OpenAI bases
+// already include /v1 and are read as configured. protocol "" (map-only
+// callers: Ensure, Claimants) does not know the row's protocol, so it
+// answers every id either form claims, /v1 ids first.
 func (s *Store) claimantsFor(baseURL string, protocol apitypes.ProviderProtocol) []string {
 	if s == nil {
 		return nil
@@ -107,17 +114,27 @@ func (s *Store) claimantsFor(baseURL string, protocol apitypes.ProviderProtocol)
 	if m == nil {
 		return nil
 	}
-	if ids := m.claimants(baseURL); len(ids) > 0 {
+	if protocol == apitypes.ProviderProtocolOpenAIResponses {
+		return m.claimants(baseURL)
+	}
+	var v1 []string
+	if base := strings.TrimSuffix(baseURL, "/"); !strings.HasSuffix(base, "/v1") {
+		v1 = m.claimants(base + "/v1")
+	}
+	if protocol == apitypes.ProviderProtocolAnthropic && len(v1) > 0 {
+		return v1
+	}
+	ids := m.claimants(baseURL)
+	if protocol == apitypes.ProviderProtocolAnthropic {
 		return ids
 	}
-	if protocol == apitypes.ProviderProtocolOpenAIResponses {
-		return nil
+	out := v1
+	for _, id := range ids {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
 	}
-	base := strings.TrimSuffix(baseURL, "/")
-	if strings.HasSuffix(base, "/v1") {
-		return nil
-	}
-	return m.claimants(base + "/v1")
+	return out
 }
 
 // Remove deletes the stored documents for the given provider ids and
@@ -139,10 +156,12 @@ func (s *Store) Remove(ids ...string) {
 
 // Ensure makes the stored documents for one configured base URL
 // current: refresh the URL map and index when stale, then download each
-// claimant document the index hash says changed. Each failure is logged
-// at Warn and returned; what is stored stays. Unknown URLs, unsafe
-// provider ids and unchanged hashes download nothing. A nil store does
-// nothing.
+// claimant document the index hash says changed. Every claimant is
+// attempted: each failure is logged at Warn and the first is returned
+// once the pass ends, so one claimant's failure never keeps the others
+// back; a spent context ends the pass. What is stored stays. Unknown
+// URLs, unsafe provider ids and unchanged hashes download nothing. A nil
+// store does nothing.
 func (s *Store) Ensure(ctx context.Context, baseURL string) error {
 	if s == nil {
 		return nil
@@ -154,6 +173,7 @@ func (s *Store) Ensure(ctx context.Context, baseURL string) error {
 	if err != nil {
 		return err
 	}
+	var firstErr error
 	for _, id := range s.claimantsFor(baseURL, "") {
 		if !storableProviderID(id) {
 			continue
@@ -161,25 +181,40 @@ func (s *Store) Ensure(ctx context.Context, baseURL string) error {
 		if s.docUpToDate(id, idx.Hashes[id]) {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
 		body, err := get(ctx, s.baseURL+"/experimental/v2.0/providers/"+id+".json", fetchTimeout)
 		if err != nil {
 			s.logger.Warn().Err(err).Str("provider", id).Msg("model catalog document fetch failed")
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		doc, err := decodeDocument(id, body)
 		if err != nil {
 			s.logger.Warn().Err(err).Str("provider", id).Msg("model catalog document invalid")
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if err := writeFile(s.docPath(id), body); err != nil {
 			s.logger.Warn().Err(err).Str("provider", id).Msg("model catalog document write failed")
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		s.mu.Lock()
 		s.docs[id] = doc
 		s.mu.Unlock()
 	}
-	return nil
+	return firstErr
 }
 
 // urlMapFor answers a fresh URL map: the cached or on-disk map when it

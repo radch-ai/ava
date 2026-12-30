@@ -155,9 +155,10 @@ func TestSystemModelsNoneWhenCatalogDoesNotKnowBase(t *testing.T) {
 }
 
 // An Anthropic base is stored without /v1 (NormalizeBaseURL strips it)
-// while the provider document's messages endpoint keeps it: a miss
-// retries with /v1. A /v1-less endpoint still matches as a prefix, and
-// the OpenAI protocol never gains the retry.
+// while the provider document's messages endpoint keeps it: the store
+// looks the /v1 form up first and falls back to the base. A /v1-less
+// endpoint still matches as a prefix. OpenAI bases already include /v1
+// and are matched as configured.
 func TestSystemModelsAnthropicBaseReachesV1CatalogAPI(t *testing.T) {
 	base := listingServer(t, http.StatusNotFound, `{}`)
 	for _, tc := range []struct {
@@ -168,7 +169,7 @@ func TestSystemModelsAnthropicBaseReachesV1CatalogAPI(t *testing.T) {
 	}{
 		{"api with /v1", apitypes.ProviderProtocolAnthropic, base + "/v1", apitypes.ModelSourceCatalog},
 		{"api without /v1", apitypes.ProviderProtocolAnthropic, base, apitypes.ModelSourceCatalog},
-		{"openai never gains /v1", apitypes.ProviderProtocolOpenAIResponses, base + "/v1", apitypes.ModelSourceNone},
+		{"openai does not append /v1", apitypes.ProviderProtocolOpenAIResponses, base + "/v1", apitypes.ModelSourceNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			catalog := catalogStore(t, map[string][]string{tc.api: {"c1"}})

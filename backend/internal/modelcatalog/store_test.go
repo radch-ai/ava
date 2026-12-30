@@ -1,7 +1,10 @@
 package modelcatalog
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +14,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog/modelcatalogtest"
 )
 
 // writeURLMapFile seeds <dir>/urls.json directly: the store reads the map
@@ -63,17 +67,46 @@ func TestStoreChatModelsUseLargestClaimant(t *testing.T) {
 	}
 }
 
-func TestStoreForAnthropicRetriesWithV1(t *testing.T) {
+func TestStoreForAnthropicPrefersV1(t *testing.T) {
+	dir := t.TempDir()
+	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
+	writeDoc(t, dir, "plain.json", `{"id":"plain","models":{"m":{"type":"chat","limit":{"context":2000}},"plain-only":{"type":"chat","limit":{"context":3000}}}}`)
+	writeDoc(t, dir, "v1.json", `{"id":"v1","models":{"m":{"type":"chat","limit":{"context":1000}}}}`)
+	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+
+	got, ok := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).Limits("m")
+	if !ok || got.Context != 1000 {
+		t.Errorf("anthropic Limits(m) = (%+v, %v), want 1000 from the /v1 claimant", got, ok)
+	}
+	got, ok = store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Limits("m")
+	if !ok || got.Context != 2000 {
+		t.Errorf("openai Limits(m) = (%+v, %v), want 2000 from the plain claimant", got, ok)
+	}
+	if got, ok := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).Limits("plain-only"); ok {
+		t.Errorf("anthropic Limits(plain-only) = (%+v, %v), want miss: the plain claimant is the fallback, never merged", got, ok)
+	}
+	if got, ok := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Limits("plain-only"); !ok || got.Context != 3000 {
+		t.Errorf("openai Limits(plain-only) = (%+v, %v), want 3000 from the plain claimant", got, ok)
+	}
+}
+
+func TestStoreForOpenAIUsesConfiguredBaseOnly(t *testing.T) {
 	dir := t.TempDir()
 	writeURLMapFile(t, dir, map[string][]string{"https://h/api/v1": {"a"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000}}}}`)
 	store := NewStore("https://catalog.example", dir, zerolog.Nop())
 
 	if docs := store.For("https://h/api", apitypes.ProviderProtocolAnthropic); !docs.Found() {
-		t.Error("anthropic base without /v1 must retry with /v1")
+		t.Error("anthropic base without /v1 must reach the /v1 claimant")
 	}
 	if docs := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses); docs.Found() {
-		t.Error("openai must never gain the /v1 retry")
+		t.Error("openai reads the configured base only; /v1 is not appended")
+	}
+	if docs := store.For("https://h/api/v1", apitypes.ProviderProtocolOpenAIResponses); !docs.Found() {
+		t.Error("openai base already includes /v1 and must match the /v1 claimant")
+	}
+	if docs := store.For("https://h/api/v1", apitypes.ProviderProtocolAnthropic); !docs.Found() {
+		t.Error("a base already ending in /v1 must match the /v1 claimant")
 	}
 }
 
@@ -109,6 +142,75 @@ func TestStoreRemoveDeletesFiles(t *testing.T) {
 	}
 	if got, ok := docs.Limits("shared"); !ok || got.Context != 1000 {
 		t.Errorf("Limits(shared) after Remove = (%+v, %v), want 1000 from b", got, ok)
+	}
+}
+
+// A claimant that fails upstream does not keep the others from being
+// stored: the /v1 id comes first and is missing upstream, the plain id
+// an OpenAI row reads still lands, and the failure is reported.
+func TestEnsureAttemptsEveryClaimant(t *testing.T) {
+	const base = "https://h/api"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		Docs: map[string]string{"plain": `{"id":"plain","models":{"m":{"type":"chat","limit":{"context":1000}}}}`},
+	})
+	dir := t.TempDir()
+	writeURLMapFile(t, dir, map[string][]string{base: {"plain"}, base + "/v1": {"v1"}})
+	store := NewStore(server.URL(), dir, zerolog.Nop())
+
+	if err := store.Ensure(t.Context(), base); err == nil {
+		t.Fatal("Ensure with one missing document = nil, want the /v1 fetch error")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "plain.json")); err != nil {
+		t.Errorf("plain.json after Ensure: %v, want stored", err)
+	}
+	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 1000 {
+		t.Errorf("openai Limits(m) = (%+v, %v), want 1000 from the plain claimant", got, ok)
+	}
+}
+
+// A spent context ends the pass: with nothing stale the pass is a quiet
+// success, with a stale document it answers the context error without
+// logging a fetch failure or attempting the next claimant.
+func TestEnsureSpentContextEndsThePass(t *testing.T) {
+	const base = "https://provider.example/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		API:  apiFor(base, "a", "b"),
+		Docs: map[string]string{"a": docWithContext("a", 1000, 100), "b": docWithContext("b", 1000, 100)},
+	})
+	dir := t.TempDir()
+	if err := NewStore(server.URL(), dir, zerolog.Nop()).Ensure(t.Context(), base); err != nil {
+		t.Fatalf("seed Ensure: %v", err)
+	}
+	spent, cancel := context.WithCancel(t.Context())
+	cancel()
+	var logs bytes.Buffer
+
+	store := NewStore(server.URL(), dir, zerolog.New(&logs))
+	if err := store.Ensure(spent, base); err != nil {
+		t.Errorf("Ensure with nothing stale = %v, want nil", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
+		t.Fatal(err)
+	}
+	store = NewStore(server.URL(), dir, zerolog.New(&logs))
+	if err := store.Ensure(spent, base); !errors.Is(err, context.Canceled) {
+		t.Errorf("Ensure with a stale document = %v, want context.Canceled", err)
+	}
+	if server.DocHits("a") != 1 || server.DocHits("b") != 1 {
+		t.Errorf("doc hits = (a %d, b %d), want (1, 1): a spent context fetches nothing", server.DocHits("a"), server.DocHits("b"))
+	}
+	if logs.Len() != 0 {
+		t.Errorf("a spent context must end the pass without a failure log, got:\n%s", logs.String())
+	}
+}
+
+func TestStoreClaimantsCoverBothForms(t *testing.T) {
+	dir := t.TempDir()
+	writeURLMapFile(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1"}})
+	store := NewStore("https://catalog.example", dir, zerolog.Nop())
+
+	if got := store.Claimants("https://h/api"); !slices.Equal(got, []string{"v1", "plain"}) {
+		t.Errorf("Claimants = %v, want [v1 plain]: map-only callers get both forms", got)
 	}
 }
 
