@@ -233,7 +233,7 @@ func TestRunRecorderOutcomeCarriesHandOverTasks(t *testing.T) {
 	t.Run("tasks ride the outcome write", func(t *testing.T) {
 		journal := newFakeJournal()
 		rec := newTestRecorder(journal)
-		tasks := []backend.SubagentTask{{ExecutionID: "exec-1", RunNo: 1}}
+		tasks := []backend.SubagentTask{{TaskID: "exec-1", RunID: 1}}
 		rec.outcomeTasks = func(invocationID string) []backend.SubagentTask {
 			require.Equal(t, "inv-1", invocationID)
 			return tasks
@@ -250,7 +250,7 @@ func TestRunRecorderOutcomeCarriesHandOverTasks(t *testing.T) {
 		journal := newFakeJournal()
 		rec := newTestRecorder(journal)
 		rec.outcomeTasks = func(string) []backend.SubagentTask {
-			return []backend.SubagentTask{{ExecutionID: "exec-1", RunNo: 1}}
+			return []backend.SubagentTask{{TaskID: "exec-1", RunID: 1}}
 		}
 		afterCalls := 0
 		rec.afterOutcome = func(string) { afterCalls++ }

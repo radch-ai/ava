@@ -1372,26 +1372,26 @@ describe('transient failure retry', () => {
 	})
 })
 
-describe('createConversation running subagents', () => {
+describe('createConversation running tasks', () => {
 	const started = {
 		type: 'subagent_task_started' as const,
 		data: {
-			execution_id: 'exec-1',
-			subagent_id: 'researcher',
+			task_id: 'task-1',
+			kind: 'subagent',
 			subagent_name: 'Researcher',
 			initial_prompt: 'compare providers',
 			model: 'child-model'
 		}
 	}
 
-	it('tracks running subagents from task events', () => {
+	it('tracks running tasks from task events', () => {
 		const store = createConversation('a', { thread: page('t-1', [], null) })
 		captured.onEvent.at(-1)?.(started)
 		captured.onEvent.at(-1)?.(started)
-		expect(store.runningSubagents).toEqual([
+		expect(store.runningTasks).toEqual([
 			{
-				executionId: 'exec-1',
-				subagentId: 'researcher',
+				taskId: 'task-1',
+				kind: 'subagent',
 				subagentName: 'Researcher',
 				initialPrompt: 'compare providers',
 				model: 'child-model'
@@ -1399,12 +1399,32 @@ describe('createConversation running subagents', () => {
 		])
 		captured.onEvent.at(-1)?.({
 			type: 'subagent_task_ended',
-			data: { execution_id: 'exec-1' }
+			data: { task_id: 'task-1', kind: 'subagent' }
 		})
-		expect(store.runningSubagents).toEqual([])
+		expect(store.runningTasks).toEqual([])
 	})
 
-	it('closes the Stop drawer when the last running subagent ends', () => {
+	it('re-adds a task when a follow-up run starts', () => {
+		const store = createConversation('a', { thread: page('t-1', [], null) })
+		captured.onEvent.at(-1)?.(started)
+		captured.onEvent.at(-1)?.({
+			type: 'subagent_task_ended',
+			data: { task_id: 'task-1', kind: 'subagent' }
+		})
+		expect(store.runningTasks).toEqual([])
+		captured.onEvent.at(-1)?.(started)
+		expect(store.runningTasks).toEqual([
+			{
+				taskId: 'task-1',
+				kind: 'subagent',
+				subagentName: 'Researcher',
+				initialPrompt: 'compare providers',
+				model: 'child-model'
+			}
+		])
+	})
+
+	it('closes the Stop drawer when the last running task ends', () => {
 		const store = createConversation('a', { thread: page('t-1', [], null) })
 		captured.onEvent.at(-1)?.(started)
 		store.interrupt()
@@ -1412,37 +1432,37 @@ describe('createConversation running subagents', () => {
 
 		captured.onEvent.at(-1)?.({
 			type: 'subagent_task_ended',
-			data: { execution_id: 'exec-1' }
+			data: { task_id: 'task-1', kind: 'subagent' }
 		})
 		expect(store.stopDrawerOpen).toBe(false)
 
 		captured.onEvent.at(-1)?.({
 			type: 'subagent_task_started',
-			data: { ...started.data, execution_id: 'exec-2' }
+			data: { ...started.data, task_id: 'task-2' }
 		})
 		expect(
 			store.stopDrawerOpen,
-			'a new child does not revive the old drawer'
+			'a new task does not revive the old drawer'
 		).toBe(false)
 		store.dispose()
 	})
 
-	it('clears running subagents when the socket is not live', () => {
+	it('clears running tasks when the socket is not live', () => {
 		const store = createConversation('a', { thread: page('t-1', [], null) })
 		captured.onEvent.at(-1)?.(started)
 		store.interrupt()
 		expect(store.stopDrawerOpen).toBe(true)
 		captured.onState.at(-1)?.('reconnecting')
-		expect(store.runningSubagents).toEqual([])
+		expect(store.runningTasks).toEqual([])
 		expect(store.stopDrawerOpen).toBe(false)
 		store.dispose()
 	})
 
-	it('stops one subagent', () => {
+	it('stops one task', () => {
 		captured.sendStopSubagent.mockReset()
 		const store = createConversation('a', { thread: page('t-1', [], null) })
-		store.stopSubagent('exec-1')
-		expect(captured.sendStopSubagent).toHaveBeenCalledWith('exec-1')
+		store.stopTask('task-1')
+		expect(captured.sendStopSubagent).toHaveBeenCalledWith('task-1')
 	})
 
 	it('hides host items from the queue list', () => {
@@ -1465,7 +1485,7 @@ describe('createConversation running subagents', () => {
 		expect(store.queueItems.map((it) => it.id)).toEqual(['q-1'])
 	})
 
-	it('opens the Stop drawer only while subagents run', () => {
+	it('opens the Stop drawer only while tasks run', () => {
 		captured.sendStopSubagent.mockReset()
 		const store = createConversation('a', { thread: page('t-1', [], null) })
 		store.interrupt()
@@ -1476,16 +1496,16 @@ describe('createConversation running subagents', () => {
 			type: 'subagent_task_started',
 			data: {
 				...started.data,
-				execution_id: 'exec-2',
+				task_id: 'task-2',
 				subagent_name: 'Librarian'
 			}
 		})
 		store.interrupt()
 		expect(store.stopDrawerOpen).toBe(true)
-		store.stopAllSubagents()
+		store.stopAllTasks()
 		expect(captured.sendStopSubagent.mock.calls).toEqual([
-			['exec-1'],
-			['exec-2']
+			['task-1'],
+			['task-2']
 		])
 		expect(store.stopDrawerOpen).toBe(false)
 		store.dispose()

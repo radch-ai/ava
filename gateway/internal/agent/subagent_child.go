@@ -92,6 +92,16 @@ func newSetupCache(source SubagentRuntimeSource, factory ModelFactory) *setupCac
 	return &setupCache{source: source, factory: factory, cells: make(map[string]*setupCell)}
 }
 
+// fresh resolves a setup for a new run outside the parent run's cache:
+// a follow-up may start after the parent run ended, so the current
+// configuration is resolved when that run actually starts.
+func (c *setupCache) fresh(ctx context.Context, ref backend.SubagentRef, inherited *apitypes.ModelEntry) (*subagentSetup, error) {
+	if c == nil {
+		return nil, errors.New("subagent runtime source is not bound")
+	}
+	return buildSubagentSetup(ctx, c.factory, c.source, ref.ID, ref.Name, inherited)
+}
+
 func (c *setupCache) get(ctx context.Context, ref backend.SubagentRef, inherited *apitypes.ModelEntry) (*subagentSetup, error) {
 	c.mu.Lock()
 	cell, ok := c.cells[ref.ID]
@@ -194,50 +204,24 @@ func (s taskRunSink) RecordToolFinished(ctx context.Context, _, invocationID, re
 	return nil
 }
 
-// childInput is what one child turn runs over: the durable task run,
-// the task's saved thread loaded before this turn's request row lands
-// (empty for a fresh task), the request's model-facing text, and
-// whether that request still has to be appended to the replay — false
-// when the saved thread already ends with it.
+// childInput is what one child run runs over: the durable task run,
+// the task's saved thread loaded before this run's pending prompts
+// drain (empty for a fresh task), the request's model-facing text, and
+// whether that request is the fresh task's first prompt (appended to
+// the replay; otherwise the child inbox drains pending prompts from the
+// durable inbox).
 type childInput struct {
 	task          backend.SubagentTask
 	prior         backend.AgentThread
 	request       string
 	appendRequest bool
-	// savedInvocations names the saved joined request rows already moved to
-	// the end of this turn's replay; they are excluded from the older
-	// compaction prefix but remain in model input in durable order.
-	savedInvocations []string
+	// queueStarted records the run's started update in the parent's
+	// inbox before the child goroutine launches; otherwise the caller
+	// delivers the started update as the tool result.
+	queueStarted bool
 }
 
-// withoutSavedInvocations returns prior history without the joined rows
-// already placed at the end of the current turn's replay, so compaction
-// summarizes only the older prefix.
-func withoutSavedInvocations(replayed []*schema.AgenticMessage, invocations []string) []*schema.AgenticMessage {
-	wanted := make(map[string]struct{}, len(invocations))
-	for _, id := range invocations {
-		if id != "" {
-			wanted[id] = struct{}{}
-		}
-	}
-	if len(wanted) == 0 {
-		return replayed
-	}
-	kept := make([]*schema.AgenticMessage, 0, len(replayed))
-	for _, msg := range replayed {
-		if msg != nil && msg.Role == schema.AgenticRoleTypeUser {
-			if id, ok := msg.Extra[backend.ExtraParentInvocation].(string); ok {
-				if _, found := wanted[id]; found {
-					continue
-				}
-			}
-		}
-		kept = append(kept, msg)
-	}
-	return kept
-}
-
-// startChild registers one live child turn in the registry and runs it
+// startChild registers one live child run in the registry and runs it
 // detached from the parent's tool call: the parent's cancel never
 // reaches the child (only the registry's Stop cancels it), and its
 // identity and turn come from the bound parent and the task. The setup
@@ -247,13 +231,13 @@ func startChild(ctx context.Context, set *subagentToolset, setup *subagentSetup,
 	childCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	child := &liveChild{
 		AgentID:      parent.AgentID,
-		ExecutionID:  in.task.ExecutionID,
-		RunNo:        in.task.RunNo,
+		TaskID:       in.task.TaskID,
+		RunID:        in.task.RunID,
 		SubagentID:   setup.subagentID(),
 		SubagentName: setup.displayName(),
-		// The pill shows the initial prompt; it is an observable copy,
-		// so it carries the scrubbed text like every stored or shown copy.
-		Prompt: setup.scrub(in.request),
+		// The pill shows the initial prompt; callers pass the scrubbed
+		// copy, like every stored or shown copy.
+		Prompt: in.request,
 		Model:  setup.runtime.Model.Model,
 		scrub:  setup.scrub,
 		cancel: cancel,
@@ -271,6 +255,11 @@ func startChild(ctx context.Context, set *subagentToolset, setup *subagentSetup,
 		_ = set.tasks.StopSubagentTaskRun(context.WithoutCancel(ctx), in.task, err.Error())
 		return nil, err
 	}
+	if in.queueStarted {
+		set.reg.emitTaskUpdate(backend.StartedUpdate(child.TaskID), child, false)
+	} else {
+		set.reg.signal(child.AgentID, true, viewOf(child))
+	}
 	go func() {
 		defer track()
 		runChild(childCtx, set, child, setup, in)
@@ -278,14 +267,19 @@ func startChild(ctx context.Context, set *subagentToolset, setup *subagentSetup,
 	return child, nil
 }
 
-// runChild runs one detached child turn to settlement and then starts
-// the next turn for requests that joined the turn unread.
+// runChild runs one detached child run to settlement and then starts
+// the follow-up run for prompts the child did not read: a settled run
+// with pending inbox prompts starts them as a new run on the same task,
+// announced in the parent's inbox after the finished update. A stopped
+// run never starts a follow-up.
 func runChild(ctx context.Context, set *subagentToolset, child *liveChild, setup *subagentSetup, in childInput) {
-	inbox := &childInbox{reg: set.reg, child: child, tasks: set.tasks, task: in.task}
+	inbox := &childInbox{tasks: set.tasks, task: in.task}
 	if runChildTurn(ctx, set, child, setup, in, inbox) == childStopped {
 		return
 	}
-	startJoinedTurn(context.WithoutCancel(ctx), set, child, setup, inbox.accountedJoins)
+	if _, _, _, err := startFollowUpTurn(context.WithoutCancel(ctx), set, child.TaskID, child.SubagentID, true); err != nil {
+		set.logger.Warn().Err(err).Str("task_id", child.TaskID).Msg("follow-up subagent run did not start")
+	}
 }
 
 // childTurnOutcome tells runChild whether the turn settled (a report or
@@ -324,24 +318,24 @@ func runChildTurn(ctx context.Context, set *subagentToolset, child *liveChild, s
 	task := in.task
 	name := setup.displayName()
 	sink := taskRunSink{store: set.tasks, task: task}
-	rec := newRunRecorder(sink, task.RunID(), writeCtx, setup.scrub, setup.scrubArgs, setup.hasSecret,
+	rec := newRunRecorder(sink, task.ThreadRunID(), writeCtx, setup.scrub, setup.scrubArgs, setup.hasSecret,
 		setup.runtime.Model.ProviderProtocol, set.logger, child.AgentID)
 	result := func(status, body string) backend.SubagentTaskResult {
 		return backend.SubagentTaskResult{
-			ParentAgentID: child.AgentID, ExecutionID: task.ExecutionID, RunNo: task.RunNo,
+			ParentAgentID: child.AgentID, TaskID: task.TaskID, RunID: task.RunID,
 			SubagentID: child.SubagentID, Subagent: name, Status: status, Body: body,
 		}
 	}
-	// settleStopped ends the turn as stopped with reason and no report.
+	// settleStopped ends the run as stopped with reason and no report.
 	// writeRow false is the deleted-task case: its row is already gone.
 	settleStopped := func(reason string, writeRow bool) childTurnOutcome {
 		rec.close()
 		if writeRow {
 			if err := set.tasks.StopSubagentTaskRun(writeCtx, task, reason); err != nil {
-				set.logger.Warn().Err(err).Str("execution_id", task.ExecutionID).Msg("stop subagent task run")
+				set.logger.Warn().Err(err).Str("task_id", task.TaskID).Msg("stop subagent task run")
 			}
 		}
-		set.reg.Settled(child, "stopped", reason)
+		set.reg.Settled(child, backend.TaskStatusStopped)
 		return childStopped
 	}
 	stopped := func() childTurnOutcome {
@@ -357,11 +351,11 @@ func runChildTurn(ctx context.Context, set *subagentToolset, child *liveChild, s
 	settleFailed := func(cause string) childTurnOutcome {
 		rec.close()
 		if err := set.tasks.EndSubagentTaskRun(writeCtx, task, cause, nil); err != nil {
-			set.logger.Error().Err(err).Str("execution_id", task.ExecutionID).Msg("end failed subagent task run")
+			set.logger.Error().Err(err).Str("task_id", task.TaskID).Msg("end failed subagent task run")
 			if reason, ok := stopTaskReason(err); ok {
 				return settleStopped(reason, reason == taskStoppedByDisable)
 			}
-			set.reg.Settled(child, "interrupted", cause)
+			set.reg.Settled(child, backend.TaskStatusInterrupted)
 			return childSettled
 		}
 		if !set.reg.ReportReady(child, result("failed", cause)) {
@@ -383,25 +377,20 @@ func runChildTurn(ctx context.Context, set *subagentToolset, child *liveChild, s
 	older := replayed
 	runInput := make([]*schema.AgenticMessage, 0, len(replayed)+1)
 	if in.appendRequest {
-		// The stored turn row carries the child scrubber's copy; live
-		// input uses that same copy so replay matches what the model saw.
+		// Callers pass the scrubbed copy at the tool boundary; the stored
+		// turn row and live input are that same copy by construction.
 		runInput = append(runInput, replayed...)
-		runInput = append(runInput, schema.UserAgenticMessage(setup.scrub(in.request)))
+		runInput = append(runInput, schema.UserAgenticMessage(in.request))
 	} else {
 		runInput = append(runInput, replayed...)
-		if len(in.savedInvocations) > 0 {
-			older = withoutSavedInvocations(replayed, in.savedInvocations)
-		} else if len(older) > 0 {
-			older = older[:len(older)-1]
-		}
 	}
 	handlers := []adk.TypedChatModelAgentMiddleware[*schema.AgenticMessage]{rec}
 	var compactor *midLoopCompactor
 	if setup.runtime.Model.ContextWindowTokens > 0 {
 		compactor = &midLoopCompactor{
 			host:               taskCompactionHost{tasks: set.tasks, task: task, scrub: setup.scrub, factory: set.cache.factory},
-			logger:             set.logger.With().Str("agent_id", child.AgentID).Str("execution_id", task.ExecutionID).Logger(),
-			itemID:             task.RunID(),
+			logger:             set.logger.With().Str("agent_id", child.AgentID).Str("task_id", task.TaskID).Logger(),
+			itemID:             task.ThreadRunID(),
 			cfg:                setup.runtime.Model,
 			writeCtx:           writeCtx,
 			scrub:              setup.runtime.Tools.Scrubber,
@@ -415,11 +404,9 @@ func runChildTurn(ctx context.Context, set *subagentToolset, child *liveChild, s
 			checkAtBoundary: true,
 		}
 	}
-	// The inbox drains before the checkpoint: joined requests are then
-	// part of state.Messages (and bound to the durable thread tail) and
-	// the budget measures them directly, rather than as pending tokens.
+	// The inbox drains before the checkpoint: accepted prompts are then
+	// part of state.Messages and the budget measures them directly.
 	inbox.writeCtx = writeCtx
-	inbox.compactor = compactor
 	handlers = append(handlers, inbox)
 	if compactor != nil {
 		handlers = append(handlers, compactor)
@@ -484,11 +471,11 @@ func runChildTurn(ctx context.Context, set *subagentToolset, child *liveChild, s
 		return stopped()
 	}
 	if err := set.tasks.EndSubagentTaskRun(writeCtx, task, "", []backend.ThreadMessageDraft{draft}); err != nil {
-		set.logger.Error().Err(err).Str("execution_id", task.ExecutionID).Msg("end subagent task run")
+		set.logger.Error().Err(err).Str("task_id", task.TaskID).Msg("end subagent task run")
 		if reason, ok := stopTaskReason(err); ok {
 			return settleStopped(reason, reason == taskStoppedByDisable)
 		}
-		set.reg.Settled(child, "interrupted", rec.cleanCopy(cleanToolError(err)))
+		set.reg.Settled(child, backend.TaskStatusInterrupted)
 		return childSettled
 	}
 	if _, isStopped := set.reg.StopReason(child); isStopped {

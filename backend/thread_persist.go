@@ -34,10 +34,6 @@ import (
 const (
 	ExtraToolError = threadpage.ExtraToolError
 	ExtraIsSummary = threadpage.ExtraIsSummary
-	// ExtraSubagentResult rides a host-written subagent result row.
-	ExtraSubagentResult = threadpage.ExtraSubagentResult
-	// ExtraParentInvocation rides a joined request's user row.
-	ExtraParentInvocation = threadpage.ExtraParentInvocation
 	// ExtraToolInvocation rides a subagent task tool-outcome row and names
 	// the invocation identity that produced it.
 	ExtraToolInvocation = "ava_tool_invocation"
@@ -92,8 +88,9 @@ type ThreadMessageDraft struct {
 	// IsSummary marks the seeded summary of a compaction successor;
 	// only the compaction rotations set it.
 	IsSummary bool
-	// IsHost marks a host-written subagent result row: the message must
-	// be a user message carrying Extra[ExtraSubagentResult].
+	// IsHost marks a host-written row (a task lifecycle update): the
+	// message must be a role-user message; the display projection keys
+	// on the flag and the body alone.
 	IsHost bool
 }
 

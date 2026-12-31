@@ -1,11 +1,42 @@
-import type {
-	ThreadMessage,
-	ThreadSubagentResult,
-	ThreadTool
-} from '#lib/types/agent'
+import type { ThreadMessage, ThreadTool } from '#lib/types/agent'
 import { api } from '../api'
 
-export type { ThreadMessage, ThreadSubagentResult, ThreadTool }
+export type { ThreadMessage, ThreadTool }
+
+/** The display head of a host task_update row. */
+export interface TaskUpdateHead {
+	kind: string
+	event: string
+	taskId: string
+}
+
+/** Parses an Ava task_update body; anything else is not a task row. */
+export function parseTaskUpdate(content: string): TaskUpdateHead | null {
+	let raw: unknown
+	try {
+		raw = JSON.parse(content)
+	} catch {
+		return null
+	}
+	if (typeof raw !== 'object' || raw === null) {
+		return null
+	}
+	const record = raw as Record<string, unknown>
+	if (
+		record.type !== 'task_update' ||
+		typeof record.kind !== 'string' ||
+		typeof record.event !== 'string' ||
+		typeof record.task_id !== 'string'
+	) {
+		return null
+	}
+	return { kind: record.kind, event: record.event, taskId: record.task_id }
+}
+
+/** True when a host row's content is an Ava task_update. */
+export function isTaskUpdate(content: string): boolean {
+	return parseTaskUpdate(content) !== null
+}
 
 /** Validates a tool item's nested shape; args is arbitrary JSON. */
 export function isThreadTool(value: unknown): value is ThreadTool {
@@ -24,21 +55,6 @@ export function isThreadTool(value: unknown): value is ThreadTool {
 		return false
 	}
 	return true
-}
-
-/** Validates a host report row's subagent result marker. */
-export function isThreadSubagentResult(
-	value: unknown
-): value is ThreadSubagentResult {
-	if (typeof value !== 'object' || value === null) {
-		return false
-	}
-	const r = value as Record<string, unknown>
-	return (
-		typeof r.executionId === 'string' &&
-		typeof r.subagent === 'string' &&
-		typeof r.status === 'string'
-	)
 }
 
 /**
@@ -117,13 +133,6 @@ export function parseAgentThread(thread: unknown): AgentThread {
 			throw new Error('Invalid message: malformed message structure')
 		}
 		if ('isHost' in msg && typeof msg.isHost !== 'boolean') {
-			throw new Error('Invalid message: malformed message structure')
-		}
-		if (
-			'subagentResult' in msg &&
-			msg.subagentResult !== undefined &&
-			!isThreadSubagentResult(msg.subagentResult)
-		) {
 			throw new Error('Invalid message: malformed message structure')
 		}
 		if ('runId' in msg && typeof msg.runId !== 'string') {

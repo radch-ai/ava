@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { BrainCircuit, FoldVertical } from '@lucide/svelte'
 	import { Separator } from '#components/ui/separator'
-	import { threadRowKey } from '#lib/services/agent/thread'
+	import {
+		isTaskUpdate,
+		parseTaskUpdate,
+		threadRowKey
+	} from '#lib/services/agent/thread'
 	import type { ThreadItem } from '#lib/types/agent'
 	import MarkdownBody from './MarkdownBody.svelte'
-	import ReportCard from './ReportCard.svelte'
 	import SummaryLine from './SummaryLine.svelte'
 	import ToolLine from './ToolLine.svelte'
 
@@ -27,8 +30,18 @@
 	<!-- A divider's id is its thread id: the row key keeps the two id
 	namespaces apart. -->
 	{#each threadItems as message (threadRowKey(message))}
-		{#if message.role === 'user' && message.subagentResult}
-			<ReportCard item={message} />
+		{#if message.role === 'user' &&
+			message.isHost &&
+			isTaskUpdate(message.content)}
+			{@const head = parseTaskUpdate(message.content)}
+			{#if head}
+				<ToolLine
+					name="task"
+					args={`${head.kind} · ${head.event} · ${head.taskId}`}
+					result={message.content}
+					pending={false}
+				/>
+			{/if}
 		{:else if message.role === 'user'}
 			<div
 				class="bg-overlay-dark/70 text-foreground/90 hover:bg-overlay-dark/90 hover:text-foreground ml-auto w-fit max-w-[75%] rounded-2xl rounded-br-[4px] px-5 py-3 text-[15px] leading-relaxed shadow-sm"

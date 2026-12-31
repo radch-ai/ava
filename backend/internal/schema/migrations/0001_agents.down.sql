@@ -15,6 +15,7 @@ DELETE FROM subagent_task_tool_invocations;
 DELETE FROM subagent_task_runs;
 DELETE FROM subagent_tasks;
 DELETE FROM threads WHERE task_id IS NOT NULL;
+DROP TABLE IF EXISTS subagent_task_inbox;
 DROP TABLE IF EXISTS subagent_task_tool_invocations;
 DROP TABLE IF EXISTS subagent_task_runs;
 DROP TABLE IF EXISTS subagent_tasks;

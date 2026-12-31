@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -63,14 +64,14 @@ func (f taskFixture) start(t *testing.T) backend.SubagentTask {
 	return f.startWith(t, "exec-fixture")
 }
 
-func (f taskFixture) startWith(t *testing.T, executionID string) backend.SubagentTask {
+func (f taskFixture) startWith(t *testing.T, taskID string) backend.SubagentTask {
 	t.Helper()
-	task, err := f.svc.StartSubagentTask(context.Background(), executionID, taskParent, taskSubagent, "compare providers")
+	task, err := f.svc.StartSubagentTask(context.Background(), taskID, taskParent, taskSubagent, "compare providers")
 	if err != nil {
-		t.Fatalf("start task %s: %v", executionID, err)
+		t.Fatalf("start task %s: %v", taskID, err)
 	}
-	if task.RunNo != 1 {
-		t.Fatalf("first run number = %d, want 1", task.RunNo)
+	if task.RunID < 1 {
+		t.Fatalf("first run id = %d, want >= 1", task.RunID)
 	}
 	return *task
 }
@@ -93,11 +94,11 @@ func (f taskFixture) scalar(t *testing.T, query string, args ...any) string {
 	return out
 }
 
-func (f taskFixture) taskThread(t *testing.T, executionID string) string {
+func (f taskFixture) taskThread(t *testing.T, taskID string) string {
 	t.Helper()
 	var threadID string
 	if err := f.sqlDB.QueryRow(
-		`SELECT thread_id FROM subagent_tasks WHERE execution_id = ?`, executionID).Scan(&threadID); err != nil {
+		`SELECT thread_id FROM subagent_tasks WHERE task_id = ?`, taskID).Scan(&threadID); err != nil {
 		t.Fatalf("read task thread: %v", err)
 	}
 	return threadID
@@ -111,14 +112,14 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	task := f.start(t)
-	runID := task.RunID()
+	runID := task.ThreadRunID()
 
 	// The header links the parent item and invocation and names the
 	// subagent the task runs.
 	var parentAgent, parentItem, parentInvocation, subagentID, threadID string
 	if err := f.sqlDB.QueryRow(
 		`SELECT parent_agent_id, parent_item_id, parent_invocation_id, subagent_id, thread_id
-		 FROM subagent_tasks WHERE execution_id = ?`, task.ExecutionID,
+		 FROM subagent_tasks WHERE task_id = ?`, task.TaskID,
 	).Scan(&parentAgent, &parentItem, &parentInvocation, &subagentID, &threadID); err != nil {
 		t.Fatalf("read header: %v", err)
 	}
@@ -136,7 +137,7 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 		AND json_extract(payload, '$.role') = 'user'
 		AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'compare providers'
 		AND run_id = ?`,
-		task.ExecutionID, threadID, runID); n != 1 {
+		task.TaskID, threadID, runID); n != 1 {
 		t.Fatalf("request rows = %d, want 1", n)
 	}
 
@@ -151,7 +152,7 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 		t.Fatalf("record tool start: %v", err)
 	}
 	if n := f.count(t, `SELECT COUNT(*) FROM subagent_task_tool_invocations
-		WHERE execution_id = ? AND run_no = 1 AND invocation_id = 'inv-a' AND state = 'open'`, task.ExecutionID); n != 1 {
+		WHERE run_id = ? AND invocation_id = 'inv-a' AND state = 'open'`, task.RunID); n != 1 {
 		t.Fatalf("open intents = %d, want 1", n)
 	}
 	if err := f.svc.RecordSubagentTaskToolFinished(ctx, task, "inv-a", `["result"]`, nil); err != nil {
@@ -165,7 +166,7 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 		        COALESCE(json_extract(payload, '$.content_blocks[0].function_tool_result.content[0].text.text'), ''),
 		        run_id
 		 FROM thread_messages WHERE task_id = ? AND function_tool_result_call_id IS NOT NULL`,
-		task.ExecutionID).Scan(&outcomeRole, &callID, &toolName, &result, &outcomeRun); err != nil {
+		task.TaskID).Scan(&outcomeRole, &callID, &toolName, &result, &outcomeRun); err != nil {
 		t.Fatalf("read tool row: %v", err)
 	}
 	if outcomeRole != "user" || callID != "call-1" || toolName != "ddg" || result != `["result"]` || outcomeRun != runID {
@@ -173,7 +174,7 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 	}
 	if n := f.count(t, `SELECT COUNT(*) FROM thread_messages
 		WHERE task_id = ? AND function_tool_result_call_id IS NOT NULL
-		  AND json_extract(payload, '$.extra.ava_tool_error') IS NOT NULL`, task.ExecutionID); n != 0 {
+		  AND json_extract(payload, '$.extra.ava_tool_error') IS NOT NULL`, task.TaskID); n != 0 {
 		t.Errorf("failed tool markers = %d, want 0", n)
 	}
 
@@ -185,8 +186,8 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 	}
 	var state, report string
 	if err := f.sqlDB.QueryRow(
-		`SELECT state, final_report FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`,
-		task.ExecutionID).Scan(&state, &report); err != nil {
+		`SELECT state, final_report FROM subagent_task_runs WHERE task_id = ? AND run_id = 1`,
+		task.TaskID).Scan(&state, &report); err != nil {
 		t.Fatalf("read run: %v", err)
 	}
 	if state != "running" || report != "Provider A wins" {
@@ -196,8 +197,8 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 		t.Fatalf("hand over run: %v", err)
 	}
 	if err := f.sqlDB.QueryRow(
-		`SELECT state, final_report FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`,
-		task.ExecutionID).Scan(&state, &report); err != nil {
+		`SELECT state, final_report FROM subagent_task_runs WHERE task_id = ? AND run_id = 1`,
+		task.TaskID).Scan(&state, &report); err != nil {
 		t.Fatalf("read run: %v", err)
 	}
 	if state != "completed" || report != "Provider A wins" {
@@ -205,7 +206,7 @@ func TestSubagentTaskLifecycleKeepsConversationPrivate(t *testing.T) {
 	}
 	rows, err := f.sqlDB.Query(
 		`SELECT json_extract(payload, '$.role') || ':' || COALESCE(function_tool_result_call_id, '-')
-		 FROM thread_messages WHERE task_id = ? ORDER BY created_at, id`, task.ExecutionID)
+		 FROM thread_messages WHERE task_id = ? ORDER BY created_at, id`, task.TaskID)
 	if err != nil {
 		t.Fatalf("read rows: %v", err)
 	}
@@ -244,12 +245,12 @@ func TestSubagentTaskWritesAreGuarded(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	task := f.start(t)
-	runID := task.RunID()
+	runID := task.ThreadRunID()
 
 	if err := f.svc.RecordSubagentTaskToolFinished(ctx, task, "missing", "x", nil); err == nil {
 		t.Error("outcome without intent stored, want rejection")
 	}
-	if err := f.svc.AppendSubagentTaskMessages(ctx, backend.SubagentTask{ExecutionID: "missing", RunNo: 1},
+	if err := f.svc.AppendSubagentTaskMessages(ctx, backend.SubagentTask{TaskID: "missing", RunID: 1},
 		[]backend.ThreadMessageDraft{{RunID: runID, Message: payloadMessage(t, "x")}}); err == nil {
 		t.Error("write to an unknown task stored, want rejection")
 	}
@@ -260,15 +261,15 @@ func TestSubagentTaskWritesAreGuarded(t *testing.T) {
 	if err := f.svc.StopSubagentTaskRun(ctx, task, "parent stopped"); err != nil {
 		t.Fatalf("stop run: %v", err)
 	}
-	if n := f.count(t, `SELECT COUNT(*) FROM subagent_task_tool_invocations WHERE execution_id = ? AND state = 'finished'`,
-		task.ExecutionID); n != 1 {
+	if n := f.count(t, `SELECT COUNT(*) FROM subagent_task_tool_invocations WHERE run_id = ? AND state = 'finished'`,
+		task.RunID); n != 1 {
 		t.Errorf("closed invocations = %d, want 1", n)
 	}
-	if n := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND function_tool_result_call_id IS NOT NULL`, task.ExecutionID); n != 0 {
+	if n := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND function_tool_result_call_id IS NOT NULL`, task.TaskID); n != 0 {
 		t.Errorf("tool rows after a quiet stop = %d, want 0", n)
 	}
 	var reason string
-	if err := f.sqlDB.QueryRow(`SELECT reason FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID).Scan(&reason); err != nil {
+	if err := f.sqlDB.QueryRow(`SELECT reason FROM subagent_task_runs WHERE task_id = ?`, task.TaskID).Scan(&reason); err != nil {
 		t.Fatalf("read reason: %v", err)
 	}
 	if reason != "parent stopped" {
@@ -303,13 +304,13 @@ func TestSubagentTaskRejectsCorruptRowsBeforeWriting(t *testing.T) {
 	task := f.start(t)
 
 	err := f.svc.AppendSubagentTaskMessages(ctx, task, []backend.ThreadMessageDraft{
-		{RunID: task.RunID(), Message: payloadMessage(t, "ok")},
-		toolDraft(t, task.RunID(), "", "ddg", "", "x", nil),
+		{RunID: task.ThreadRunID(), Message: payloadMessage(t, "ok")},
+		toolDraft(t, task.ThreadRunID(), "", "ddg", "", "x", nil),
 	})
 	if err == nil {
 		t.Fatal("tool row without a call id stored, want rejection")
 	}
-	if n := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.ExecutionID); n != 1 {
+	if n := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID); n != 1 {
 		t.Errorf("task rows after a rejected batch = %d, want 1 (the request alone)", n)
 	}
 }
@@ -322,8 +323,8 @@ func TestSubagentTaskRotationKeepsExecutionAndChain(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	task := f.start(t)
-	runID := task.RunID()
-	source := f.taskThread(t, task.ExecutionID)
+	runID := task.ThreadRunID()
+	source := f.taskThread(t, task.TaskID)
 
 	// One completed tool round — the trailing batch a rolling rotation
 	// retains — with a second call of the same group still open.
@@ -356,7 +357,7 @@ func TestSubagentTaskRotationKeepsExecutionAndChain(t *testing.T) {
 	if err := f.svc.RotateSubagentTaskThread(ctx, task, "rolling summary", backend.RetainLatestBatch); err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
-	successor := f.taskThread(t, task.ExecutionID)
+	successor := f.taskThread(t, task.TaskID)
 	if successor == source {
 		t.Fatal("the header still names the source thread")
 	}
@@ -373,7 +374,7 @@ func TestSubagentTaskRotationKeepsExecutionAndChain(t *testing.T) {
 	rows, err := f.sqlDB.Query(
 		`SELECT json_extract(m.payload, '$.role') || ':' || COALESCE(m.function_tool_result_call_id, '-')
 		 FROM thread_context_refs r JOIN thread_messages m ON m.id = r.message_id
-		 WHERE r.task_id = ? AND r.thread_id = ? ORDER BY r.position`, task.ExecutionID, successor)
+		 WHERE r.task_id = ? AND r.thread_id = ? ORDER BY r.position`, task.TaskID, successor)
 	if err != nil {
 		t.Fatalf("read refs: %v", err)
 	}
@@ -392,7 +393,7 @@ func TestSubagentTaskRotationKeepsExecutionAndChain(t *testing.T) {
 	// The request row stays physically in the source thread.
 	if got := f.scalar(t,
 		`SELECT thread_id FROM thread_messages WHERE task_id = ? AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'compare providers'`,
-		task.ExecutionID); got != source {
+		task.TaskID); got != source {
 		t.Errorf("request row moved to %s, want it kept in %s", got, source)
 	}
 	// Later writes of the run land in the successor.
@@ -403,13 +404,13 @@ func TestSubagentTaskRotationKeepsExecutionAndChain(t *testing.T) {
 	}
 	if got := f.scalar(t,
 		`SELECT thread_id FROM thread_messages WHERE task_id = ? AND json_extract(payload, '$.content_blocks[0].assistant_gen_text.text') = 'after rotation'`,
-		task.ExecutionID); got != successor {
+		task.TaskID); got != successor {
 		t.Errorf("post-rotation row landed in %s, want the successor %s", got, successor)
 	}
 
 	// The replay projection reads the chain: summary, the referenced
 	// batch, then the successor's own rows.
-	records, err := f.svc.GetSubagentTaskThread(ctx, task.ExecutionID, "a", "librarian")
+	records, err := f.svc.GetSubagentTaskThread(ctx, task.TaskID, "a", "librarian")
 	if err != nil {
 		t.Fatalf("read task thread: %v", err)
 	}
@@ -450,12 +451,12 @@ func TestOwnedSubagentTaskThreadReturnsOwnHistory(t *testing.T) {
 	f := newTaskFixture(t)
 	task := f.start(t)
 	if err := f.svc.AppendSubagentTaskMessages(context.Background(), task, []backend.ThreadMessageDraft{{
-		RunID: task.RunID(), Message: payloadMessage(t, "first report"),
+		RunID: task.ThreadRunID(), Message: payloadMessage(t, "first report"),
 	}}); err != nil {
 		t.Fatalf("append: %v", err)
 	}
 
-	records, err := f.svc.GetSubagentTaskThread(context.Background(), task.ExecutionID, "a", "librarian")
+	records, err := f.svc.GetSubagentTaskThread(context.Background(), task.TaskID, "a", "librarian")
 	if err != nil {
 		t.Fatalf("owned read: %v", err)
 	}
@@ -470,7 +471,7 @@ func TestOwnedSubagentTaskThreadReturnsOwnHistory(t *testing.T) {
 func TestOwnedSubagentTaskThreadRejectsForeignCaller(t *testing.T) {
 	f := newTaskFixture(t)
 	task := f.start(t)
-	records, err := f.svc.GetSubagentTaskThread(context.Background(), task.ExecutionID, "b", "librarian")
+	records, err := f.svc.GetSubagentTaskThread(context.Background(), task.TaskID, "b", "librarian")
 	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("foreign caller err = %v, want not-found; records = %+v", err, records.Messages)
 	}
@@ -482,7 +483,7 @@ func TestOwnedSubagentTaskThreadRejectsForeignCaller(t *testing.T) {
 func TestOwnedSubagentTaskThreadRejectsWrongTarget(t *testing.T) {
 	f := newTaskFixture(t)
 	task := f.start(t)
-	records, err := f.svc.GetSubagentTaskThread(context.Background(), task.ExecutionID, "a", "researcher")
+	records, err := f.svc.GetSubagentTaskThread(context.Background(), task.TaskID, "a", "researcher")
 	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("wrong target err = %v, want not-found; records = %+v", err, records.Messages)
 	}
@@ -510,16 +511,16 @@ func TestOwnedSubagentTaskErrorsAreIndistinguishable(t *testing.T) {
 	f := newTaskFixture(t)
 	task := f.start(t)
 
-	foreignRows, foreignErr := f.svc.GetSubagentTaskThread(ctx, task.ExecutionID, "b", "librarian")
+	foreignRows, foreignErr := f.svc.GetSubagentTaskThread(ctx, task.TaskID, "b", "librarian")
 	if foreignErr == nil || foreignRows.Messages != nil {
 		t.Fatalf("foreign caller = (%v, %v), want a not-found error and no rows", foreignRows, foreignErr)
 	}
-	wrongRows, wrongErr := f.svc.GetSubagentTaskThread(ctx, task.ExecutionID, "a", "researcher")
+	wrongRows, wrongErr := f.svc.GetSubagentTaskThread(ctx, task.TaskID, "a", "researcher")
 	if wrongErr == nil || wrongRows.Messages != nil {
 		t.Fatalf("wrong target = (%v, %v), want a not-found error and no rows", wrongRows, wrongErr)
 	}
 	other := newTaskFixture(t)
-	unknownRows, unknownErr := other.svc.GetSubagentTaskThread(ctx, task.ExecutionID, "a", "librarian")
+	unknownRows, unknownErr := other.svc.GetSubagentTaskThread(ctx, task.TaskID, "a", "librarian")
 	if unknownErr == nil || unknownRows.Messages != nil {
 		t.Fatalf("unknown id = (%v, %v), want a not-found error and no rows", unknownRows, unknownErr)
 	}
@@ -535,7 +536,7 @@ func (f taskFixture) rotateFixture(t *testing.T, task backend.SubagentTask) stri
 	t.Helper()
 	ctx := context.Background()
 	if err := f.svc.AppendSubagentTaskMessages(ctx, task, []backend.ThreadMessageDraft{
-		groupDraft(t, task.RunID(), "looking", callSpec{ID: "call-1", Name: "ddg", Args: "{}"}),
+		groupDraft(t, task.ThreadRunID(), "looking", callSpec{ID: "call-1", Name: "ddg", Args: "{}"}),
 	}); err != nil {
 		t.Fatalf("append call group: %v", err)
 	}
@@ -548,46 +549,43 @@ func (f taskFixture) rotateFixture(t *testing.T, task backend.SubagentTask) stri
 	if err := f.svc.RotateSubagentTaskThread(ctx, task, "rolling summary", backend.RetainLatestBatch); err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
-	return f.taskThread(t, task.ExecutionID)
+	return f.taskThread(t, task.TaskID)
 }
 
-// Continuation starts the next run and commits its request once, in
-// the task's current thread, under the new run id.
-func TestContinueSubagentTaskStartsNextTurnInCurrentThread(t *testing.T) {
+// A continuation starts the task's next run under a fresh run id and
+// commits no request row here: the request text is recorded with the
+// run, and the child drains its inbox prompts into the thread in the
+// transaction that reads them.
+func TestStartNextSubagentTaskTurnStartsNextRunWithoutRow(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	task := f.start(t)
-	successor := f.rotateFixture(t, task)
-	before := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.ExecutionID)
+	f.rotateFixture(t, task)
+	before := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID)
 
-	next, err := f.svc.ContinueSubagentTask(ctx, task.ExecutionID, taskParent, "librarian", "follow up")
+	next, err := f.svc.StartNextSubagentTaskTurn(ctx, task.TaskID, taskParent, "librarian", "follow up")
 	if err != nil {
-		t.Fatalf("continue: %v", err)
+		t.Fatalf("start next turn: %v", err)
 	}
-	if next.RunNo != 2 {
-		t.Fatalf("run = %d, want 2", next.RunNo)
+	if next.RunID <= task.RunID {
+		t.Fatalf("next run id = %d, want > %d", next.RunID, task.RunID)
 	}
-	if got := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.ExecutionID); got != before+1 {
-		t.Errorf("rows after continuation = %d, want one more than %d", got, before)
+	if got := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID); got != before {
+		t.Errorf("rows after continuation = %d, want unchanged %d: the prompt is not a row until drained", got, before)
 	}
 	if got := f.scalar(t,
-		`SELECT thread_id FROM thread_messages WHERE task_id = ? AND run_id = ? AND json_extract(payload, '$.role') = 'user'`,
-		task.ExecutionID, task.ExecutionID+"/2"); got != successor {
-		t.Errorf("run 2 request landed in %s, want the current thread %s", got, successor)
-	}
-	if got := f.count(t,
-		`SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND run_id = ? AND json_extract(payload, '$.role') = 'user'`,
-		task.ExecutionID, task.ExecutionID+"/2"); got != 1 {
-		t.Errorf("run 2 request rows = %d, want 1", got)
+		`SELECT task_id || '|' || state || '|' || request FROM subagent_task_runs WHERE run_id = ?`,
+		next.RunID); got != task.TaskID+"|running|follow up" {
+		t.Errorf("run 2 = %s, want the task's running run with its request", got)
 	}
 }
 
-func TestContinueSubagentTaskRejectsForeignOwner(t *testing.T) {
+func TestStartNextSubagentTaskTurnRejectsForeignOwner(t *testing.T) {
 	f := newTaskFixture(t)
 	task := f.start(t)
 	before := f.count(t, `SELECT COUNT(*) FROM subagent_task_runs`)
 
-	_, err := f.svc.ContinueSubagentTask(context.Background(), task.ExecutionID,
+	_, err := f.svc.StartNextSubagentTaskTurn(context.Background(), task.TaskID,
 		backend.SubagentTaskParent{AgentID: "b", ItemID: "item-2", InvocationID: "inv-2"}, "librarian", "follow up")
 	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("foreign owner err = %v, want not-found", err)
@@ -597,12 +595,12 @@ func TestContinueSubagentTaskRejectsForeignOwner(t *testing.T) {
 	}
 }
 
-func TestContinueSubagentTaskRejectsWrongSubagent(t *testing.T) {
+func TestStartNextSubagentTaskTurnRejectsWrongSubagent(t *testing.T) {
 	f := newTaskFixture(t)
 	task := f.start(t)
 	before := f.count(t, `SELECT COUNT(*) FROM subagent_task_runs`)
 
-	_, err := f.svc.ContinueSubagentTask(context.Background(), task.ExecutionID, taskParent, "researcher", "follow up")
+	_, err := f.svc.StartNextSubagentTaskTurn(context.Background(), task.TaskID, taskParent, "researcher", "follow up")
 	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("wrong subagent err = %v, want not-found", err)
 	}
@@ -611,9 +609,9 @@ func TestContinueSubagentTaskRejectsWrongSubagent(t *testing.T) {
 	}
 }
 
-func TestContinueSubagentTaskUnknownTask(t *testing.T) {
+func TestStartNextSubagentTaskTurnUnknownTask(t *testing.T) {
 	f := newTaskFixture(t)
-	if _, err := f.svc.ContinueSubagentTask(context.Background(), "missing", taskParent, "librarian", "follow up"); err == nil ||
+	if _, err := f.svc.StartNextSubagentTaskTurn(context.Background(), "missing", taskParent, "librarian", "follow up"); err == nil ||
 		!strings.Contains(err.Error(), "not found") {
 		t.Fatalf("unknown task err = %v, want not-found", err)
 	}
@@ -622,21 +620,21 @@ func TestContinueSubagentTaskUnknownTask(t *testing.T) {
 // A previous run's recorded state is history, not a lock: completed,
 // failed and abandoned-running runs all admit the next one, and an
 // abandoned running row is never rewritten.
-func TestContinueSubagentTaskIgnoresPriorTurnState(t *testing.T) {
+func TestStartNextSubagentTaskTurnIgnoresPriorTurnState(t *testing.T) {
 	ctx := context.Background()
 
 	f := newTaskFixture(t)
 	task := f.start(t)
 	if err := f.svc.EndSubagentTaskRun(ctx, task, "", []backend.ThreadMessageDraft{{
-		RunID: task.RunID(), Message: payloadMessage(t, "done"),
+		RunID: task.ThreadRunID(), Message: payloadMessage(t, "done"),
 	}}); err != nil {
 		t.Fatalf("end run: %v", err)
 	}
 	if err := f.svc.HandOverSubagentTaskRuns(ctx, []backend.SubagentTask{task}); err != nil {
 		t.Fatalf("hand over run: %v", err)
 	}
-	next, err := f.svc.ContinueSubagentTask(ctx, task.ExecutionID, taskParent, "librarian", "again")
-	if err != nil || next.RunNo != 2 {
+	next, err := f.svc.StartNextSubagentTaskTurn(ctx, task.TaskID, taskParent, "librarian", "again")
+	if err != nil || next.RunID <= task.RunID {
 		t.Fatalf("continue after completed = %+v, %v", next, err)
 	}
 
@@ -648,8 +646,8 @@ func TestContinueSubagentTaskIgnoresPriorTurnState(t *testing.T) {
 	if err := failed.svc.HandOverSubagentTaskRuns(ctx, []backend.SubagentTask{failedTask}); err != nil {
 		t.Fatalf("hand over failed run: %v", err)
 	}
-	next, err = failed.svc.ContinueSubagentTask(ctx, failedTask.ExecutionID, taskParent, "librarian", "again")
-	if err != nil || next.RunNo != 2 {
+	next, err = failed.svc.StartNextSubagentTaskTurn(ctx, failedTask.TaskID, taskParent, "librarian", "again")
+	if err != nil || next.RunID <= failedTask.RunID {
 		t.Fatalf("continue after failed = %+v, %v", next, err)
 	}
 
@@ -657,40 +655,41 @@ func TestContinueSubagentTaskIgnoresPriorTurnState(t *testing.T) {
 	// already: its running row is history, not a lock.
 	abandoned := newTaskFixture(t)
 	stale := abandoned.start(t)
-	next, err = abandoned.svc.ContinueSubagentTask(ctx, stale.ExecutionID, taskParent, "librarian", "again")
-	if err != nil || next.RunNo != 2 {
+	next, err = abandoned.svc.StartNextSubagentTaskTurn(ctx, stale.TaskID, taskParent, "librarian", "again")
+	if err != nil || next.RunID <= stale.RunID {
 		t.Fatalf("continue after abandoned = %+v, %v", next, err)
 	}
 	if got := abandoned.scalar(t,
-		`SELECT state FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`, stale.ExecutionID); got != "running" {
+		`SELECT state FROM subagent_task_runs WHERE run_id = ?`, stale.RunID); got != "running" {
 		t.Errorf("abandoned run 1 state = %s, want it left as recorded", got)
 	}
 }
 
 // Each continuation links the parent call that asked for it, while the
 // header keeps the task's original creating call.
-func TestContinueSubagentTaskLinksCurrentParentInvocation(t *testing.T) {
+func TestStartNextSubagentTaskTurnLinksCurrentParentInvocation(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	task := f.start(t)
 	second := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-2", InvocationID: "inv-2"}
 
-	if _, err := f.svc.ContinueSubagentTask(ctx, task.ExecutionID, second, "librarian", "follow up"); err != nil {
-		t.Fatalf("continue: %v", err)
+	next, err := f.svc.StartNextSubagentTaskTurn(ctx, task.TaskID, second, "librarian", "follow up")
+	if err != nil {
+		t.Fatalf("start next turn: %v", err)
 	}
 	if got := f.scalar(t,
-		`SELECT parent_item_id || '|' || parent_invocation_id FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`,
-		task.ExecutionID); got != "item-2|inv-2" {
+		`SELECT parent_item_id || '|' || parent_invocation_id FROM subagent_task_runs WHERE run_id = ?`,
+		next.RunID); got != "item-2|inv-2" {
 		t.Errorf("run 2 parent link = %s, want item-2|inv-2", got)
 	}
 	if got := f.scalar(t,
-		`SELECT parent_item_id || '|' || parent_invocation_id FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`,
-		task.ExecutionID); got != "item-1|inv-1" {
+		`SELECT parent_item_id || '|' || parent_invocation_id FROM subagent_task_runs WHERE run_id = ?`,
+		task.RunID); got != "item-1|inv-1" {
 		t.Errorf("run 1 parent link = %s, want the original", got)
 	}
 	if got := f.scalar(t,
-		`SELECT parent_item_id || '|' || parent_invocation_id FROM subagent_tasks WHERE execution_id = ?`,
-		task.ExecutionID); got != "item-1|inv-1" {
+		`SELECT parent_item_id || '|' || parent_invocation_id FROM subagent_tasks WHERE task_id = ?`,
+		task.TaskID); got != "item-1|inv-1" {
 		t.Errorf("header link = %s, want the original", got)
 	}
 }
@@ -700,30 +699,62 @@ func TestSubagentTaskRunLookupsByParentInvocation(t *testing.T) {
 	ctx := context.Background()
 	task := f.start(t)
 	secondParent := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-2", InvocationID: "inv-2"}
-	next, err := f.svc.ContinueSubagentTask(ctx, task.ExecutionID, secondParent, "librarian", "follow up")
+	next, err := f.svc.StartNextSubagentTaskTurn(ctx, task.TaskID, secondParent, "librarian", "follow up")
 	require.NoError(t, err)
-	require.Equal(t, int64(2), next.RunNo)
+	require.Greater(t, next.RunID, task.RunID)
 
-	got, ok, err := f.svc.SubagentTaskRunByParentInvocation(ctx, task.ExecutionID, "a", "librarian", "inv-2")
+	got, ok, err := f.svc.SubagentTaskRunByParentInvocation(ctx, task.TaskID, "a", "librarian", "inv-2")
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, *next, got)
 
-	_, ok, err = f.svc.SubagentTaskRunByParentInvocation(ctx, task.ExecutionID, "a", "librarian", "missing")
+	_, ok, err = f.svc.SubagentTaskRunByParentInvocation(ctx, task.TaskID, "a", "librarian", "missing")
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	_, _, err = f.svc.SubagentTaskRunByParentInvocation(ctx, task.ExecutionID, "b", "librarian", "inv-2")
+	_, _, err = f.svc.SubagentTaskRunByParentInvocation(ctx, task.TaskID, "b", "librarian", "inv-2")
 	require.ErrorIs(t, err, backend.ErrUnknownTask)
-	_, _, err = f.svc.SubagentTaskRunByParentInvocation(ctx, task.ExecutionID, "a", "researcher", "inv-2")
+	_, _, err = f.svc.SubagentTaskRunByParentInvocation(ctx, task.TaskID, "a", "researcher", "inv-2")
 	require.ErrorIs(t, err, backend.ErrUnknownTask)
+}
 
-	latest, err := f.svc.LatestSubagentTaskRunNo(ctx, task.ExecutionID, "a", "librarian")
+func TestSubagentTaskRunByParentInvocationIgnoresEndedRun(t *testing.T) {
+	for _, kind := range []string{"ended", "stopped"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newTaskFixture(t)
+			ctx := context.Background()
+			task := f.start(t)
+			var err error
+			if kind == "ended" {
+				err = f.svc.EndSubagentTaskRun(ctx, task, "", nil)
+			} else {
+				err = f.svc.StopSubagentTaskRun(ctx, task, backend.ReasonStoppedByUser)
+			}
+			require.NoError(t, err)
+			_, found, err := f.svc.SubagentTaskRunByParentInvocation(ctx, task.TaskID, "a", taskSubagent, taskParent.InvocationID)
+			require.NoError(t, err)
+			require.False(t, found, "a terminal or finished run is not a reusable launch target")
+			next, err := f.svc.StartNextSubagentTaskTurn(ctx, task.TaskID, taskParent, taskSubagent, "again")
+			require.NoError(t, err)
+			require.Greater(t, next.RunID, task.RunID)
+		})
+	}
+}
+
+// Run ids are database-assigned and rise across tasks: an ordering key
+// within a task that never needs a per-task allocator.
+func TestSubagentTaskRunIDsIncreaseAcrossTasks(t *testing.T) {
+	f := newTaskFixture(t)
+	ctx := context.Background()
+	a1, err := f.svc.StartSubagentTask(ctx, "exec-a", taskParent, taskSubagent, "first")
 	require.NoError(t, err)
-	require.Equal(t, int64(2), latest)
-
-	_, err = f.svc.LatestSubagentTaskRunNo(ctx, "missing", "a", "librarian")
-	require.ErrorIs(t, err, backend.ErrUnknownTask)
+	b1, err := f.svc.StartSubagentTask(ctx, "exec-b", taskParent, taskSubagent, "other")
+	require.NoError(t, err)
+	a2, err := f.svc.StartNextSubagentTaskTurn(ctx, "exec-a", taskParent, taskSubagent, "second")
+	require.NoError(t, err)
+	require.Less(t, a1.RunID, b1.RunID)
+	require.Less(t, b1.RunID, a2.RunID)
+	require.Equal(t, strconv.FormatInt(a2.RunID, 10), a2.ThreadRunID())
 }
 
 // The child's turn ends in two writes: report, reason and finished_ms
@@ -732,10 +763,10 @@ func TestSubagentTaskRunLookupsByParentInvocation(t *testing.T) {
 func TestEndSubagentTaskRunKeepsRunningUntilHandOver(t *testing.T) {
 	f := newTaskFixture(t)
 	task := f.start(t)
-	require.NoError(t, f.svc.EndSubagentTaskRun(context.Background(), task, "", []backend.ThreadMessageDraft{groupDraft(t, task.RunID(), "Provider A wins")}))
-	require.Equal(t, "running|Provider A wins|1", f.scalar(t, `SELECT state || '|' || final_report || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID))
+	require.NoError(t, f.svc.EndSubagentTaskRun(context.Background(), task, "", []backend.ThreadMessageDraft{groupDraft(t, task.ThreadRunID(), "Provider A wins")}))
+	require.Equal(t, "running|Provider A wins|1", f.scalar(t, `SELECT state || '|' || final_report || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ?`, task.TaskID))
 	require.NoError(t, f.svc.HandOverSubagentTaskRuns(context.Background(), []backend.SubagentTask{task}))
-	require.Equal(t, "completed", f.scalar(t, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID))
+	require.Equal(t, "completed", f.scalar(t, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, task.TaskID))
 }
 
 func TestHandOverSubagentTaskRunsSetsFailedWhenReasonSet(t *testing.T) {
@@ -743,9 +774,9 @@ func TestHandOverSubagentTaskRunsSetsFailedWhenReasonSet(t *testing.T) {
 	ctx := context.Background()
 	task := f.start(t)
 	require.NoError(t, f.svc.EndSubagentTaskRun(ctx, task, "model call failed", nil))
-	require.Equal(t, "running|model call failed", f.scalar(t, `SELECT state || '|' || reason FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID))
+	require.Equal(t, "running|model call failed", f.scalar(t, `SELECT state || '|' || reason FROM subagent_task_runs WHERE task_id = ?`, task.TaskID))
 	require.NoError(t, f.svc.HandOverSubagentTaskRuns(ctx, []backend.SubagentTask{task}))
-	require.Equal(t, "failed|model call failed", f.scalar(t, `SELECT state || '|' || reason FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID))
+	require.Equal(t, "failed|model call failed", f.scalar(t, `SELECT state || '|' || reason FROM subagent_task_runs WHERE task_id = ?`, task.TaskID))
 }
 
 func TestHandOverSubagentTaskRunsRefusesUnfinishedRun(t *testing.T) {
@@ -753,7 +784,7 @@ func TestHandOverSubagentTaskRunsRefusesUnfinishedRun(t *testing.T) {
 	task := f.start(t)
 	err := f.svc.HandOverSubagentTaskRuns(context.Background(), []backend.SubagentTask{task})
 	require.Error(t, err)
-	require.Equal(t, "running", f.scalar(t, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID))
+	require.Equal(t, "running", f.scalar(t, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, task.TaskID))
 }
 
 func TestStopSubagentTaskRunClosesOpenInvocations(t *testing.T) {
@@ -762,8 +793,8 @@ func TestStopSubagentTaskRunClosesOpenInvocations(t *testing.T) {
 	task := f.start(t)
 	require.NoError(t, f.svc.RecordSubagentTaskToolStarted(ctx, task, "inv-a", "call-1", "ddg", "{}"))
 	require.NoError(t, f.svc.StopSubagentTaskRun(ctx, task, "stopped by user"))
-	require.Equal(t, "stopped|stopped by user|1", f.scalar(t, `SELECT state || '|' || reason || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID))
-	require.Equal(t, "finished", f.scalar(t, `SELECT state FROM subagent_task_tool_invocations WHERE execution_id = ? AND invocation_id = 'inv-a'`, task.ExecutionID))
+	require.Equal(t, "stopped|stopped by user|1", f.scalar(t, `SELECT state || '|' || reason || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ?`, task.TaskID))
+	require.Equal(t, "finished", f.scalar(t, `SELECT state FROM subagent_task_tool_invocations WHERE run_id = ? AND invocation_id = 'inv-a'`, task.RunID))
 }
 
 func TestRecoverStaleSubagentTaskRunsInterruptsMidWorkOnly(t *testing.T) {
@@ -771,14 +802,14 @@ func TestRecoverStaleSubagentTaskRunsInterruptsMidWorkOnly(t *testing.T) {
 	ctx := context.Background()
 	midWork := f.startWith(t, "exec-mid")
 	ended := f.startWith(t, "exec-ended")
-	require.NoError(t, f.svc.EndSubagentTaskRun(ctx, ended, "", []backend.ThreadMessageDraft{groupDraft(t, ended.RunID(), "provider report")}))
+	require.NoError(t, f.svc.EndSubagentTaskRun(ctx, ended, "", []backend.ThreadMessageDraft{groupDraft(t, ended.ThreadRunID(), "provider report")}))
 	require.NoError(t, f.svc.RecoverStaleSubagentTaskRuns(ctx))
-	require.Equal(t, "interrupted|interrupted by service restart|1", f.scalar(t, `SELECT state || '|' || reason || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ?`, midWork.ExecutionID))
-	require.Equal(t, "running", f.scalar(t, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, ended.ExecutionID))
+	require.Equal(t, "interrupted|interrupted by service restart|1", f.scalar(t, `SELECT state || '|' || reason || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ?`, midWork.TaskID))
+	require.Equal(t, "running", f.scalar(t, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, ended.TaskID))
 	pending, err := f.svc.PendingSubagentTaskResults(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []backend.SubagentTaskResult{{
-		ParentAgentID: "a", ExecutionID: "exec-ended", RunNo: 1, SubagentID: "librarian",
+		ParentAgentID: "a", TaskID: "exec-ended", RunID: ended.RunID, SubagentID: "librarian",
 		Subagent: "Librarian", Status: "completed", Body: "provider report",
 	}}, pending)
 }
@@ -790,13 +821,13 @@ func TestSubagentTaskThreadRefusesDisabledSubagent(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	task := f.start(t)
-	if _, err := f.svc.GetSubagentTaskThread(ctx, task.ExecutionID, "a", "librarian"); err != nil {
+	if _, err := f.svc.GetSubagentTaskThread(ctx, task.TaskID, "a", "librarian"); err != nil {
 		t.Fatalf("enabled thread load: %v", err)
 	}
 	if _, err := f.sqlDB.Exec(`UPDATE agent_subagent_memberships SET enabled = 0 WHERE agent_id = 'a' AND subagent_id = 'librarian'`); err != nil {
 		t.Fatalf("disable membership: %v", err)
 	}
-	if _, err := f.svc.GetSubagentTaskThread(ctx, task.ExecutionID, "a", "librarian"); !errors.Is(err, backend.ErrSubagentUnavailable) {
+	if _, err := f.svc.GetSubagentTaskThread(ctx, task.TaskID, "a", "librarian"); !errors.Is(err, backend.ErrSubagentUnavailable) {
 		t.Fatalf("disabled thread load err = %v, want ErrSubagentUnavailable", err)
 	}
 }
@@ -812,7 +843,7 @@ func TestTaskWritesRefuseDisabledSubagent(t *testing.T) {
 		t.Fatalf("disable membership: %v", err)
 	}
 	err := f.svc.AppendSubagentTaskMessages(ctx, task, []backend.ThreadMessageDraft{{
-		RunID: task.RunID(), Message: payloadMessage(t, "late"),
+		RunID: task.ThreadRunID(), Message: payloadMessage(t, "late"),
 	}})
 	if !errors.Is(err, backend.ErrSubagentUnavailable) {
 		t.Fatalf("append after disable err = %v, want ErrSubagentUnavailable", err)
@@ -821,16 +852,13 @@ func TestTaskWritesRefuseDisabledSubagent(t *testing.T) {
 		t.Fatalf("end after disable err = %v, want ErrSubagentUnavailable", err)
 	}
 	parent := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1", InvocationID: "inv-1"}
-	if _, err := f.svc.ContinueSubagentTask(ctx, task.ExecutionID, parent, "librarian", "next"); !errors.Is(err, backend.ErrSubagentUnavailable) {
+	if _, err := f.svc.StartNextSubagentTaskTurn(ctx, task.TaskID, parent, "librarian", "next"); !errors.Is(err, backend.ErrSubagentUnavailable) {
 		t.Fatalf("continue after disable err = %v, want ErrSubagentUnavailable", err)
-	}
-	if _, err := f.svc.StartNextSubagentTaskTurn(ctx, task.ExecutionID, parent, "librarian", "joined", nil); !errors.Is(err, backend.ErrSubagentUnavailable) {
-		t.Fatalf("next turn after disable err = %v, want ErrSubagentUnavailable", err)
 	}
 	if _, err := f.svc.StartSubagentTask(ctx, "exec-disabled-new", parent, "librarian", "fresh"); !errors.Is(err, backend.ErrSubagentUnavailable) {
 		t.Fatalf("new task after disable err = %v, want ErrSubagentUnavailable", err)
 	}
-	if got := f.scalar(t, `SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ?`, task.ExecutionID); got != "1" {
+	if got := f.scalar(t, `SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = ?`, task.TaskID); got != "1" {
 		t.Fatalf("runs after refused starts = %s, want 1", got)
 	}
 	if got := f.scalar(t, `SELECT COUNT(*) FROM subagent_tasks`); got != "1" {
@@ -842,90 +870,78 @@ func TestTaskWritesRefuseDisabledSubagent(t *testing.T) {
 	if err := f.svc.StopSubagentTaskRun(ctx, task, "subagent disabled"); err != nil {
 		t.Fatalf("stop disabled run: %v", err)
 	}
-	if got := f.scalar(t, `SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`, task.ExecutionID); got != "stopped|subagent disabled" {
+	if got := f.scalar(t, `SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE task_id = ? AND run_id = 1`, task.TaskID); got != "stopped|subagent disabled" {
 		t.Fatalf("run = %q, want stopped|subagent disabled", got)
 	}
 }
 
 // TestFinishedTaskRunRejectsMidRunWritesUntilHandOver: once the end write
-// set finished_ms, the run is closed to joins, mid-run rows and a second
-// end write until the hand-over moves its state; only the hand-over then
+// set finished_ms, the run is closed to mid-run rows and a second end
+// write until the hand-over moves its state; only the hand-over then
 // completes it.
 func TestFinishedTaskRunRejectsMidRunWritesUntilHandOver(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	task := f.start(t)
 	if err := f.svc.EndSubagentTaskRun(ctx, task, "", []backend.ThreadMessageDraft{{
-		RunID: task.RunID(), Message: payloadMessage(t, "first report"),
+		RunID: task.ThreadRunID(), Message: payloadMessage(t, "first report"),
 	}}); err != nil {
 		t.Fatalf("end run: %v", err)
 	}
-	rows := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.ExecutionID)
-	parent := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-2", InvocationID: "inv-2"}
-	if err := f.svc.JoinSubagentTaskRun(ctx, task, parent, taskSubagent, "late join"); !errors.Is(err, backend.ErrTaskRunNotRunning) {
-		t.Fatalf("join after finish err = %v, want ErrTaskRunNotRunning", err)
-	}
+	rows := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID)
 	if err := f.svc.AppendSubagentTaskMessages(ctx, task, []backend.ThreadMessageDraft{{
-		RunID: task.RunID(), Message: payloadMessage(t, "late"),
+		RunID: task.ThreadRunID(), Message: payloadMessage(t, "late"),
 	}}); !errors.Is(err, backend.ErrTaskRunNotRunning) {
 		t.Fatalf("append after finish err = %v, want ErrTaskRunNotRunning", err)
 	}
 	if err := f.svc.EndSubagentTaskRun(ctx, task, "second cause", nil); !errors.Is(err, backend.ErrTaskRunNotRunning) {
 		t.Fatalf("second end err = %v, want ErrTaskRunNotRunning", err)
 	}
-	if got := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.ExecutionID); got != rows {
+	if got := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID); got != rows {
 		t.Fatalf("rows after refused writes = %d, want %d", got, rows)
 	}
 	if got := f.scalar(t,
-		`SELECT COALESCE(final_report, '') || '|' || COALESCE(reason, '') || '|' || state FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`,
-		task.ExecutionID); got != "first report||running" {
+		`SELECT COALESCE(final_report, '') || '|' || COALESCE(reason, '') || '|' || state FROM subagent_task_runs WHERE run_id = ?`,
+		task.RunID); got != "first report||running" {
 		t.Fatalf("run after refused writes = %q, want first report||running", got)
 	}
 	if err := f.svc.HandOverSubagentTaskRuns(ctx, []backend.SubagentTask{task}); err != nil {
 		t.Fatalf("hand over: %v", err)
 	}
 	if got := f.scalar(t,
-		`SELECT state FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`, task.ExecutionID); got != "completed" {
+		`SELECT state FROM subagent_task_runs WHERE run_id = ?`, task.RunID); got != "completed" {
 		t.Fatalf("state after hand over = %q, want completed", got)
-	}
-	if err := f.svc.JoinSubagentTaskRun(ctx, task, parent, taskSubagent, "after hand over"); !errors.Is(err, backend.ErrTaskRunNotRunning) {
-		t.Fatalf("join after hand over err = %v, want ErrTaskRunNotRunning", err)
 	}
 }
 
 // TestSubagentTaskRotationRetainsNewestRowWhenRunHasNoOwnRows: a next
-// turn started from a joined request row an earlier run saved has no row
-// of its own yet; its first-call rotation keeps the thread's newest row
-// (the saved request) in the successor instead of failing.
+// turn started without a row of its own yet keeps the thread's newest
+// row in the successor on its first-call rotation.
 func TestSubagentTaskRotationRetainsNewestRowWhenRunHasNoOwnRows(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
 	first := f.start(t)
-	parent := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-2", InvocationID: "inv-2"}
-	if err := f.svc.JoinSubagentTaskRun(ctx, first, parent, taskSubagent, "joined request"); err != nil {
-		t.Fatalf("join: %v", err)
-	}
 	if err := f.svc.EndSubagentTaskRun(ctx, first, "", nil); err != nil {
 		t.Fatalf("end first run: %v", err)
 	}
 	if err := f.svc.HandOverSubagentTaskRuns(ctx, []backend.SubagentTask{first}); err != nil {
 		t.Fatalf("hand over first run: %v", err)
 	}
-	next, err := f.svc.StartNextSubagentTaskTurn(ctx, first.ExecutionID, parent, taskSubagent, "joined request", nil)
+	next, err := f.svc.StartNextSubagentTaskTurn(ctx, first.TaskID, taskParent, taskSubagent, "follow up")
 	if err != nil {
 		t.Fatalf("start next turn: %v", err)
 	}
-	source := f.taskThread(t, first.ExecutionID)
-	joinedRow := f.scalar(t,
-		`SELECT id FROM thread_messages WHERE task_id = ? AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'joined request'`,
-		first.ExecutionID)
-	if got := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND run_id = ?`, first.ExecutionID, next.RunID()); got != 0 {
+	source := f.taskThread(t, first.TaskID)
+	newestRow := f.scalar(t,
+		`SELECT id FROM thread_messages WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 1`,
+		first.TaskID)
+	if got := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND run_id = ?`, first.TaskID, next.ThreadRunID()); got != 0 {
 		t.Fatalf("run 2 own rows before rotation = %d, want 0", got)
 	}
 	if err := f.svc.RotateSubagentTaskThread(ctx, *next, "first call summary", backend.RetainCurrentRun); err != nil {
-		t.Fatalf("rotate on the first call of a saved-join turn: %v", err)
+		t.Fatalf("rotate on the first call of a row-less turn: %v", err)
 	}
-	successor := f.taskThread(t, first.ExecutionID)
+	successor := f.taskThread(t, first.TaskID)
 	if successor == source {
 		t.Fatal("the header still names the source thread")
 	}
@@ -940,49 +956,149 @@ func TestSubagentTaskRotationRetainsNewestRowWhenRunHasNoOwnRows(t *testing.T) {
 	}
 	if got := f.scalar(t,
 		`SELECT r.message_id FROM thread_context_refs r WHERE r.task_id = ? AND r.thread_id = ? ORDER BY r.position`,
-		first.ExecutionID, successor); got != joinedRow {
-		t.Fatalf("retained ref = %q, want the saved joined request row %q", got, joinedRow)
+		first.TaskID, successor); got != newestRow {
+		t.Fatalf("retained ref = %q, want the thread's newest row %q", got, newestRow)
 	}
 }
 
-// TestSubagentTaskRotationRetainsBoundJoinAfterEndRow: a joined request
-// is saved before the interrupting turn's final answer, so the answer is
-// the thread's newest stored row. Starting the continuation rebinds the
-// request to the new run; its first-call rotation keeps that request,
-// not the stale answer.
-func TestSubagentTaskRotationRetainsBoundJoinAfterEndRow(t *testing.T) {
+// Accepted follow-up prompts live in the durable inbox until the child
+// drains them: enqueueing writes no thread row, and the list returns
+// them in acceptance order.
+func TestEnqueueSubagentTaskPromptPersistsBeforeAck(t *testing.T) {
 	f := newTaskFixture(t)
 	ctx := context.Background()
-	first := f.start(t)
-	parent := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-2", InvocationID: "inv-2"}
-	if err := f.svc.JoinSubagentTaskRun(ctx, first, parent, taskSubagent, "joined request"); err != nil {
-		t.Fatalf("join: %v", err)
+	task := f.start(t)
+	before := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID)
+
+	second := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-2", InvocationID: "inv-2"}
+	third := backend.SubagentTaskParent{AgentID: "a", ItemID: "item-3", InvocationID: "inv-3"}
+	require.NoError(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, second, taskSubagent, "also pricing"))
+	require.NoError(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, third, taskSubagent, "and latency"))
+	require.Equal(t, before, f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID))
+
+	prompts, err := f.svc.ListSubagentTaskPrompts(ctx, task.TaskID, "a", taskSubagent)
+	require.NoError(t, err)
+	require.Len(t, prompts, 2)
+	require.Equal(t, int64(1), prompts[0].Position)
+	require.Equal(t, "also pricing", prompts[0].Request)
+	require.Equal(t, task.TaskID, prompts[0].TaskID)
+	require.Equal(t, "item-2", prompts[0].ParentItemID)
+	require.Equal(t, "inv-2", prompts[0].ParentInvocationID)
+	require.Equal(t, int64(2), prompts[1].Position)
+	require.Equal(t, "and latency", prompts[1].Request)
+
+	// Foreign callers, wrong targets, and unknown tasks share one
+	// not-found outcome; a disabled subagent is unavailable.
+	_, err = f.svc.ListSubagentTaskPrompts(ctx, task.TaskID, "b", taskSubagent)
+	require.ErrorIs(t, err, backend.ErrUnknownTask)
+	_, err = f.svc.ListSubagentTaskPrompts(ctx, task.TaskID, "a", "researcher")
+	require.ErrorIs(t, err, backend.ErrUnknownTask)
+	require.ErrorIs(t, f.svc.EnqueueSubagentTaskPrompt(ctx, "missing", taskParent, taskSubagent, "x"), backend.ErrUnknownTask)
+	require.ErrorIs(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, taskParent, "researcher", "x"), backend.ErrUnknownTask)
+	if _, err := f.sqlDB.Exec(`UPDATE agent_subagent_memberships SET enabled = 0 WHERE agent_id = 'a' AND subagent_id = 'librarian'`); err != nil {
+		t.Fatalf("disable membership: %v", err)
 	}
-	if err := f.svc.EndSubagentTaskRun(ctx, first, "", []backend.ThreadMessageDraft{{
-		RunID: first.RunID(), Message: payloadMessage(t, "first report"),
-	}}); err != nil {
-		t.Fatalf("end first run: %v", err)
+	require.ErrorIs(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, second, taskSubagent, "x"), backend.ErrSubagentUnavailable)
+}
+
+// Draining appends the pending prompts once, after the saved answer, in
+// acceptance order, on the task's current thread under the draining
+// run, and clears the inbox. Compaction changes the destination thread,
+// not the inbox.
+func TestDrainSubagentTaskPromptsAppendsOnceAndClears(t *testing.T) {
+	f := newTaskFixture(t)
+	ctx := context.Background()
+	task := f.start(t)
+	require.NoError(t, f.svc.EndSubagentTaskRun(ctx, task, "", []backend.ThreadMessageDraft{{
+		RunID: task.ThreadRunID(), Message: payloadMessage(t, "first answer"),
+	}}))
+	require.NoError(t, f.svc.HandOverSubagentTaskRuns(ctx, []backend.SubagentTask{task}))
+	next, err := f.svc.StartNextSubagentTaskTurn(ctx, task.TaskID, taskParent, taskSubagent, "follow up")
+	require.NoError(t, err)
+	require.NoError(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, taskParent, taskSubagent, "also pricing"))
+	require.NoError(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, taskParent, taskSubagent, "and latency"))
+	rowsBefore := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID)
+
+	drained, err := f.svc.DrainSubagentTaskPrompts(ctx, *next)
+	require.NoError(t, err)
+	require.Len(t, drained, 2)
+	require.Equal(t, "also pricing", drained[0].Request)
+	require.Equal(t, "and latency", drained[1].Request)
+	require.Equal(t, rowsBefore+2, f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID))
+	require.Zero(t, f.count(t, `SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = ?`, task.TaskID))
+
+	var texts []string
+	rows, err := f.sqlDB.Query(
+		`SELECT COALESCE(json_extract(payload, '$.content_blocks[0].user_input_text.text'),
+		                json_extract(payload, '$.content_blocks[0].assistant_gen_text.text'))
+		 FROM thread_messages WHERE task_id = ? ORDER BY created_at, id`, task.TaskID)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var text string
+		require.NoError(t, rows.Scan(&text))
+		texts = append(texts, text)
 	}
-	if err := f.svc.HandOverSubagentTaskRuns(ctx, []backend.SubagentTask{first}); err != nil {
-		t.Fatalf("hand over first run: %v", err)
-	}
-	next, err := f.svc.StartNextSubagentTaskTurn(ctx, first.ExecutionID, parent, taskSubagent, "joined request", []string{parent.InvocationID})
-	if err != nil {
-		t.Fatalf("start next turn: %v", err)
-	}
-	joinedRow := f.scalar(t,
-		`SELECT id FROM thread_messages WHERE task_id = ? AND json_extract(payload, '$.extra.ava_parent_invocation') = ?`,
-		first.ExecutionID, parent.InvocationID)
-	if got := f.scalar(t, `SELECT thread_id FROM thread_messages WHERE id = ?`, joinedRow); got == "" {
-		t.Fatal("joined request row missing")
-	}
-	if err := f.svc.RotateSubagentTaskThread(ctx, *next, "first call summary", backend.RetainCurrentRun); err != nil {
-		t.Fatalf("rotate on the saved join turn: %v", err)
-	}
-	successor := f.taskThread(t, first.ExecutionID)
-	if got := f.scalar(t,
-		`SELECT r.message_id FROM thread_context_refs r WHERE r.task_id = ? AND r.thread_id = ? ORDER BY r.position`,
-		first.ExecutionID, successor); got != joinedRow {
-		t.Fatalf("retained ref = %q, want the joined request %q", got, joinedRow)
-	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, []string{"compare providers", "first answer", "also pricing", "and latency"}, texts)
+	require.Equal(t, next.ThreadRunID(), f.scalar(t,
+		`SELECT run_id FROM thread_messages WHERE task_id = ? AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'and latency'`,
+		task.TaskID))
+	require.Equal(t, 2, f.count(t,
+		`SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND run_id = ?`,
+		task.TaskID, next.ThreadRunID()))
+
+	// A second drain is empty.
+	again, err := f.svc.DrainSubagentTaskPrompts(ctx, *next)
+	require.NoError(t, err)
+	require.Empty(t, again)
+
+	// Compaction swaps the destination thread; a later prompt drains
+	// onto the successor.
+	require.NoError(t, f.svc.RotateSubagentTaskThread(ctx, *next, "rolling summary", backend.RetainCurrentRun))
+	successor := f.taskThread(t, task.TaskID)
+	require.NoError(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, taskParent, taskSubagent, "after compact"))
+	after, err := f.svc.DrainSubagentTaskPrompts(ctx, *next)
+	require.NoError(t, err)
+	require.Len(t, after, 1)
+	require.Equal(t, "after compact", after[0].Request)
+	require.Equal(t, successor, f.scalar(t,
+		`SELECT thread_id FROM thread_messages WHERE task_id = ? AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'after compact'`,
+		task.TaskID))
+}
+
+// A failed drain leaves every accepted prompt pending and appends no
+// row: each prompt is a thread row or pending, never both or neither.
+func TestDrainSubagentTaskPromptsIsAtomic(t *testing.T) {
+	f := newTaskFixture(t)
+	ctx := context.Background()
+	task := f.start(t)
+	require.NoError(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, taskParent, taskSubagent, "also pricing"))
+	before := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID)
+
+	_, err := f.svc.DrainSubagentTaskPrompts(ctx, backend.SubagentTask{TaskID: "missing", RunID: 1})
+	require.ErrorIs(t, err, backend.ErrUnknownTask)
+
+	prompts, err := f.svc.ListSubagentTaskPrompts(ctx, task.TaskID, "a", taskSubagent)
+	require.NoError(t, err)
+	require.Len(t, prompts, 1)
+	require.Equal(t, "also pricing", prompts[0].Request)
+	require.Equal(t, before, f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID))
+}
+
+func TestDrainSubagentTaskPromptsRefusesEndedRun(t *testing.T) {
+	f := newTaskFixture(t)
+	ctx := context.Background()
+	task := f.start(t)
+	require.NoError(t, f.svc.EndSubagentTaskRun(ctx, task, "", nil))
+	require.NoError(t, f.svc.EnqueueSubagentTaskPrompt(ctx, task.TaskID, taskParent, taskSubagent, "also pricing"))
+	before := f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID)
+
+	_, err := f.svc.DrainSubagentTaskPrompts(ctx, task)
+	require.ErrorIs(t, err, backend.ErrTaskRunNotRunning)
+	prompts, err := f.svc.ListSubagentTaskPrompts(ctx, task.TaskID, "a", taskSubagent)
+	require.NoError(t, err)
+	require.Len(t, prompts, 1)
+	require.Equal(t, "also pricing", prompts[0].Request)
+	require.Equal(t, before, f.count(t, `SELECT COUNT(*) FROM thread_messages WHERE task_id = ?`, task.TaskID))
 }

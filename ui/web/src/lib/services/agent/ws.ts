@@ -140,9 +140,9 @@ export interface AgentSocket {
 	): Promise<QueueOperation>
 	/** Cancels the active run; the lane broadcasts its end. */
 	sendInterrupt(): void
-	/** Stops one running child turn; its task row records the stop and
-	 * no report follows. */
-	sendStopSubagent(executionId: string): void
+	/** Stops one running task; its run row records the stop and no
+	 * outcome follows. */
+	sendStopSubagent(taskId: string): void
 	close(): void
 }
 
@@ -530,14 +530,14 @@ export function createAgentSocket(
 			}
 			sendFrame({ type: 'interrupt', agent_id: agentId })
 		},
-		sendStopSubagent(executionId: string) {
+		sendStopSubagent(taskId: string) {
 			if (state !== 'live') {
 				return
 			}
 			sendFrame({
 				type: 'stop_subagent_task',
 				agent_id: agentId,
-				data: { execution_id: executionId }
+				data: { task_id: taskId }
 			})
 		},
 

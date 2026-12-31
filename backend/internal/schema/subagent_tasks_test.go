@@ -20,24 +20,24 @@ import (
 // seedTask seeds the circular pair the way the sink does: the header
 // first (its thread pointer is deferred), then the task's thread, in
 // one transaction.
-func seedTask(t *testing.T, sqlDB *sql.DB, agent, executionID, subagentID, threadID string) {
+func seedTask(t *testing.T, sqlDB *sql.DB, agent, taskID, subagentID, threadID string) {
 	t.Helper()
 	tx, err := sqlDB.Begin()
 	if err != nil {
 		t.Fatalf("begin: %v", err)
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO subagent_tasks (execution_id, parent_agent_id, parent_item_id,
+		`INSERT INTO subagent_tasks (task_id, parent_agent_id, parent_item_id,
 		                             parent_invocation_id, subagent_id,
 		                             thread_id, created_ms)
 		 VALUES (?, ?, 'item-1', 'inv-1', ?, ?, 1)`,
-		executionID, agent, subagentID, threadID); err != nil {
+		taskID, agent, subagentID, threadID); err != nil {
 		_ = tx.Rollback()
 		t.Fatalf("insert task: %v", err)
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO threads (id, task_id, created_at) VALUES (?, ?, 1)`,
-		threadID, executionID); err != nil {
+		threadID, taskID); err != nil {
 		_ = tx.Rollback()
 		t.Fatalf("insert task thread: %v", err)
 	}
@@ -174,17 +174,17 @@ func TestTaskCascadesWithParentAgentAndSubagent(t *testing.T) {
 			seedTask(t, sqlDB, tc.extraAgent, "exec-3", tc.extraSubagent, "task-t3")
 			seedTask(t, sqlDB, tc.otherAgent, "exec-other", tc.otherSubagent, "task-other")
 			for _, stmt := range []string{
-				`INSERT INTO subagent_task_runs (execution_id, run_no, state, request, parent_item_id, parent_invocation_id, final_report, started_ms)
-				 VALUES ('exec-1', 1, 'completed', 'do', 'item-1', 'inv-1', 'report', 1)`,
-				`INSERT INTO subagent_task_tool_invocations (execution_id, run_no, invocation_id, call_id, name, args, state, started_ms)
-				 VALUES ('exec-1', 1, 'inv-1', 'call-1', 'tool', '{}', 'finished', 1)`,
+				`INSERT INTO subagent_task_runs (task_id, state, request, parent_item_id, parent_invocation_id, final_report, started_ms)
+				 VALUES ('exec-1', 'completed', 'do', 'item-1', 'inv-1', 'report', 1)`,
+				`INSERT INTO subagent_task_tool_invocations (run_id, invocation_id, call_id, name, args, state, started_ms)
+				 VALUES (1, 'inv-1', 'call-1', 'tool', '{}', 'finished', 1)`,
 				`INSERT INTO thread_messages (id, task_id, payload, run_id, thread_id)
-				 VALUES ('m1', 'exec-1', '{}', 'exec-1/1', 'task-t1')`,
+				 VALUES ('m1', 'exec-1', '{}', '1', 'task-t1')`,
 				`INSERT INTO threads (id, task_id, previous_thread_id, kind)
 				 VALUES ('task-next', 'exec-1', 'task-t1', 'compact')`,
 				`INSERT INTO thread_context_refs (task_id, thread_id, position, message_id)
 				 VALUES ('exec-1', 'task-next', 0, 'm1')`,
-				`UPDATE subagent_tasks SET thread_id = 'task-next' WHERE execution_id = 'exec-1'`,
+				`UPDATE subagent_tasks SET thread_id = 'task-next' WHERE task_id = 'exec-1'`,
 			} {
 				if _, err := sqlDB.Exec(stmt); err != nil {
 					t.Fatalf("seed %q: %v", stmt, err)
@@ -202,7 +202,7 @@ func TestTaskCascadesWithParentAgentAndSubagent(t *testing.T) {
 			if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM subagent_tasks`); n != 1 {
 				t.Errorf("tasks after delete = %d, want 1 unrelated task", n)
 			}
-			if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM subagent_tasks WHERE execution_id = 'exec-other'`); n != 1 {
+			if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM subagent_tasks WHERE task_id = 'exec-other'`); n != 1 {
 				t.Errorf("unrelated task after delete = %d, want 1", n)
 			}
 			if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM threads WHERE task_id IS NOT NULL`); n != 1 {
@@ -230,7 +230,7 @@ func TestTaskRequiresExistingSubagent(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(
-		`INSERT INTO subagent_tasks (execution_id, parent_agent_id, parent_item_id,
+		`INSERT INTO subagent_tasks (task_id, parent_agent_id, parent_item_id,
 			parent_invocation_id, subagent_id, thread_id, created_ms)
 		 VALUES ('exec-missing', 'a', 'item-1', 'inv-1', 'missing', 'task-missing', 1)`,
 	); err == nil || !strings.Contains(err.Error(), "FOREIGN KEY") {
@@ -253,64 +253,103 @@ func TestParentItemDeletionKeepsTask(t *testing.T) {
 	if _, err := sqlDB.Exec(`DELETE FROM queue_items WHERE id = 'item-1'`); err != nil {
 		t.Fatalf("delete queue item: %v", err)
 	}
-	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM subagent_tasks WHERE execution_id = 'exec-1'`); n != 1 {
+	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM subagent_tasks WHERE task_id = 'exec-1'`); n != 1 {
 		t.Errorf("tasks after parent item delete = %d, want 1", n)
 	}
 }
 
-// Run and invocation bookkeeping: states are enumerated, run numbers
-// are positive, an invocation names a real run, and deleting a run
-// takes its invocations with it.
+// Run and invocation bookkeeping: states are enumerated, run ids are
+// database-assigned, an invocation names a real run, and deleting a
+// run takes its invocations with it.
 func TestTaskRunAndInvocationRules(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	seedTaskParents(t, sqlDB)
 	seedTask(t, sqlDB, "a", "exec-1", "librarian", "task-t1")
 
-	insertRun := func(executionID string, runNo any, state string) error {
+	insertRun := func(taskID, state string) error {
 		_, err := sqlDB.Exec(
-			`INSERT INTO subagent_task_runs (execution_id, run_no, state, request, parent_item_id, parent_invocation_id, started_ms)
-			 VALUES (?, ?, ?, 'do', 'item-1', 'inv-1', 1)`, executionID, runNo, state)
+			`INSERT INTO subagent_task_runs (task_id, state, request, parent_item_id, parent_invocation_id, started_ms)
+			 VALUES (?, ?, 'do', 'item-1', 'inv-1', 1)`, taskID, state)
 		return err
 	}
-	if err := insertRun("exec-1", 1, "running"); err != nil {
+	if err := insertRun("exec-1", "running"); err != nil {
 		t.Fatalf("insert running run: %v", err)
 	}
-	if err := insertRun("exec-1", 3, "interrupted"); err != nil {
+	if err := insertRun("exec-1", "interrupted"); err != nil {
 		t.Fatalf("insert interrupted run: %v", err)
 	}
 	for name, err := range map[string]error{
-		"zero run":     insertRun("exec-1", 0, "running"),
-		"bad state":    insertRun("exec-1", 2, "paused"),
-		"no such task": insertRun("missing", 1, "running"),
-		"repeat run 1": insertRun("exec-1", 1, "running"),
+		"bad state":    insertRun("exec-1", "paused"),
+		"no such task": insertRun("missing", "running"),
 	} {
 		if err == nil {
 			t.Errorf("%s: stored, want rejection", name)
 		}
 	}
 
-	insertInvocation := func(runNo any, state string) error {
+	var firstRunID int64
+	if err := sqlDB.QueryRow(
+		`SELECT MIN(run_id) FROM subagent_task_runs WHERE task_id = 'exec-1'`).Scan(&firstRunID); err != nil {
+		t.Fatalf("read first run id: %v", err)
+	}
+	if firstRunID < 1 {
+		t.Fatalf("first run id = %d, want >= 1", firstRunID)
+	}
+
+	insertInvocation := func(runID any, state string) error {
 		_, err := sqlDB.Exec(
-			`INSERT INTO subagent_task_tool_invocations (execution_id, run_no, invocation_id, call_id, name, args, state, started_ms)
-			 VALUES ('exec-1', ?, ?, 'call-1', 'tool', '{}', ?, 1)`,
-			runNo, fmt.Sprintf("inv-%s-%v", state, runNo), state)
+			`INSERT INTO subagent_task_tool_invocations (run_id, invocation_id, call_id, name, args, state, started_ms)
+			 VALUES (?, ?, 'call-1', 'tool', '{}', ?, 1)`,
+			runID, fmt.Sprintf("inv-%s-%v", state, runID), state)
 		return err
 	}
-	if err := insertInvocation(1, "open"); err != nil {
+	if err := insertInvocation(firstRunID, "open"); err != nil {
 		t.Fatalf("insert open invocation: %v", err)
 	}
-	if err := insertInvocation(1, "done"); err == nil {
+	if err := insertInvocation(firstRunID, "done"); err == nil {
 		t.Error("unknown invocation state stored, want CHECK rejection")
 	}
-	if err := insertInvocation(7, "open"); err == nil {
+	if err := insertInvocation(firstRunID+1000, "open"); err == nil {
 		t.Error("invocation for a missing run stored, want foreign key rejection")
 	}
 
-	if _, err := sqlDB.Exec(`DELETE FROM subagent_task_runs WHERE execution_id = 'exec-1'`); err != nil {
+	if _, err := sqlDB.Exec(`DELETE FROM subagent_task_runs WHERE run_id = ?`, firstRunID); err != nil {
 		t.Fatalf("delete run: %v", err)
 	}
 	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM subagent_task_tool_invocations`); n != 0 {
 		t.Errorf("invocations after run delete = %d, want 0", n)
+	}
+}
+
+// The durable follow-up inbox: one position per task, and the task
+// delete cascades its unread prompts. A run delete cascades its tool
+// invocations.
+func TestSubagentTaskInboxCascadeAndKey(t *testing.T) {
+	sqlDB := testdb.Open(t, true)
+	seedTaskParents(t, sqlDB)
+	seedTask(t, sqlDB, "a", "exec-1", "librarian", "task-t1")
+
+	insert := func(position int) error {
+		_, err := sqlDB.Exec(
+			`INSERT INTO subagent_task_inbox (task_id, position, request, parent_item_id, parent_invocation_id, accepted_ms)
+			 VALUES ('exec-1', ?, 'again', 'item-1', 'inv-2', 2)`, position)
+		return err
+	}
+	if err := insert(1); err != nil {
+		t.Fatalf("insert inbox prompt: %v", err)
+	}
+	if err := insert(1); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+		t.Fatalf("duplicate inbox position err = %v, want UNIQUE rejection", err)
+	}
+	if err := insert(2); err != nil {
+		t.Fatalf("insert second inbox prompt: %v", err)
+	}
+
+	if _, err := sqlDB.Exec(`DELETE FROM subagent_tasks WHERE task_id = 'exec-1'`); err != nil {
+		t.Fatalf("delete task: %v", err)
+	}
+	if n := countRows(t, sqlDB, `SELECT COUNT(*) FROM subagent_task_inbox`); n != 0 {
+		t.Errorf("inbox rows after task delete = %d, want 0", n)
 	}
 }
 

@@ -406,33 +406,33 @@ describe('AgentPage', () => {
 		})
 	})
 
-	describe('running subagents', () => {
-		it('shows the pill while a subagent runs and hides it when it ends', async () => {
+	describe('running tasks', () => {
+		it('shows the pill while a task runs and hides it when it ends', async () => {
 			render(AgentPageTestWrapper, { data: createPageData(support) })
 			const onEvent = capturedSockets.onEvent.at(-1)
 			onEvent?.({
 				type: 'subagent_task_started',
 				data: {
-					execution_id: 'exec-1',
-					subagent_id: 'researcher',
+					task_id: 'task-1',
+					kind: 'subagent',
 					subagent_name: 'Researcher',
 					initial_prompt: 'compare providers',
 					model: 'child-model'
 				}
 			})
 			await expect
-				.element(page.getByRole('button', { name: '1 subagent' }))
+				.element(page.getByRole('button', { name: '1 task running' }))
 				.toBeVisible()
 			onEvent?.({
 				type: 'subagent_task_ended',
-				data: { execution_id: 'exec-1' }
+				data: { task_id: 'task-1', kind: 'subagent' }
 			})
 			await expect
-				.element(page.getByRole('button', { name: '1 subagent' }))
+				.element(page.getByRole('button', { name: '1 task running' }))
 				.not.toBeInTheDocument()
 		})
 
-		it('shows the Stop drawer after Stop while subagents run', async () => {
+		it('shows the Stop drawer after Stop while tasks run', async () => {
 			render(AgentPageTestWrapper, { data: createPageData(support) })
 			const onEvent = capturedSockets.onEvent.at(-1)
 			capturedSockets.onState.at(-1)?.('live')
@@ -449,8 +449,8 @@ describe('AgentPage', () => {
 			onEvent?.({
 				type: 'subagent_task_started',
 				data: {
-					execution_id: 'exec-1',
-					subagent_id: 'researcher',
+					task_id: 'task-1',
+					kind: 'subagent',
 					subagent_name: 'Researcher',
 					initial_prompt: 'compare providers',
 					model: 'child-model'

@@ -18,7 +18,6 @@ interface ThreadItem {
 	runId?: string
 	isSummary?: boolean
 	isHost?: boolean
-	subagentResult?: { executionId: string; subagent: string; status: string }
 }
 
 const mockMessages: ThreadItem[] = [
@@ -606,32 +605,63 @@ describe('ThreadContent', () => {
 		})
 	})
 
-	describe('Subagent report cards', () => {
-		it('renders a host report row as a card, not a user bubble', async () => {
+	describe('host task rows', () => {
+		const content =
+			'{"type":"task_update","kind":"subagent","event":"finished","task_id":"task-7","payload":{"status":"completed","report":"Provider A wins"}}'
+
+		it('renders a host task_update row as an expandable task line, not a user bubble', async () => {
 			render(ThreadContent, {
 				threadItems: [
 					{
-						id: 'report-1',
+						id: 'update-1',
 						role: 'user',
 						isHost: true,
-						subagentResult: {
-							executionId: 'x',
-							subagent: 'Researcher',
-							status: 'completed'
-						},
-						content:
-							'[subagent result · Researcher · completed · execution x]\nProvider A wins'
+						content
 					}
 				]
 			})
 
-			await expect.element(page.getByText('Researcher')).toBeVisible()
-			await expect.element(page.getByText('Provider A wins')).toBeVisible()
-			const body = await page.getByText('Provider A wins').element()
-			const card = body.closest('[data-testid="subagent-report"]')
-			expect(card).not.toBeNull()
-			expect(document.body.textContent ?? '').not.toContain('[subagent result')
-			expect(card?.className ?? '').not.toContain('ml-auto')
+			const label = page.getByText('subagent · finished · task-7')
+			await expect.element(label).toBeVisible()
+			await expect.element(page.getByText(/Provider A wins/)).not.toBeVisible()
+			const row = await label.element()
+			expect(row.closest('.ml-auto')).toBeNull()
+			await label.click()
+			await expect.element(page.getByText(/Provider A wins/)).toBeVisible()
+		})
+
+		it('renders the same content as a user bubble when it is not host-authored', async () => {
+			render(ThreadContent, {
+				threadItems: [
+					{
+						id: 'update-2',
+						role: 'user',
+						content
+					}
+				]
+			})
+
+			const bubble = await page.getByText(content).element()
+			expect(bubble.className).toContain('ml-auto')
+			expect(document.body.textContent ?? '').not.toContain(
+				'subagent · finished · task-7'
+			)
+		})
+
+		it('renders a host row that is not a task update as a user bubble', async () => {
+			render(ThreadContent, {
+				threadItems: [
+					{
+						id: 'update-3',
+						role: 'user',
+						isHost: true,
+						content: 'hello'
+					}
+				]
+			})
+
+			const bubble = await page.getByText('hello').element()
+			expect(bubble.className).toContain('ml-auto')
 		})
 	})
 })

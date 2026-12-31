@@ -22,7 +22,7 @@
 CREATE TABLE IF NOT EXISTS thread_messages (
     id         TEXT NOT NULL PRIMARY KEY,
     agent_id   TEXT REFERENCES agents(id) ON DELETE CASCADE,
-    task_id    TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+    task_id    TEXT REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
     created_at BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     run_id     TEXT NOT NULL,

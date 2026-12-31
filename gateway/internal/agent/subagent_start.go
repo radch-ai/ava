@@ -1,12 +1,12 @@
 package agent
 
-// The one continuation starter and the detached unread-follow-up loop:
-// both explicit task(execution_id) calls and the automatic next turn for
-// saved joined requests commit through startNextTaskTurn, so cap
-// admission, the idempotent parent-invocation check, the start lock,
-// and child registration have one implementation. Only the automatic
-// path retries transient startup failures and notifies the parent when
-// no turn starts.
+// The one continuation starter and the follow-up runner: both an
+// explicit task continue and the automatic follow-up after a settled
+// child commit through startNextTaskTurn, so cap admission, the
+// idempotent parent-invocation check, the start lock, and child
+// registration have one implementation. The follow-up path retries
+// transient startup failures and notifies the parent once when no run
+// starts.
 
 import (
 	"context"
@@ -31,16 +31,12 @@ var startFollowUpDelays = []time.Duration{25 * time.Millisecond, 75 * time.Milli
 
 // continuationStart is one continuation attempt's durable inputs.
 type continuationStart struct {
-	executionID   string
-	parent        backend.SubagentTaskParent
-	subagentID    string
-	resolveSetup  func(context.Context) (*subagentSetup, error)
-	request       string
-	appendRequest bool
-	// savedInvocations names the joined request rows that the new turn
-	// must read; they were saved during an earlier run, and both replay
-	// and durable rotation treat them as this turn's request tail.
-	savedInvocations []string
+	parent       backend.SubagentTaskParent
+	taskID       string
+	subagentID   string
+	request      string
+	resolveSetup func(context.Context) (*subagentSetup, error)
+	queueStarted bool
 }
 
 // retryableStartFailure admits only known transient SQLite failures in
@@ -74,13 +70,13 @@ func retryableStartFailure(err error) bool {
 // loads the authorized prior thread and resolves setup; under the
 // start lock it rechecks admission, commits the next run, and starts
 // the child. The committed result is true once a run is durable —
-// including a launch failure — so callers never retry a turn that has
+// including a launch failure — so callers never retry a run that has
 // started.
 func (t *subagentToolset) startNextTaskTurn(ctx context.Context, c continuationStart) (*liveChild, bool, error) {
-	if t.reg.AtCap(c.parent.AgentID, c.executionID) {
+	if t.reg.AtCap(c.parent.AgentID, c.taskID) {
 		return nil, false, errTaskCap{cap: t.reg.cap}
 	}
-	existing, found, err := t.tasks.SubagentTaskRunByParentInvocation(ctx, c.executionID,
+	existing, found, err := t.tasks.SubagentTaskRunByParentInvocation(ctx, c.taskID,
 		c.parent.AgentID, c.subagentID, c.parent.InvocationID)
 	if err != nil {
 		return nil, false, err
@@ -93,7 +89,7 @@ func (t *subagentToolset) startNextTaskTurn(ctx context.Context, c continuationS
 	}
 	// Authorized context loading precedes runtime setup resolution: a
 	// refused or unreadable history resolves nothing.
-	prior, err := t.tasks.GetSubagentTaskThread(ctx, c.executionID, c.parent.AgentID, c.subagentID)
+	prior, err := t.tasks.GetSubagentTaskThread(ctx, c.taskID, c.parent.AgentID, c.subagentID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -106,36 +102,21 @@ func (t *subagentToolset) startNextTaskTurn(ctx context.Context, c continuationS
 		unlock()
 		return nil, false, errRegistryDraining
 	}
-	if t.reg.AtCap(c.parent.AgentID, c.executionID) {
+	if t.reg.AtCap(c.parent.AgentID, c.taskID) {
 		unlock()
 		return nil, false, errTaskCap{cap: t.reg.cap}
 	}
-	var next *backend.SubagentTask
-	if c.appendRequest {
-		// Load the thread before committing the new request so its row is
-		// not duplicated by startChild's appendRequest path.
-		next, err = t.tasks.ContinueSubagentTask(ctx, c.executionID, c.parent, c.subagentID, setup.scrub(c.request))
-	} else {
-		next, err = t.tasks.StartNextSubagentTaskTurn(ctx, c.executionID, c.parent, c.subagentID,
-			setup.scrub(c.request), c.savedInvocations)
-		if err == nil && hasSavedInvocations(c.savedInvocations) {
-			// Saved joined rows were moved to the end of the current
-			// thread in the start transaction; reload the durable order.
-			prior, err = t.tasks.GetSubagentTaskThread(ctx, c.executionID, c.parent.AgentID, c.subagentID)
-			if err != nil {
-				t.retireUnlaunchedRun(ctx, c.parent.AgentID, *next, err)
-				unlock()
-				return nil, true, err
-			}
-		}
-	}
+	// The prompt was scrubbed with the child's scrubber when the
+	// durable inbox accepted it; scrubbing again would redact the
+	// redaction marker's own text.
+	next, err := t.tasks.StartNextSubagentTaskTurn(ctx, c.taskID, c.parent, c.subagentID, c.request)
 	if err != nil {
 		// An ambiguous commit is re-read by the saved parent invocation:
-		// a run that landed is launched, never inserted twice. Release the
-		// start lock before the lookup/launch path, while the execution
-		// turn lock remains held by the caller.
+		// a run that landed is launched, never inserted twice. Release
+		// the start lock before the lookup/launch path, while the task
+		// lock remains held by the caller.
 		unlock()
-		existing, found, recheckErr := t.tasks.SubagentTaskRunByParentInvocation(ctx, c.executionID,
+		existing, found, recheckErr := t.tasks.SubagentTaskRunByParentInvocation(ctx, c.taskID,
 			c.parent.AgentID, c.subagentID, c.parent.InvocationID)
 		if recheckErr == nil && found {
 			return t.launchExistingTurn(ctx, c, existing)
@@ -143,23 +124,13 @@ func (t *subagentToolset) startNextTaskTurn(ctx context.Context, c continuationS
 		return nil, false, err
 	}
 	child, err := startChild(ctx, t, setup, childInput{
-		task: *next, prior: prior, request: c.request, appendRequest: c.appendRequest,
-		savedInvocations: c.savedInvocations,
+		task: *next, prior: prior, request: c.request, queueStarted: c.queueStarted,
 	})
 	unlock()
 	if err != nil {
 		return nil, true, err
 	}
 	return child, true, nil
-}
-
-func hasSavedInvocations(ids []string) bool {
-	for _, id := range ids {
-		if id != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // retireUnlaunchedRun marks a committed but unlaunched task run stopped
@@ -170,21 +141,29 @@ func (t *subagentToolset) retireUnlaunchedRun(ctx context.Context, agentID strin
 		!errors.Is(stopErr, backend.ErrTaskRunNotRunning) {
 		t.logger.Warn().Err(stopErr).
 			Str("agent_id", agentID).
-			Str("execution_id", task.ExecutionID).
-			Int64("run_no", task.RunNo).
+			Str("task_id", task.TaskID).
+			Int64("run_id", task.RunID).
 			Msg("retire unlaunched subagent task run")
 	}
 }
 
-// launchExistingTurn starts a run whose commit already landed. It
-// loads the saved thread — rechecking that the subagent is still
-// enabled — including the request row and never appends a second copy.
-// A thread-load or setup failure retires the unlaunched run; any
-// failure is committed=true because the run exists. The caller holds
-// the execution turn lock; this takes the start lock only around the
-// final child registration.
+// launchExistingTurn starts a run whose commit already landed. It loads
+// the saved thread — rechecking that the subagent is still enabled —
+// and registers the child; the pending control-flow request flows in
+// through the child inbox. A thread-load or setup failure retires the
+// unlaunched run; any failure is committed=true because the run exists.
+// The caller holds the task lock; this takes the start lock only around
+// the final child registration.
 func (t *subagentToolset) launchExistingTurn(ctx context.Context, c continuationStart, existing backend.SubagentTask) (*liveChild, bool, error) {
-	prior, err := t.tasks.GetSubagentTaskThread(ctx, c.executionID, c.parent.AgentID, c.subagentID)
+	current, found, err := t.tasks.SubagentTaskRunByParentInvocation(ctx, c.taskID,
+		c.parent.AgentID, c.subagentID, c.parent.InvocationID)
+	if err != nil {
+		return nil, true, err
+	}
+	if !found || current.RunID != existing.RunID {
+		return nil, true, fmt.Errorf("subagent task %q run %d: %w", existing.TaskID, existing.RunID, backend.ErrTaskRunNotRunning)
+	}
+	prior, err := t.tasks.GetSubagentTaskThread(ctx, c.taskID, c.parent.AgentID, c.subagentID)
 	if err != nil {
 		t.retireUnlaunchedRun(ctx, c.parent.AgentID, existing, err)
 		return nil, true, err
@@ -197,8 +176,7 @@ func (t *subagentToolset) launchExistingTurn(ctx context.Context, c continuation
 	unlock := t.reg.LockStart()
 	defer unlock()
 	child, err := startChild(ctx, t, setup, childInput{
-		task: existing, prior: prior, request: c.request, appendRequest: false,
-		savedInvocations: c.savedInvocations,
+		task: existing, prior: prior, request: c.request, queueStarted: c.queueStarted,
 	})
 	if err != nil {
 		return nil, true, err
@@ -206,124 +184,140 @@ func (t *subagentToolset) launchExistingTurn(ctx context.Context, c continuation
 	return child, true, nil
 }
 
-// notifyFollowUpNotStarted tells the parent once, through the existing
-// host-message route, that the saved request could not start and how to
-// continue it by id.
-func (t *subagentToolset) notifyFollowUpNotStarted(child *liveChild, setup *subagentSetup, reason string) {
-	if setup != nil && setup.scrub != nil {
-		reason = setup.scrub(reason)
+// notifyFollowUpNotStarted tells the parent once, through the inbox
+// notice route, that the saved follow-up prompt could not start and how
+// to continue it by id.
+func (t *subagentToolset) notifyFollowUpNotStarted(agentID, taskID, subagentName string, scrub func(string) string, reason string) {
+	if scrub != nil {
+		reason = scrub(reason)
 	}
 	t.logger.Warn().
-		Str("agent_id", child.AgentID).
-		Str("execution_id", child.ExecutionID).
+		Str("agent_id", agentID).
+		Str("task_id", taskID).
 		Str("reason", reason).
 		Msg("subagent follow-up did not start")
-	t.reg.EnqueueNotice(child.AgentID, backend.HostNotice{
-		ExecutionID: child.ExecutionID,
-		Subagent:    child.SubagentName,
-		Reason:      reason,
+	t.reg.EnqueueNotice(agentID, backend.HostNotice{
+		TaskID:   taskID,
+		Subagent: subagentName,
+		Reason:   reason,
 	})
 }
 
-// startJoinedTurn starts the next turn for requests that joined child's
-// turn unread: each was saved in the task's thread when accepted, so
-// the next turn replays the saved conversation ending with it and
-// commits no new row. It uses the shared continuation starter under the
-// per-execution turn lock, retries only transient pre-commit startup
-// failures within one deadline while releasing the lock between tries,
-// checks the saved parent invocation before inserting another run, and
-// notifies the parent once when no turn starts.
-func startJoinedTurn(writeCtx context.Context, set *subagentToolset, child *liveChild, setup *subagentSetup, accounted map[string]struct{}) {
-	unlock := set.reg.LockExecution(child.ExecutionID)
-	joined := withoutAccountedJoins(set.reg.TakeJoined(child), accounted)
-	if len(joined) == 0 {
-		unlock()
-		return
-	}
-	waitOutLive := func() bool {
+// startFollowUpTurn starts the next run for the task's pending inbox
+// prompts, under the task's continue lock: a live child that is not
+// stopping reads the prompts itself (started=false, nil error); a
+// stopping child is waited out first. It uses the shared continuation
+// starter, retries only transient pre-commit startup failures within
+// one deadline while releasing the lock between tries, checks the saved
+// parent invocation before inserting another run, and notifies the
+// parent once when no run starts. queuedStart reports whether the new
+// run's started update was queued in the parent's inbox before launch
+// (so the caller must return accepted rather than a started result).
+func startFollowUpTurn(ctx context.Context, set *subagentToolset, taskID, subagentID string, autoQueueStarted bool, hint ...*subagentSetup) (*liveChild, bool, bool, error) {
+	unlock := set.reg.LockExecution(taskID)
+	// waitOutLive reports whether no live run holds the task: a running
+	// non-stopping run drains the pending prompts itself (false), a
+	// stopping run is waited out — selecting on ctx so a cancelled
+	// caller never blocks behind a held tool — and nil error means the
+	// task is free to start.
+	waitOutLive := func() (free bool, err error) {
 		for {
-			live := set.reg.Lookup(child.ExecutionID)
+			live := set.reg.Lookup(taskID)
 			if live == nil {
-				return true
+				return true, nil
 			}
 			if _, stopping := set.reg.StopReason(live); !stopping {
-				// A live turn started after the saved joined rows were
-				// committed: its replay already carries them.
-				return false
+				return false, nil
 			}
 			unlock()
-			<-live.Done
-			unlock = set.reg.LockExecution(child.ExecutionID)
+			select {
+			case <-live.Done:
+				unlock = set.reg.LockExecution(taskID)
+			case <-ctx.Done():
+				unlock = set.reg.LockExecution(taskID)
+				return false, ctx.Err()
+			}
 		}
 	}
-	if !waitOutLive() {
+	if free, err := waitOutLive(); err != nil {
 		unlock()
-		return
+		return nil, false, false, err
+	} else if !free {
+		unlock()
+		return nil, false, false, nil
 	}
 	defer func() { unlock() }()
 
 	bound, err := set.boundParent()
 	if err != nil {
-		set.notifyFollowUpNotStarted(child, setup, err.Error())
-		return
+		return nil, false, false, err
 	}
-	first := joined[0]
-	savedInvocations := make([]string, 0, len(joined))
-	for _, j := range joined {
-		if j.invocationID != "" {
-			savedInvocations = append(savedInvocations, j.invocationID)
-		}
+	ref, ok := set.byID(subagentID)
+	if !ok {
+		err := fmt.Errorf("subagent %q is not enabled for this agent", subagentID)
+		set.notifyFollowUpNotStarted(bound.AgentID, taskID, subagentID, nil, err.Error())
+		return nil, false, false, err
 	}
+	writeCtx := context.WithoutCancel(ctx)
+	waiting, err := set.tasks.ListSubagentTaskPrompts(writeCtx, taskID, bound.AgentID, subagentID)
+	if err != nil {
+		set.notifyFollowUpNotStarted(bound.AgentID, taskID, ref.Name, nil, err.Error())
+		return nil, false, false, err
+	}
+	if len(waiting) == 0 {
+		return nil, false, false, nil
+	}
+	first := waiting[0]
 	parent := backend.SubagentTaskParent{
-		AgentID: bound.AgentID, ItemID: first.itemID, InvocationID: first.invocationID,
+		AgentID: bound.AgentID, ItemID: first.ParentItemID, InvocationID: first.ParentInvocationID,
 	}
 	if parent.ItemID == "" {
 		parent.ItemID = bound.ItemID
-	}
-	name := first.name
-	if name == "" && setup != nil {
-		name = setup.displayName()
-	}
-	inherited := first.inherited
-	if inherited == nil {
-		inherited = set.inheritedLocked()
 	}
 	var fresh *subagentSetup
 	resolveSetup := func(ctx context.Context) (*subagentSetup, error) {
 		if fresh != nil {
 			return fresh, nil
 		}
+		if len(hint) > 0 && hint[0] != nil {
+			// The continue call that accepted this request already
+			// resolved the setup for the run it starts.
+			fresh = hint[0]
+			return fresh, nil
+		}
 		if set.cache == nil {
 			return nil, errors.New("subagent runtime source is not bound")
 		}
-		if err := set.tasks.CheckSubagentTaskAccess(ctx, child.ExecutionID, parent.AgentID, child.SubagentID); err != nil {
+		if err := set.tasks.CheckSubagentTaskAccess(ctx, taskID, parent.AgentID, subagentID); err != nil {
 			return nil, err
 		}
-		s, err := buildSubagentSetup(ctx, set.cache.factory, set.cache.source, child.SubagentID, name, inherited)
+		s, err := set.cache.fresh(ctx, ref, set.inheritedLocked())
 		if err != nil {
-			return nil, fmt.Errorf("resolve subagent setup: %w", err)
+			return nil, fmt.Errorf("resolve subagent %q: %w", ref.ID, err)
 		}
 		fresh = s
 		return fresh, nil
 	}
 	notify := func(reason string) {
-		use := fresh
-		if use == nil {
-			use = setup
+		var scrub func(string) string
+		if fresh != nil {
+			scrub = fresh.scrub
 		}
-		set.notifyFollowUpNotStarted(child, use, reason)
+		set.notifyFollowUpNotStarted(parent.AgentID, taskID, ref.Name, scrub, reason)
 	}
 	continuation := func() continuationStart {
 		return continuationStart{
-			executionID: child.ExecutionID, parent: parent, subagentID: child.SubagentID,
-			resolveSetup: resolveSetup, request: first.request, appendRequest: false,
-			savedInvocations: savedInvocations,
+			parent: parent, taskID: taskID, subagentID: subagentID,
+			request: first.Request, resolveSetup: resolveSetup,
+			queueStarted: autoQueueStarted || set.reg.HasQueuedUpdates(parent.AgentID, taskID),
 		}
 	}
 	deadline := time.Now().Add(startFollowUpDeadline)
 	for attempt := 0; ; attempt++ {
-		if !waitOutLive() {
-			return
+		if free, err := waitOutLive(); err != nil {
+			return nil, false, false, err
+		} else if !free {
+			return nil, false, false, nil
 		}
 		retry := func(err error) bool {
 			if !retryableStartFailure(err) || attempt >= startFollowUpMaxRetries || len(startFollowUpDelays) <= attempt {
@@ -335,67 +329,44 @@ func startJoinedTurn(writeCtx context.Context, set *subagentToolset, child *live
 			}
 			unlock()
 			time.Sleep(delay)
-			unlock = set.reg.LockExecution(child.ExecutionID)
+			unlock = set.reg.LockExecution(taskID)
 			return true
 		}
 
-		existing, found, err := set.tasks.SubagentTaskRunByParentInvocation(writeCtx, child.ExecutionID,
-			parent.AgentID, child.SubagentID, parent.InvocationID)
+		existing, found, err := set.tasks.SubagentTaskRunByParentInvocation(writeCtx, taskID,
+			parent.AgentID, subagentID, parent.InvocationID)
 		if err != nil {
 			if retry(err) {
 				continue
 			}
 			notify(err.Error())
-			return
-		}
-		latest, err := set.tasks.LatestSubagentTaskRunNo(writeCtx, child.ExecutionID,
-			parent.AgentID, child.SubagentID)
-		if err != nil {
-			if retry(err) {
-				continue
-			}
-			notify(err.Error())
-			return
-		}
-		if found && latest > existing.RunNo {
-			// The uncertain commit's run is stale: another continuation
-			// already picked up the saved rows as a newer run.
-			if err := set.tasks.StopSubagentTaskRun(writeCtx, existing, "superseded by another continuation"); err != nil &&
-				!errors.Is(err, backend.ErrTaskRunNotRunning) {
-				set.logger.Warn().Err(err).
-					Str("agent_id", child.AgentID).
-					Str("execution_id", child.ExecutionID).
-					Int64("run_no", existing.RunNo).
-					Msg("retire stale subagent task run")
-			}
-			return
+			return nil, false, false, err
 		}
 		if found {
 			// The saved invocation already committed a run: launch it
 			// without re-committing; if Add refuses at cap, startChild
 			// retires the run and the parent is notified once.
-			_, _, err := set.launchExistingTurn(writeCtx, continuation(), existing)
+			c := continuation()
+			child, _, err := set.launchExistingTurn(writeCtx, c, existing)
 			if err != nil {
 				notify(err.Error())
+				return nil, false, false, err
 			}
-			return
+			return child, true, c.queueStarted, nil
 		}
-		if latest > child.RunNo {
-			// Another continuation already picked up the saved rows.
-			return
-		}
-		_, committed, err := set.startNextTaskTurn(writeCtx, continuation())
+		c := continuation()
+		child, committed, err := set.startNextTaskTurn(writeCtx, c)
 		if err == nil {
-			return
+			return child, true, c.queueStarted, nil
 		}
 		if committed {
 			notify(err.Error())
-			return
+			return nil, true, false, err
 		}
 		if retry(err) {
 			continue
 		}
 		notify(err.Error())
-		return
+		return nil, false, false, err
 	}
 }

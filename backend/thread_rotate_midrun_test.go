@@ -362,9 +362,11 @@ func TestRotateThreadMidRunAcceptsHostItem(t *testing.T) {
 	if _, err := runs.AcceptItem(ctx, agent, item, "subagent results: Researcher", "host", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := runs.StartHostItem(ctx, agent, item, nil, backend.HostResultDrafts(item, []backend.SubagentTaskResult{{
-		ExecutionID: "exec-1", RunNo: 1, Subagent: "Researcher", Status: "completed", Body: "report",
-	}}), nil); err != nil {
+	if _, _, err := runs.StartHostItem(ctx, agent, item, nil, backend.HostTaskUpdateDrafts(item, []backend.TaskUpdate{
+		backend.FinishedUpdate(backend.SubagentTaskResult{
+			TaskID: "exec-1", RunID: 1, Subagent: "Researcher", Status: "completed", Body: "report",
+		}),
+	}), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runs.AppendItemMessages(ctx, agent, item, []backend.ThreadMessageDraft{

@@ -407,15 +407,15 @@ func (m *UserAgentManager) DeliverPendingSubagentResults(ctx context.Context) er
 	return firstErr
 }
 
-// StopSubagentTask is the user's stop for one running child turn: the
-// turn ends as stopped with reason "stopped by user" and no report
-// follows. False when the task has no running turn.
-func (m *UserAgentManager) StopSubagentTask(agentID, executionID string) bool {
-	return m.registry.Stop(agentID, executionID, taskStoppedByUser)
+// StopSubagentTask is the user's stop for one running child run: the
+// run ends as stopped with reason "stopped by user" and no report
+// follows. False when the task has no running run.
+func (m *UserAgentManager) StopSubagentTask(agentID, taskID string) bool {
+	return m.registry.Stop(agentID, taskID, backend.ReasonStoppedByUser)
 }
 
-// signalSubagentTask tells the agent's subscribers one child turn
-// started or ended; no state or no subscribers is a no-op.
+// signalSubagentTask tells the agent's subscribers one task started or
+// ended; no state or no subscribers is a no-op.
 func (m *UserAgentManager) signalSubagentTask(agentID string, started bool, view SubagentTaskView) {
 	s, ok := m.peek(agentID)
 	if !ok {
@@ -427,7 +427,7 @@ func (m *UserAgentManager) signalSubagentTask(agentID string, started bool, view
 		ev.Data = subagentTaskStartedEvent(view)
 	} else {
 		ev.Type = wstypes.EventTypeSubagentTaskEnded
-		ev.Data = wstypes.SubagentTaskEndedEvent{ExecutionID: view.ExecutionID}
+		ev.Data = wstypes.SubagentTaskEndedEvent{TaskID: view.TaskID, Kind: backend.TaskKindSubagent}
 	}
 	_ = s.conns.WriteJSON(context.Background(), ev)
 }
@@ -435,8 +435,8 @@ func (m *UserAgentManager) signalSubagentTask(agentID string, started bool, view
 // subagentTaskStartedEvent maps one registry view onto the wire event.
 func subagentTaskStartedEvent(view SubagentTaskView) wstypes.SubagentTaskStartedEvent {
 	return wstypes.SubagentTaskStartedEvent{
-		ExecutionID:   view.ExecutionID,
-		SubagentID:    view.SubagentID,
+		TaskID:        view.TaskID,
+		Kind:          backend.TaskKindSubagent,
 		SubagentName:  view.SubagentName,
 		InitialPrompt: view.Prompt,
 		Model:         view.Model,

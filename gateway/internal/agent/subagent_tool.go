@@ -1,44 +1,46 @@
 package agent
 
-// The parent's task tool: one entry for the whole team. A call starts
-// a new task (= a new execution id, a private task thread, and a
-// detached child turn) or continues an earlier one; it returns at once
-// with the running envelope, and the report arrives later as a host
-// message or through wait. A call naming a task whose child is still
-// running joins that turn instead of starting a second one. The task
-// row stays the saved record; the registry is the only source of
-// liveness.
+// The parent's task tool: one entry for the whole team. kind selects
+// the runner; each action is one branch of the same tool — run starts
+// a new task, continue adds a prompt to an existing one, read inspects
+// a task without claiming anything, wait blocks for outcomes, and stop
+// ends running tasks. A call naming a task whose child is still running
+// continues it (the prompt joins the live turn); otherwise a follow-up
+// run starts on the same task. The task row stays the saved record; the
+// registry is the only source of liveness.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+	"github.com/eino-contrib/jsonschema"
 	"github.com/google/uuid"
 
 	"github.com/radch-ai/ava/backend"
 )
 
 // TaskStore is the child entry's durable half: one task's bookkeeping,
-// its private conversation, the context rotation that keeps a long
-// child run inside its model's window, the two-write finish and
-// hand-over, and the bounded inspection read the parent's shared read
-// tool serves. *backend.RunService satisfies it.
+// its private conversation, the durable follow-up inbox, the context
+// rotation that keeps a long child run inside its model's window, the
+// two-write finish and hand-over, and the bounded inspection read the
+// read action serves. *backend.RunService satisfies it.
 type TaskStore interface {
-	StartSubagentTask(ctx context.Context, executionID string, parent backend.SubagentTaskParent, subagentID, request string) (*backend.SubagentTask, error)
-	ContinueSubagentTask(ctx context.Context, executionID string, parent backend.SubagentTaskParent, subagentID, request string) (*backend.SubagentTask, error)
-	StartNextSubagentTaskTurn(ctx context.Context, executionID string, parent backend.SubagentTaskParent, subagentID, request string, savedInvocations []string) (*backend.SubagentTask, error)
-	JoinSubagentTaskRun(ctx context.Context, task backend.SubagentTask, parent backend.SubagentTaskParent, subagentID, request string) error
-	AttachSavedJoinedRequest(ctx context.Context, task backend.SubagentTask, parent backend.SubagentTaskParent, subagentID string) error
-	CheckSubagentTaskAccess(ctx context.Context, executionID, callingAgentID, subagentID string) error
-	LookupSubagentTask(ctx context.Context, executionID, callingAgentID string) (backend.SubagentTaskStatus, error)
-	GetSubagentTaskThread(ctx context.Context, executionID, callingAgentID, subagentID string) (backend.AgentThread, error)
-	SubagentTaskRunByParentInvocation(ctx context.Context, executionID, callingAgentID, subagentID, invocationID string) (backend.SubagentTask, bool, error)
-	LatestSubagentTaskRunNo(ctx context.Context, executionID, callingAgentID, subagentID string) (int64, error)
+	StartSubagentTask(ctx context.Context, taskID string, parent backend.SubagentTaskParent, subagentID, request string) (*backend.SubagentTask, error)
+	StartNextSubagentTaskTurn(ctx context.Context, taskID string, parent backend.SubagentTaskParent, subagentID, request string) (*backend.SubagentTask, error)
+	EnqueueSubagentTaskPrompt(ctx context.Context, taskID string, parent backend.SubagentTaskParent, subagentID, request string) error
+	ListSubagentTaskPrompts(ctx context.Context, taskID, callingAgentID, subagentID string) ([]backend.SubagentTaskPrompt, error)
+	DrainSubagentTaskPrompts(ctx context.Context, task backend.SubagentTask) ([]backend.SubagentTaskPrompt, error)
+	CheckSubagentTaskAccess(ctx context.Context, taskID, callingAgentID, subagentID string) error
+	LookupSubagentTask(ctx context.Context, taskID, callingAgentID string) (backend.SubagentTaskStatus, error)
+	GetSubagentTaskThread(ctx context.Context, taskID, callingAgentID, subagentID string) (backend.AgentThread, error)
+	SubagentTaskRunByParentInvocation(ctx context.Context, taskID, callingAgentID, subagentID, invocationID string) (backend.SubagentTask, bool, error)
 	AppendSubagentTaskMessages(ctx context.Context, task backend.SubagentTask, msgs []backend.ThreadMessageDraft) error
 	RecordSubagentTaskToolStarted(ctx context.Context, task backend.SubagentTask, invocationID, callID, name, args string) error
 	RecordSubagentTaskToolFinished(ctx context.Context, task backend.SubagentTask, invocationID, result string, errText *string) error
@@ -49,117 +51,217 @@ type TaskStore interface {
 	// branch.
 	PendingSubagentTaskResults(ctx context.Context) ([]backend.SubagentTaskResult, error)
 	RotateSubagentTaskThread(ctx context.Context, task backend.SubagentTask, summary string, retain backend.MidRunRetainMode) error
-	// The shared inspection read's two methods: the gateway binds the
-	// run's enabled set, the backend enforces task ownership.
+	// The shared read's two methods: the gateway binds the run's enabled
+	// set, the backend enforces task ownership.
 	backend.InspectSource
 }
 
-// taskEnvelope is the running envelope a task call returns at once.
-type taskEnvelope struct {
-	Subagent    string `json:"subagent"`
-	ExecutionID string `json:"execution_id"`
-	Status      string `json:"status"`
-	Turn        string `json:"turn"`
-}
+// taskSchemaJSON is the task tool's input schema: one exact oneOf
+// branch per supported (kind, action) pair. Each branch allows only its
+// own top-level and payload fields; the same rules are validated before
+// dispatch.
+const taskSchemaJSON = `{"oneOf":[
+{"title":"subagent · run","description":"Start a new background task on an enabled subagent.","type":"object","properties":{
+  "action":{"type":"string","enum":["run"]},"kind":{"type":"string","enum":["subagent"]},
+  "payload":{"type":"object","description":"The subagent and its complete first request.","properties":{
+    "subagentname":{"type":"string","description":"Enabled subagent's name exactly as listed."},
+    "prompt":{"type":"string","description":"The complete first request."}},
+    "required":["subagentname","prompt"],"additionalProperties":false}},
+  "required":["action","kind","payload"],"additionalProperties":false},
+{"title":"subagent · continue","description":"Add a prompt to an existing task; its history is never resent.","type":"object","properties":{
+  "action":{"type":"string","enum":["continue"]},"kind":{"type":"string","enum":["subagent"]},
+  "task_id":{"type":"string","description":"The task to continue."},
+  "payload":{"type":"object","properties":{"prompt":{"type":"string","description":"The complete follow-up request."}},
+    "required":["prompt"],"additionalProperties":false}},
+  "required":["action","kind","task_id","payload"],"additionalProperties":false},
+{"title":"subagent · read","description":"Inspect a task without claiming anything; omit task_id to list tasks.","type":"object","properties":{
+  "action":{"type":"string","enum":["read"]},"kind":{"type":"string","enum":["subagent"]},
+  "task_id":{"type":"string","description":"Omit to list running tasks and tasks with an undelivered outcome."},
+  "payload":{"type":"object","properties":{"cursor":{"type":"string"},"limit":{"type":"integer"},"max_chars":{"type":"integer"}},
+    "additionalProperties":false}},
+  "required":["action","kind"],"additionalProperties":false},
+{"title":"subagent · wait","description":"Block for outcomes you cannot proceed without. At the time limit a still-running task comes back as a status entry.","type":"object","properties":{
+  "action":{"type":"string","enum":["wait"]},"kind":{"type":"string","enum":["subagent"]},
+  "task_ids":{"type":"array","items":{"type":"string"},"description":"Omit to wait on all running tasks in scope."},
+  "payload":{"type":"object","properties":{},"additionalProperties":false,"description":"No fields; omitted and {} are the same."}},
+  "required":["action","kind"],"additionalProperties":false},
+{"title":"subagent · stop","description":"Stop running tasks.","type":"object","properties":{
+  "action":{"type":"string","enum":["stop"]},"kind":{"type":"string","enum":["subagent"]},
+  "task_ids":{"type":"array","items":{"type":"string"},"minItems":1,"description":"The tasks to stop."},
+  "payload":{"type":"object","properties":{},"additionalProperties":false,"description":"No fields; omitted and {} are the same."}},
+  "required":["action","kind","task_ids"],"additionalProperties":false}
+]}`
 
-// taskReport is the wait result envelope: a task's status and, when
-// the wait took its report, the report or the failure reason.
-type taskReport struct {
-	Subagent    string `json:"subagent"`
-	ExecutionID string `json:"execution_id"`
-	Status      string `json:"status"`
-	Response    string `json:"response,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-}
-
-// taskDescriptionHead and taskDescriptionTail frame the pinned task
-// definition: the team list is one "- <Name>: <Description>" line per
-// enabled subagent, in creation order, between them.
-const taskDescriptionHead = "Run a subagent of this agent's team as a background task, or continue an earlier task.\n\nAvailable subagents:\n"
-const taskDescriptionTail = "The call returns at once with status \"running\" and an execution_id; the report arrives later in the conversation. Call wait when you cannot continue without it, and read_subagent_execution to check a task without waiting. To continue a task, pass its execution_id with a new request; never re-send its history. If the task is still running, the request joins that turn before its next model call, and that turn's report answers both."
+const taskDescriptionShared = "Run and manage background tasks that outlive the tool call.\n\nkind selects the runner; each kind lists its actions. One call addresses one kind.\n- run starts a task and returns at once with its task_id; the outcome arrives later.\n- continue adds a prompt to an existing task_id and never resends its history.\n- read inspects a task without claiming anything; omit task_id to list tasks.\n- wait (only for kinds that support it) blocks for outcomes you cannot proceed without. At the time limit a still-running task comes back as {\"task_id\":…,\"status\":\"running\"}: only the wait ended. Wait again only for task IDs still blocking you; never poll directly with repeated waits.\n- stop ends running tasks by task_ids.\n\n"
+const taskDescriptionSubagentHead = "kind \"subagent\" runs one enabled subagent of this agent's team on its own thread.\nAvailable subagents:\n"
+const taskDescriptionSubagentTail = "Their outcomes reach you automatically as host task updates unless a wait claims one first. A continue on a running task joins its current run; otherwise it starts a follow-up run on the same task."
 
 // taskInfo builds the task tool's definition from the turn-start
-// snapshot: the pinned prose with one list line per enabled subagent,
-// the subagent parameter's enum of display names, and the two other
-// arguments.
+// snapshot: the shared guidance, the subagent section with one list
+// line per enabled subagent, and the oneOf argument schema.
 func taskInfo(refs []backend.SubagentRef) *schema.ToolInfo {
 	var desc strings.Builder
-	desc.WriteString(taskDescriptionHead)
-	names := make([]string, 0, len(refs))
+	desc.WriteString(taskDescriptionShared)
+	desc.WriteString(taskDescriptionSubagentHead)
 	for _, ref := range refs {
 		desc.WriteString("- " + ref.Name + ": " + ref.Description + "\n")
+	}
+	desc.WriteString(taskDescriptionSubagentTail)
+	js := &jsonschema.Schema{}
+	if err := json.Unmarshal([]byte(taskSchemaJSON), js); err != nil {
+		panic(fmt.Sprintf("task schema: %v", err))
+	}
+	// The run branch's subagentname enum lists this turn's enabled team.
+	names := make([]any, 0, len(refs))
+	for _, ref := range refs {
 		names = append(names, ref.Name)
 	}
-	desc.WriteString("\n")
-	desc.WriteString(taskDescriptionTail)
+	for _, branch := range js.OneOf {
+		action, ok := branch.Properties.Get("action")
+		if !ok || len(action.Enum) != 1 || action.Enum[0] != "run" {
+			continue
+		}
+		payload, ok := branch.Properties.Get("payload")
+		if !ok {
+			continue
+		}
+		if subagent, ok := payload.Properties.Get("subagentname"); ok {
+			subagent.Enum = names
+		}
+	}
 	return &schema.ToolInfo{
-		Name: "task",
-		Desc: desc.String(),
-		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"subagent": {
-				Type: schema.String,
-				Enum: names,
-				Desc: "The subagent to run. Required to start a new task; not needed to continue one.",
-			},
-			"request": {
-				Type:     schema.String,
-				Required: true,
-				Desc:     "The work for this call.",
-			},
-			"execution_id": {
-				Type: schema.String,
-				Desc: "Continue this task instead of starting a new one.",
-			},
-		}),
+		Name:        "task",
+		Desc:        desc.String(),
+		ParamsOneOf: schema.NewParamsOneOfByJSONSchema(js),
 	}
 }
 
-// decodeTaskArguments requires a JSON object before decoding into the
-// tool's argument struct: JSON null otherwise unmarshals into zero values
-// and masquerades as a valid omitted-argument call.
-func decodeTaskArguments(args string, dst any) error {
+// parseTaskObject requires the top-level arguments to be a JSON object
+// and returns its raw bytes; the selected action branch then decodes
+// only its own fields.
+func parseTaskObject(args string) (json.RawMessage, error) {
 	var raw json.RawMessage
 	if err := json.Unmarshal([]byte(args), &raw); err != nil {
-		return err
+		return nil, fmt.Errorf("arguments must be a JSON object: %w", err)
 	}
 	if len(raw) == 0 || raw[0] != '{' {
-		return errors.New("expected a JSON object")
+		return nil, errors.New("arguments must be a JSON object")
 	}
-	return json.Unmarshal(raw, dst)
+	return raw, nil
 }
 
-// taskTool is the parent run's one task entry.
+// decodeTaskObject decodes one action's exact top-level fields, rejecting
+// every field the branch does not own.
+func decodeTaskObject(raw json.RawMessage, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst)
+}
+
+// decodeTaskPayload decodes one action's payload object. Omitted payload
+// is the zero value when required is false and a refusal when it is true;
+// a present null, non-object, or unknown field is refused for every
+// action.
+func decodeTaskPayload(raw json.RawMessage, dst any, required bool) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		if required {
+			return errors.New("payload is required")
+		}
+		return nil
+	}
+	if string(trimmed) == "null" || trimmed[0] != '{' {
+		return errors.New("payload must be a JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("payload: %w", err)
+	}
+	return nil
+}
+
+// runPayload, continuePayload, and readPayload are the three
+// kind-specific payload shapes; wait and stop carry no kind-specific
+// fields.
+type runPayload struct {
+	Subagentname string `json:"subagentname"`
+	Prompt       string `json:"prompt"`
+}
+
+type continuePayload struct {
+	Prompt string `json:"prompt"`
+}
+
+type readPayload struct {
+	Cursor   string `json:"cursor"`
+	Limit    int    `json:"limit"`
+	MaxChars int    `json:"max_chars"`
+}
+
+// The exact top-level fields each action branch owns.
+type runTaskArgs struct {
+	Action  string          `json:"action"`
+	Kind    string          `json:"kind"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type continueTaskArgs struct {
+	Action  string          `json:"action"`
+	Kind    string          `json:"kind"`
+	TaskID  string          `json:"task_id"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type readTaskArgs struct {
+	Action  string          `json:"action"`
+	Kind    string          `json:"kind"`
+	TaskID  string          `json:"task_id"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type waitTaskArgs struct {
+	Action  string          `json:"action"`
+	Kind    string          `json:"kind"`
+	TaskIDs []string        `json:"task_ids"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+type stopTaskArgs struct {
+	Action  string          `json:"action"`
+	Kind    string          `json:"kind"`
+	TaskIDs []string        `json:"task_ids"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// taskTool is the parent run's task entry.
 type taskTool struct {
-	set  *subagentToolset
-	info *schema.ToolInfo
+	set     *subagentToolset
+	info    *schema.ToolInfo
+	waitCap time.Duration
 }
 
 func (t *taskTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
 
-// InvokableRun answers one task call. Every refusal is a returned
-// error whose text starts with the tool name — the model reads it as
-// the call's failed outcome and goes on. The decision between starting
-// a new task, joining a live turn and starting a continuation is
-// serialized through the registry's next-turn lock, shared with every
-// other parent run and the child's detached next-turn start, so no two
-// decisions commit two turns for the same execution id.
+// InvokableRun answers one task call. The kind and action select one
+// exact branch; kind-specific arguments are validated against the same
+// rules the advertised schema states before anything is dispatched.
+// Every refusal is a returned error whose text starts with the tool
+// name — the model reads it as the call's failed outcome and goes on.
 func (t *taskTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
-	var raw struct {
-		Subagent    string  `json:"subagent"`
-		ExecutionID string  `json:"execution_id"`
-		Request     *string `json:"request"`
+	raw, err := parseTaskObject(args)
+	if err != nil {
+		return "", fmt.Errorf("task: %w", err)
 	}
-	if err := decodeTaskArguments(args, &raw); err != nil {
-		return "", fmt.Errorf("task: arguments must be a JSON object: %w", err)
+	var route struct {
+		Action string `json:"action"`
+		Kind   string `json:"kind"`
 	}
-	if len(raw.ExecutionID) > maxExecutionIDBytes {
-		return "", fmt.Errorf("task: execution_id exceeds %d bytes", maxExecutionIDBytes)
+	if err := json.Unmarshal(raw, &route); err != nil {
+		return "", fmt.Errorf("task: %w", err)
 	}
-	if raw.Subagent == "" && raw.ExecutionID == "" {
-		return "", errors.New(`task: "subagent" or "execution_id" is required`)
-	}
-	if raw.Request == nil || strings.TrimSpace(*raw.Request) == "" {
-		return "", errors.New("task: request is required")
+	if route.Kind != backend.TaskKindSubagent {
+		return "", fmt.Errorf("task: unsupported kind %q", route.Kind)
 	}
 	parent, err := t.set.boundParent()
 	if err != nil {
@@ -168,247 +270,215 @@ func (t *taskTool) InvokableRun(ctx context.Context, args string, _ ...tool.Opti
 	// The parent's capture wrapper stamps its invocation id on the
 	// context: the task links to the very call that made it.
 	parent.InvocationID = backend.ToolInvocationID(ctx)
-	// Writes outlive a parent Stop: a task that is starting still
-	// commits its durable start, and the child then runs detached.
+	// Writes outlive a parent Stop: a task that is starting still commits
+	// its durable start, and the child then runs detached.
 	writeCtx := context.WithoutCancel(ctx)
 
-	request := *raw.Request
-	var env taskEnvelope
-	if raw.ExecutionID == "" {
-		env, err = t.startNew(writeCtx, parent, raw.Subagent, request)
-	} else {
-		env, err = t.startOrJoin(ctx, writeCtx, parent, raw.ExecutionID, raw.Subagent, request)
+	var out any
+	switch route.Action {
+	case "run":
+		var a runTaskArgs
+		if err := decodeTaskObject(raw, &a); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		var p runPayload
+		if err := decodeTaskPayload(a.Payload, &p, true); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		if strings.TrimSpace(p.Subagentname) == "" {
+			return "", errors.New("task: payload.subagentname is required")
+		}
+		if strings.TrimSpace(p.Prompt) == "" {
+			return "", errors.New("task: payload.prompt is required")
+		}
+		out, err = t.runSubagent(writeCtx, parent, p)
+	case "continue":
+		var a continueTaskArgs
+		if err := decodeTaskObject(raw, &a); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		if a.TaskID == "" {
+			return "", errors.New("task: task_id is required")
+		}
+		if len(a.TaskID) > maxTaskIDBytes {
+			return "", fmt.Errorf("task: task_id exceeds %d bytes", maxTaskIDBytes)
+		}
+		var p continuePayload
+		if err := decodeTaskPayload(a.Payload, &p, true); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		if strings.TrimSpace(p.Prompt) == "" {
+			return "", errors.New("task: payload.prompt is required")
+		}
+		out, err = t.continueSubagent(ctx, writeCtx, parent, a.TaskID, p)
+	case "read":
+		var a readTaskArgs
+		if err := decodeTaskObject(raw, &a); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		var p readPayload
+		if err := decodeTaskPayload(a.Payload, &p, false); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		if len(a.TaskID) > maxTaskIDBytes {
+			return "", fmt.Errorf("task: task_id exceeds %d bytes", maxTaskIDBytes)
+		}
+		out, err = t.readSubagent(ctx, parent, a.TaskID, p)
+	case "wait":
+		var a waitTaskArgs
+		if err := decodeTaskObject(raw, &a); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		var p struct{}
+		if err := decodeTaskPayload(a.Payload, &p, false); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		if err := validateTaskIDs(a.TaskIDs); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		out, err = t.waitSubagent(ctx, parent, parent.InvocationID, a.TaskIDs)
+	case "stop":
+		var a stopTaskArgs
+		if err := decodeTaskObject(raw, &a); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		if len(a.TaskIDs) == 0 {
+			return "", errors.New("task: task_ids is required")
+		}
+		if err := validateTaskIDs(a.TaskIDs); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		var p struct{}
+		if err := decodeTaskPayload(a.Payload, &p, false); err != nil {
+			return "", fmt.Errorf("task: %w", err)
+		}
+		out, err = t.stopSubagent(ctx, parent, a.TaskIDs)
+	default:
+		return "", fmt.Errorf("task: unsupported action %q", route.Action)
 	}
 	if err != nil {
 		return "", err
 	}
-	encoded, err := json.Marshal(env)
+	encoded, err := json.Marshal(out)
 	if err != nil {
 		return "", fmt.Errorf("task: encode result: %w", err)
 	}
-	return string(encoded), nil
+	return backend.DeliveredOutcome(string(encoded)), nil
 }
 
-// startNew starts a new task: resolved setup, a fresh execution id, the
+// runSubagent starts a new task: resolved setup, a fresh task id, the
 // durable start (header, run, thread, request row), and the detached
 // child turn. The cap check and the unknown-name check precede setup,
 // so a refused call resolves nothing; the cap is rechecked under the
 // start lock so a concurrent start cannot commit a run past it.
-func (t *taskTool) startNew(ctx context.Context, parent backend.SubagentTaskParent, name, request string) (taskEnvelope, error) {
-	ref, ok := t.set.byName(name)
+func (t *taskTool) runSubagent(ctx context.Context, parent backend.SubagentTaskParent, p runPayload) (any, error) {
+	ref, ok := t.set.byName(p.Subagentname)
 	if !ok {
-		return taskEnvelope{}, fmt.Errorf("task: unknown subagent %q", name)
+		return nil, fmt.Errorf("task: unknown subagent %q", p.Subagentname)
 	}
 	if t.set.reg.Draining() {
-		return taskEnvelope{}, fmt.Errorf("task: %w", errRegistryDraining)
+		return nil, fmt.Errorf("task: %w", errRegistryDraining)
 	}
 	if t.set.reg.AtCap(parent.AgentID, "") {
-		return taskEnvelope{}, fmt.Errorf("task: %w", errTaskCap{cap: t.set.reg.cap})
+		return nil, fmt.Errorf("task: %w", errTaskCap{cap: t.set.reg.cap})
 	}
 	setup, err := t.set.cache.get(ctx, ref, t.set.inheritedLocked())
 	if err != nil {
-		return taskEnvelope{}, fmt.Errorf("task: subagent %q: %w", ref.ID, err)
+		return nil, fmt.Errorf("task: subagent %q: %w", ref.ID, err)
 	}
-	executionID := uuid.NewString()
+	taskID := uuid.NewString()
 	unlock := t.set.reg.LockStart()
 	defer unlock()
 	if t.set.reg.Draining() {
-		return taskEnvelope{}, fmt.Errorf("task: %w", errRegistryDraining)
+		return nil, fmt.Errorf("task: %w", errRegistryDraining)
 	}
 	if t.set.reg.AtCap(parent.AgentID, "") {
-		return taskEnvelope{}, fmt.Errorf("task: %w", errTaskCap{cap: t.set.reg.cap})
+		return nil, fmt.Errorf("task: %w", errTaskCap{cap: t.set.reg.cap})
 	}
-	task, err := t.set.tasks.StartSubagentTask(ctx, executionID, parent, ref.ID, setup.scrub(request))
+	// Scrub once at the tool boundary: the stored request row and the
+	// child's live input are the same scrubbed copy.
+	request := setup.scrub(p.Prompt)
+	task, err := t.set.tasks.StartSubagentTask(ctx, taskID, parent, ref.ID, request)
 	if err != nil {
-		return taskEnvelope{}, fmt.Errorf("task: start subagent task: %w", err)
+		return nil, fmt.Errorf("task: start subagent task: %w", err)
 	}
-	if _, err := startChild(ctx, t.set, setup, childInput{task: *task, request: request, appendRequest: true}); err != nil {
-		return taskEnvelope{}, fmt.Errorf("task: %w", err)
+	child, err := startChild(ctx, t.set, setup, childInput{task: *task, request: request, appendRequest: true})
+	if err != nil {
+		return nil, fmt.Errorf("task: %w", err)
 	}
-	return taskEnvelope{Subagent: ref.Name, ExecutionID: executionID, Status: "running", Turn: "new"}, nil
+	return backend.StartedUpdate(child.TaskID), nil
 }
 
-// startOrJoin answers a call naming an existing execution id. The
-// owner-scoped lookup and the enabled-set check precede every setup: an
-// unknown id, another agent's task and a disabled subagent's task are
-// the same not-found and resolve nothing. A given name must match the
-// task's recorded subagent. A live turn takes the request into its
-// inbox (saved first, so a crash before the child reads it leaves it in
-// the conversation); otherwise the next turn starts. The decision runs
-// under the execution id's own turn lock; a wait for a stopping turn
-// releases it and selects on the parent run's context, so Stop cancels
-// the call without blocking any other task.
-func (t *taskTool) startOrJoin(runCtx, writeCtx context.Context, parent backend.SubagentTaskParent, executionID, name, request string) (taskEnvelope, error) {
-	subagentID, err := t.set.tasks.GetSubagentTaskOwner(writeCtx, executionID, parent.AgentID)
+// continueSubagent accepts a prompt into the task's durable inbox and
+// continues the task: a live child that is not stopping reads it at its
+// next model call; otherwise a follow-up run starts on the same task.
+// The owner-scoped lookup and the enabled-set check precede every
+// setup: an unknown id, another agent's task and a disabled subagent's
+// task are the same not-found and resolve nothing.
+func (t *taskTool) continueSubagent(runCtx, writeCtx context.Context, parent backend.SubagentTaskParent, taskID string, p continuePayload) (any, error) {
+	subagentID, err := t.set.tasks.GetSubagentTaskOwner(writeCtx, taskID, parent.AgentID)
 	if err != nil {
-		if errors.Is(err, backend.ErrUnknownTask) {
-			return taskEnvelope{}, fmt.Errorf("task: execution %q not found for this agent", executionID)
-		}
-		return taskEnvelope{}, fmt.Errorf("task: lookup execution %q: %w", executionID, err)
-	}
-	taskRef, ok := t.set.byID(subagentID)
-	if !ok {
-		return taskEnvelope{}, fmt.Errorf("task: execution %q not found for this agent", executionID)
-	}
-	checkAccess := func(ctx context.Context) error {
-		if err := t.set.tasks.CheckSubagentTaskAccess(ctx, executionID, parent.AgentID, taskRef.ID); err != nil {
-			if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
-				return fmt.Errorf("task: execution %q not found for this agent", executionID)
-			}
-			return fmt.Errorf("task: lookup execution %q: %w", executionID, err)
-		}
-		return nil
-	}
-	if name != "" {
-		given, ok := t.set.byName(name)
-		if !ok || given.ID != subagentID {
-			if err := checkAccess(writeCtx); err != nil {
-				return taskEnvelope{}, err
-			}
-			if !ok {
-				return taskEnvelope{}, fmt.Errorf("task: unknown subagent %q", name)
-			}
-			return taskEnvelope{}, fmt.Errorf("task: execution %q belongs to %q, not %q", executionID, taskRef.Name, given.Name)
-		}
-	}
-	resolveSetup := func(ctx context.Context) (*subagentSetup, error) {
-		s, err := t.set.cache.get(ctx, taskRef, t.set.inheritedLocked())
-		if err != nil {
-			return nil, fmt.Errorf("resolve subagent %q: %w", taskRef.ID, err)
-		}
-		return s, nil
-	}
-	// savedJoin records that this call's join row was already committed
-	// on a turn that settled without reading it: the next turn starts
-	// from that saved row instead of committing the request again.
-	// savedJoinRun is the run number that committed the row: any newer
-	// run has already replayed it.
-	savedJoin := false
-	var savedJoinRun int64
-	for {
-		unlock := t.set.reg.LockExecution(executionID)
-		if child := t.set.reg.Lookup(executionID); child != nil {
-			scrubbed := request
-			if child.scrub != nil {
-				scrubbed = child.scrub(request)
-			}
-			joinTask := backend.SubagentTask{ExecutionID: executionID, RunNo: child.RunNo}
-			var joinErr error
-			if !savedJoin {
-				// A saved join already has its request row from the
-				// earlier turn; the child inbox attaches it when the
-				// child reads it, after checking whether the row is
-				// already visible in the child's prior.
-				joinErr = t.set.tasks.JoinSubagentTaskRun(writeCtx, joinTask, parent, taskRef.ID, scrubbed)
-				if joinErr == nil {
-					savedJoinRun = child.RunNo
-				}
-			} else {
-				// The deferred branch performs no join write, so its
-				// admission still checks that this parent may reach the
-				// successor's subagent.
-				joinErr = t.set.tasks.CheckSubagentTaskAccess(writeCtx, executionID, parent.AgentID, taskRef.ID)
-			}
-			if joinErr == nil {
-				if t.set.reg.Join(executionID, joinedRequest{
-					request: request, invocationID: parent.InvocationID, itemID: parent.ItemID,
-					name: taskRef.Name, inherited: t.set.inheritedLocked(),
-				}) {
-					unlock()
-					return taskEnvelope{Subagent: taskRef.Name, ExecutionID: executionID, Status: "running", Turn: "joined"}, nil
-				}
-				// The turn ended — or was stopping — before the registry
-				// took the request: its row is saved, so once the turn
-				// settles the next turn replays it without a second row.
-				savedJoin = true
-				unlock()
-				if err := waitChildSettled(runCtx, child); err != nil {
-					return taskEnvelope{}, fmt.Errorf("task: %w", err)
-				}
-				continue
-			}
-			unlock()
-			if !errors.Is(joinErr, backend.ErrTaskRunNotRunning) {
-				if errors.Is(joinErr, backend.ErrUnknownTask) || errors.Is(joinErr, backend.ErrSubagentUnavailable) {
-					return taskEnvelope{}, fmt.Errorf("task: execution %q not found for this agent", executionID)
-				}
-				return taskEnvelope{}, fmt.Errorf("task: join subagent task: %w", joinErr)
-			}
-			// The join could not be saved because the turn settled
-			// first: wait out its slot (or the parent's Stop), then
-			// re-read the live state and commit the request once.
-			if err := waitChildSettled(runCtx, child); err != nil {
-				return taskEnvelope{}, fmt.Errorf("task: %w", err)
-			}
-			continue
-		}
-		if err := checkAccess(writeCtx); err != nil {
-			unlock()
-			return taskEnvelope{}, err
-		}
-		if savedJoin {
-			latest, err := t.set.tasks.LatestSubagentTaskRunNo(writeCtx, executionID, parent.AgentID, taskRef.ID)
-			if err != nil {
-				unlock()
-				if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
-					return taskEnvelope{}, fmt.Errorf("task: execution %q not found for this agent", executionID)
-				}
-				return taskEnvelope{}, fmt.Errorf("task: lookup execution %q: %w", executionID, err)
-			}
-			if latest > savedJoinRun {
-				// A later run already replayed the saved row; the
-				// joining call must not start another turn from it.
-				unlock()
-				return taskEnvelope{Subagent: taskRef.Name, ExecutionID: executionID, Status: "running", Turn: "joined"}, nil
-			}
-		}
-		env, err := t.startContinuation(writeCtx, parent, executionID, taskRef, resolveSetup, request, savedJoin)
-		unlock()
-		return env, err
-	}
-}
-
-// startContinuation commits and starts the task's next turn from a call
-// that found no live turn: from the request's saved join row when one
-// was already committed, otherwise committing the request as the turn's
-// own row. It uses the same continuation starter as the detached unread
-// follow-up loop, so both paths share the cap check, idempotent commit
-// check, and start lock.
-func (t *taskTool) startContinuation(ctx context.Context, parent backend.SubagentTaskParent, executionID string,
-	taskRef backend.SubagentRef, resolveSetup func(context.Context) (*subagentSetup, error), request string, fromSavedJoin bool) (taskEnvelope, error) {
-	var savedInvocations []string
-	if fromSavedJoin {
-		savedInvocations = []string{parent.InvocationID}
-	}
-	_, _, err := t.set.startNextTaskTurn(ctx, continuationStart{
-		executionID:      executionID,
-		parent:           parent,
-		subagentID:       taskRef.ID,
-		resolveSetup:     resolveSetup,
-		request:          request,
-		appendRequest:    !fromSavedJoin,
-		savedInvocations: savedInvocations,
-	})
-	if err != nil {
-		var capErr errTaskCap
-		if errors.As(err, &capErr) {
-			return taskEnvelope{}, fmt.Errorf("task: %w", err)
-		}
 		if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
-			return taskEnvelope{}, fmt.Errorf("task: execution %q not found for this agent", executionID)
+			return nil, taskNotFound(taskID)
 		}
-		return taskEnvelope{}, fmt.Errorf("task: continue execution %q: %w", executionID, err)
+		return nil, fmt.Errorf("task: lookup task_id %q: %w", taskID, err)
 	}
-	return taskEnvelope{Subagent: taskRef.Name, ExecutionID: executionID, Status: "running", Turn: "new"}, nil
-}
-
-// waitChildSettled waits for a stopping child turn to finish its save,
-// selecting on the parent run's own context so Stop ends the call.
-func waitChildSettled(ctx context.Context, child *liveChild) error {
-	select {
-	case <-child.Done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	ref, ok := t.set.byID(subagentID)
+	if !ok {
+		return nil, taskNotFound(taskID)
 	}
+	if err := t.set.tasks.CheckSubagentTaskAccess(writeCtx, taskID, parent.AgentID, ref.ID); err != nil {
+		if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
+			return nil, taskNotFound(taskID)
+		}
+		return nil, fmt.Errorf("task: check task access for task_id %q: %w", taskID, err)
+	}
+	live := t.set.reg.Lookup(taskID)
+	stopping := false
+	if live != nil {
+		_, stopping = t.set.reg.StopReason(live)
+	}
+	if live == nil || stopping {
+		if t.set.reg.Draining() {
+			return nil, fmt.Errorf("task: %w", errRegistryDraining)
+		}
+		if t.set.reg.AtCap(parent.AgentID, taskID) {
+			return nil, fmt.Errorf("task: %w", errTaskCap{cap: t.set.reg.cap})
+		}
+	}
+	// A live run scrubs the prompt with its own setup: joining it must
+	// not resolve a fresh subagent runtime. Otherwise this call resolves
+	// the setup the follow-up run will use, once.
+	var scrub func(string) string
+	var hint *subagentSetup
+	if live != nil && live.scrub != nil {
+		scrub = live.scrub
+	} else {
+		setup, err := t.set.cache.get(writeCtx, ref, t.set.inheritedLocked())
+		if err != nil {
+			if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
+				return nil, taskNotFound(taskID)
+			}
+			return nil, fmt.Errorf("task: subagent %q: %w", ref.ID, err)
+		}
+		scrub = setup.scrub
+		hint = setup
+	}
+	if err := t.set.tasks.EnqueueSubagentTaskPrompt(writeCtx, taskID, parent, ref.ID, scrub(p.Prompt)); err != nil {
+		if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
+			return nil, taskNotFound(taskID)
+		}
+		return nil, fmt.Errorf("task: accept prompt for task_id %q: %w", taskID, err)
+	}
+	child, started, queuedStart, err := startFollowUpTurn(runCtx, t.set, taskID, ref.ID, false, hint)
+	if err != nil {
+		// The prompt is durable and startFollowUpTurn has already queued
+		// the failure notice: the accepted prompt must not also surface
+		// as a tool error that invites a duplicate retry.
+		return backend.TaskStatus{TaskID: taskID, Status: backend.TaskStatusAccepted}, nil
+	}
+	if !started || child == nil || queuedStart {
+		return backend.TaskStatus{TaskID: taskID, Status: backend.TaskStatusAccepted}, nil
+	}
+	return backend.StartedUpdate(taskID), nil
 }

@@ -73,12 +73,6 @@ const (
 	// and the marker is what replay-side consumers see, because they
 	// read whole messages only.
 	ExtraIsSummary = "ava_is_summary"
-	// ExtraSubagentResult rides a host-written subagent result row:
-	// its value is map{"execution_id", "subagent", "status"}.
-	ExtraSubagentResult = "ava_subagent_result"
-	// ExtraParentInvocation rides a joined request's user row in a
-	// task thread: its value is the parent tool invocation id.
-	ExtraParentInvocation = "ava_parent_invocation"
 )
 
 // ISOTime renders a stored ms epoch as the wire's ISO string.
@@ -223,8 +217,7 @@ func OutcomeDisplay(msg *schema.AgenticMessage) (callID, result, errText string,
 // visible text row (when non-empty) then one call-anchored tool item per
 // function_tool_call block in declared order. An assistant message with
 // neither text nor calls produces no row and consumes no page slot. A
-// host-written user row keeps the stored text and carries the
-// subagent-result marker decoded from the message's Extra.
+// host-written user row keeps the stored text and carries the host flag.
 func DisplayRow(id, runID string, msg *schema.AgenticMessage, errorText string, createdAt int64, isSummary, isHost bool) ([]apitypes.ThreadMessage, error) {
 	if msg == nil {
 		if errorText == "" {
@@ -251,32 +244,9 @@ func DisplayRow(id, runID string, msg *schema.AgenticMessage, errorText string, 
 			IsSummary: isSummary,
 		}
 		if isHost {
-			marker, ok := msg.Extra[ExtraSubagentResult]
-			if !ok {
-				return nil, fmt.Errorf("thread row %s: host row without the subagent result marker", id)
-			}
-			raw, err := json.Marshal(marker)
-			if err != nil {
-				return nil, fmt.Errorf("thread row %s: host marker: %w", id, err)
-			}
-			// The stored marker keeps snake_case keys; the wire shape
-			// carries camelCase, so decode through the stored shape.
-			var stored struct {
-				ExecutionID string `json:"execution_id"`
-				Subagent    string `json:"subagent"`
-				Status      string `json:"status"`
-			}
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				return nil, fmt.Errorf("thread row %s: host marker: %w", id, err)
-			}
 			row.Role = apitypes.ThreadRoleUser
 			row.Content = UserText(msg)
 			row.IsHost = true
-			row.SubagentResult = &apitypes.ThreadSubagentResult{
-				ExecutionID: stored.ExecutionID,
-				Subagent:    stored.Subagent,
-				Status:      stored.Status,
-			}
 			return []apitypes.ThreadMessage{row}, nil
 		}
 		// A compaction summary is stored as a user-role continuation

@@ -1,9 +1,11 @@
 package agent
 
-// In-package pins of the child entry's failure settlement: the status
+// In-package pins of the child entry's settlement and inbox: the status
 // waiters receive is the one the saved row will hold (the terminal end
 // write's failure is not announced as a failed outcome the row does not
-// carry).
+// carry), a settled run starts a follow-up only for pending inbox
+// prompts, and the child inbox drains accepted prompts into the state
+// in acceptance order.
 
 import (
 	"context"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -53,134 +56,120 @@ func doubleText(c modeldouble.Call) string {
 	return out.String()
 }
 
-// endFailStore fails only the end write; every other task store call
-// would panic through the nil embedded interface, proving the terminal
-// failure path never writes a second report.
-type endFailStore struct {
+// childStore is the TaskStore half the child settlement tests need: the
+// end/stop writes, the pending prompt list, and the saved-invocation /
+// thread reads the follow-up starter consults.
+type childStore struct {
 	TaskStore
-	endErr error
-}
-
-func (s *endFailStore) EndSubagentTaskRun(context.Context, backend.SubagentTask, string, []backend.ThreadMessageDraft) error {
-	return s.endErr
-}
-
-// okEndStore commits the end write without storage; the text-only child
-// turn makes no other store call.
-type okEndStore struct {
-	TaskStore
-}
-
-func (okEndStore) EndSubagentTaskRun(context.Context, backend.SubagentTask, string, []backend.ThreadMessageDraft) error {
-	return nil
-}
-
-// settlementJoinTasks records the unread invocation batches passed to
-// the shared continuation starter while letting the test enqueue joins
-// at the exact settlement boundary, after the last model hook.
-type settlementJoinTasks struct {
-	*joinStubTasks
 	mu         sync.Mutex
+	endErr     error
 	endHook    func()
-	savedCalls [][]string
+	prompts    []backend.SubagentTaskPrompt
+	listErr    error
+	listCalls  int
+	startCalls int
+	startErr   error
+	existing   backend.SubagentTask
+	existingOK bool
+	threadErr  error
+	nextTask   *backend.SubagentTask
+	enqueueHit int
 }
 
-func (s *settlementJoinTasks) EndSubagentTaskRun(context.Context, backend.SubagentTask, string, []backend.ThreadMessageDraft) error {
+func (s *childStore) EndSubagentTaskRun(context.Context, backend.SubagentTask, string, []backend.ThreadMessageDraft) error {
 	if s.endHook != nil {
 		s.endHook()
 	}
+	return s.endErr
+}
+
+func (s *childStore) StopSubagentTaskRun(context.Context, backend.SubagentTask, string) error {
 	return nil
 }
 
-func (s *settlementJoinTasks) StartNextSubagentTaskTurn(ctx context.Context, executionID string,
-	parent backend.SubagentTaskParent, subagentID, request string, savedInvocations []string) (*backend.SubagentTask, error) {
-	s.mu.Lock()
-	s.savedCalls = append(s.savedCalls, append([]string(nil), savedInvocations...))
-	s.mu.Unlock()
-	return s.joinStubTasks.StartNextSubagentTaskTurn(ctx, executionID, parent, subagentID, request, savedInvocations)
+func (s *childStore) DrainSubagentTaskPrompts(context.Context, backend.SubagentTask) ([]backend.SubagentTaskPrompt, error) {
+	return nil, nil
 }
 
-func (s *settlementJoinTasks) savedInvocationCalls() [][]string {
+func (s *childStore) ListSubagentTaskPrompts(context.Context, string, string, string) ([]backend.SubagentTaskPrompt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([][]string, len(s.savedCalls))
-	for i := range s.savedCalls {
-		out[i] = append([]string(nil), s.savedCalls[i]...)
+	s.listCalls++
+	if s.listErr != nil {
+		return nil, s.listErr
 	}
-	return out
+	return append([]backend.SubagentTaskPrompt(nil), s.prompts...), nil
 }
 
-func TestChildSettlementStartsOnlyUnreadJoinedRequests(t *testing.T) {
-	run := func(t *testing.T, queued []joinedRequest) (*joinStubTasks, [][]string) {
-		t.Helper()
-		ctx := context.Background()
-		d := modeldouble.New(modeldouble.Say("child answer"))
-		modelCfg := backend.ResolvedModel{
-			ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
-			BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
-		}
-		bridge, err := d.Factory()(ctx, modelCfg)
-		require.NoError(t, err)
-		h := &recordingHooks{wake: time.Hour}
-		reg := newTaskRegistry(4, h.hooks())
-		child := newChild("a", "exec-1")
-		require.NoError(t, reg.Add(child))
-		tasks := &settlementJoinTasks{joinStubTasks: &joinStubTasks{}}
-		var joined []bool
-		tasks.endHook = func() {
-			for _, j := range queued {
-				joined = append(joined, reg.Join("exec-1", j))
-			}
-		}
-		set := &subagentToolset{tasks: tasks, reg: reg, logger: zerolog.Nop(), cache: stubSetupCache()}
-		set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
-		setup := &subagentSetup{
-			runtime: backend.SubagentRuntime{Model: modelCfg},
-			bridge:  bridge,
-			scrub:   identityScrub, scrubArgs: identityScrub,
-			hasSecret: func(string) bool { return false },
-		}
-		saved := schema.UserAgenticMessage("saved request")
-		saved.Extra = map[string]any{backend.ExtraParentInvocation: "inv-seen"}
-		runChild(ctx, set, child, setup, childInput{
-			task:          backend.SubagentTask{ExecutionID: "exec-1", RunNo: 1},
-			prior:         backend.AgentThread{Messages: []*schema.AgenticMessage{saved}},
-			appendRequest: false,
-		})
-		for _, ok := range joined {
-			require.True(t, ok, "the settlement-boundary join was accepted while the child was live")
-		}
-		require.NotNil(t, child.Result)
-		require.Equal(t, "completed", child.Result.Status)
-		calls := d.Calls()
-		require.Len(t, calls, 1)
-		require.Contains(t, doubleText(calls[0]), "saved request")
-		return tasks.joinStubTasks, tasks.savedInvocationCalls()
-	}
-
-	t.Run("accounted join only", func(t *testing.T) {
-		tasks, _ := run(t, []joinedRequest{
-			{request: "saved request", invocationID: "inv-seen"},
-		})
-		require.Zero(t, tasks.startNextCount(), "a saved join already seen by the completed turn must not start another encounter")
-	})
-
-	t.Run("mixed unread joins", func(t *testing.T) {
-		tasks, calls := run(t, []joinedRequest{
-			{request: "saved request", invocationID: "inv-seen"},
-			{request: "saved request", invocationID: "inv-new-1"},
-			{request: "second request", invocationID: "inv-new-2"},
-		})
-		require.Equal(t, 1, tasks.startNextCount())
-		require.Equal(t, [][]string{{"inv-new-1", "inv-new-2"}}, calls,
-			"only genuinely unread invocation IDs start the follow-up, in order")
-	})
+func (s *childStore) SubagentTaskRunByParentInvocation(context.Context, string, string, string, string) (backend.SubagentTask, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.existing, s.existingOK, nil
 }
 
-// TestRuntimeChildResultCarriesSubagentIdentity: a runtime report-ready
-// result fills the same SubagentID the boot check's saved results carry.
-func TestRuntimeChildResultCarriesSubagentIdentity(t *testing.T) {
-	ctx := context.Background()
+func (s *childStore) GetSubagentTaskThread(context.Context, string, string, string) (backend.AgentThread, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.threadErr != nil {
+		return backend.AgentThread{}, s.threadErr
+	}
+	return backend.AgentThread{}, nil
+}
+
+func (s *childStore) StartNextSubagentTaskTurn(context.Context, string, backend.SubagentTaskParent, string, string) (*backend.SubagentTask, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startCalls++
+	if s.startErr != nil {
+		return nil, s.startErr
+	}
+	if s.nextTask != nil {
+		next := *s.nextTask
+		s.nextTask = nil
+		return &next, nil
+	}
+	return nil, errors.New("start next turn declined")
+}
+
+func (s *childStore) EnqueueSubagentTaskPrompt(context.Context, string, backend.SubagentTaskParent, string, string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enqueueHit++
+	return nil
+}
+
+func (s *childStore) enqueueCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.enqueueHit
+}
+
+func (s *childStore) CheckSubagentTaskAccess(context.Context, string, string, string) error {
+	return nil
+}
+
+func (s *childStore) GetSubagentTaskOwner(context.Context, string, string) (string, error) {
+	return "researcher", nil
+}
+
+func (s *childStore) LookupSubagentTask(context.Context, string, string) (backend.SubagentTaskStatus, error) {
+	return backend.SubagentTaskStatus{SubagentID: "researcher", Latest: backend.SubagentTaskLatest{Status: "running"}}, nil
+}
+
+func (s *childStore) promptListCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listCalls
+}
+
+func (s *childStore) startNextCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startCalls
+}
+
+func childSetup(t *testing.T, ctx context.Context) (*subagentSetup, *modeldouble.Model) {
+	t.Helper()
 	d := modeldouble.New(modeldouble.Say("child answer"))
 	modelCfg := backend.ResolvedModel{
 		ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
@@ -188,25 +177,185 @@ func TestRuntimeChildResultCarriesSubagentIdentity(t *testing.T) {
 	}
 	bridge, err := d.Factory()(ctx, modelCfg)
 	require.NoError(t, err)
+	return &subagentSetup{
+		name:    "Researcher",
+		runtime: backend.SubagentRuntime{Model: modelCfg},
+		bridge:  bridge,
+		scrub:   identityScrub, scrubArgs: identityScrub,
+		hasSecret: func(string) bool { return false },
+	}, d
+}
+
+func childToolset(reg *taskRegistry, tasks TaskStore) *subagentToolset {
+	set := &subagentToolset{
+		refs:   []backend.SubagentRef{{ID: "researcher", Name: "Researcher", Description: "Compares providers"}},
+		tasks:  tasks,
+		reg:    reg,
+		logger: zerolog.Nop(),
+		cache:  stubSetupCache(),
+	}
+	set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
+	return set
+}
+
+func TestStartChildQueuesStartedBeforeLaunch(t *testing.T) {
+	ctx := context.Background()
+	h := &recordingHooks{wake: time.Hour}
+	reg := newTaskRegistry(4, h.hooks())
+	setup, _ := childSetup(t, ctx)
+	_, err := startChild(ctx, childToolset(reg, &childStore{}), setup, childInput{
+		task: backend.SubagentTask{TaskID: "task-1", RunID: 2}, request: "go", appendRequest: true, queueStarted: true,
+	})
+	require.NoError(t, err)
+	entries := reg.TakeInbox("a")
+	require.NotEmpty(t, entries)
+	require.Equal(t, backend.TaskEventStarted, entries[0].update.Event)
+	require.Equal(t, "task-1", entries[0].update.TaskID)
+	require.Equal(t, int64(2), entries[0].runID)
+	require.False(t, entries[0].wake)
+	reg.WaitChildren()
+}
+
+// A settled run starts a follow-up run only for prompts waiting in the
+// durable inbox; a stopped run starts none, and a failed start notifies
+// the parent once.
+func TestChildSettlementStartsFollowUpOnlyForInboxPrompts(t *testing.T) {
+	t.Run("unread inbox prompt starts a follow-up", func(t *testing.T) {
+		ctx := context.Background()
+		h := &recordingHooks{wake: time.Hour}
+		reg := newTaskRegistry(4, h.hooks())
+		child := newChildRun("a", "task-1", 1)
+		require.NoError(t, reg.Add(child))
+		tasks := &childStore{prompts: []backend.SubagentTaskPrompt{{
+			TaskID: "task-1", Position: 1, Request: "follow up",
+			ParentItemID: "item-1", ParentInvocationID: "inv-1",
+		}}}
+		setup, d := childSetup(t, ctx)
+		runChild(ctx, childToolset(reg, tasks), child, setup, childInput{
+			task: backend.SubagentTask{TaskID: "task-1", RunID: 1}, request: "hello", appendRequest: true,
+		})
+		require.NotNil(t, child.Result)
+		require.Equal(t, "completed", child.Result.Status)
+		calls := d.Calls()
+		require.Len(t, calls, 1)
+		require.Contains(t, doubleText(calls[0]), "hello")
+
+		require.Equal(t, 1, tasks.promptListCalls(), "the settlement read the durable inbox")
+		require.Equal(t, 1, tasks.startNextCalls(), "the unread prompt started a follow-up run")
+		notices := 0
+		var reason string
+		for _, e := range reg.TakeInbox("a") {
+			if e.notice != nil {
+				notices++
+				reason = e.notice.Reason
+			}
+		}
+		require.Equal(t, 1, notices, "a failed follow-up start notifies the parent once")
+		require.Contains(t, reason, "declined")
+	})
+
+	t.Run("stopped run starts no follow-up", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		h := &recordingHooks{wake: time.Hour}
+		reg := newTaskRegistry(4, h.hooks())
+		child := newChildRun("a", "task-2", 1)
+		require.NoError(t, reg.Add(child))
+		require.True(t, reg.Stop("a", "task-2", backend.ReasonStoppedByUser))
+		tasks := &childStore{prompts: []backend.SubagentTaskPrompt{{
+			TaskID: "task-2", Position: 1, Request: "follow up", ParentInvocationID: "inv-1",
+		}}}
+		setup, _ := childSetup(t, context.Background())
+		runChild(ctx, childToolset(reg, tasks), child, setup, childInput{
+			task: backend.SubagentTask{TaskID: "task-2", RunID: 1}, request: "hello", appendRequest: true,
+		})
+		require.Nil(t, child.Result, "a stopped run produces no outcome")
+		require.Zero(t, tasks.promptListCalls(), "a stopped run never reads the inbox for a follow-up")
+		require.Zero(t, tasks.startNextCalls())
+	})
+}
+
+// The child inbox middleware drains the durable inbox before each model
+// request: drained prompts append after the saved rows in acceptance
+// order, and a failed drain returns a required-write error without
+// touching the state.
+func TestChildInboxDrainsAcceptedPrompts(t *testing.T) {
+	saved := []*schema.AgenticMessage{
+		schema.UserAgenticMessage("request"),
+		{Role: schema.AgenticRoleTypeAssistant},
+	}
+	prompts := []backend.SubagentTaskPrompt{
+		{TaskID: "task-1", Position: 1, Request: "also pricing"},
+		{TaskID: "task-1", Position: 2, Request: "and latency"},
+	}
+	tasks := &drainQueueTasks{queue: [][]backend.SubagentTaskPrompt{prompts}}
+	inbox := &childInbox{tasks: tasks, task: backend.SubagentTask{TaskID: "task-1", RunID: 2}}
+	state := &adk.TypedChatModelAgentState[*schema.AgenticMessage]{
+		Messages: append([]*schema.AgenticMessage(nil), saved...),
+	}
+	_, state, err := inbox.BeforeModelRewriteState(context.Background(), state, nil)
+	require.NoError(t, err)
+	require.Len(t, state.Messages, 4)
+	require.Same(t, saved[0], state.Messages[0])
+	require.Equal(t, "also pricing", registryUserText(state.Messages[2]), "drained prompts follow the saved rows in acceptance order")
+	require.Equal(t, "and latency", registryUserText(state.Messages[3]))
+	require.Equal(t, 1, tasks.calls)
+
+	// A second call finds the inbox empty and appends nothing.
+	_, state, err = inbox.BeforeModelRewriteState(context.Background(), state, nil)
+	require.NoError(t, err)
+	require.Len(t, state.Messages, 4)
+	require.Equal(t, 2, tasks.calls)
+
+	// A failed drain is a required-write error and leaves the state alone.
+	failing := &drainQueueTasks{err: errors.New("store down")}
+	inbox = &childInbox{tasks: failing, task: backend.SubagentTask{TaskID: "task-1", RunID: 2}}
+	before := &adk.TypedChatModelAgentState[*schema.AgenticMessage]{
+		Messages: append([]*schema.AgenticMessage(nil), saved...),
+	}
+	_, after, err := inbox.BeforeModelRewriteState(context.Background(), before, nil)
+	var writeErr *requiredWriteError
+	require.ErrorAs(t, err, &writeErr)
+	require.Contains(t, err.Error(), "drain task inbox")
+	require.Len(t, after.Messages, 2, "a failed drain leaves the state unchanged")
+}
+
+type drainQueueTasks struct {
+	TaskStore
+	calls int
+	queue [][]backend.SubagentTaskPrompt
+	err   error
+}
+
+func (s *drainQueueTasks) DrainSubagentTaskPrompts(context.Context, backend.SubagentTask) ([]backend.SubagentTaskPrompt, error) {
+	s.calls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if len(s.queue) == 0 {
+		return nil, nil
+	}
+	out := s.queue[0]
+	s.queue = s.queue[1:]
+	return out, nil
+}
+
+// TestRuntimeChildResultCarriesSubagentIdentity: a runtime report-ready
+// result fills the same SubagentID the boot check's saved results carry.
+func TestRuntimeChildResultCarriesSubagentIdentity(t *testing.T) {
+	ctx := context.Background()
 	h := &recordingHooks{wake: time.Hour}
 	reg := newTaskRegistry(4, h.hooks())
 	child := &liveChild{
-		AgentID: "a", ExecutionID: "exec-1", RunNo: 1,
+		AgentID: "a", TaskID: "task-1", RunID: 1,
 		SubagentID: "researcher", SubagentName: "Researcher",
 		Done: make(chan struct{}), cancel: func() {},
 	}
 	require.NoError(t, reg.Add(child))
+	setup, _ := childSetup(t, ctx)
 
-	set := &subagentToolset{reg: reg, tasks: okEndStore{}, logger: zerolog.Nop()}
-	set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
-	setup := &subagentSetup{
-		runtime: backend.SubagentRuntime{Model: modelCfg},
-		bridge:  bridge,
-		scrub:   func(s string) string { return s }, scrubArgs: func(s string) string { return s },
-		hasSecret: func(string) bool { return false },
-	}
-	runChild(ctx, set, child, setup, childInput{
-		task:    backend.SubagentTask{ExecutionID: "exec-1", RunNo: 1},
+	runChild(ctx, childToolset(reg, &childStore{}), child, setup, childInput{
+		task:    backend.SubagentTask{TaskID: "task-1", RunID: 1},
 		request: "hello", appendRequest: true,
 	})
 	reg.mu.Lock()
@@ -218,46 +367,32 @@ func TestRuntimeChildResultCarriesSubagentIdentity(t *testing.T) {
 
 func TestTerminalEndWriteFailureSettlesInterrupted(t *testing.T) {
 	ctx := context.Background()
-	d := modeldouble.New(modeldouble.Say("child answer"))
-	modelCfg := backend.ResolvedModel{
-		ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
-		BaseURL:          "http://double", APIKey: "sk-test", Model: "child-model",
-	}
-	bridge, err := d.Factory()(ctx, modelCfg)
-	require.NoError(t, err)
 	h := &recordingHooks{wake: time.Hour}
 	reg := newTaskRegistry(4, h.hooks())
-	cancel := func() {}
 	child := &liveChild{
-		AgentID: "a", ExecutionID: "exec-1", RunNo: 1,
+		AgentID: "a", TaskID: "task-1", RunID: 1,
 		SubagentID: "researcher", SubagentName: "Researcher",
-		Done: make(chan struct{}), cancel: cancel,
+		Done: make(chan struct{}), cancel: func() {},
 	}
 	require.NoError(t, reg.Add(child))
-	waiter := reg.BeginWait("a", "inv-wait", []string{"exec-1"})
+	waiter := reg.BeginWait("a", "inv-wait", []string{"task-1"})
+	tasks := &childStore{endErr: errors.New("end write failed")}
+	setup, _ := childSetup(t, ctx)
 
-	set := &subagentToolset{reg: reg, tasks: &endFailStore{endErr: errors.New("end write failed")}, logger: zerolog.Nop()}
-	set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
-	setup := &subagentSetup{
-		runtime: backend.SubagentRuntime{Model: modelCfg},
-		bridge:  bridge,
-		scrub:   func(s string) string { return s }, scrubArgs: func(s string) string { return s },
-		hasSecret: func(string) bool { return false },
-	}
-	runChild(ctx, set, child, setup, childInput{
-		task:    backend.SubagentTask{ExecutionID: "exec-1", RunNo: 1},
+	runChild(ctx, childToolset(reg, tasks), child, setup, childInput{
+		task:    backend.SubagentTask{TaskID: "task-1", RunID: 1},
 		request: "hello", appendRequest: true,
 	})
 	select {
-	case rep := <-waiter.Results():
-		require.Equal(t, "interrupted", rep.Status, "a failed end write never announces failed")
-		require.Equal(t, "exec-1", rep.ExecutionID)
-		require.NotEmpty(t, rep.Reason)
+	case out := <-waiter.Results():
+		require.False(t, out.claimed, "a failed end write never announces an outcome")
+		require.Equal(t, "interrupted", out.status.Status)
+		require.Equal(t, "task-1", out.status.TaskID)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the waiter never received the failed-end-write settlement")
 	}
 	reg.EndWait(waiter)
-	running, pending := reg.TaskState("exec-1")
+	running, pending := reg.TaskState("task-1")
 	require.False(t, running, "the child left the live set")
-	require.False(t, pending, "no report was announced")
+	require.False(t, pending, "no outcome was announced")
 }

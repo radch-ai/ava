@@ -307,23 +307,12 @@ func (s *RunService) writeHandOverRows(ctx context.Context, qtx *db.Queries, own
 // assistant row of the same run declared.
 func (s *RunService) insertRows(ctx context.Context, qtx *db.Queries, owner threadOwner, threadID string, stampMs int64, drafts []ThreadMessageDraft) ([]apitypes.ThreadMessage, error) {
 	agentCol, taskCol := owner.cols()
-	// The subagent-result marker and the host flag are two halves of one
-	// row identity: a host row is a user message carrying the marker,
-	// and no other row carries it.
+	// A host-flagged row is a host-written user message: the display
+	// projection renders it from IsHost and its body alone, so no other
+	// row identity is required.
 	for i, m := range drafts {
-		marked := false
-		if m.Message != nil {
-			_, marked = m.Message.Extra[ExtraSubagentResult]
-		}
-		if m.IsHost {
-			if m.Message == nil || m.Message.Role != schema.AgenticRoleTypeUser {
-				return nil, fmt.Errorf("draft %d: host rows must be user messages", i)
-			}
-			if !marked {
-				return nil, fmt.Errorf("draft %d: host row without the subagent result marker", i)
-			}
-		} else if marked {
-			return nil, fmt.Errorf("draft %d: subagent result marker on a non-host row", i)
+		if m.IsHost && (m.Message == nil || m.Message.Role != schema.AgenticRoleTypeUser) {
+			return nil, fmt.Errorf("draft %d: a host row must be a user message", i)
 		}
 	}
 	// The summary marker is the compaction seed's identity: a draft

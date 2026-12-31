@@ -64,7 +64,7 @@ func TestDrainStopsAndWaitsForDetachedChildren(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{parked()})
@@ -76,10 +76,10 @@ func TestDrainStopsAndWaitsForDetachedChildren(t *testing.T) {
 	st.mgr.Drain(2 * time.Second)
 
 	require.Equal(t, "stopped|gateway shutting down", scalar(t, st.sqlDB,
-		`SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE execution_id = ?`, executionID),
+		`SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE task_id = ?`, executionID),
 		"the child settled before Drain returned")
 	require.Zero(t, rowCount(t, st.sqlDB,
-		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND state = 'running'`, executionID))
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = ? AND state = 'running'`, executionID))
 }
 
 // Drain ends the queue for good: a drained worker exits with the

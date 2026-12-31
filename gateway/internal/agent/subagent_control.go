@@ -1,11 +1,11 @@
 package agent
 
-// The parent's task control tools: wait blocks until the named tasks
-// end (or the cap passes) and returns their envelopes as one tool
-// result; stop cancels named running tasks so their turns end as
-// stopped with no report. Both read ownership and liveness through the
-// same seams as task: the owner-scoped lookup, the enabled set, and
-// the registry.
+// The task tool's read, wait, and stop actions: wait blocks until named
+// tasks end or the cap passes, stop cancels named running tasks so
+// their turns end as stopped with no report, and read inspects a task
+// without claiming anything. All three read ownership and liveness
+// through the same seams as run and continue: the owner-scoped lookup,
+// the enabled set, and the registry.
 
 import (
 	"context"
@@ -14,9 +14,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
-
 	"github.com/radch-ai/ava/backend"
 )
 
@@ -24,185 +21,138 @@ import (
 const DefaultWaitCap = 5 * time.Minute
 
 const (
-	waitDescription     = "Block until the given subagent tasks have ended or five minutes pass. Returns each task's status and report. Use it only when you cannot continue without the results: reports also arrive on their own. If the five minutes pass with tasks still running, call wait again with the same ids to keep waiting."
-	stopDescription     = "Stop subagent tasks that are still running. Their turns end as stopped and no report follows."
-	maxExecutionIDs     = 64
-	maxExecutionIDBytes = 256
+	maxTaskIDs     = 64
+	maxTaskIDBytes = 256
 )
 
-func validateExecutionIDs(ids []string) error {
-	if len(ids) > maxExecutionIDs {
-		return fmt.Errorf("execution_ids accepts at most %d ids", maxExecutionIDs)
+func validateTaskIDs(ids []string) error {
+	if len(ids) > maxTaskIDs {
+		return fmt.Errorf("task_ids accepts at most %d ids", maxTaskIDs)
 	}
 	for _, id := range ids {
-		if len(id) > maxExecutionIDBytes {
-			return fmt.Errorf("execution_id exceeds %d bytes", maxExecutionIDBytes)
+		if len(id) > maxTaskIDBytes {
+			return fmt.Errorf("task_id exceeds %d bytes", maxTaskIDBytes)
 		}
 	}
 	return nil
 }
 
-// waitInfo is the wait tool's definition.
-func waitInfo() *schema.ToolInfo {
-	return &schema.ToolInfo{
-		Name: "wait",
-		Desc: waitDescription,
-		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"execution_ids": {
-				Type:     schema.Array,
-				ElemInfo: &schema.ParameterInfo{Type: schema.String},
-				Desc:     "Task ids to wait for; omit to wait for every running task you started.",
-			},
-		}),
-	}
+// taskNotFound is the one refusal for an unknown, foreign, or disabled
+// task id: the three must not be distinguishable.
+func taskNotFound(taskID string) error {
+	return fmt.Errorf("task: task_id %q not found for this agent", taskID)
 }
 
-// stopInfo is the stop tool's definition.
-func stopInfo() *schema.ToolInfo {
-	return &schema.ToolInfo{
-		Name: "stop",
-		Desc: stopDescription,
-		ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-			"execution_ids": {
-				Type:     schema.Array,
-				ElemInfo: &schema.ParameterInfo{Type: schema.String},
-				Required: true,
-				Desc:     "The task ids to stop.",
-			},
-		}),
+// taskIDOf names the task a wait outcome belongs to.
+func (o waitOutcome) taskIDOf() string {
+	if o.claimed {
+		return o.update.TaskID
 	}
+	return o.status.TaskID
 }
 
-// waitTool is the parent run's wait entry. cap 0 selects DefaultWaitCap.
-type waitTool struct {
-	set  *subagentToolset
-	info *schema.ToolInfo
-	cap  time.Duration
-}
-
-func (t *waitTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
-
-// waitEnvelope renders one reported result as a wait envelope: a
-// completed report rides response, a failure reason rides reason.
-func waitEnvelope(subagent string, r backend.SubagentTaskResult) taskReport {
-	rep := taskReport{Subagent: subagent, ExecutionID: r.ExecutionID, Status: r.Status}
-	if r.Status == "completed" {
-		rep.Response = r.Body
-	} else {
-		rep.Reason = r.Body
-	}
-	return rep
-}
-
-// endedEnvelope renders an already-ended, already-delivered task: its
-// status and reason and no report — so wait can be called again with
-// the same ids.
-func endedEnvelope(subagent, executionID string, latest backend.SubagentTaskLatest) taskReport {
-	return taskReport{Subagent: subagent, ExecutionID: executionID, Status: latest.Status, Reason: latest.Reason}
-}
-
-// InvokableRun blocks until every named task has ended or the cap
-// passes. Without ids it names every task of the calling agent that is
-// running when the call starts. A task whose report is ready but not
-// yet delivered is returned at once (the wait takes it: the outcome
-// commit hands it over and delivers it); a task already ended and
-// delivered comes back with its status and no report. Each report is
-// delivered exactly once: a wait or a host message, never both.
-func (t *waitTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
-	var call struct {
-		ExecutionIDs []string `json:"execution_ids"`
-	}
-	if err := decodeTaskArguments(args, &call); err != nil {
-		return "", fmt.Errorf("wait: arguments must be a JSON object: %w", err)
-	}
-	if err := validateExecutionIDs(call.ExecutionIDs); err != nil {
-		return "", fmt.Errorf("wait: %w", err)
-	}
-	parent, err := t.set.boundParent()
+// readSubagent answers the read action: without a task id it lists the
+// calling agent's live tasks and undelivered outcomes scoped to the
+// run's enabled subagents; with one it reads the owner-scoped
+// inspection and adds its liveness flags. Nothing is claimed and no
+// event is emitted.
+func (t *taskTool) readSubagent(ctx context.Context, parent backend.SubagentTaskParent, taskID string, p readPayload) (any, error) {
+	out, err := backend.ReadSubagentTask(ctx, t.set.tasks, t.set.reg, parent.AgentID, t.set.enabledSubagentIDs(), taskID,
+		backend.SubagentTaskWindow{Cursor: p.Cursor, Limit: p.Limit, MaxChars: p.MaxChars})
 	if err != nil {
-		return "", fmt.Errorf("wait: %w", err)
+		if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
+			return nil, taskNotFound(taskID)
+		}
+		if errors.Is(err, backend.ErrInvalidCursor) {
+			return nil, fmt.Errorf("task: %w", err)
+		}
+		return nil, fmt.Errorf("task: read task_id %q: %w", taskID, err)
 	}
+	return out, nil
+}
+
+// waitSubagent blocks until every named task has a pending or recorded
+// outcome, or the cap passes. Without ids it names every running task
+// of the calling agent in scope. A task whose outcome is ready is
+// answered at once: a wait claim returns the finished update (the
+// outcome commit hands it over), a status-only outcome (already
+// delivered, or its run's started still queued ahead of it) returns a
+// plain status entry. A task still running at the cap returns a plain
+// running entry. Each outcome is delivered exactly once: a wait or the
+// inbox, never both.
+func (t *taskTool) waitSubagent(ctx context.Context, parent backend.SubagentTaskParent, invocationID string, taskIDs []string) ([]any, error) {
 	agentID := parent.AgentID
-	invocationID := backend.ToolInvocationID(ctx)
-	takenByOther := func(refName, executionID string) (taskReport, error) {
-		if res, ok := t.set.reg.ReadyResult(executionID); ok {
-			rep := taskReport{Subagent: refName, ExecutionID: executionID, Status: res.Status}
-			if res.Status != "completed" {
-				rep.Reason = res.Body
-			}
-			return rep, nil
-		}
-		latest, err := t.set.tasks.LookupSubagentTask(ctx, executionID, parent.AgentID)
-		if err != nil {
-			return taskReport{}, err
-		}
-		return endedEnvelope(refName, executionID, latest.Latest), nil
-	}
-	ids := call.ExecutionIDs
+	ids := taskIDs
 	if len(ids) == 0 {
 		for _, child := range t.set.reg.Running(agentID) {
 			if _, enabled := t.set.byID(child.SubagentID); !enabled {
 				continue
 			}
-			ids = append(ids, child.ExecutionID)
+			ids = append(ids, child.TaskID)
 		}
 	}
+	if len(ids) == 0 {
+		return []any{}, nil
+	}
 	order := make([]string, 0, len(ids))
-	names := make(map[string]string, len(ids))
-	reports := make(map[string]taskReport, len(ids))
 	seen := make(map[string]struct{}, len(ids))
-	var watched []string
 	for _, id := range ids {
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
 		order = append(order, id)
+	}
+	results := make(map[string]any, len(order))
+	var watched []string
+	fail := func(err error, id string) ([]any, error) {
+		t.set.reg.AbandonWait(agentID, invocationID)
+		if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
+			return nil, taskNotFound(id)
+		}
+		return nil, fmt.Errorf("task: wait task_id %q: %w", id, err)
+	}
+	// statusFor answers a task whose outcome is not claimed by this
+	// call: the ready report's recorded status, else the stored latest
+	// run's status.
+	statusFor := func(id string) (any, error) {
+		if res, ok := t.set.reg.ReadyResult(id); ok {
+			return backend.TaskStatus{TaskID: id, Status: res.Status}, nil
+		}
+		latest, err := t.set.tasks.LookupSubagentTask(ctx, id, parent.AgentID)
+		if err != nil {
+			return nil, err
+		}
+		return backend.TaskStatus{TaskID: id, Status: latest.Latest.Status}, nil
+	}
+	for _, id := range order {
 		subagentID, err := t.set.tasks.GetSubagentTaskOwner(ctx, id, parent.AgentID)
 		if err != nil {
-			if errors.Is(err, backend.ErrUnknownTask) {
-				// Reports already taken for this call go back to the inbox:
-				// the call fails, and nothing was announced for them.
-				t.set.reg.AbandonWait(agentID, invocationID)
-				return "", fmt.Errorf("wait: execution %q not found for this agent", id)
-			}
-			t.set.reg.AbandonWait(agentID, invocationID)
-			return "", fmt.Errorf("wait: lookup execution %q: %w", id, err)
+			return fail(err, id)
 		}
-		ref, ok := t.set.byID(subagentID)
-		if !ok {
-			t.set.reg.AbandonWait(agentID, invocationID)
-			return "", fmt.Errorf("wait: execution %q not found for this agent", id)
+		if _, ok := t.set.byID(subagentID); !ok {
+			return fail(backend.ErrUnknownTask, id)
 		}
-		names[id] = ref.Name
 		running, pending := t.set.reg.TaskState(id)
 		switch {
-		case running:
-			watched = append(watched, id)
 		case pending:
 			if child, ok := t.set.reg.TakeReport(agentID, invocationID, id); ok && child.Result != nil {
-				reports[id] = waitEnvelope(ref.Name, *child.Result)
+				results[id] = backend.FinishedUpdate(*child.Result)
 				continue
 			}
-			rep, err := takenByOther(ref.Name, id)
+			v, err := statusFor(id)
 			if err != nil {
-				t.set.reg.AbandonWait(agentID, invocationID)
-				return "", fmt.Errorf("wait: %w", err)
+				return fail(err, id)
 			}
-			reports[id] = rep
+			results[id] = v
+		case running:
+			watched = append(watched, id)
 		default:
-			// The task is not in the registry, so read its final status
-			// now: a status fetched before TaskState may predate another
-			// waiter's delivery.
-			rep, err := takenByOther(ref.Name, id)
+			v, err := statusFor(id)
 			if err != nil {
-				t.set.reg.AbandonWait(agentID, invocationID)
-				if errors.Is(err, backend.ErrUnknownTask) {
-					return "", fmt.Errorf("wait: execution %q not found for this agent", id)
-				}
-				return "", fmt.Errorf("wait: lookup execution %q: %w", id, err)
+				return fail(err, id)
 			}
-			reports[id] = rep
+			results[id] = v
 		}
 	}
 	if len(watched) > 0 {
@@ -214,34 +164,25 @@ func (t *waitTool) InvokableRun(ctx context.Context, args string, _ ...tool.Opti
 		still := watched[:0]
 		for _, id := range watched {
 			running, pending := t.set.reg.TaskState(id)
-			if running {
+			if running && !pending {
 				still = append(still, id)
 				continue
 			}
 			if pending {
 				if child, ok := t.set.reg.TakeReport(agentID, invocationID, id); ok && child.Result != nil {
-					reports[id] = waitEnvelope(names[id], *child.Result)
+					results[id] = backend.FinishedUpdate(*child.Result)
 					continue
 				}
-				rep, err := takenByOther(names[id], id)
-				if err != nil {
-					t.set.reg.EndWait(w)
-					t.set.reg.AbandonWait(agentID, invocationID)
-					return "", fmt.Errorf("wait: %w", err)
-				}
-				reports[id] = rep
-				continue
 			}
-			latest, err := t.set.tasks.LookupSubagentTask(ctx, id, parent.AgentID)
+			v, err := statusFor(id)
 			if err != nil {
 				t.set.reg.EndWait(w)
-				t.set.reg.AbandonWait(agentID, invocationID)
-				return "", fmt.Errorf("wait: %w", err)
+				return fail(err, id)
 			}
-			reports[id] = endedEnvelope(names[id], id, latest.Latest)
+			results[id] = v
 		}
 		watched = still
-		cap := t.cap
+		cap := t.waitCap
 		if cap <= 0 {
 			cap = DefaultWaitCap
 		}
@@ -249,19 +190,24 @@ func (t *waitTool) InvokableRun(ctx context.Context, args string, _ ...tool.Opti
 	waitLoop:
 		for len(watched) > 0 {
 			select {
-			case rep := <-w.Results():
-				reports[rep.ExecutionID] = rep
+			case out := <-w.Results():
+				id := out.taskIDOf()
+				if out.claimed {
+					results[id] = out.update
+				} else {
+					results[id] = out.status
+				}
 				filtered := watched[:0]
-				for _, id := range watched {
-					if id != rep.ExecutionID {
-						filtered = append(filtered, id)
+				for _, w := range watched {
+					if w != id {
+						filtered = append(filtered, w)
 					}
 				}
 				watched = filtered
 			case <-ctx.Done():
 				timer.Stop()
 				t.set.reg.AbandonWait(agentID, invocationID)
-				return "", ctx.Err()
+				return nil, fmt.Errorf("task: %w", ctx.Err())
 			case <-timer.C:
 				break waitLoop
 			}
@@ -273,100 +219,78 @@ func (t *waitTool) InvokableRun(ctx context.Context, args string, _ ...tool.Opti
 		// take what is already queued — the wait result carries it.
 		for drained := false; !drained; {
 			select {
-			case rep := <-w.Results():
-				reports[rep.ExecutionID] = rep
+			case out := <-w.Results():
+				id := out.taskIDOf()
+				if out.claimed {
+					results[id] = out.update
+				} else {
+					results[id] = out.status
+				}
 			default:
 				drained = true
 			}
 		}
 	}
-	out := make([]taskReport, 0, len(order))
+	out := make([]any, 0, len(order))
 	for _, id := range order {
-		if rep, ok := reports[id]; ok {
-			out = append(out, rep)
+		if v, ok := results[id]; ok {
+			out = append(out, v)
 			continue
 		}
-		out = append(out, taskReport{Subagent: names[id], ExecutionID: id, Status: "running"})
+		out = append(out, backend.TaskStatus{TaskID: id, Status: backend.TaskStatusRunning})
 	}
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return "", fmt.Errorf("wait: encode result: %w", err)
-	}
-	if len(encoded) > backend.MaxDeliveredBytes {
+	if encoded, err := json.Marshal(out); err == nil && len(encoded) > backend.MaxDeliveredBytes {
 		// The result cannot fit the delivered-output ceiling: returning
-		// it would replace every report with the overflow notice. Put
-		// the taken reports back so the next model call receives each on
-		// its own as a host message; the outcome commit then has nothing
-		// left to hand over.
+		// it would replace every update with the overflow notice. Put
+		// the taken outcomes back so the next model call receives each
+		// on its own as a host message.
 		t.set.reg.AbandonWait(agentID, invocationID)
 	}
-	return backend.DeliveredOutcome(string(encoded)), nil
+	return out, nil
 }
 
-// stopTool is the parent run's stop entry.
-type stopTool struct {
-	set  *subagentToolset
-	info *schema.ToolInfo
-}
-
-func (t *stopTool) Info(context.Context) (*schema.ToolInfo, error) { return t.info, nil }
-
-// InvokableRun stops the named running tasks: each turn ends as
-// stopped with reason "stopped by model" and no report follows. The
-// result is one envelope per named task, in the order given: stopped
-// for a task it cancelled, or the task's recorded status for one that
-// was not running.
-func (t *stopTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
-	var call struct {
-		ExecutionIDs []string `json:"execution_ids"`
-	}
-	if err := decodeTaskArguments(args, &call); err != nil {
-		return "", fmt.Errorf("stop: arguments must be a JSON object: %w", err)
-	}
-	if len(call.ExecutionIDs) == 0 {
-		return "", errors.New(`stop: "execution_ids" is required`)
-	}
-	if err := validateExecutionIDs(call.ExecutionIDs); err != nil {
-		return "", fmt.Errorf("stop: %w", err)
-	}
-	parent, err := t.set.boundParent()
-	if err != nil {
-		return "", fmt.Errorf("stop: %w", err)
-	}
+// stopSubagent stops the named running tasks: each turn ends as stopped
+// with reason "stopped by model" and no report follows. The result is
+// one entry per named task, in the order given: a stopped update for a
+// task this call stopped, or the task's recorded status otherwise.
+func (t *taskTool) stopSubagent(ctx context.Context, parent backend.SubagentTaskParent, ids []string) ([]any, error) {
 	agentID := parent.AgentID
-	out := make([]taskReport, 0, len(call.ExecutionIDs))
-	for _, id := range call.ExecutionIDs {
+	out := make([]any, 0, len(ids))
+	for _, id := range ids {
 		subagentID, err := t.set.tasks.GetSubagentTaskOwner(ctx, id, parent.AgentID)
 		if err != nil {
-			if errors.Is(err, backend.ErrUnknownTask) {
-				return "", fmt.Errorf("stop: execution %q not found for this agent", id)
+			if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
+				return nil, taskNotFound(id)
 			}
-			return "", fmt.Errorf("stop: lookup execution %q: %w", id, err)
+			return nil, fmt.Errorf("task: lookup task_id %q: %w", id, err)
 		}
-		ref, ok := t.set.byID(subagentID)
-		if !ok {
-			return "", fmt.Errorf("stop: execution %q not found for this agent", id)
+		if _, ok := t.set.byID(subagentID); !ok {
+			return nil, taskNotFound(id)
 		}
-		if t.set.reg.Stop(agentID, id, taskStoppedByModel) {
+		if t.set.reg.Stop(agentID, id, backend.ReasonStoppedByModel) {
 			if child := t.set.reg.Lookup(id); child != nil {
 				select {
 				case <-child.Done:
 				case <-ctx.Done():
-					return "", ctx.Err()
+					return nil, fmt.Errorf("task: %w", ctx.Err())
 				}
 			}
-			out = append(out, taskReport{Subagent: ref.Name, ExecutionID: id, Status: "stopped"})
+			out = append(out, backend.StoppedUpdate(id, backend.ReasonStoppedByModel))
 			continue
 		}
-		if res, ok := t.set.reg.ReadyResult(id); ok {
-			// The turn has ended and its report is waiting for delivery:
-			// the task cannot be stopped, and the ready report's status
-			// — not the still-running row — is the recorded outcome.
-			rep := taskReport{Subagent: ref.Name, ExecutionID: id, Status: res.Status}
-			if res.Status != "completed" {
-				rep.Reason = res.Body
+		if child := t.set.reg.Lookup(id); child != nil {
+			select {
+			case <-child.Done:
+			case <-ctx.Done():
+				return nil, fmt.Errorf("task: %w", ctx.Err())
 			}
-			out = append(out, rep)
+		}
+		if res, ok := t.set.reg.ReadyResult(id); ok {
+			// The turn has ended and its outcome is waiting for
+			// delivery: the task cannot be stopped, and the ready
+			// outcome's status — not the still-running row — is the
+			// recorded result.
+			out = append(out, backend.TaskStatus{TaskID: id, Status: res.Status})
 			continue
 		}
 		// The task is not in the registry, so read its final status now:
@@ -374,16 +298,12 @@ func (t *stopTool) InvokableRun(ctx context.Context, args string, _ ...tool.Opti
 		// settlement or another consumer's delivery.
 		status, err := t.set.tasks.LookupSubagentTask(ctx, id, parent.AgentID)
 		if err != nil {
-			if errors.Is(err, backend.ErrUnknownTask) {
-				return "", fmt.Errorf("stop: execution %q not found for this agent", id)
+			if errors.Is(err, backend.ErrUnknownTask) || errors.Is(err, backend.ErrSubagentUnavailable) {
+				return nil, taskNotFound(id)
 			}
-			return "", fmt.Errorf("stop: lookup execution %q: %w", id, err)
+			return nil, fmt.Errorf("task: lookup task_id %q: %w", id, err)
 		}
-		out = append(out, endedEnvelope(ref.Name, id, status.Latest))
+		out = append(out, backend.TaskStatus{TaskID: id, Status: status.Latest.Status})
 	}
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return "", fmt.Errorf("stop: encode result: %w", err)
-	}
-	return backend.DeliveredOutcome(string(encoded)), nil
+	return out, nil
 }

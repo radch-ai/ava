@@ -538,19 +538,30 @@ func boundOutcome(s string) (bounded string, overflowed bool) {
 	return BoundText(s), false
 }
 
-// BoundText bounds free text to the delivered-output ceiling with a
-// UTF-8-safe cut and the shared truncation marker. It never turns an
-// answer into a structured denial: the caller already knows the value
-// is text, not a protocol payload.
-func BoundText(s string) string {
-	if len(s) <= MaxDeliveredBytes {
+// BoundTextTo bounds free text to max bytes with a UTF-8-safe cut and
+// the shared truncation marker. It never turns an answer into a
+// structured denial: the caller already knows the value is text, not a
+// protocol payload.
+func BoundTextTo(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
 		return s
 	}
-	keep := MaxDeliveredBytes - len(truncationMarker)
+	if max <= len(truncationMarker) {
+		return truncationMarker[:max]
+	}
+	keep := max - len(truncationMarker)
 	for keep > 0 && !utf8.RuneStart(s[keep]) {
 		keep--
 	}
 	return s[:keep] + truncationMarker
+}
+
+// BoundText bounds free text to the delivered-output ceiling.
+func BoundText(s string) string {
+	return BoundTextTo(s, MaxDeliveredBytes)
 }
 
 // DeliveredOutcome bounds one stored output for redelivery to the

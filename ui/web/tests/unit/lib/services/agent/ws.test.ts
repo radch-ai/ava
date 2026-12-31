@@ -974,15 +974,15 @@ describe('agent socket', () => {
 })
 
 describe('agent socket subagent frames', () => {
-	it('forwards subagent task events', () => {
+	it('forwards task events', () => {
 		const events: AgentSocketEvent[] = []
 		createAgentSocket('a', (event) => events.push(event))
 		receive({
 			type: 'subagent_task_started',
 			agent_id: 'a',
 			data: {
-				execution_id: 'exec-1',
-				subagent_id: 'researcher',
+				task_id: 'task-1',
+				kind: 'subagent',
 				subagent_name: 'Researcher',
 				initial_prompt: 'compare providers',
 				model: 'child-model'
@@ -991,31 +991,34 @@ describe('agent socket subagent frames', () => {
 		receive({
 			type: 'subagent_task_ended',
 			agent_id: 'a',
-			data: { execution_id: 'exec-1' }
+			data: { task_id: 'task-1', kind: 'subagent' }
 		})
 		expect(events).toEqual([
 			{
 				type: 'subagent_task_started',
 				data: {
-					execution_id: 'exec-1',
-					subagent_id: 'researcher',
+					task_id: 'task-1',
+					kind: 'subagent',
 					subagent_name: 'Researcher',
 					initial_prompt: 'compare providers',
 					model: 'child-model'
 				}
 			},
-			{ type: 'subagent_task_ended', data: { execution_id: 'exec-1' } }
+			{
+				type: 'subagent_task_ended',
+				data: { task_id: 'task-1', kind: 'subagent' }
+			}
 		])
 	})
 
-	it('sends a stop for one subagent', () => {
+	it('sends a stop for one task', () => {
 		const socket = createAgentSocket('a', () => {})
 		goLive()
-		socket.sendStopSubagent('exec-1')
+		socket.sendStopSubagent('task-1')
 		expect(sentFrames()[1]).toEqual({
 			type: 'stop_subagent_task',
 			agent_id: 'a',
-			data: { execution_id: 'exec-1' }
+			data: { task_id: 'task-1' }
 		})
 	})
 
@@ -1023,7 +1026,7 @@ describe('agent socket subagent frames', () => {
 		const socket = createAgentSocket('a', () => {})
 		openSocket()
 		connected()
-		socket.sendStopSubagent('exec-1')
+		socket.sendStopSubagent('task-1')
 		expect(sentFrames()).toEqual([{ type: 'sync', agent_id: 'a', data: {} }])
 	})
 })

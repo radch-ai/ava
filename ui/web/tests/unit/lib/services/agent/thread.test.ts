@@ -10,6 +10,7 @@ import {
 	type AgentThread,
 	getAgentThread,
 	parseAgentThread,
+	parseTaskUpdate,
 	type ThreadMessage
 } from '#lib/services/agent/thread'
 import { type ApiResponsePromise, api } from '#lib/services/api'
@@ -283,31 +284,23 @@ describe('agent/thread service', () => {
 			).toThrow('Invalid message: malformed message structure')
 		})
 
-		it('keeps the host flag and subagent result of a report row', () => {
+		it('keeps the host flag of a task update row', () => {
+			const content =
+				'{"type":"task_update","kind":"subagent","event":"finished","task_id":"task-7","payload":{"status":"completed","report":"Provider A wins"}}'
 			const parsed = parseAgentThread(
 				createThread({
 					items: [
 						createThreadMessage({
 							role: 'user',
-							content:
-								'[subagent result · Researcher · completed · execution x]\nProvider A wins',
-							isHost: true,
-							subagentResult: {
-								executionId: 'x',
-								subagent: 'Researcher',
-								status: 'completed'
-							}
+							content,
+							isHost: true
 						})
 					]
 				})
 			)
 
 			expect(parsed.items[0].isHost).toBe(true)
-			expect(parsed.items[0].subagentResult).toEqual({
-				executionId: 'x',
-				subagent: 'Researcher',
-				status: 'completed'
-			})
+			expect(parsed.items[0].content).toBe(content)
 		})
 
 		it('rejects a non-boolean host flag', () => {
@@ -323,24 +316,29 @@ describe('agent/thread service', () => {
 				)
 			).toThrow('Invalid message: malformed message structure')
 		})
+	})
+})
 
-		it('rejects a subagent result with a non-string field', () => {
-			expect(() =>
-				parseAgentThread(
-					createThread({
-						items: [
-							createThreadMessage({
-								isHost: true,
-								subagentResult: {
-									executionId: 'x',
-									subagent: 'Researcher',
-									status: 7
-								} as never
-							})
-						]
-					})
-				)
-			).toThrow('Invalid message: malformed message structure')
-		})
+describe('parseTaskUpdate', () => {
+	it('reads the display head of a task_update body', () => {
+		expect(
+			parseTaskUpdate(
+				'{"type":"task_update","kind":"subagent","event":"started","task_id":"t","payload":{"status":"running"}}'
+			)
+		).toEqual({ kind: 'subagent', event: 'started', taskId: 't' })
+	})
+
+	it('returns null for anything that is not an Ava task_update', () => {
+		expect(parseTaskUpdate('not json')).toBeNull()
+		expect(
+			parseTaskUpdate(
+				'{"type":"other","kind":"subagent","event":"started","task_id":"t"}'
+			)
+		).toBeNull()
+		expect(
+			parseTaskUpdate(
+				'{"type":"task_update","kind":"subagent","event":"started","task_id":7}'
+			)
+		).toBeNull()
 	})
 })

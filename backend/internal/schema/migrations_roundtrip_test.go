@@ -62,16 +62,18 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 		// A task conversation: the second thread owner, with its
 		// bookkeeping and a message — the down stack must clear it
 		// before the tables it references go away.
-		`INSERT INTO subagent_tasks (execution_id, parent_agent_id, parent_item_id,
+		`INSERT INTO subagent_tasks (task_id, parent_agent_id, parent_item_id,
 			parent_invocation_id, subagent_id, thread_id, created_ms)
 			VALUES ('exec-1', 'a1', 'item-1', 'inv-1', 'librarian', 'task-t1', 0)`,
 		`INSERT INTO threads (id, task_id, created_at) VALUES ('task-t1', 'exec-1', 0)`,
-		`INSERT INTO subagent_task_runs (execution_id, run_no, state, request, parent_item_id, parent_invocation_id, started_ms)
-			VALUES ('exec-1', 1, 'completed', 'do', 'item-1', 'inv-1', 0)`,
-		`INSERT INTO subagent_task_tool_invocations (execution_id, run_no, invocation_id, call_id, name, args, state, started_ms)
-			VALUES ('exec-1', 1, 'inv-1', 'call-1', 'tool', '{}', 'finished', 0)`,
+		`INSERT INTO subagent_task_runs (task_id, state, request, parent_item_id, parent_invocation_id, started_ms)
+			VALUES ('exec-1', 'completed', 'do', 'item-1', 'inv-1', 0)`,
+		`INSERT INTO subagent_task_inbox (task_id, position, request, parent_item_id, parent_invocation_id, accepted_ms)
+			VALUES ('exec-1', 1, 'again', 'item-1', 'inv-2', 2)`,
+		`INSERT INTO subagent_task_tool_invocations (run_id, invocation_id, call_id, name, args, state, started_ms)
+			VALUES (1, 'inv-1', 'call-1', 'tool', '{}', 'finished', 0)`,
 		`INSERT INTO thread_messages (id, task_id, payload, run_id, thread_id)
-			VALUES ('task-m1', 'exec-1', '{}', 'exec-1/1', 'task-t1')`,
+			VALUES ('task-m1', 'exec-1', '{}', '1', 'task-t1')`,
 	}
 	for _, q := range seed {
 		if _, err := tx.Exec(q); err != nil {
@@ -81,6 +83,9 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit seed: %v", err)
 	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM subagent_task_inbox`); n != 1 {
+		t.Fatalf("seeded inbox rows = %d, want 1", n)
+	}
 
 	if err := m.Down(); err != nil {
 		t.Fatalf("down with data: %v", err)
@@ -88,7 +93,7 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 	for _, table := range []string{
 		"agents", "threads", "tools", "mcp_servers", "subagents",
 		"agent_subagent_memberships",
-		"subagent_tasks", "subagent_task_runs", "subagent_task_tool_invocations",
+		"subagent_tasks", "subagent_task_runs", "subagent_task_inbox", "subagent_task_tool_invocations",
 	} {
 		if _, err := db.Exec(`SELECT 1 FROM ` + table); err == nil {
 			t.Fatalf("table %s survived down", table)
@@ -99,6 +104,9 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 		t.Fatalf("up after down: %v", err)
 	}
 	// The rebuilt schema accepts the same circular-FK seed again.
+	if n := countRows(t, db, `SELECT COUNT(*) FROM subagent_task_inbox`); n != 0 {
+		t.Fatalf("rebuilt inbox rows = %d, want 0", n)
+	}
 	tx2, err := db.Begin()
 	if err != nil {
 		t.Fatalf("begin reseed: %v", err)
@@ -113,6 +121,12 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 			VALUES ('librarian', 'Librarian', 'globe', 'd', 's', 's', 'o', 't')`,
 		`INSERT INTO agent_subagent_memberships (agent_id, subagent_id, enabled)
 			VALUES ('a1', 'librarian', 1)`,
+		`INSERT INTO subagent_tasks (task_id, parent_agent_id, parent_item_id,
+			parent_invocation_id, subagent_id, thread_id, created_ms)
+			VALUES ('exec-1', 'a1', 'item-1', 'inv-1', 'librarian', 'task-t1', 0)`,
+		`INSERT INTO threads (id, task_id, created_at) VALUES ('task-t1', 'exec-1', 0)`,
+		`INSERT INTO subagent_task_inbox (task_id, position, request, parent_item_id, parent_invocation_id, accepted_ms)
+			VALUES ('exec-1', 1, 'again', 'item-1', 'inv-2', 2)`,
 	} {
 		if _, err := tx2.Exec(q); err != nil {
 			t.Fatalf("reseed %q: %v", q, err)
@@ -120,5 +134,8 @@ func TestDownMigratesPopulatedDatabaseAndUpRebuilds(t *testing.T) {
 	}
 	if err := tx2.Commit(); err != nil {
 		t.Fatalf("commit reseed: %v", err)
+	}
+	if n := countRows(t, db, `SELECT COUNT(*) FROM subagent_task_inbox`); n != 1 {
+		t.Fatalf("rebuilt inbox rows = %d, want 1", n)
 	}
 }

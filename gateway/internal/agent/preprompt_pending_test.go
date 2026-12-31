@@ -70,7 +70,7 @@ func TestPrePromptCountsPendingInboxReports(t *testing.T) {
 				child := newChild("a", "exec-1")
 				require.NoError(t, reg.Add(child))
 				require.True(t, reg.ReportReady(child, backend.SubagentTaskResult{
-					ExecutionID: "exec-1", RunNo: 1, Subagent: "Researcher",
+					TaskID: "exec-1", RunID: 1, Subagent: "Researcher",
 					Status: "completed", Body: strings.Repeat("report detail ", 1200),
 				}))
 			}

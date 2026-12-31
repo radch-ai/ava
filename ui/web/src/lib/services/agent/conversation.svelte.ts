@@ -7,7 +7,7 @@
  */
 
 import type { ModelSelection } from '#lib/models'
-import type { RunningSubagent, ThreadItem } from '#lib/types/agent'
+import type { RunningTask, ThreadItem } from '#lib/types/agent'
 import type {
 	LaneStatus,
 	QueueItem,
@@ -85,10 +85,10 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 	// edit_begin from the paused snapshot and cleared by an accepted or
 	// unconfirmed update, or when a snapshot shows it no longer paused.
 	let editingItemId = $state<string | null>(null)
-	// The running pill's live children, from subagent_task_started /
+	// The running pill's live tasks, from subagent_task_started /
 	// subagent_task_ended events; after a reconnect the sync backlog
 	// re-sends what still runs.
-	let runningSubagents = $state<RunningSubagent[]>([])
+	let runningTasks = $state<RunningTask[]>([])
 	// True while the Stop drawer is out: set by interrupt() when children
 	// are still running; closed by its timer, stop-all, or losing sync.
 	let stopDrawerOpen = $state(false)
@@ -505,31 +505,29 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 			laneStatus = null
 			// The sync backlog restores what still runs once the handshake
 			// completes; until then nothing is known to be running.
-			runningSubagents = []
+			runningTasks = []
 			closeStopDrawer()
 		}
 	}
 
 	function handleSocketEvent(event: AgentSocketEvent) {
 		if (event.type === 'subagent_task_started') {
-			const run: RunningSubagent = {
-				executionId: event.data.execution_id,
-				subagentId: event.data.subagent_id,
+			const task: RunningTask = {
+				taskId: event.data.task_id,
+				kind: event.data.kind,
 				subagentName: event.data.subagent_name,
 				initialPrompt: event.data.initial_prompt,
 				model: event.data.model
 			}
-			runningSubagents = [
-				...runningSubagents.filter((r) => r.executionId !== run.executionId),
-				run
+			runningTasks = [
+				...runningTasks.filter((t) => t.taskId !== task.taskId),
+				task
 			]
 			return
 		}
 		if (event.type === 'subagent_task_ended') {
-			runningSubagents = runningSubagents.filter(
-				(r) => r.executionId !== event.data.execution_id
-			)
-			if (runningSubagents.length === 0) {
+			runningTasks = runningTasks.filter((t) => t.taskId !== event.data.task_id)
+			if (runningTasks.length === 0) {
 				closeStopDrawer()
 			}
 			return
@@ -741,8 +739,8 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 		get editLostVersion() {
 			return editLostVersion
 		},
-		get runningSubagents() {
-			return runningSubagents
+		get runningTasks() {
+			return runningTasks
 		},
 		get stopDrawerOpen() {
 			return stopDrawerOpen
@@ -757,17 +755,17 @@ export function createConversation(agentId: string, seed: ConversationSeed) {
 			socket.sendInterrupt()
 			// Stop ends only the parent's run: while children keep running
 			// the drawer offers to stop them too, then slides back.
-			if (runningSubagents.length > 0) {
+			if (runningTasks.length > 0) {
 				stopDrawerOpen = true
 				armStopDrawerTimer()
 			}
 		},
-		stopSubagent(executionId: string) {
-			socket.sendStopSubagent(executionId)
+		stopTask(taskId: string) {
+			socket.sendStopSubagent(taskId)
 		},
-		stopAllSubagents() {
-			for (const run of runningSubagents) {
-				socket.sendStopSubagent(run.executionId)
+		stopAllTasks() {
+			for (const task of runningTasks) {
+				socket.sendStopSubagent(task.taskId)
 			}
 			closeStopDrawer()
 		},

@@ -384,9 +384,19 @@ CREATE TABLE subagent_mcp_preferences (
 CREATE INDEX idx_subagent_mcp_preferences_server
     ON subagent_mcp_preferences (server_id);
 
+CREATE TABLE subagent_task_inbox (
+    task_id              TEXT NOT NULL REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
+    position             INTEGER NOT NULL CHECK (position >= 0),
+    request              TEXT NOT NULL,
+    parent_item_id       TEXT NOT NULL,
+    parent_invocation_id TEXT NOT NULL,
+    accepted_ms          INTEGER NOT NULL,
+    PRIMARY KEY (task_id, position)
+);
+
 CREATE TABLE subagent_task_runs (
-    execution_id  TEXT NOT NULL REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
-    run_no        INTEGER NOT NULL CHECK (run_no > 0),
+    run_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id       TEXT NOT NULL REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
     state         TEXT NOT NULL CHECK (state IN
                    ('running', 'completed', 'failed', 'stopped', 'interrupted')),
     request       TEXT NOT NULL,
@@ -398,39 +408,37 @@ CREATE TABLE subagent_task_runs (
     final_report  TEXT,
     started_ms    INTEGER NOT NULL,
     finished_ms   INTEGER,
-    reason        TEXT,
-    PRIMARY KEY (execution_id, run_no)
+    reason        TEXT
 );
 
+CREATE INDEX idx_subagent_task_runs_task
+    ON subagent_task_runs (task_id, run_id);
+
 CREATE TABLE subagent_task_tool_invocations (
-    execution_id  TEXT NOT NULL,
-    run_no        INTEGER NOT NULL,
+    run_id        INTEGER NOT NULL,
     invocation_id TEXT NOT NULL,
     call_id       TEXT NOT NULL,
     name          TEXT NOT NULL,
     args          TEXT NOT NULL,
     state         TEXT NOT NULL CHECK (state IN ('open', 'finished')),
     started_ms    INTEGER NOT NULL,
-    PRIMARY KEY (execution_id, invocation_id),
-    FOREIGN KEY (execution_id, run_no)
-        REFERENCES subagent_task_runs(execution_id, run_no) ON DELETE CASCADE
+    PRIMARY KEY (run_id, invocation_id),
+    FOREIGN KEY (run_id)
+        REFERENCES subagent_task_runs(run_id) ON DELETE CASCADE
 );
 
-CREATE INDEX idx_subagent_task_tool_invocations_run
-    ON subagent_task_tool_invocations (execution_id, run_no);
-
 CREATE INDEX idx_subagent_task_tool_invocations_scan
-    ON subagent_task_tool_invocations (execution_id, started_ms, invocation_id);
+    ON subagent_task_tool_invocations (run_id, started_ms, invocation_id);
 
 CREATE TABLE subagent_tasks (
-    execution_id         TEXT NOT NULL PRIMARY KEY,
+    task_id              TEXT NOT NULL PRIMARY KEY,
     parent_agent_id      TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     parent_item_id       TEXT NOT NULL,
     parent_invocation_id TEXT NOT NULL,
     subagent_id          TEXT NOT NULL REFERENCES subagents(id) ON DELETE CASCADE,
     thread_id            TEXT NOT NULL,
     created_ms           INTEGER NOT NULL,
-    FOREIGN KEY (execution_id, thread_id) REFERENCES threads(task_id, id)
+    FOREIGN KEY (task_id, thread_id) REFERENCES threads(task_id, id)
         DEFERRABLE INITIALLY DEFERRED
 );
 
@@ -460,7 +468,7 @@ CREATE TABLE sync_history (
 
 CREATE TABLE thread_context_refs (
   agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
-  task_id TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
   thread_id TEXT NOT NULL,
   position INTEGER NOT NULL CHECK (position >= 0),
   message_id TEXT NOT NULL,
@@ -480,7 +488,7 @@ CREATE INDEX idx_thread_context_refs_task_message ON thread_context_refs(task_id
 CREATE TABLE thread_messages (
     id         TEXT NOT NULL PRIMARY KEY,
     agent_id   TEXT REFERENCES agents(id) ON DELETE CASCADE,
-    task_id    TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+    task_id    TEXT REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
     created_at BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     run_id     TEXT NOT NULL,
@@ -537,7 +545,7 @@ CREATE INDEX idx_thread_messages_tool_result
 CREATE TABLE threads (
     id                  TEXT NOT NULL,
     agent_id            TEXT REFERENCES agents(id) ON DELETE CASCADE,
-    task_id             TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+    task_id             TEXT REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
     created_at          BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     previous_thread_id  TEXT,

@@ -579,16 +579,16 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	// nothing — a wait took its only report after admission — is retired
 	// quietly, with no model call and no error.
 	host := claim.item.kind == wstypes.QueueItemKindHost
-	var hostChildren []*liveChild
-	var hostNotices []backend.HostNotice
+	var hostEntries []inboxEntry
 	var hostDrafts []backend.ThreadMessageDraft
+	var hostTasks []backend.SubagentTask
 	var hostMessages []*schema.AgenticMessage
 	if host {
-		hostChildren, hostNotices = a.registry.TakeHostItem(msgID)
-		if len(hostChildren) == 0 && len(hostNotices) == 0 {
-			return a.settleHostItem(emitCtx, claim, msgID, nil, nil, nil)
+		hostEntries = a.registry.TakeHostItem(msgID)
+		if len(hostEntries) == 0 {
+			return a.settleHostItem(emitCtx, claim, msgID, nil, nil)
 		}
-		hostDrafts = append(backend.HostResultDrafts(msgID, resultsOf(hostChildren)), backend.HostNoticeDrafts(msgID, hostNotices)...)
+		hostDrafts, hostTasks = inboxDelivery(msgID, hostEntries)
 		hostMessages = make([]*schema.AgenticMessage, 0, len(hostDrafts))
 		for _, draft := range hostDrafts {
 			hostMessages = append(hostMessages, draft.Message)
@@ -602,13 +602,13 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	prepared, err := a.preparePrompt(claim.ctx, claim.item, hostMessages)
 	if err != nil {
 		if host {
-			return a.settleHostItem(emitCtx, claim, msgID, hostChildren, hostNotices, err)
+			return a.settleHostItem(emitCtx, claim, msgID, hostEntries, err)
 		}
 		return a.prepareFailure(emitCtx, claim, msgID, "prepare prompt", err)
 	}
 	if runStopped(claim.ctx) {
 		if host {
-			return a.settleHostItem(emitCtx, claim, msgID, hostChildren, hostNotices, claim.ctx.Err())
+			return a.settleHostItem(emitCtx, claim, msgID, hostEntries, claim.ctx.Err())
 		}
 		return a.prepareFailure(emitCtx, claim, msgID, "prepare prompt", claim.ctx.Err())
 	}
@@ -622,13 +622,13 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	bind := promptBind(prepared.thread, prepared.cfg)
 	if err := a.state.startItem(func() (*backend.ItemStart, *backend.JournalBatch, error) {
 		if host {
-			return a.journal.StartHostItem(claim.ctx, a.state.agentID, msgID, bind, hostDrafts, tasksOf(hostChildren))
+			return a.journal.StartHostItem(claim.ctx, a.state.agentID, msgID, bind, hostDrafts, hostTasks)
 		}
 		return a.journal.StartItem(claim.ctx, a.state.agentID, msgID, bind,
 			&apitypes.ModelEntry{ID: prepared.cfg.Model, ProviderID: prepared.cfg.ProviderID})
 	}); err != nil {
 		if host {
-			return a.settleHostItem(emitCtx, claim, msgID, hostChildren, hostNotices, fmt.Errorf("persist item start: %w", err))
+			return a.settleHostItem(emitCtx, claim, msgID, hostEntries, fmt.Errorf("persist item start: %w", err))
 		}
 		return a.prepareFailure(emitCtx, claim, msgID, "start item", fmt.Errorf("persist item start: %w", err))
 	}
@@ -640,9 +640,11 @@ func (a *UserAgent) processRun(claim *runClaim) runOutcome {
 	memoryBlock := a.recallStage(claim.ctx, prepared.memoryReady, claim.item.content, prepared.thread.Messages)
 	if host {
 		// The host rows and the runs' states committed in the same write:
-		// the reports are no longer pending in the registry.
-		for _, child := range hostChildren {
-			a.registry.Delivered(child)
+		// the finished outcomes are no longer pending in the registry.
+		for _, e := range hostEntries {
+			if e.child != nil {
+				a.registry.Delivered(e.child)
+			}
 		}
 	}
 	// The model's input is the pre-prompt history — a call left without
@@ -910,12 +912,12 @@ func (a *UserAgent) prepareFailureWithMessage(emitCtx context.Context, claim *ru
 // waiting entry leaves the queue. A stop during prep leaves the item
 // queued, the quiet-stop path every item takes.
 func (a *UserAgent) settleHostItem(emitCtx context.Context, claim *runClaim, msgID string,
-	children []*liveChild, notices []backend.HostNotice, cause error) runOutcome {
+	entries []inboxEntry, cause error) runOutcome {
 	if cause != nil {
 		a.logger.Warn().Str("error", a.scrubCopy(cause.Error())).Str("agent_id", a.state.agentID).Msg("host item did not start")
 	}
-	if children != nil || notices != nil {
-		a.registry.RestoreInbox(a.state.agentID, children, notices)
+	if len(entries) > 0 {
+		a.registry.RestoreInbox(a.state.agentID, entries)
 	}
 	if runStopped(claim.ctx) {
 		a.clearRunPrefix()

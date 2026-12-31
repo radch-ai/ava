@@ -10,7 +10,6 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
@@ -65,67 +64,6 @@ func TestParentPendingNoAssistantCountsInstructionOnce(t *testing.T) {
 	_, _, err := compactor.BeforeModelRewriteState(context.Background(), state, nil)
 	require.NoError(t, err)
 	require.Zero(t, host.summaries, "the system instruction is counted once, not once per frame and parameter")
-}
-
-func TestChildInboxAttachAdjustsCompactionBoundary(t *testing.T) {
-	h := &recordingHooks{wake: time.Hour}
-	reg := newTaskRegistry(4, h.hooks())
-	child := newChild("a", "exec-1")
-	require.NoError(t, reg.Add(child))
-	require.True(t, reg.Join("exec-1", joinedRequest{
-		request: "saved join", invocationID: "inv-saved",
-	}))
-	old := schema.UserAgenticMessage("old")
-	assistant := &schema.AgenticMessage{
-		Role: schema.AgenticRoleTypeAssistant,
-		ResponseMeta: &schema.AgenticResponseMeta{
-			TokenUsage: &schema.TokenUsage{TotalTokens: 1700},
-		},
-	}
-	saved := schema.UserAgenticMessage("saved join")
-	saved.Extra = map[string]any{backend.ExtraParentInvocation: "inv-saved"}
-	current := schema.UserAgenticMessage("current prompt")
-	host := &recordingCompactionHost{}
-	compactor := &midLoopCompactor{
-		host:               host,
-		logger:             zerolog.Nop(),
-		cfg:                backend.ResolvedModel{ContextWindowTokens: 2000},
-		instruction:        "instruction",
-		olderMessages:      []*schema.AgenticMessage{old, assistant, saved},
-		olderPrefixCount:   3,
-		olderIsSummaryOnly: false,
-		checkAtBoundary:    true,
-	}
-	inbox := &childInbox{reg: reg, child: child, compactor: compactor}
-	state := &adk.TypedChatModelAgentState[*schema.AgenticMessage]{
-		Messages: []*schema.AgenticMessage{
-			schema.SystemAgenticMessage("instruction"), old, assistant, saved, current,
-		},
-	}
-	_, state, err := inbox.BeforeModelRewriteState(context.Background(), state, nil)
-	require.NoError(t, err)
-	_, state, err = compactor.BeforeModelRewriteState(context.Background(), state, nil)
-	require.NoError(t, err)
-	require.NotZero(t, host.summaries)
-	require.Len(t, host.selected, 1)
-	require.Len(t, host.selected[0], 2, "the moved saved join is not summarized with older history")
-	require.Same(t, old, host.selected[0][0])
-	require.Same(t, assistant, host.selected[0][1])
-
-	var currentKept bool
-	savedCount := 0
-	for _, msg := range state.Messages {
-		if msg == current {
-			currentKept = true
-		}
-		if msg != nil && msg.Role == schema.AgenticRoleTypeUser {
-			if id, ok := msg.Extra[backend.ExtraParentInvocation].(string); ok && id == "inv-saved" {
-				savedCount++
-			}
-		}
-	}
-	require.True(t, currentKept, "the current prompt stays in the retained tail")
-	require.Equal(t, 1, savedCount, "the saved join is retained once after the current prompt")
 }
 
 func (h *recordingCompactionHost) commit(fn func() (*backend.JournalBatch, error)) error {

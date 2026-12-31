@@ -1,12 +1,11 @@
 package agent
 
-// The parent run's tool set: the agent's resolved tools plus the shared
-// task entries (task, wait, stop and read_subagent_execution) when at
-// least one subagent is enabled. Registration reads ids, names, and
-// descriptions only; a subagent's full setup resolves on its first use
-// (subagent_child.go). The entries ride the same capture wrapper and
-// the same context accounting as every other tool, and the whole set
-// dies with the run.
+// The parent run's tool set: the agent's resolved tools plus the one
+// task entry when at least one subagent is enabled. Registration reads
+// ids, names, and descriptions only; a subagent's full setup resolves
+// on its first use (subagent_child.go). The entry rides the same
+// capture wrapper and the same context accounting as every other tool,
+// and the whole set dies with the run.
 
 import (
 	"context"
@@ -115,51 +114,36 @@ func (a *UserAgent) resolveRunToolset(ctx context.Context, agentID, trigger stri
 		refs: refs, cache: newSetupCache(a.subagentRuntime, a.modelFactory), tasks: a.tasks, reg: a.registry,
 		logger: a.logger,
 	}
-	impls := make([]tool.InvokableTool, 0, len(base.Impls)+4)
-	infos := make([]*schema.ToolInfo, 0, len(base.Infos)+4)
+	impls := make([]tool.InvokableTool, 0, len(base.Impls)+1)
+	infos := make([]*schema.ToolInfo, 0, len(base.Infos)+1)
 	impls = append(impls, base.Impls...)
 	infos = append(infos, base.Infos...)
 	names := make(map[string]struct{}, len(base.Infos))
 	for _, info := range base.Infos {
 		names[info.Name] = struct{}{}
 	}
-	// The shared task entries are advertised once for the whole team —
-	// the subagent is an argument, not a tool name — and only when at
-	// least one subagent is enabled.
-	for _, entry := range []tool.InvokableTool{
-		&taskTool{set: set, info: taskInfo(refs)},
-		&waitTool{set: set, info: waitInfo(), cap: a.waitCap},
-		&stopTool{set: set, info: stopInfo()},
-	} {
-		info, err := entry.Info(ctx)
-		if err != nil {
-			return base, nil, err
-		}
-		if _, dup := names[info.Name]; dup {
-			return base, nil, fmt.Errorf("tool %q collides with an advertised tool name", info.Name)
-		}
-		names[info.Name] = struct{}{}
-		impls = append(impls, entry)
-		infos = append(infos, info)
-	}
-
-	// One shared inspection entry rides beside the task entry: the
-	// parent may read a saved task it started. The calling agent and
-	// this run's enabled set are bound here; the backend enforces task
-	// ownership, and the registry answers liveness.
-	enabledIDs := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		enabledIDs = append(enabledIDs, ref.ID)
-	}
-	readTool := backend.NewReadExecutionTool(a.tasks, a.registry, agentID, enabledIDs)
-	readInfo, err := readTool.Info(ctx)
+	// One task entry is advertised for the whole team — the subagent is
+	// an argument, not a tool name — and only when at least one subagent
+	// is enabled.
+	entry := &taskTool{set: set, info: taskInfo(refs), waitCap: a.waitCap}
+	info, err := entry.Info(ctx)
 	if err != nil {
-		return base, nil, fmt.Errorf("read_subagent_execution: %w", err)
+		return base, nil, err
 	}
-	if _, dup := names[readInfo.Name]; dup {
-		return base, nil, fmt.Errorf("tool %q collides with an advertised tool name", readInfo.Name)
+	if _, dup := names[info.Name]; dup {
+		return base, nil, fmt.Errorf("tool %q collides with an advertised tool name", info.Name)
 	}
-	impls = append(impls, readTool)
-	infos = append(infos, readInfo)
+	impls = append(impls, entry)
+	infos = append(infos, info)
 	return backend.RunTools{Impls: impls, Infos: infos, Scrubber: base.Scrubber, Servers: base.Servers}, set, nil
+}
+
+// enabledSubagentIDs names the subagents enabled for this run: the
+// scope the task read action lists and admits by id.
+func (t *subagentToolset) enabledSubagentIDs() []string {
+	ids := make([]string, 0, len(t.refs))
+	for _, ref := range t.refs {
+		ids = append(ids, ref.ID)
+	}
+	return ids
 }

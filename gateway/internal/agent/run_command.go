@@ -24,6 +24,11 @@ func (a *UserAgent) processCommand(claim *runClaim, emitCtx context.Context, msg
 	return a.executeCommandRun(claim, emitCtx, msgID, "command", "switch thread",
 		func(ctx context.Context) (*backend.JournalBatch, error) {
 			_, batch, err := a.journal.ExecuteThreadSwitch(ctx, a.state.agentID, msgID)
+			if err == nil && a.registry != nil {
+				// A queued UI stop follows the conversation through
+				// compaction, not into an explicit new thread.
+				a.registry.DropStopNotices(a.state.agentID)
+			}
 			return batch, err
 		})
 }

@@ -184,24 +184,25 @@ type LifecycleBatchEvent struct {
 }
 
 // SubagentTaskStartedEvent is the running pill's data for one live child
-// turn: its execution id, subagent identity and name, the turn's
-// initial prompt, and the resolved model.
+// task: its task id, kind, subagent display name, initial prompt, and
+// the resolved model.
 type SubagentTaskStartedEvent struct {
-	ExecutionID   string `json:"execution_id"`
-	SubagentID    string `json:"subagent_id"`
+	TaskID        string `json:"task_id"`
+	Kind          string `json:"kind"`
 	SubagentName  string `json:"subagent_name"`
 	InitialPrompt string `json:"initial_prompt"`
 	Model         string `json:"model"`
 }
 
-// SubagentTaskEndedEvent retires one pill entry: the turn settled (a
-// report, a failure, or a stop).
+// SubagentTaskEndedEvent retires one pill entry: the task has no live
+// run.
 type SubagentTaskEndedEvent struct {
-	ExecutionID string `json:"execution_id"`
+	TaskID string `json:"task_id"`
+	Kind   string `json:"kind"`
 }
 
 // StopSubagentTaskMessage is the payload of a stop_subagent_task frame:
-// stop one running child turn of the bound agent.
+// stop one running task of the bound agent.
 type StopSubagentTaskMessage struct {
-	ExecutionID string `json:"execution_id"`
+	TaskID string `json:"task_id"`
 }

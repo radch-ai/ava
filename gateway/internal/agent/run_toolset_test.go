@@ -6,6 +6,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -28,44 +29,43 @@ type fakeTaskStore struct {
 	ownerSubagent string
 }
 
-func (s *fakeTaskStore) GetSubagentTaskOwner(_ context.Context, executionID, _ string) (string, error) {
+func (s *fakeTaskStore) GetSubagentTaskOwner(_ context.Context, taskID, _ string) (string, error) {
 	if s.ownerSubagent == "" {
-		return "", errors.New(`subagent task "` + executionID + `": subagent task not found`)
+		return "", errors.New(`subagent task "` + taskID + `": subagent task not found`)
 	}
 	return s.ownerSubagent, nil
 }
 
-func (s *fakeTaskStore) InspectSubagentTask(context.Context, string, string, string,
-	backend.SubagentTaskWindow) (*backend.SubagentTaskInspection, error) {
-	return &backend.SubagentTaskInspection{}, nil
+func (s *fakeTaskStore) InspectSubagentTask(_ context.Context, taskID, _, _ string,
+	_ backend.SubagentTaskWindow) (*backend.SubagentTaskInspection, error) {
+	return &backend.SubagentTaskInspection{TaskID: taskID}, nil
 }
 
-func (s *fakeTaskStore) StartSubagentTask(_ context.Context, executionID string, _ backend.SubagentTaskParent,
+func (s *fakeTaskStore) StartSubagentTask(_ context.Context, taskID string, _ backend.SubagentTaskParent,
 	_, _ string) (*backend.SubagentTask, error) {
-	return &backend.SubagentTask{ExecutionID: executionID, RunNo: 1}, nil
+	return &backend.SubagentTask{TaskID: taskID, RunID: 1}, nil
 }
 
-func (s *fakeTaskStore) ContinueSubagentTask(_ context.Context, executionID string, _ backend.SubagentTaskParent,
+func (s *fakeTaskStore) StartNextSubagentTaskTurn(_ context.Context, taskID string, _ backend.SubagentTaskParent,
 	_, _ string) (*backend.SubagentTask, error) {
-	return &backend.SubagentTask{ExecutionID: executionID, RunNo: 2}, nil
+	return &backend.SubagentTask{TaskID: taskID, RunID: 2}, nil
 }
 
-func (s *fakeTaskStore) StartNextSubagentTaskTurn(_ context.Context, executionID string, _ backend.SubagentTaskParent,
-	_, _ string, _ []string) (*backend.SubagentTask, error) {
-	return &backend.SubagentTask{ExecutionID: executionID, RunNo: 2}, nil
-}
-
-func (s *fakeTaskStore) JoinSubagentTaskRun(context.Context, backend.SubagentTask, backend.SubagentTaskParent, string, string) error {
+func (s *fakeTaskStore) EnqueueSubagentTaskPrompt(context.Context, string, backend.SubagentTaskParent, string, string) error {
 	return nil
 }
 
-func (s *fakeTaskStore) AttachSavedJoinedRequest(context.Context, backend.SubagentTask, backend.SubagentTaskParent, string) error {
-	return nil
+func (s *fakeTaskStore) ListSubagentTaskPrompts(context.Context, string, string, string) ([]backend.SubagentTaskPrompt, error) {
+	return nil, nil
 }
 
-func (s *fakeTaskStore) LookupSubagentTask(_ context.Context, executionID, _ string) (backend.SubagentTaskStatus, error) {
+func (s *fakeTaskStore) DrainSubagentTaskPrompts(context.Context, backend.SubagentTask) ([]backend.SubagentTaskPrompt, error) {
+	return nil, nil
+}
+
+func (s *fakeTaskStore) LookupSubagentTask(_ context.Context, taskID, _ string) (backend.SubagentTaskStatus, error) {
 	if s.ownerSubagent == "" {
-		return backend.SubagentTaskStatus{}, errors.New(`subagent task "` + executionID + `": subagent task not found`)
+		return backend.SubagentTaskStatus{}, errors.New(`subagent task "` + taskID + `": subagent task not found`)
 	}
 	return backend.SubagentTaskStatus{
 		SubagentID: s.ownerSubagent, Latest: backend.SubagentTaskLatest{Status: "running"},
@@ -85,10 +85,6 @@ func (s *fakeTaskStore) GetSubagentTaskThread(context.Context, string, string, s
 
 func (s *fakeTaskStore) SubagentTaskRunByParentInvocation(context.Context, string, string, string, string) (backend.SubagentTask, bool, error) {
 	return backend.SubagentTask{}, false, nil
-}
-
-func (s *fakeTaskStore) LatestSubagentTaskRunNo(context.Context, string, string, string) (int64, error) {
-	return 0, nil
 }
 
 func (s *fakeTaskStore) AppendSubagentTaskMessages(context.Context, backend.SubagentTask, []backend.ThreadMessageDraft) error {
@@ -175,22 +171,7 @@ func infoNames(tools backend.RunTools) []string {
 
 var researcherRef = backend.SubagentRef{ID: "researcher", Name: "Researcher", Description: "Compares providers"}
 
-const (
-	taskToolName = "task"
-	readToolName = "read_subagent_execution"
-)
-
-// findImpl finds one advertised entry in a resolved set.
-func findImpl(t *testing.T, tools backend.RunTools, name string) tool.InvokableTool {
-	t.Helper()
-	for i, info := range tools.Infos {
-		if info.Name == name {
-			return tools.Impls[i]
-		}
-	}
-	t.Fatalf("no %s entry in %v", name, infoNames(tools))
-	return nil
-}
+const taskToolName = "task"
 
 // An entry is registered from its id, name, and description alone: it
 // is advertised like any tool, and nothing of the subagent resolves.
@@ -199,26 +180,26 @@ func TestResolveRunToolsetRegistersEntriesWithoutResolving(t *testing.T) {
 
 	tools, set, err := l.lane.resolveRunToolset(context.Background(), "agent-1", "user", false)
 	require.NoError(t, err)
-	require.Equal(t, taskToolName+",wait,stop,"+readToolName, strings.Join(infoNames(tools), ","))
+	require.Equal(t, taskToolName, strings.Join(infoNames(tools), ","))
 	require.Contains(t, tools.Infos[0].Desc, "- Researcher: Compares providers\n")
 	require.NotNil(t, set)
 	require.Zero(t, l.resolved.Load(), "runtime resolved at registration")
 }
 
-// The entries ride beside the agent's own tools, after them.
+// The entry rides beside the agent's own tools, after them.
 func TestResolveRunToolsetKeepsBaseTools(t *testing.T) {
 	l := newToolsetLane(t, []backend.SubagentRef{researcherRef}, namedTool{name: "lookup"})
 
 	tools, _, err := l.lane.resolveRunToolset(context.Background(), "agent-1", "user", false)
 	require.NoError(t, err)
-	require.Equal(t, "lookup,task,wait,stop,"+readToolName, strings.Join(infoNames(tools), ","))
-	require.Len(t, tools.Impls, 5, "one impl per info")
+	require.Equal(t, "lookup,task", strings.Join(infoNames(tools), ","))
+	require.Len(t, tools.Impls, 2, "one impl per info")
 }
 
 // A shared entry whose name an advertised tool already carries is a
 // visible setup failure: it must never shadow the tool.
 func TestResolveRunToolsetRejectsToolNameCollision(t *testing.T) {
-	for _, name := range []string{taskToolName, "wait", "stop", readToolName} {
+	for _, name := range []string{taskToolName} {
 		l := newToolsetLane(t, []backend.SubagentRef{researcherRef}, namedTool{name: name})
 		_, _, err := l.lane.resolveRunToolset(context.Background(), "agent-1", "user", false)
 		require.Error(t, err)
@@ -276,9 +257,10 @@ func TestSubagentToolsetNeedsBinding(t *testing.T) {
 	require.Same(t, inherited, set.inheritedLocked())
 }
 
-// The task definition is pinned: the exact prose, the team list, and the
-// enum of display names; the shared read entry carries its pinned text.
-func TestTaskDefinitionReadsAsSpecified(t *testing.T) {
+// The task definition is pinned: the shared guidance, the subagent
+// section listing the team, and the oneOf schema — one exact branch per
+// supported (kind, action) pair, each closed to unknown fields.
+func TestTaskDefinitionCarriesGuidanceAndOneOfSchema(t *testing.T) {
 	refs := []backend.SubagentRef{
 		{ID: "researcher", Name: "Researcher", Description: "Compares providers"},
 		{ID: "librarian", Name: "Librarian", Description: "Finds sources"},
@@ -286,115 +268,84 @@ func TestTaskDefinitionReadsAsSpecified(t *testing.T) {
 	l := newToolsetLane(t, refs)
 	tools, _, err := l.lane.resolveRunToolset(context.Background(), "agent-1", "user", false)
 	require.NoError(t, err)
+	require.Equal(t, []string{"task"}, infoNames(tools))
 
-	var taskEntry, readEntry *schema.ToolInfo
-	for _, info := range tools.Infos {
-		switch info.Name {
-		case taskToolName:
-			taskEntry = info
-		case readToolName:
-			readEntry = info
-		}
-	}
-	require.NotNil(t, taskEntry)
-	require.NotNil(t, readEntry)
-
-	want := "Run a subagent of this agent's team as a background task, or continue an earlier task.\n\n" +
-		"Available subagents:\n" +
-		"- Researcher: Compares providers\n" +
-		"- Librarian: Finds sources\n\n" +
-		"The call returns at once with status \"running\" and an execution_id; the report arrives later in the conversation. " +
-		"Call wait when you cannot continue without it, and read_subagent_execution to check a task without waiting. " +
-		"To continue a task, pass its execution_id with a new request; never re-send its history. " +
-		"If the task is still running, the request joins that turn before its next model call, and that turn's report answers both."
-	require.Equal(t, want, taskEntry.Desc)
-	require.Equal(t, want, taskDescriptionHead+
-		"- Researcher: Compares providers\n- Librarian: Finds sources\n\n"+taskDescriptionTail)
-	require.Equal(t, backend.ReadExecutionDescription, readEntry.Desc)
-
-	sc, err := taskEntry.ToJSONSchema()
+	info, err := tools.Impls[0].Info(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, []string{"request"}, sc.Required)
-	require.Equal(t, 3, sc.Properties.Len(), "subagent, request and execution_id")
-	subagentProp, ok := sc.Properties.Get("subagent")
-	require.True(t, ok)
-	require.Equal(t, []any{"Researcher", "Librarian"}, subagentProp.Enum)
-	execProp, ok := sc.Properties.Get("execution_id")
-	require.True(t, ok)
-	require.Equal(t, string(schema.String), string(execProp.Type))
+	require.Equal(t, taskInfo(refs).Desc, info.Desc)
+	require.Equal(t, taskDescriptionShared+taskDescriptionSubagentHead+
+		"- Researcher: Compares providers\n- Librarian: Finds sources\n"+taskDescriptionSubagentTail, info.Desc)
+	for _, want := range []string{"task_id", "wait", "Researcher", "Librarian", "subagent"} {
+		require.Contains(t, info.Desc, want)
+	}
+	for _, banned := range []string{"execution_id", "read_subagent_execution", `"turn"`} {
+		require.NotContains(t, info.Desc, banned)
+	}
+
+	js, err := info.ToJSONSchema()
+	require.NoError(t, err)
+	require.Len(t, js.OneOf, 5)
+	wantProps := [][]string{
+		{"action", "kind", "payload"},
+		{"action", "kind", "task_id", "payload"},
+		{"action", "kind", "task_id", "payload"},
+		{"action", "kind", "task_ids", "payload"},
+		{"action", "kind", "task_ids", "payload"},
+	}
+	wantRequired := [][]string{
+		{"action", "kind", "payload"},
+		{"action", "kind", "task_id", "payload"},
+		{"action", "kind"},
+		{"action", "kind"},
+		{"action", "kind", "task_ids"},
+	}
+	for i, branch := range js.OneOf {
+		var keys []string
+		for pair := branch.Properties.Oldest(); pair != nil; pair = pair.Next() {
+			keys = append(keys, pair.Key)
+		}
+		require.Equal(t, wantProps[i], keys, "branch %d properties", i)
+		require.Equal(t, wantRequired[i], branch.Required, "branch %d required", i)
+		raw, err := json.Marshal(branch)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `"additionalProperties":false`)
+		payload, ok := branch.Properties.Get("payload")
+		require.True(t, ok)
+		rawPayload, err := json.Marshal(payload)
+		require.NoError(t, err)
+		require.Contains(t, string(rawPayload), `"additionalProperties":false`, "branch %d payload", i)
+	}
 }
 
-// The shared inspection entry is advertised exactly once beside the
-// task entry, never one per subagent.
-func TestResolveRunToolsetRegistersSharedReadToolOnce(t *testing.T) {
+// One task entry — with every action inside its schema — is the only
+// detached-lifecycle tool.
+func TestResolveRunToolsetRegistersOnlyTask(t *testing.T) {
 	l := newToolsetLane(t, []backend.SubagentRef{
 		researcherRef,
 		{ID: "writer", Name: "Writer", Description: "Drafts prose"},
 	})
 	tools, _, err := l.lane.resolveRunToolset(context.Background(), "agent-1", "user", false)
 	require.NoError(t, err)
-	seen := 0
-	for _, name := range infoNames(tools) {
-		if name == readToolName {
-			seen++
-		}
-	}
-	require.Equal(t, 1, seen, "advertised %v", infoNames(tools))
 	require.Len(t, tools.Impls, len(tools.Infos), "one impl per info")
+	names := infoNames(tools)
+	require.Contains(t, names, taskToolName)
+	for _, gone := range []string{"wait", "stop", "read_subagent_execution"} {
+		require.NotContains(t, names, gone)
+	}
 }
 
-// A task whose subagent is not in this turn's enabled set is refused with
-// the same text as an unknown task; every failure is a returned error
-// whose text starts with the tool name.
-func TestReadExecutionToolRejectsSubagentOutsideEnabledSet(t *testing.T) {
-	l := newToolsetLane(t, []backend.SubagentRef{researcherRef}, namedTool{name: "lookup"})
-	l.lane.tasks = &fakeTaskStore{ownerSubagent: "other"}
-	tools, _, err := l.lane.resolveRunToolset(context.Background(), "agent-1", "user", false)
-	require.NoError(t, err)
-	_, err = findImpl(t, tools, readToolName).InvokableRun(context.Background(), `{"execution_id":"exec-1"}`)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "not found")
-
-	unknown := backend.NewReadExecutionTool(&fakeTaskStore{}, offlineLiveness{}, "agent-1", []string{researcherRef.ID})
-	_, unknownErr := unknown.InvokableRun(context.Background(), `{"execution_id":"exec-1"}`)
-	require.Error(t, unknownErr)
-	require.Equal(t, err.Error(), unknownErr.Error(), "disabled and unknown must be one outcome")
-}
-
-// An enabled subagent's task is readable through the shared entry.
-func TestReadExecutionToolReadsEnabledSubagentTask(t *testing.T) {
-	l := newToolsetLane(t, []backend.SubagentRef{researcherRef}, namedTool{name: "lookup"})
-	l.lane.tasks = &fakeTaskStore{ownerSubagent: researcherRef.ID}
-	tools, _, err := l.lane.resolveRunToolset(context.Background(), "agent-1", "user", false)
-	require.NoError(t, err)
-	out, err := findImpl(t, tools, readToolName).InvokableRun(context.Background(), `{"execution_id":"exec-1"}`)
-	require.NoError(t, err)
-	require.Contains(t, out, `"entries"`)
-	require.Contains(t, out, `"latest"`)
-	require.Contains(t, out, `"running":false`)
-}
-
-// Disabling membership between turns removes the entries: the next
+// Disabling membership between turns removes the entry: the next
 // parent turn resolves the same lane with the subagent gone.
-func TestReadExecutionToolAfterSubagentDisabled(t *testing.T) {
+func TestResolveRunToolsetAfterSubagentDisabled(t *testing.T) {
 	ctx := context.Background()
 	l := newToolsetLane(t, []backend.SubagentRef{researcherRef}, namedTool{name: "lookup"})
 	before, _, err := l.lane.resolveRunToolset(ctx, "agent-1", "user", false)
 	require.NoError(t, err)
-	require.Contains(t, infoNames(before), readToolName)
 	require.Contains(t, infoNames(before), taskToolName)
 
 	l.lane.subagents = func(context.Context, string) ([]backend.SubagentRef, error) { return nil, nil }
 	after, set, err := l.lane.resolveRunToolset(ctx, "agent-1", "user", false)
 	require.NoError(t, err)
 	require.Nil(t, set)
-	require.NotContains(t, infoNames(after), readToolName)
 	require.NotContains(t, infoNames(after), taskToolName)
 }
-
-// offlineLiveness answers "no live tasks" for the read tool past its
-// enabled-set check: this test's task store is a fake too.
-type offlineLiveness struct{}
-
-func (offlineLiveness) LiveTasks(string) []backend.LiveTask { return nil }
-func (offlineLiveness) TaskState(string) (bool, bool)       { return false, false }

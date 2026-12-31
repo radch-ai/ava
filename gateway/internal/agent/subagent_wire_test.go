@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend"
@@ -49,7 +50,7 @@ func TestManagerStopSubagentTaskStopsChildWithUserReason(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{parked()})
@@ -62,14 +63,25 @@ func TestManagerStopSubagentTaskStopsChildWithUserReason(t *testing.T) {
 	require.True(t, st.mgr.StopSubagentTask("agent-stopuser", executionID))
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
-			`SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE execution_id = ?`,
+			`SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE task_id = ?`,
 			executionID) == "stopped|stopped by user"
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Eventually(t, func() bool {
 		return !st.mgr.StopSubagentTask("agent-stopuser", executionID)
 	}, 5*time.Second, 10*time.Millisecond, "a settled child cannot be stopped again")
+	time.Sleep(60 * time.Millisecond)
 	require.Empty(t, hostRows(t, st.sqlDB, "agent-stopuser"))
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM queue_items WHERE agent_id = 'agent-stopuser' AND kind = 'host'`))
+
+	st.parent.Load(openaiAnswer("noted"))
+	_, answer = st.run(t, "agent-stopuser", "conn-2", "next")
+	require.Equal(t, "noted", answer)
+	hosts := hostRows(t, st.sqlDB, "agent-stopuser")
+	require.Len(t, hosts, 1)
+	require.NotNil(t, hosts[0].Update)
+	require.Equal(t, backend.TaskUpdateType, hosts[0].Update.Type)
+	require.Equal(t, backend.TaskEventStopped, hosts[0].Update.Event)
+	require.Equal(t, backend.ReasonStoppedByUser, hosts[0].Update.Payload.(map[string]any)["reason"])
 }
 
 // TestSubagentTaskEventsCarryPillData: the started event carries the
@@ -79,7 +91,7 @@ func TestSubagentTaskEventsCarryPillData(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 			openaiAnswer("noted"),
 		},
@@ -96,8 +108,8 @@ func TestSubagentTaskEventsCarryPillData(t *testing.T) {
 		payload := eventPayload[wstypes.SubagentTaskStartedEvent](t, ev)
 		started = &payload
 	}
-	require.Equal(t, taskID(t, st, itemID), started.ExecutionID)
-	require.Equal(t, "researcher", started.SubagentID)
+	require.Equal(t, taskID(t, st, itemID), started.TaskID)
+	require.Equal(t, backend.TaskKindSubagent, started.Kind)
 	require.Equal(t, "Researcher", started.SubagentName)
 	require.Equal(t, "compare providers", started.InitialPrompt)
 	require.Equal(t, "child-model", started.Model)
@@ -118,7 +130,7 @@ func TestSubagentTaskEventsCarryPillData(t *testing.T) {
 		payload := eventPayload[wstypes.SubagentTaskEndedEvent](t, ev)
 		ended = &payload
 	}
-	require.Equal(t, started.ExecutionID, ended.ExecutionID)
+	require.Equal(t, started.TaskID, ended.TaskID)
 
 	// Let the host-started run finish before the store closes.
 	eventuallyCount(t, st.sqlDB, 1,
@@ -133,8 +145,8 @@ func TestSyncBacklogCarriesRunningSubagents(t *testing.T) {
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
 			openaiToolCalls(
-				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
-				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
+				modelCall{"call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"look up a"}}`},
+				modelCall{"call-2", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"look up b"}}`},
 			),
 			openaiAnswer("started it"),
 		},
@@ -156,7 +168,7 @@ func TestSyncBacklogCarriesRunningSubagents(t *testing.T) {
 		}
 		started = append(started, eventPayload[wstypes.SubagentTaskStartedEvent](t, ev))
 	}
-	require.NotEqual(t, started[0].ExecutionID, started[1].ExecutionID)
+	require.NotEqual(t, started[0].TaskID, started[1].TaskID)
 	for _, ev := range started {
 		require.Equal(t, "Researcher", ev.SubagentName)
 		require.Equal(t, "child-model", ev.Model)
@@ -182,17 +194,23 @@ func TestDeliverPendingSubagentResultsWakesEachParentOnce(t *testing.T) {
 
 	// What the ended-but-never-handed-over rows look like: the finish
 	// record committed while no live registry held the report.
-	end := func(executionID, agentID, request string) {
+	end := func(executionID, agentID, request, report string) {
 		t.Helper()
 		task, err := st.runs.StartSubagentTask(ctx, executionID,
 			backend.SubagentTaskParent{AgentID: agentID, ItemID: "item-" + executionID, InvocationID: "inv-" + executionID},
 			"librarian", request)
 		require.NoError(t, err)
-		require.NoError(t, st.runs.EndSubagentTaskRun(ctx, *task, "", nil))
+		require.NoError(t, st.runs.EndSubagentTaskRun(ctx, *task, "", []backend.ThreadMessageDraft{{
+			RunID: task.ThreadRunID(),
+			Message: &schema.AgenticMessage{
+				Role:          schema.AgenticRoleTypeAssistant,
+				ContentBlocks: []*schema.ContentBlock{schema.NewContentBlock(&schema.AssistantGenText{Text: report})},
+			},
+		}}))
 	}
-	end("exec-a1", "agent-a", "first")
-	end("exec-a2", "agent-a", "second")
-	end("exec-b1", "agent-b", "third")
+	end("exec-a1", "agent-a", "first", "report one")
+	end("exec-a2", "agent-a", "second", "report two")
+	end("exec-b1", "agent-b", "third", "report three")
 
 	st.parent.Load(openaiAnswer("noted"), openaiAnswer("noted"))
 	require.NoError(t, st.mgr.DeliverPendingSubagentResults(ctx))
@@ -208,4 +226,24 @@ func TestDeliverPendingSubagentResultsWakesEachParentOnce(t *testing.T) {
 	eventuallyCount(t, st.sqlDB, 3, `SELECT COUNT(*) FROM subagent_task_runs WHERE state = 'completed'`)
 	require.Equal(t, 2, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-a' AND is_host = 1`))
 	require.Equal(t, 1, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-b' AND is_host = 1`))
+
+	hostsA := hostRows(t, st.sqlDB, "agent-a")
+	require.Len(t, hostsA, 2)
+	for i, want := range []struct{ taskID, report string }{
+		{"exec-a1", "report one"},
+		{"exec-a2", "report two"},
+	} {
+		require.NotNil(t, hostsA[i].Update)
+		require.Equal(t, backend.TaskUpdateType, hostsA[i].Update.Type)
+		require.Equal(t, backend.TaskEventFinished, hostsA[i].Update.Event)
+		require.Equal(t, want.taskID, hostsA[i].Update.TaskID)
+		require.Equal(t, want.report, hostsA[i].Update.Payload.(map[string]any)["report"])
+	}
+	hostsB := hostRows(t, st.sqlDB, "agent-b")
+	require.Len(t, hostsB, 1)
+	require.NotNil(t, hostsB[0].Update)
+	require.Equal(t, backend.TaskUpdateType, hostsB[0].Update.Type)
+	require.Equal(t, backend.TaskEventFinished, hostsB[0].Update.Event)
+	require.Equal(t, "exec-b1", hostsB[0].Update.TaskID)
+	require.Equal(t, "report three", hostsB[0].Update.Payload.(map[string]any)["report"])
 }

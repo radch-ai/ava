@@ -1,20 +1,20 @@
 <script lang="ts">
 	import CircleStop from '@lucide/svelte/icons/circle-stop'
 	import Diamond from '@lucide/svelte/icons/diamond'
+	import LoaderCircle from '@lucide/svelte/icons/loader-circle'
 	import { Button, buttonVariants } from '#components/ui/button'
 	import * as DropdownMenu from '#components/ui/dropdown-menu'
-	import type { RunningSubagent } from '#lib/types/agent'
-	import { resolve } from '$app/paths'
+	import type { RunningTask } from '#lib/types/agent'
 
-	// The running pill above the composer: the count of live subagent
-	// tasks, and one row per task — its prompt, subagent, model, a link
-	// to the subagent, and a stop button.
+	// The running pill above the composer: the count of live tasks, and a
+	// bounded scrollable list with one row per task — its prompt, subagent,
+	// model, and a stop button.
 	let {
-		runs,
+		tasks,
 		onStop
 	}: {
-		runs: RunningSubagent[]
-		onStop: (executionId: string) => void
+		tasks: RunningTask[]
+		onStop: (taskId: string) => void
 	} = $props()
 </script>
 
@@ -23,37 +23,40 @@
 		class="{buttonVariants({
 			variant: 'secondary',
 			size: 'sm'
-		})} cursor-pointer rounded-full"
+		})} cursor-pointer gap-1.5 rounded-full"
 	>
-		{runs.length}
-		subagent{runs.length === 1 ? '' : 's'}
+		<LoaderCircle
+			class="size-3.5 animate-spin"
+			data-testid="tasks-spinner"
+			aria-hidden="true"
+		/>
+		{tasks.length}
+		task{tasks.length === 1 ? '' : 's'}
+		running
 	</DropdownMenu.Trigger>
 	<DropdownMenu.Portal>
-		<DropdownMenu.Content align="end" class="w-80 p-1">
-			{#each runs as run (run.executionId)}
+		<DropdownMenu.Content align="end" class="max-h-80 w-80 overflow-y-auto p-1">
+			{#each tasks as task (task.taskId)}
 				<div
 					class="hover:bg-overlay-light flex items-center gap-2 rounded-xl px-2 py-1.5"
 				>
-					<a
-						href={resolve('/(app)/subagents/[id]', { id: run.subagentId })}
-						class="min-w-0 flex-1"
-					>
-						<div class="truncate text-sm">{run.initialPrompt}</div>
+					<div class="min-w-0 flex-1">
+						<div class="truncate text-sm">{task.initialPrompt}</div>
 						<div
 							class="text-muted-foreground flex items-center gap-1.5 text-xs"
 						>
 							<Diamond class="size-3" aria-hidden="true" />
-							<span>{run.subagentName}</span>
+							<span>{task.subagentName}</span>
 							<span>·</span>
-							<span>{run.model}</span>
+							<span>{task.model}</span>
 						</div>
-					</a>
+					</div>
 					<Button
 						size="icon-sm"
 						variant="ghost"
 						class="size-7 shrink-0 cursor-pointer"
-						aria-label={`Stop ${run.subagentName}`}
-						onclick={() => onStop(run.executionId)}
+						aria-label={`Stop ${task.subagentName}`}
+						onclick={() => onStop(task.taskId)}
 					>
 						<CircleStop class="size-4" />
 					</Button>

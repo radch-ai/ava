@@ -1,14 +1,14 @@
--- Subagent task bookkeeping: one child task's header, runs, and tool
--- invocations. The task's conversation is task-owned thread_messages
--- (threads.task_id) written through the same insertRows as every
--- other conversation; these statements never touch the lifecycle
--- journal or an agent's sync state.
+-- Subagent task bookkeeping: one child task's header, runs, follow-up
+-- inbox, and tool invocations. The task's conversation is task-owned
+-- thread_messages (threads.task_id) written through the same
+-- insertRows as every other conversation; these statements never
+-- touch the lifecycle journal or an agent's sync state.
 
 -- name: CreateSubagentTask :exec
 -- One task header. thread_id names the task's first thread, inserted
 -- in the same transaction: the composite FK is deferred, so the header
 -- may land first like an agent row does.
-INSERT INTO subagent_tasks (execution_id, parent_agent_id, parent_item_id,
+INSERT INTO subagent_tasks (task_id, parent_agent_id, parent_item_id,
                             parent_invocation_id, subagent_id,
                             thread_id, created_ms)
 VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -18,47 +18,20 @@ VALUES (?, ?, ?, ?, ?, ?, ?);
 -- so it sorts with the rows the same transaction writes.
 INSERT INTO threads (id, task_id, created_at) VALUES (?, ?, ?);
 
--- name: NextSubagentTaskRunNo :one
--- The task's next run number: run numbers rise from 1 per task. The
--- task transaction's writer lock makes the read and the insert one
--- step.
-SELECT COALESCE(MAX(run_no), 0) + 1 FROM subagent_task_runs WHERE execution_id = ?;
-
--- name: BindJoinedRequestRowToRun :execrows
--- Reassigns one saved joined request row from the turn that accepted it to
--- the continuation run that will read it. The row moves to the task's
--- current thread at the new run's start stamp, after prior rows, so shared
--- replay, inspection, and later rotations see it in causal order.
-UPDATE thread_messages
-SET run_id = sqlc.arg(run_id),
-    thread_id = sqlc.arg(thread_id),
-    created_at = sqlc.arg(created_at)
-WHERE task_id = sqlc.arg(task_id)
-  AND json_extract(payload, '$.extra.ava_parent_invocation') = sqlc.arg(parent_invocation_id);
-
--- name: DeleteJoinedRequestRefs :exec
--- A joined row moved into the current thread no longer needs any
--- predecessor-thread reference: the physical row now carries its placement.
-DELETE FROM thread_context_refs
-WHERE thread_context_refs.task_id = sqlc.arg(task_id)
-  AND thread_context_refs.message_id IN (
-    SELECT thread_messages.id FROM thread_messages
-    WHERE thread_messages.task_id = sqlc.arg(task_id)
-      AND json_extract(thread_messages.payload, '$.extra.ava_parent_invocation') = sqlc.arg(parent_invocation_id)
-  );
-
--- name: StartSubagentTaskRun :exec
+-- name: StartSubagentTaskRun :one
 -- The task's next run, running. The parent call that asked for this
--- run is recorded with it.
-INSERT INTO subagent_task_runs (execution_id, run_no, state, request,
+-- run is recorded with it; run_id is database-assigned and rises
+-- across tasks.
+INSERT INTO subagent_task_runs (task_id, state, request,
                                 parent_item_id, parent_invocation_id, started_ms)
-VALUES (?, ?, 'running', ?, ?, ?, ?);
+VALUES (?, 'running', ?, ?, ?, ?)
+RETURNING run_id;
 
 -- name: GetSubagentTask :one
 -- The header: owner and the current thread every task write resolves.
 -- sql.ErrNoRows means no such task. Trusted internal bookkeeping only,
--- not the lookup that admits a model-selected execution id.
-SELECT * FROM subagent_tasks WHERE execution_id = ?;
+-- not the lookup that admits a model-selected task id.
+SELECT * FROM subagent_tasks WHERE task_id = ?;
 
 -- name: GetOwnedSubagentTask :one
 -- The header under the caller's authority: the task must belong to the
@@ -66,40 +39,38 @@ SELECT * FROM subagent_tasks WHERE execution_id = ?;
 -- sql.ErrNoRows covers an unknown id and a caller/target mismatch alike,
 -- so no private history is ever read before admission.
 SELECT * FROM subagent_tasks
-WHERE execution_id = ?
+WHERE task_id = ?
   AND parent_agent_id = ?
   AND subagent_id = ?;
 
 -- name: GetSubagentTaskRun :one
 -- One run's state. sql.ErrNoRows means the task has no such run.
-SELECT * FROM subagent_task_runs WHERE execution_id = ? AND run_no = ?;
+SELECT * FROM subagent_task_runs WHERE run_id = ?;
 
 -- name: GetSubagentTaskRunByParentInvocation :one
 -- The run committed for one parent invocation, for the ambiguous-commit
--- recheck: an existing run means the start landed and must not be
--- inserted again.
-SELECT run_no FROM subagent_task_runs
-WHERE execution_id = ? AND parent_invocation_id = ?
-ORDER BY run_no DESC LIMIT 1;
-
--- name: LatestSubagentTaskRunNo :one
--- The task's newest run number, zero before any run exists.
-SELECT CAST(COALESCE(MAX(run_no), 0) AS INTEGER) FROM subagent_task_runs WHERE execution_id = ?;
+-- recheck: an existing running unfinished run means the start landed
+-- and must not be inserted again. Terminal or stopped runs are history
+-- and never reused as a launch target.
+SELECT run_id FROM subagent_task_runs
+WHERE task_id = ? AND parent_invocation_id = ?
+  AND state = 'running' AND finished_ms IS NULL
+ORDER BY run_id DESC LIMIT 1;
 
 -- name: InsertSubagentTaskToolInvocation :exec
 -- One executing call's intent, keyed by the server-minted invocation id;
 -- the provider's call id is metadata.
-INSERT INTO subagent_task_tool_invocations (execution_id, run_no, invocation_id, call_id, name, args, state, started_ms)
-VALUES (?, ?, ?, ?, ?, ?, 'open', ?);
+INSERT INTO subagent_task_tool_invocations (run_id, invocation_id, call_id, name, args, state, started_ms)
+VALUES (?, ?, ?, ?, ?, 'open', ?);
 
 -- name: GetSubagentTaskToolInvocation :one
 -- The invocation's recorded intent: what was authorized to run.
-SELECT * FROM subagent_task_tool_invocations WHERE execution_id = ? AND invocation_id = ?;
+SELECT * FROM subagent_task_tool_invocations WHERE run_id = ? AND invocation_id = ?;
 
 -- name: FinishSubagentTaskToolInvocation :execrows
 -- open -> finished. The predicate makes a repeat a no-op.
 UPDATE subagent_task_tool_invocations SET state = 'finished'
-WHERE execution_id = ? AND invocation_id = ? AND state = 'open';
+WHERE run_id = ? AND invocation_id = ? AND state = 'open';
 
 -- name: EndSubagentTaskRun :execrows
 -- The child ended its work: report, reason and finished_ms land while
@@ -107,40 +78,40 @@ WHERE execution_id = ? AND invocation_id = ? AND state = 'open';
 -- only the first end write lands (finished_ms IS NULL).
 UPDATE subagent_task_runs
 SET final_report = ?, finished_ms = ?, reason = ?
-WHERE execution_id = ? AND run_no = ? AND state = 'running' AND finished_ms IS NULL;
+WHERE run_id = ? AND state = 'running' AND finished_ms IS NULL;
 
 -- name: SetSubagentTaskRunHandedOver :execrows
 UPDATE subagent_task_runs
 SET state = CASE WHEN reason IS NULL OR reason = '' THEN 'completed' ELSE 'failed' END
-WHERE execution_id = ? AND run_no = ? AND state = 'running' AND finished_ms IS NOT NULL;
+WHERE run_id = ? AND state = 'running' AND finished_ms IS NOT NULL;
 
 -- name: StopSubagentTaskRun :execrows
 UPDATE subagent_task_runs
 SET state = 'stopped', finished_ms = ?, reason = ?
-WHERE execution_id = ? AND run_no = ? AND state = 'running';
+WHERE run_id = ? AND state = 'running';
 
 -- name: InterruptSubagentTaskRun :execrows
 UPDATE subagent_task_runs
 SET state = 'interrupted', finished_ms = ?, reason = ?
-WHERE execution_id = ? AND run_no = ? AND state = 'running' AND finished_ms IS NULL;
+WHERE run_id = ? AND state = 'running' AND finished_ms IS NULL;
 
 -- name: ListUnsettledSubagentTaskRuns :many
 -- Every run still marked running, with its parents: finished_ms tells
 -- mid-work from saved-but-never-handed-over.
-SELECT r.execution_id, r.run_no, r.finished_ms, r.final_report, r.reason,
+SELECT r.run_id, r.task_id, r.finished_ms, r.final_report, r.reason,
        t.parent_agent_id, t.subagent_id, s.name AS subagent_name
 FROM subagent_task_runs r
-JOIN subagent_tasks t ON t.execution_id = r.execution_id
+JOIN subagent_tasks t ON t.task_id = r.task_id
 JOIN subagents s ON s.id = t.subagent_id
 WHERE r.state = 'running'
-ORDER BY r.finished_ms, r.execution_id, r.run_no;
+ORDER BY r.finished_ms, r.run_id;
 
 -- name: InterruptOpenSubagentTaskInvocations :execrows
 -- A terminal run closes every invocation it still had open:
 -- 'finished' with no recorded result is the honest bookkeeping for an
 -- outcome nobody observed.
 UPDATE subagent_task_tool_invocations SET state = 'finished'
-WHERE execution_id = ? AND run_no = ? AND state = 'open';
+WHERE run_id = ? AND state = 'open';
 
 -- name: CreateTaskThreadFromTask :one
 -- A task's successor boundary, linked to the task's current thread as
@@ -148,8 +119,8 @@ WHERE execution_id = ? AND run_no = ? AND state = 'open';
 -- share the statement, so the chain cannot name a stale pointer.
 -- sql.ErrNoRows means unknown task. created_at is the writer's stamp.
 INSERT INTO threads (id, task_id, previous_thread_id, kind, created_at)
-SELECT sqlc.arg(thread_id), t.execution_id, t.thread_id, sqlc.arg(kind), sqlc.arg(created_ms)
-FROM subagent_tasks t WHERE t.execution_id = sqlc.arg(execution_id)
+SELECT sqlc.arg(thread_id), t.task_id, t.thread_id, sqlc.arg(kind), sqlc.arg(created_ms)
+FROM subagent_tasks t WHERE t.task_id = sqlc.arg(task_id)
 RETURNING previous_thread_id, created_at;
 
 -- name: SetSubagentTaskThread :execrows
@@ -157,14 +128,38 @@ RETURNING previous_thread_id, created_at;
 -- a stale or racing swap fail closed: zero rows means the task was not
 -- writing in the thread the caller believed current.
 UPDATE subagent_tasks SET thread_id = sqlc.arg(thread_id)
-WHERE execution_id = sqlc.arg(execution_id) AND thread_id = sqlc.arg(source_thread_id);
+WHERE task_id = sqlc.arg(task_id) AND thread_id = sqlc.arg(source_thread_id);
 
 -- name: CountOpenSubagentTaskInvocations :one
 -- A mid-run rotation may cross only a boundary where every dispatched
 -- invocation of the run has its outcome recorded. Zero is the only
 -- admissible answer.
 SELECT COUNT(*) FROM subagent_task_tool_invocations
-WHERE execution_id = ? AND run_no = ? AND state = 'open';
+WHERE run_id = ? AND state = 'open';
+
+-- name: NextSubagentTaskInboxPosition :one
+-- The task's next inbox position: positions rise from 1 per task, in
+-- acceptance order. The task transaction's writer lock makes the read
+-- and the insert one step.
+SELECT CAST(COALESCE(MAX(position), 0) + 1 AS INTEGER) FROM subagent_task_inbox WHERE task_id = ?;
+
+-- name: InsertSubagentTaskInboxPrompt :exec
+-- One accepted follow-up prompt, pending until the child drains it.
+INSERT INTO subagent_task_inbox (task_id, position, request,
+                                 parent_item_id, parent_invocation_id, accepted_ms)
+VALUES (?, ?, ?, ?, ?, ?);
+
+-- name: ListSubagentTaskInboxPrompts :many
+-- One task's unread prompts in acceptance order.
+SELECT task_id, position, request, parent_item_id, parent_invocation_id, accepted_ms
+FROM subagent_task_inbox
+WHERE task_id = ?
+ORDER BY position;
+
+-- name: DeleteSubagentTaskInboxPrompts :exec
+-- Clears the task's inbox in the same transaction that appends the
+-- prompts as thread rows.
+DELETE FROM subagent_task_inbox WHERE task_id = ?;
 
 -- name: GetOwnedSubagentTaskLatest :one
 -- One task's newest run under the calling agent's authority: the
@@ -173,10 +168,10 @@ WHERE execution_id = ? AND run_no = ? AND state = 'open';
 -- caller alike.
 SELECT t.subagent_id, r.state, r.final_report, r.reason
 FROM subagent_tasks t
-JOIN subagent_task_runs r ON r.execution_id = t.execution_id
-WHERE t.execution_id = ?
+JOIN subagent_task_runs r ON r.task_id = t.task_id
+WHERE t.task_id = ?
   AND t.parent_agent_id = ?
-ORDER BY r.run_no DESC
+ORDER BY r.run_id DESC
 LIMIT 1;
 
 -- name: GetSubagentTaskForAgent :one
@@ -186,15 +181,15 @@ LIMIT 1;
 -- set. sql.ErrNoRows covers an unknown id and a foreign caller alike,
 -- so a foreign caller learns nothing about the task.
 SELECT subagent_id FROM subagent_tasks
-WHERE execution_id = ?
+WHERE task_id = ?
   AND parent_agent_id = ?;
 
 -- name: ListSubagentTaskRuns :many
 -- Every run of one task, oldest first: the per-run status and saved
 -- report the inspection read reports beside its conversation window.
-SELECT run_no, state, final_report, reason FROM subagent_task_runs
-WHERE execution_id = ?
-ORDER BY run_no;
+SELECT run_id, state, final_report, reason FROM subagent_task_runs
+WHERE task_id = ?
+ORDER BY run_id;
 
 -- name: ListTaskChainRows :many
 -- One task's stored rows across every thread on its chain, newest
@@ -233,16 +228,17 @@ LIMIT 1;
 -- reused the provider's call id, and the exclusion reaches the whole
 -- task so a cursor boundary never turns a settled call back into an
 -- unconfirmed duplicate.
-SELECT i.run_no, i.call_id, i.name, i.args, i.started_ms, i.invocation_id
+SELECT i.run_id, i.call_id, i.name, i.args, i.started_ms, i.invocation_id
 FROM subagent_task_tool_invocations i
-WHERE i.execution_id = sqlc.arg(execution_id)
+JOIN subagent_task_runs r ON r.run_id = i.run_id
+WHERE r.task_id = sqlc.arg(task_id)
   AND (i.started_ms < sqlc.arg(before_started_ms)
        OR (i.started_ms = sqlc.arg(before_started_ms) AND i.invocation_id < CAST(sqlc.arg(before_invocation_id) AS TEXT)))
   AND NOT EXISTS (
       SELECT 1 FROM thread_messages m
-      WHERE m.task_id = i.execution_id
+      WHERE m.task_id = r.task_id
         AND m.agent_id IS NULL
-        AND m.run_id = i.execution_id || '/' || CAST(i.run_no AS TEXT)
+        AND m.run_id = CAST(i.run_id AS TEXT)
         AND m.function_tool_result_call_id = i.call_id
         AND json_extract(m.payload, '$.extra.ava_tool_invocation') = i.invocation_id
   )
@@ -262,8 +258,9 @@ SELECT anchor_created_at FROM (
     UNION ALL
     SELECT 1 AS kind, i.started_ms AS anchor_created_at
     FROM subagent_task_tool_invocations i
+    JOIN subagent_task_runs r ON r.run_id = i.run_id
     WHERE i.invocation_id = CAST(sqlc.arg(anchor_id) AS TEXT)
-      AND i.execution_id = CAST(sqlc.arg(task_id) AS TEXT)
+      AND r.task_id = CAST(sqlc.arg(task_id) AS TEXT)
 )
 ORDER BY kind
 LIMIT 1;

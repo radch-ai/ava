@@ -766,7 +766,7 @@ func TestHostItemRunSkipsMemory(t *testing.T) {
 	}
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
-			modeldouble.ToolCall("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			modeldouble.ToolCall("call-1", "task", runTaskArgs(t, "Researcher", "compare providers")),
 			modeldouble.Say("started it"),
 			modeldouble.Say("noted"),
 		),

@@ -28,6 +28,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/coder/websocket"
+	"github.com/eino-contrib/jsonschema"
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend"
@@ -461,27 +462,83 @@ func resultText(result *schema.FunctionToolResult) string {
 	return out.String()
 }
 
-// envelopeResult is the decoded task/wait envelope JSON a parent tool
-// row carries.
-type envelopeResult struct {
-	Subagent    string `json:"subagent"`
-	ExecutionID string `json:"execution_id"`
-	Status      string `json:"status"`
-	Turn        string `json:"turn"`
-	Response    string `json:"response"`
-	Reason      string `json:"reason"`
+// taskArgs renders one task tool call: the action, the subagent kind,
+// and the action's extra fields.
+func taskArgs(t *testing.T, action string, extra map[string]any) string {
+	t.Helper()
+	args := map[string]any{"action": action, "kind": backend.TaskKindSubagent}
+	for k, v := range extra {
+		args[k] = v
+	}
+	raw, err := json.Marshal(args)
+	require.NoError(t, err)
+	return string(raw)
 }
 
-// decodeEnvelope decodes one task call's running envelope from its
-// outcome row.
-func decodeEnvelope(t *testing.T, row threadRow) envelopeResult {
+// runTaskArgs renders a run action call.
+func runTaskArgs(t *testing.T, subagentName, prompt string) string {
 	t.Helper()
-	result := toolResultOf(row)
-	require.NotNil(t, result, "the parent's row must carry the task call's outcome")
-	require.Nil(t, row.Message.Extra[backend.ExtraToolError], "a running envelope carries no error")
-	var out envelopeResult
-	require.NoError(t, json.Unmarshal([]byte(resultText(result)), &out))
+	return taskArgs(t, "run", map[string]any{
+		"payload": map[string]any{"subagentname": subagentName, "prompt": prompt},
+	})
+}
+
+// continueTaskArgs renders a continue action call.
+func continueTaskArgs(t *testing.T, taskID, prompt string) string {
+	t.Helper()
+	return taskArgs(t, "continue", map[string]any{
+		"task_id": taskID,
+		"payload": map[string]any{"prompt": prompt},
+	})
+}
+
+// waitTaskArgs renders a wait action call over the given ids (none
+// omits task_ids).
+func waitTaskArgs(t *testing.T, ids ...string) string {
+	t.Helper()
+	extra := map[string]any{}
+	if ids != nil {
+		extra["task_ids"] = ids
+	}
+	return taskArgs(t, "wait", extra)
+}
+
+// stopTaskArgs renders a stop action call over the given ids.
+func stopTaskArgs(t *testing.T, ids ...string) string {
+	t.Helper()
+	return taskArgs(t, "stop", map[string]any{"task_ids": ids})
+}
+
+// decodeUpdate decodes one lifecycle update from a tool result or a
+// stored host row.
+func decodeUpdate(t *testing.T, s string) backend.TaskUpdate {
+	t.Helper()
+	var out backend.TaskUpdate
+	require.NoError(t, json.Unmarshal([]byte(s), &out), "result %q is not a task_update", s)
 	return out
+}
+
+// decodeStatus decodes one status-only answer.
+func decodeStatus(t *testing.T, s string) backend.TaskStatus {
+	t.Helper()
+	var out backend.TaskStatus
+	require.NoError(t, json.Unmarshal([]byte(s), &out), "result %q is not a status entry", s)
+	return out
+}
+
+// decodeEntries decodes a wait/stop array result into one raw JSON
+// entry per element, so callers can distinguish updates from statuses.
+func decodeEntries(t *testing.T, s string) []json.RawMessage {
+	t.Helper()
+	var out []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(s), &out), "result %q is not an array", s)
+	return out
+}
+
+// hostUpdateText renders one update's exact wire text.
+func hostUpdateText(t *testing.T, u backend.TaskUpdate) string {
+	t.Helper()
+	return inputText(u.Message())
 }
 
 // outcomeText returns the result text of the outcome row a named tool
@@ -513,27 +570,25 @@ func toolFailure(t *testing.T, rows []threadRow) string {
 	return ""
 }
 
-// taskID reads the first task a run's calls started: the execution id
-// the task row links to the parent item.
+// taskID reads the first task a run's calls started: the task id the
+// task row links to the parent item.
 func taskID(t *testing.T, st *subagentStack, itemID string) string {
 	t.Helper()
 	var id string
 	require.NoError(t, st.sqlDB.QueryRow(
-		`SELECT execution_id FROM subagent_tasks WHERE parent_item_id = ? ORDER BY created_ms, execution_id LIMIT 1`,
+		`SELECT task_id FROM subagent_tasks WHERE parent_item_id = ? ORDER BY created_ms, task_id LIMIT 1`,
 		itemID).Scan(&id))
 	return id
 }
 
-// hostRow is one host-written subagent result row as stored.
+// hostRow is one host-written task row as stored.
 type hostRow struct {
-	Text        string
-	RunID       string
-	ExecutionID string
-	Subagent    string
-	Status      string
+	Text   string
+	RunID  string
+	Update *backend.TaskUpdate // nil for a plain notice row
 }
 
-// hostRows reads one agent's host-written result rows in order.
+// hostRows reads one agent's host-written rows in order.
 func hostRows(t *testing.T, sqlDB *sql.DB, agentID string) []hostRow {
 	t.Helper()
 	rows, err := sqlDB.Query(`SELECT run_id, payload FROM thread_messages
@@ -547,10 +602,9 @@ func hostRows(t *testing.T, sqlDB *sql.DB, agentID string) []hostRow {
 		var msg schema.AgenticMessage
 		require.NoError(t, json.Unmarshal([]byte(payload), &msg))
 		row := hostRow{Text: inputText(&msg), RunID: runID}
-		if marker, ok := msg.Extra[backend.ExtraSubagentResult].(map[string]any); ok {
-			row.ExecutionID, _ = marker["execution_id"].(string)
-			row.Subagent, _ = marker["subagent"].(string)
-			row.Status, _ = marker["status"].(string)
+		var update backend.TaskUpdate
+		if err := json.Unmarshal([]byte(row.Text), &update); err == nil && update.Type == backend.TaskUpdateType {
+			row.Update = &update
 		}
 		out = append(out, row)
 	}
@@ -651,20 +705,11 @@ func taskRefs(t *testing.T, sqlDB *sql.DB, executionID, threadID string) []strin
 	return out
 }
 
-// callArgs renders tool arguments as JSON.
-func callArgs(fields map[string]string) string {
-	raw, err := json.Marshal(fields)
-	if err != nil {
-		panic(err)
-	}
-	return string(raw)
-}
-
 // runStates reads a task's runs in order.
 func runStates(t *testing.T, sqlDB *sql.DB, executionID string) []string {
 	t.Helper()
 	rows, err := sqlDB.Query(
-		`SELECT run_no || '|' || state FROM subagent_task_runs WHERE execution_id = ? ORDER BY run_no`, executionID)
+		`SELECT run_id || '|' || state FROM subagent_task_runs WHERE task_id = ? ORDER BY run_id`, executionID)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
 	var out []string
@@ -708,7 +753,7 @@ func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
@@ -718,14 +763,15 @@ func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 
 	rows := storedRows(t, st.sqlDB, "agent-sub")
 	require.Equal(t, []string{"user", "assistant", "user", "assistant"}, roles(rows))
-	env := decodeEnvelope(t, rows[2])
-	require.Equal(t, "Researcher", env.Subagent)
-	require.Equal(t, "running", env.Status)
-	require.Equal(t, "new", env.Turn)
-	require.NotEmpty(t, env.ExecutionID)
-	require.Equal(t, env.ExecutionID, taskID(t, st, itemID))
+	upd := decodeUpdate(t, outcomeText(t, rows, "task"))
+	require.Equal(t, backend.TaskUpdateType, upd.Type)
+	require.Equal(t, backend.TaskKindSubagent, upd.Kind)
+	require.Equal(t, backend.TaskEventStarted, upd.Event)
+	require.NotEmpty(t, upd.TaskID)
+	require.Equal(t, backend.TaskStatusRunning, upd.Payload.(map[string]any)["status"])
+	require.Equal(t, upd.TaskID, taskID(t, st, itemID))
 	require.Equal(t, "running", scalar(t, st.sqlDB,
-		`SELECT state FROM subagent_task_runs WHERE execution_id = ?`, env.ExecutionID))
+		`SELECT state FROM subagent_task_runs WHERE task_id = ?`, upd.TaskID))
 
 	// The child's first request: its own instruction and tools, the
 	// assigned request alone — no caller state, no recursive subagents.
@@ -743,20 +789,23 @@ func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 	st.parent.Load(openaiAnswer("thanks"))
 	st.child.OpenGate("never")
 
-	hostText := "[subagent result · Researcher · completed · execution " + env.ExecutionID + "]\nProvider A wins"
+	hostText := hostUpdateText(t, backend.FinishedUpdate(backend.SubagentTaskResult{
+		TaskID: upd.TaskID, Status: backend.TaskStatusCompleted, Body: "Provider A wins",
+	}))
 	eventuallyCount(t, st.sqlDB, 1,
-		`SELECT COUNT(*) FROM queue_items WHERE agent_id = 'agent-sub' AND kind = 'host' AND content = 'subagent results: Researcher'`)
+		`SELECT COUNT(*) FROM queue_items WHERE agent_id = 'agent-sub' AND kind = 'host'`)
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-sub' AND is_host = 1`)
 	require.Eventually(t, func() bool { return st.parent.CallCount() >= 3 }, 5*time.Second, 10*time.Millisecond)
 
 	hosts := hostRows(t, st.sqlDB, "agent-sub")
 	require.Len(t, hosts, 1)
 	require.Equal(t, hostText, hosts[0].Text)
-	require.Equal(t, env.ExecutionID, hosts[0].ExecutionID)
-	require.Equal(t, "Researcher", hosts[0].Subagent)
-	require.Equal(t, "completed", hosts[0].Status)
+	require.Equal(t, upd.TaskID, hosts[0].Update.TaskID)
+	require.Equal(t, backend.TaskEventFinished, hosts[0].Update.Event)
+	require.Equal(t, backend.TaskStatusCompleted, hosts[0].Update.Payload.(map[string]any)["status"])
+	require.Equal(t, "Provider A wins", hosts[0].Update.Payload.(map[string]any)["report"])
 	require.Equal(t, "completed", scalar(t, st.sqlDB,
-		`SELECT state FROM subagent_task_runs WHERE execution_id = ?`, env.ExecutionID))
+		`SELECT state FROM subagent_task_runs WHERE task_id = ?`, upd.TaskID))
 
 	parentCalls := st.parent.Calls()
 	require.Len(t, parentCalls, 3)
@@ -777,7 +826,7 @@ func TestTaskCallJoinsLiveTurn(t *testing.T) {
 	// runs the lookup before the one report.
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 		},
 		[]modeldouble.Reply{
 			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Tool("call-c", "lookup", `{"query":"providers"}`), modeldouble.Done()),
@@ -794,7 +843,7 @@ func TestTaskCallJoinsLiveTurn(t *testing.T) {
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("joined it"),
 	)
 	hold.open()
@@ -802,22 +851,25 @@ func TestTaskCallJoinsLiveTurn(t *testing.T) {
 
 	rows := storedRows(t, st.sqlDB, "agent-join")
 	require.Equal(t, []string{"user", "assistant", "user", "assistant", "user", "assistant"}, roles(rows))
-	first, joined := decodeEnvelope(t, rows[2]), decodeEnvelope(t, rows[4])
-	require.Equal(t, executionID, first.ExecutionID)
-	require.Equal(t, "Researcher", joined.Subagent)
-	require.Equal(t, executionID, joined.ExecutionID)
-	require.Equal(t, "running", joined.Status)
-	require.Equal(t, "joined", joined.Turn)
+	first := decodeUpdate(t, outcomeText(t, rows, "task"))
+	require.Equal(t, executionID, first.TaskID)
+	require.Equal(t, backend.TaskEventStarted, first.Event)
+	var taskOutcomes []backend.TaskStatus
+	for _, row := range rows {
+		if result := toolResultOf(row); result != nil && result.Name == "task" && result.CallID == "call-2" {
+			taskOutcomes = append(taskOutcomes, decodeStatus(t, resultText(result)))
+		}
+	}
+	require.Len(t, taskOutcomes, 1)
+	require.Equal(t, backend.TaskStatus{TaskID: executionID, Status: backend.TaskStatusAccepted}, taskOutcomes[0])
 
-	// The joined request was saved in the task's thread with the parent
-	// invocation that submitted it.
+	// Joining a live run saves the request in the durable inbox; the
+	// child's next model request appends it to the task thread.
+	require.Equal(t, "1", scalar(t, st.sqlDB,
+		`SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = ? AND request = 'also pricing'`, executionID))
 	joinedInvocation := scalar(t, st.sqlDB,
 		`SELECT id FROM tool_invocations WHERE agent_id = 'agent-join' AND item_id = ? AND call_id = 'call-2'`, itemID)
 	require.NotEmpty(t, joinedInvocation)
-	require.Equal(t, joinedInvocation, scalar(t, st.sqlDB,
-		`SELECT json_extract(payload, '$.extra.ava_parent_invocation')
-		 FROM thread_messages WHERE task_id = ?
-		   AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'also pricing'`, executionID))
 
 	// Release the child: the joined request is read before its next
 	// model call, which ends with it, and the one report follows.
@@ -835,7 +887,10 @@ func TestTaskCallJoinsLiveTurn(t *testing.T) {
 	require.Equal(t, []string{"1|completed"}, runStates(t, st.sqlDB, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-join")
 	require.Len(t, hosts, 1)
-	require.Equal(t, "[subagent result · Researcher · completed · execution "+executionID+"]\nProvider A wins", hosts[0].Text)
+	require.Equal(t, hostUpdateText(t, backend.FinishedUpdate(backend.SubagentTaskResult{
+		TaskID: executionID, Status: backend.TaskStatusCompleted, Body: "Provider A wins",
+	})), hosts[0].Text)
+	require.Equal(t, []string{"compare providers", "also pricing"}, prompts(taskRows(t, st.sqlDB, executionID)))
 }
 
 // TestTaskCallJoinsLiveTurnWithoutSetupResolution: a call joining a live
@@ -845,7 +900,7 @@ func TestTaskCallJoinsLiveTurnWithoutSetupResolution(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{parked()})
@@ -857,16 +912,14 @@ func TestTaskCallJoinsLiveTurnWithoutSetupResolution(t *testing.T) {
 
 	child.failRuntime.Store(true)
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("joined it"),
 	)
 	_, answer = st.run(t, "agent-livejoin-setup", "conn-2", "also")
 	require.Equal(t, "joined it", answer)
 	require.Equal(t, int32(1), child.runtimeSourceCalls(), "the live join resolved no setup")
 	require.Equal(t, "also pricing", scalar(t, st.sqlDB,
-		`SELECT json_extract(payload, '$.content_blocks[0].user_input_text.text')
-		 FROM thread_messages WHERE task_id = ?
-		   AND json_extract(payload, '$.extra.ava_parent_invocation') IS NOT NULL`, executionID))
+		`SELECT request FROM subagent_task_inbox WHERE task_id = ?`, executionID))
 	require.True(t, st.mgr.StopSubagentTask("agent-livejoin-setup", executionID))
 }
 
@@ -881,11 +934,33 @@ func TestTaskCallArgumentErrors(t *testing.T) {
 		wantPrefix bool
 	}{
 		{"not json", `not json`, "task: arguments must be a JSON object:", true},
-		{"null", `null`, "task: arguments must be a JSON object:", true},
-		{"array", `[]`, "task: arguments must be a JSON object:", true},
-		{"neither", `{}`, `task: "subagent" or "execution_id" is required`, false},
-		{"missing request", `{"subagent":"Researcher"}`, "task: request is required", false},
-		{"unknown subagent", `{"subagent":"Reserch Bot","request":"x"}`, `task: unknown subagent "Reserch Bot"`, false},
+		{"null", `null`, "task: arguments must be a JSON object", false},
+		{"array", `[]`, "task: arguments must be a JSON object", false},
+		{"empty", `{}`, `task: unsupported kind ""`, false},
+		{"unsupported kind", `{"action":"run","kind":"shell","payload":{"prompt":"x"}}`, `task: unsupported kind "shell"`, false},
+		{"unsupported action", `{"action":"pause","kind":"subagent","task_id":"t-1"}`, `task: unsupported action "pause"`, false},
+		{"run without payload", `{"action":"run","kind":"subagent"}`, `task: payload is required`, false},
+		{"run missing subagent", `{"action":"run","kind":"subagent","payload":{"prompt":"x"}}`, `task: payload.subagentname is required`, false},
+		{"run missing prompt", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher"}}`, `task: payload.prompt is required`, false},
+		{"unknown top-level field", `{"action":"run","kind":"subagent","extra":1,"payload":{"subagentname":"Researcher","prompt":"x"}}`, `task: json: unknown field "extra"`, false},
+		{"run with task_id", `{"action":"run","kind":"subagent","task_id":"t-1","payload":{"subagentname":"Researcher","prompt":"x"}}`, `task: json: unknown field "task_id"`, false},
+		{"continue with task_ids", `{"action":"continue","kind":"subagent","task_id":"t-1","task_ids":["t-1"],"payload":{"prompt":"x"}}`, `task: json: unknown field "task_ids"`, false},
+		{"read with task_ids", `{"action":"read","kind":"subagent","task_id":"t-1","task_ids":["t-1"]}`, `task: json: unknown field "task_ids"`, false},
+		{"wait with task_id", `{"action":"wait","kind":"subagent","task_id":"t-1"}`, `task: json: unknown field "task_id"`, false},
+		{"stop with task_id", `{"action":"stop","kind":"subagent","task_id":"t-1","task_ids":["t-1"]}`, `task: json: unknown field "task_id"`, false},
+		{"read with null payload", `{"action":"read","kind":"subagent","payload":null}`, `task: payload must be a JSON object`, false},
+		{"wait with null payload", `{"action":"wait","kind":"subagent","payload":null}`, `task: payload must be a JSON object`, false},
+		{"stop with null payload", `{"action":"stop","kind":"subagent","task_ids":["t-1"],"payload":null}`, `task: payload must be a JSON object`, false},
+		{"unknown payload field", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"x","model":"m"}}`, "task: payload: json: unknown field", true},
+		{"continue without task_id", `{"action":"continue","kind":"subagent","payload":{"prompt":"x"}}`, `task: task_id is required`, false},
+		{"continue without payload", `{"action":"continue","kind":"subagent","task_id":"t-1"}`, `task: payload is required`, false},
+		{"continue missing prompt", `{"action":"continue","kind":"subagent","task_id":"t-1","payload":{}}`, `task: payload.prompt is required`, false},
+		{"stop without ids", `{"action":"stop","kind":"subagent"}`, `task: task_ids is required`, false},
+		{"stop empty ids", `{"action":"stop","kind":"subagent","task_ids":[]}`, `task: task_ids is required`, false},
+		{"stop payload field", `{"action":"stop","kind":"subagent","task_ids":["t-1"],"payload":{"x":1}}`, "task: payload: json: unknown field", true},
+		{"wait payload field", `{"action":"wait","kind":"subagent","payload":{"x":1}}`, "task: payload: json: unknown field", true},
+		{"read payload field", `{"action":"read","kind":"subagent","payload":{"x":1}}`, "task: payload: json: unknown field", true},
+		{"unknown subagent", `{"action":"run","kind":"subagent","payload":{"subagentname":"Reserch Bot","prompt":"x"}}`, `task: unknown subagent "Reserch Bot"`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -911,36 +986,89 @@ func TestTaskCallArgumentErrors(t *testing.T) {
 		})
 	}
 
-	t.Run("mismatched pair", func(t *testing.T) {
-		refs := func(context.Context, string) ([]backend.SubagentRef, error) {
-			return []backend.SubagentRef{
-				{ID: "researcher", Name: "Researcher", Description: "Compares providers"},
-				{ID: "librarian", Name: "Librarian", Description: "Finds sources"},
-			}, nil
-		}
+	t.Run("omitted payload equals empty object", func(t *testing.T) {
 		child := newChildFixture()
-		st := newSubagentStackWithSubagents(t, child, refs,
+		st := newSubagentStack(t, child,
 			[]modeldouble.Reply{
-				openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-				openaiAnswer("ok"),
-			},
-			[]modeldouble.Reply{parked()})
-		itemID, answer := st.run(t, "agent-mismatch", "conn-1", "start")
-		require.Equal(t, "ok", answer)
-		executionID := taskID(t, st, itemID)
-
-		want := `task: execution "` + executionID + `" belongs to "Researcher", not "Librarian"`
-		st.load([]modeldouble.Reply{
-			openaiTool("call-2", "task", callArgs(map[string]string{
-				"subagent": "Librarian", "execution_id": executionID, "request": "x",
-			})),
-			openaiAnswer("continued"),
-		})
-		_, answer = st.run(t, "agent-mismatch", "conn-2", "again")
-		require.Equal(t, "continued", answer)
-		require.Equal(t, want, toolFailure(t, storedRows(t, st.sqlDB, "agent-mismatch")))
-		require.Equal(t, 1, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_tasks`))
+				openaiToolCalls(
+					modelCall{"call-1", "task", `{"action":"read","kind":"subagent"}`},
+					modelCall{"call-2", "task", `{"action":"read","kind":"subagent","payload":{}}`},
+					modelCall{"call-3", "task", `{"action":"wait","kind":"subagent"}`},
+					modelCall{"call-4", "task", `{"action":"wait","kind":"subagent","payload":{}}`},
+				),
+				openaiAnswer("succeeded"),
+			}, nil)
+		_, answer := st.run(t, "agent-emptypayload", "conn-1", "go")
+		require.Equal(t, "succeeded", answer)
+		rows := storedRows(t, st.sqlDB, "agent-emptypayload")
+		require.Equal(t, `{"tasks":[]}`, resultText(toolResultForCall(t, rows, "task", "call-1")))
+		require.Equal(t, `{"tasks":[]}`, resultText(toolResultForCall(t, rows, "task", "call-2")))
+		require.Equal(t, `[]`, resultText(toolResultForCall(t, rows, "task", "call-3")))
+		require.Equal(t, `[]`, resultText(toolResultForCall(t, rows, "task", "call-4")))
 	})
+}
+
+// toolResultForCall returns one named tool call's result, matched by
+// call id.
+func toolResultForCall(t *testing.T, rows []threadRow, name, callID string) *schema.FunctionToolResult {
+	t.Helper()
+	for _, row := range rows {
+		if result := toolResultOf(row); result != nil && result.Name == name && result.CallID == callID {
+			return result
+		}
+	}
+	var seen []string
+	for _, row := range rows {
+		if result := toolResultOf(row); result != nil {
+			seen = append(seen, fmt.Sprintf("%s/%s=%q", result.Name, result.CallID, resultText(result)))
+		}
+	}
+	t.Fatalf("no %s outcome row for call %q among %d rows: %v", name, callID, len(rows), seen)
+	return nil
+}
+
+// A non-live task whose subagent membership was disabled after the
+// parent turn snapshotted its team is not-found before setup resolves
+// or any prompt is persisted.
+func TestContinueAfterDisableIsNotFoundBeforeSetup(t *testing.T) {
+	child := newChildFixture()
+	gate := &gatedTool{name: "stall", entered: make(chan struct{}), release: make(chan struct{})}
+	st := wireSubagentStackConfigured(t, child, everyAgent,
+		stackLLM(t,
+			openaiTool("call-1", "stall", `{}`),
+			openaiTool("call-2", "task", continueTaskArgs(t, "exec-nonlive", "retry")),
+			openaiAnswer("done"),
+		),
+		stackLLM(t, parked()),
+		nil, gate,
+	)
+	const agentID = "agent-midturn-disabled"
+	c, sc := wsPair(t)
+	itemID := submitStackEntry(t, st.mgr, agentID, "conn-1", sc, "go", &st.entry)
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("parent never reached the gated tool")
+	}
+	task, err := st.runs.StartSubagentTask(context.Background(), "exec-nonlive",
+		backend.SubagentTaskParent{AgentID: agentID, ItemID: itemID, InvocationID: "old-inv"},
+		"researcher", "old")
+	require.NoError(t, err)
+	require.NoError(t, st.runs.StopSubagentTaskRun(context.Background(), *task, backend.ReasonStoppedByUser))
+	_, err = st.sqlDB.Exec(`UPDATE agent_subagent_memberships SET enabled = 0
+		WHERE agent_id = ? AND subagent_id = 'researcher'`, agentID)
+	require.NoError(t, err)
+	close(gate.release)
+	require.Equal(t, "done", parentAnswer(t, c))
+
+	rows := storedRows(t, st.sqlDB, agentID)
+	require.Equal(t, `task: task_id "exec-nonlive" not found for this agent`, toolFailure(t, rows))
+	require.Zero(t, child.runtimeSourceCalls(), "disabled membership is checked before setup resolution")
+	require.Zero(t, rowCount(t, st.sqlDB,
+		`SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = 'exec-nonlive'`))
+	require.Equal(t, 1, rowCount(t, st.sqlDB,
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = 'exec-nonlive'`),
+		"a refused continuation starts no follow-up run")
 }
 
 // TestTaskCallNotFoundBeforeSetup: another agent's task and a disabled
@@ -950,9 +1078,9 @@ func TestTaskCallNotFoundBeforeSetup(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", callArgs(map[string]string{"execution_id": "exec-foreign", "request": "steal"})),
+			openaiTool("call-1", "task", continueTaskArgs(t, "exec-foreign", "steal")),
 			openaiAnswer("continued"),
-			openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": "exec-disabled", "request": "steal"})),
+			openaiTool("call-2", "task", continueTaskArgs(t, "exec-disabled", "steal")),
 			openaiAnswer("still continued"),
 		}, nil)
 	// A foreign agent with its own task, and a task of a subagent the
@@ -998,7 +1126,7 @@ func TestTaskCallNotFoundBeforeSetup(t *testing.T) {
 	_, answer := st.run(t, "agent-nf", "conn-1", "go")
 	require.Equal(t, "continued", answer)
 	rows := storedRows(t, st.sqlDB, "agent-nf")
-	require.Equal(t, `task: execution "exec-foreign" not found for this agent`, toolFailure(t, rows))
+	require.Equal(t, `task: task_id "exec-foreign" not found for this agent`, toolFailure(t, rows))
 	require.Equal(t, int32(0), child.runtimeSourceCalls(), "nothing may resolve before the not-found answer")
 
 	// The second run names the disabled subagent's task.
@@ -1014,8 +1142,8 @@ func TestTaskCallNotFoundBeforeSetup(t *testing.T) {
 		}
 	}
 	require.Equal(t, []string{
-		`task: execution "exec-foreign" not found for this agent`,
-		`task: execution "exec-disabled" not found for this agent`,
+		`task: task_id "exec-foreign" not found for this agent`,
+		`task: task_id "exec-disabled" not found for this agent`,
 	}, failures)
 	require.Equal(t, int32(0), child.runtimeSourceCalls(), "a disabled subagent's task resolves nothing")
 	require.Equal(t, 2, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_tasks`))
@@ -1028,8 +1156,8 @@ func TestTaskCallAboveCapIsRefused(t *testing.T) {
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
 			openaiToolCalls(
-				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
-				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
+				modelCall{"call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"look up a"}}`},
+				modelCall{"call-2", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"look up b"}}`},
 			),
 			openaiAnswer("one only"),
 		),
@@ -1048,8 +1176,9 @@ func TestTaskCallAboveCapIsRefused(t *testing.T) {
 			refused++
 			continue
 		}
-		env := decodeEnvelope(t, row)
-		require.Equal(t, "running", env.Status)
+		upd := decodeUpdate(t, resultText(toolResultOf(row)))
+		require.Equal(t, backend.TaskEventStarted, upd.Event)
+		require.Equal(t, backend.TaskStatusRunning, upd.Payload.(map[string]any)["status"])
 		running++
 	}
 	require.Equal(t, 1, running)
@@ -1063,7 +1192,7 @@ func TestParentStopKeepsChildrenRunning(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			parked(),
 		},
 		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
@@ -1076,7 +1205,7 @@ func TestParentStopKeepsChildrenRunning(t *testing.T) {
 	settled := readTerminal(t, c, itemID)
 	require.Equal(t, apitypes.ItemStopped, settled.Outcome)
 	require.Equal(t, "running|0", scalar(t, st.sqlDB,
-		`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ?`, executionID),
+		`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ?`, executionID),
 		"Stop must not cancel the child")
 
 	// The child finishes later and its report wakes a run of its own.
@@ -1084,11 +1213,13 @@ func TestParentStopKeepsChildrenRunning(t *testing.T) {
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-stop' AND is_host = 1`)
 	require.Eventually(t, func() bool {
-		return scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID) == "completed"
+		return scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID) == "completed"
 	}, 5*time.Second, 10*time.Millisecond)
 	hosts := hostRows(t, st.sqlDB, "agent-stop")
 	require.Len(t, hosts, 1)
-	require.Equal(t, "[subagent result · Researcher · completed · execution "+executionID+"]\nProvider A wins", hosts[0].Text)
+	require.Equal(t, hostUpdateText(t, backend.FinishedUpdate(backend.SubagentTaskResult{
+		TaskID: executionID, Status: backend.TaskStatusCompleted, Body: "Provider A wins",
+	})), hosts[0].Text)
 }
 
 // TestChildFailureIsAFailedReport: a child that fails ends its run as
@@ -1098,7 +1229,7 @@ func TestChildFailureIsAFailedReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 			openaiAnswer("noted"),
 		},
@@ -1110,12 +1241,13 @@ func TestChildFailureIsAFailedReport(t *testing.T) {
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-subfail' AND is_host = 1`)
 	hosts := hostRows(t, st.sqlDB, "agent-subfail")
 	require.Len(t, hosts, 1)
-	require.Equal(t, "[subagent result · Researcher · failed · execution "+executionID+"]\n", hosts[0].Text[:len("[subagent result · Researcher · failed · execution "+executionID+"]\n")])
-	require.Contains(t, hosts[0].Text, "the child provider exploded")
-	require.Equal(t, "failed", hosts[0].Status)
+	require.Equal(t, backend.TaskEventFinished, hosts[0].Update.Event)
+	require.Equal(t, executionID, hosts[0].Update.TaskID)
+	require.Equal(t, backend.TaskStatusFailed, hosts[0].Update.Payload.(map[string]any)["status"])
+	require.Contains(t, hosts[0].Update.Payload.(map[string]any)["reason"], "the child provider exploded")
 
-	require.Equal(t, "failed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
-	require.Contains(t, scalar(t, st.sqlDB, `SELECT COALESCE(reason, '') FROM subagent_task_runs WHERE execution_id = ?`, executionID),
+	require.Equal(t, "failed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID))
+	require.Contains(t, scalar(t, st.sqlDB, `SELECT COALESCE(reason, '') FROM subagent_task_runs WHERE task_id = ?`, executionID),
 		"the child provider exploded")
 }
 
@@ -1127,7 +1259,7 @@ func TestJoinedRequestUnreadStartsTheNextTurn(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{
@@ -1145,7 +1277,7 @@ func TestJoinedRequestUnreadStartsTheNextTurn(t *testing.T) {
 	// setup (new instructions) in its own turn toolset.
 	child.instructions = "cite run two"
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("joined it"),
 	)
 	secondItem, answer := st.run(t, "agent-unread", "conn-2", "also")
@@ -1163,20 +1295,20 @@ func TestJoinedRequestUnreadStartsTheNextTurn(t *testing.T) {
 		states := runStates(t, st.sqlDB, executionID)
 		return len(states) == 2 && states[0] == "1|completed" && states[1] == "2|completed"
 	}, 5*time.Second, 10*time.Millisecond)
-	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread' AND is_host = 1`)
+	eventuallyCount(t, st.sqlDB, 3, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread' AND is_host = 1`)
 
 	// Run 2 records the joined request as its own, with no new user row:
 	// the saved thread is replayed including the joined row. Its
 	// parent invocation is the join call's, not empty.
 	require.Equal(t, "also pricing", scalar(t, st.sqlDB,
-		`SELECT request FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID))
+		`SELECT request FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID))
 	joinInvocation := scalar(t, st.sqlDB,
 		`SELECT id FROM tool_invocations WHERE agent_id = 'agent-unread' AND call_id = 'call-2'`)
 	require.NotEmpty(t, joinInvocation)
 	require.Equal(t, joinInvocation, scalar(t, st.sqlDB,
-		`SELECT parent_invocation_id FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID))
+		`SELECT parent_invocation_id FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID))
 	require.Equal(t, secondItem, scalar(t, st.sqlDB,
-		`SELECT parent_item_id FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID),
+		`SELECT parent_item_id FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID),
 		"the next turn links to the item of the call that submitted the joined request")
 	task := taskRows(t, st.sqlDB, executionID)
 	require.Equal(t, []string{"compare providers", "also pricing"}, prompts(task))
@@ -1191,9 +1323,12 @@ func TestJoinedRequestUnreadStartsTheNextTurn(t *testing.T) {
 	}, turns(childCalls[1]), "turn 2 replays the saved thread with the unread request after the previous answer")
 
 	hosts := hostRows(t, st.sqlDB, "agent-unread")
-	require.Len(t, hosts, 2)
+	require.Len(t, hosts, 3)
+	require.Equal(t, backend.TaskEventFinished, hosts[0].Update.Event)
 	require.Contains(t, hosts[0].Text, "first report")
-	require.Contains(t, hosts[1].Text, "second report")
+	require.Equal(t, backend.TaskEventStarted, hosts[1].Update.Event)
+	require.Equal(t, backend.TaskEventFinished, hosts[2].Update.Event)
+	require.Contains(t, hosts[2].Text, "second report")
 }
 
 // busyStartError is the transient SQLite-busy class a start retry sees.
@@ -1212,8 +1347,8 @@ type failNextTurnTasks struct {
 	calls        int
 }
 
-func (s *failNextTurnTasks) StartNextSubagentTaskTurn(ctx context.Context, executionID string,
-	parent backend.SubagentTaskParent, subagentID, request string, savedInvocations []string) (*backend.SubagentTask, error) {
+func (s *failNextTurnTasks) StartNextSubagentTaskTurn(ctx context.Context, taskID string,
+	parent backend.SubagentTaskParent, subagentID, request string) (*backend.SubagentTask, error) {
 	s.mu.Lock()
 	s.calls++
 	busy := s.busyFailures > 0
@@ -1228,7 +1363,7 @@ func (s *failNextTurnTasks) StartNextSubagentTaskTurn(ctx context.Context, execu
 	if definite != nil {
 		return nil, fmt.Errorf("start next subagent task turn: %w", definite)
 	}
-	return s.TaskStore.StartNextSubagentTaskTurn(ctx, executionID, parent, subagentID, request, savedInvocations)
+	return s.TaskStore.StartNextSubagentTaskTurn(ctx, taskID, parent, subagentID, request)
 }
 
 func (s *failNextTurnTasks) callCount() int {
@@ -1244,12 +1379,20 @@ type ambiguousDisableTasks struct {
 	agent.TaskStore
 	sqlDB *sql.DB
 	mu    sync.Mutex
+	fired bool
 	calls int
 }
 
-func (s *ambiguousDisableTasks) StartNextSubagentTaskTurn(ctx context.Context, executionID string,
-	parent backend.SubagentTaskParent, subagentID, request string, savedInvocations []string) (*backend.SubagentTask, error) {
-	if _, err := s.TaskStore.StartNextSubagentTaskTurn(ctx, executionID, parent, subagentID, request, savedInvocations); err != nil {
+func (s *ambiguousDisableTasks) StartNextSubagentTaskTurn(ctx context.Context, taskID string,
+	parent backend.SubagentTaskParent, subagentID, request string) (*backend.SubagentTask, error) {
+	s.mu.Lock()
+	if s.fired {
+		s.mu.Unlock()
+		return s.TaskStore.StartNextSubagentTaskTurn(ctx, taskID, parent, subagentID, request)
+	}
+	s.fired = true
+	s.mu.Unlock()
+	if _, err := s.TaskStore.StartNextSubagentTaskTurn(ctx, taskID, parent, subagentID, request); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -1277,7 +1420,7 @@ func TestUnreadJoinedFollowUpRetriesTransientStartFailure(t *testing.T) {
 	var tasks *failNextTurnTasks
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		),
 		stackLLM(t,
@@ -1295,7 +1438,7 @@ func TestUnreadJoinedFollowUpRetriesTransientStartFailure(t *testing.T) {
 	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("joined it"),
 	)
 	_, answer = st.run(t, "agent-unread-retry", "conn-2", "also")
@@ -1308,10 +1451,15 @@ func TestUnreadJoinedFollowUpRetriesTransientStartFailure(t *testing.T) {
 		states := runStatesQuiet(st.sqlDB, executionID)
 		return len(states) == 2 && states[0] == "1|completed" && states[1] == "2|completed"
 	}, 5*time.Second, 10*time.Millisecond)
-	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-retry' AND is_host = 1`)
+	eventuallyCount(t, st.sqlDB, 3, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-retry' AND is_host = 1`)
 	require.Equal(t, 2, tasks.callCount())
 	require.Zero(t, rowCount(t, st.sqlDB,
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-retry' AND is_host = 0 AND payload LIKE '%subagent task notice%'`))
+	hosts := hostRows(t, st.sqlDB, "agent-unread-retry")
+	require.Len(t, hosts, 3)
+	require.Equal(t, backend.TaskEventFinished, hosts[0].Update.Event)
+	require.Equal(t, backend.TaskEventStarted, hosts[1].Update.Event)
+	require.Equal(t, backend.TaskEventFinished, hosts[2].Update.Event)
 }
 
 // TestUnreadJoinedFollowUpFailureNotifiesParent: a definitive startup
@@ -1322,7 +1470,7 @@ func TestUnreadJoinedFollowUpFailureNotifiesParent(t *testing.T) {
 	var tasks *failNextTurnTasks
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		),
 		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done())),
@@ -1337,7 +1485,7 @@ func TestUnreadJoinedFollowUpFailureNotifiesParent(t *testing.T) {
 	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("joined it"),
 	)
 	_, answer = st.run(t, "agent-unread-notice", "conn-2", "also")
@@ -1382,7 +1530,7 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 	var tasks *ambiguousDisableTasks
 	st = wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		),
 		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done())),
@@ -1398,7 +1546,7 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("joined it"),
 	)
 	_, answer = st.run(t, "agent-unread-retire", "conn-2", "also")
@@ -1411,13 +1559,89 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 		return slices.Equal(runStatesQuiet(st.sqlDB, executionID), []string{"1|completed", "2|stopped"})
 	}, 15*time.Second, 10*time.Millisecond)
 	require.Contains(t, scalarQuiet(st.sqlDB,
-		`SELECT COALESCE(reason, '') FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID), "launch failed:")
+		`SELECT COALESCE(reason, '') FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID), "launch failed:")
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-retire' AND is_host = 0 AND payload LIKE '%subagent task notice%'`)
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-retire' AND is_host = 1`)
 	require.Equal(t, 1, tasks.callCount())
 	require.Equal(t, 1, st.child.CallCount(), "the disabled committed run spends no child model call")
+}
+
+// TestContinueAfterRetiredFollowUpStartsFreshRun: a stopped run with
+// the same parent invocation is never relaunched; a later continue
+// commits a fresh run that drains the prompts left pending beside the
+// retired run.
+func TestContinueAfterRetiredFollowUpStartsFreshRun(t *testing.T) {
+	child := newChildFixture()
+	const agentID = "agent-retired-fresh"
+	var st *subagentStack
+	var tasks *ambiguousDisableTasks
+	st = wireSubagentStackConfigured(t, child, everyAgent,
+		stackLLM(t,
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
+			openaiAnswer("started it"),
+		),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done()),
+			openaiAnswer("third report"),
+		),
+		func(opts *agent.UserAgentManagerOptions) {
+			tasks = &ambiguousDisableTasks{TaskStore: opts.Tasks}
+			opts.Tasks = tasks
+		},
+	)
+	tasks.sqlDB = st.sqlDB
+	itemID, answer := st.run(t, agentID, "conn-1", "start")
+	require.Equal(t, "started it", answer)
+	executionID := taskID(t, st, itemID)
+	waitCalls(t, st.child, 1)
+
+	st.parent.Load(
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
+		openaiAnswer("joined it"),
+	)
+	_, answer = st.run(t, agentID, "conn-2", "also")
+	require.Equal(t, "joined it", answer)
+
+	st.parent.Load(openaiAnswer("noted"), openaiAnswer("noted2"))
+	st.child.OpenGate("never")
+
+	require.Eventually(t, func() bool {
+		return slices.Equal(runStatesQuiet(st.sqlDB, executionID), []string{"1|completed", "2|stopped"})
+	}, 15*time.Second, 10*time.Millisecond)
+	eventuallyCount(t, st.sqlDB, 1,
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND is_host = 0 AND payload LIKE '%subagent task notice%'`, agentID)
+	eventuallyCount(t, st.sqlDB, 1,
+		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = ? AND is_host = 1`, agentID)
+	require.Eventually(t, func() bool {
+		var n int
+		err := st.sqlDB.QueryRow(`SELECT COUNT(*) FROM queue_items
+			WHERE agent_id = ? AND state IN ('accepted', 'started')`, agentID).Scan(&n)
+		return err == nil && n == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	_, err := st.sqlDB.Exec(`UPDATE agent_subagent_memberships SET enabled = 1
+		WHERE agent_id = ? AND subagent_id = 'researcher'`, agentID)
+	require.NoError(t, err)
+
+	st.parent.Load(
+		openaiTool("call-3", "task", continueTaskArgs(t, executionID, "retry after retire")),
+		openaiAnswer("retried"),
+		openaiAnswer("noted3"),
+	)
+	_, answer = st.run(t, agentID, "conn-3", "continue after retire")
+	require.Equal(t, "retried", answer)
+
+	require.Eventually(t, func() bool {
+		return slices.Equal(runStatesQuiet(st.sqlDB, executionID), []string{"1|completed", "2|stopped", "3|completed"})
+	}, 15*time.Second, 10*time.Millisecond)
+	require.Equal(t, 1, tasks.callCount(), "only the first ambiguous start hit the wrapper")
+	require.Equal(t, 2, st.child.CallCount(), "run 2 never launched; run 3 ran once")
+	require.Equal(t, []string{"compare providers", "also pricing", "retry after retire"},
+		prompts(taskRows(t, st.sqlDB, executionID)))
+	require.Zero(t, rowCount(t, st.sqlDB,
+		`SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = ?`, executionID), "run 3 drained the pending prompts")
 }
 
 // TestTaskContinuationUsesSavedThreadAndCurrentConfig: a later parent
@@ -1427,7 +1651,7 @@ func TestTaskContinuationUsesSavedThreadAndCurrentConfig(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("research done"),
 		},
 		[]modeldouble.Reply{
@@ -1447,7 +1671,7 @@ func TestTaskContinuationUsesSavedThreadAndCurrentConfig(t *testing.T) {
 
 	child.instructions = "cite the pricing policy"
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "now pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "now pricing")),
 		openaiAnswer("research done"),
 		openaiAnswer("ack2"),
 	)
@@ -1474,7 +1698,7 @@ func TestTaskContinuationUsesSavedThreadAndCurrentConfig(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, []string{"1|completed", "2|completed"}, runStates(t, st.sqlDB, executionID))
 	require.Equal(t, secondItem, scalar(t, st.sqlDB,
-		`SELECT parent_item_id FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID))
+		`SELECT parent_item_id FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID))
 	require.Equal(t, []string{"compare providers", "now pricing"}, prompts(taskRows(t, st.sqlDB, executionID)))
 }
 
@@ -1520,7 +1744,7 @@ func TestChildSecretsAreScrubbedFromTaskAndReport(t *testing.T) {
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("Research says use the token"),
 			openaiAnswer("noted"),
 		},
@@ -1553,7 +1777,7 @@ func TestChildFailureSecretsAreScrubbedFromError(t *testing.T) {
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("the researcher failed"),
 			openaiAnswer("noted"),
 		},
@@ -1566,7 +1790,7 @@ func TestChildFailureSecretsAreScrubbedFromError(t *testing.T) {
 	hosts := hostRows(t, st.sqlDB, "agent-suberrscrub")
 	require.Len(t, hosts, 1)
 	require.NotContains(t, hosts[0].Text, secret, "the host message leaked the child's secret")
-	require.Contains(t, hosts[0].Text, "execution "+executionID)
+	require.Contains(t, hosts[0].Text, `"task_id":"`+executionID+`"`)
 	require.NotContains(t, scalar(t, st.sqlDB, `SELECT COALESCE(reason, '') FROM subagent_task_runs`), secret)
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM lifecycle_journal WHERE payload LIKE ?`, "%"+secret+"%"))
 }
@@ -1591,7 +1815,7 @@ func TestLiveJoinedRequestPersistsAtModelTailAcrossRotation(t *testing.T) {
 	t.Cleanup(release)
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"first request"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"first request"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{
@@ -1609,9 +1833,7 @@ func TestLiveJoinedRequestPersistsAtModelTailAcrossRotation(t *testing.T) {
 	}
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{
-			"execution_id": executionID, "request": "joined during tool",
-		})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "joined during tool")),
 		openaiAnswer("joined it"),
 	)
 	joinedItemID, joinedAnswer := st.run(t, agentID, "conn-2", "join")
@@ -1620,30 +1842,47 @@ func TestLiveJoinedRequestPersistsAtModelTailAcrossRotation(t *testing.T) {
 		`SELECT id FROM tool_invocations WHERE agent_id = ? AND item_id = ? AND call_id = 'call-2'`,
 		agentID, joinedItemID)
 	require.NotEmpty(t, joinedInvocation)
-	joinedRowID := scalar(t, st.sqlDB,
-		`SELECT id FROM thread_messages WHERE task_id = ?
-		 AND json_extract(payload, '$.extra.ava_parent_invocation') = ?`,
-		executionID, joinedInvocation)
-	require.NotEmpty(t, joinedRowID)
+	// The joined prompt waits in the durable inbox until the child's
+	// next model request drains it into the task thread.
+	require.Equal(t, "joined during tool", scalar(t, st.sqlDB,
+		`SELECT request FROM subagent_task_inbox WHERE task_id = ?`, executionID))
+	require.Equal(t, "0", scalar(t, st.sqlDB,
+		`SELECT COUNT(*) FROM thread_messages WHERE task_id = ?
+		 AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'joined during tool'`,
+		executionID), "the unread follow-up is not a thread message yet")
+	var joinedRowID string
 
 	st.parent.Load(openaiAnswer("noted"))
 	release()
 	eventuallyCount(t, st.sqlDB, 1,
-		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND state = 'completed'`,
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = ? AND state = 'completed'`,
 		executionID)
 	require.Equal(t, 1, mlSummarizerCalls(st.child), "the child checkpoint rotates after the tool outcome")
 
-	var joinedCreated, toolCreated int64
-	require.NoError(t, st.sqlDB.QueryRow(
-		`SELECT created_at FROM thread_messages WHERE id = ?`, joinedRowID).Scan(&joinedCreated))
-	require.NoError(t, st.sqlDB.QueryRow(
-		`SELECT created_at FROM thread_messages WHERE task_id = ? AND function_tool_result_call_id = 'call-c'`,
-		executionID).Scan(&toolCreated))
-	require.Greater(t, joinedCreated, toolCreated,
-		"the live join must move to its model-visible tail after the tool outcome")
+	joinedRowID = scalar(t, st.sqlDB,
+		`SELECT id FROM thread_messages WHERE task_id = ?
+		 AND json_extract(payload, '$.content_blocks[0].user_input_text.text') = 'joined during tool'`,
+		executionID)
+	require.NotEmpty(t, joinedRowID)
+	childCalls := st.child.Calls()
+	require.NotEmpty(t, childCalls)
+	lastChild := conversationText(childCalls[len(childCalls)-1])
+	require.Contains(t, lastChild, "joined during tool", "the child's next request carries the drained prompt")
+	var outcomeIdx, joinedIdx int
+	for i, msg := range conversation(childCalls[len(childCalls)-1]) {
+		text := messageText(msg)
+		if strings.Contains(text, "found:") {
+			outcomeIdx = i
+		}
+		if text == "joined during tool" {
+			joinedIdx = i
+		}
+	}
+	require.NotZero(t, joinedIdx)
+	require.Greater(t, joinedIdx, outcomeIdx, "the drained prompt follows the tool outcome in the model input")
 
 	successor := scalar(t, st.sqlDB,
-		`SELECT thread_id FROM subagent_tasks WHERE execution_id = ?`, executionID)
+		`SELECT thread_id FROM subagent_tasks WHERE task_id = ?`, executionID)
 	refs := taskRefs(t, st.sqlDB, executionID, successor)
 	require.NotEmpty(t, refs)
 	require.Equal(t, joinedRowID, refs[len(refs)-1],
@@ -1661,7 +1900,7 @@ func TestChildContextProtectionRotatesTaskThread(t *testing.T) {
 	child.lookup.result = big
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			mlToolTurnArgs("task", "call-1", `{"subagent":"Researcher","request":"compare providers"}`, 0),
+			mlToolTurnArgs("task", "call-1", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`, 0),
 			modeldouble.Turn(modeldouble.Hold("child-done"), modeldouble.Text("Research says Provider A"), modeldouble.Done()),
 			openaiAnswer("ack"),
 		},
@@ -1688,11 +1927,11 @@ func TestChildContextProtectionRotatesTaskThread(t *testing.T) {
 	requireInstructionOnRequests(t, st.child, "lookup", "cite everything")
 	require.Equal(t, 3, mlStreamCalls(st.child), "the child's rounds and answer")
 	require.Equal(t, []string{"providers", "more"}, toolQueries(child))
-	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
+	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID))
 
 	task := taskRows(t, st.sqlDB, executionID)
 	source := rowThreadOf(t, st.sqlDB, task[0].ID)
-	successor := scalar(t, st.sqlDB, `SELECT thread_id FROM subagent_tasks WHERE execution_id = ?`, executionID)
+	successor := scalar(t, st.sqlDB, `SELECT thread_id FROM subagent_tasks WHERE task_id = ?`, executionID)
 	require.NotEqual(t, source, successor, "the task's thread pointer must move to the successor")
 	require.Equal(t, source+"|compact", scalar(t, st.sqlDB,
 		`SELECT COALESCE(previous_thread_id, '') || '|' || kind FROM threads WHERE id = ?`, successor))
@@ -1724,7 +1963,7 @@ func TestChildContextProtectionRotatesTaskThread(t *testing.T) {
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM queue_items WHERE agent_id = 'agent-subrotate' AND kind = 'host' AND state = 'completed'`)
 	rows := storedRows(t, st.sqlDB, "agent-subrotate")
 	require.Equal(t, []string{"user", "assistant", "user", "assistant", "user", "assistant"}, roles(rows))
-	require.Equal(t, itemID, scalar(t, st.sqlDB, `SELECT parent_item_id FROM subagent_tasks WHERE execution_id = ?`, executionID))
+	require.Equal(t, itemID, scalar(t, st.sqlDB, `SELECT parent_item_id FROM subagent_tasks WHERE task_id = ?`, executionID))
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM lifecycle_journal WHERE payload LIKE ?`, "%"+big[:30]+"%"))
 }
 
@@ -1737,7 +1976,7 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 	child.window = 2000
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it")),
 		stackLLM(t, modeldouble.Turn(modeldouble.Hold("child-done"),
 			modeldouble.Text("run one answer body"),
@@ -1752,14 +1991,14 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 	st.child.OpenGate("child-done")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
-			`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`, executionID) == "running|1"
+			`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ? AND run_id = 1`, executionID) == "running|1"
 	}, 5*time.Second, 10*time.Millisecond, "the first child turn finishes its work")
 
 	// Continue the task: the replayed thread reports 1700 of the 2000
 	// window, so the child's first checkpoint must compact before its
 	// first model request.
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "second request"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "second request")),
 		openaiAnswer("done"),
 	)
 	st.child.Load(mlSummary("first call summary"),
@@ -1771,7 +2010,7 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 	st.child.OpenGate("answer")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
-			`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID) == "running|1"
+			`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID) == "running|1"
 	}, 5*time.Second, 10*time.Millisecond, "the continued child turn finishes its work")
 
 	require.Equal(t, 1, mlSummarizerCalls(st.child), "the replayed thread's first child model call must compact before it")
@@ -1783,12 +2022,12 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 	require.Contains(t, last, "second request")
 	require.NotContains(t, last, "run one answer body", "the replayed answer was summarized away before the request")
 	require.Equal(t, "completed", scalar(t, st.sqlDB,
-		`SELECT state FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`, executionID),
+		`SELECT state FROM subagent_task_runs WHERE task_id = ? AND run_id = 1`, executionID),
 		"the continuation drained the first turn's pending report")
 	require.Equal(t, "second report", scalar(t, st.sqlDB,
-		`SELECT COALESCE(final_report, '') FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID))
+		`SELECT COALESCE(final_report, '') FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID))
 	require.Equal(t, "compact", scalar(t, st.sqlDB,
-		`SELECT th.kind FROM subagent_tasks t JOIN threads th ON th.id = t.thread_id WHERE t.execution_id = ?`, executionID))
+		`SELECT th.kind FROM subagent_tasks t JOIN threads th ON th.id = t.thread_id WHERE t.task_id = ?`, executionID))
 }
 
 // An advertised subagent that the model never calls resolves nothing.
@@ -1815,8 +2054,8 @@ func TestParallelCallsShareSetupButNotTasks(t *testing.T) {
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
 			openaiToolCalls(
-				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
-				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
+				modelCall{"call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"look up a"}}`},
+				modelCall{"call-2", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"look up b"}}`},
 			),
 			openaiAnswer("both done"),
 			openaiAnswer("ack"),
@@ -1834,11 +2073,14 @@ func TestParallelCallsShareSetupButNotTasks(t *testing.T) {
 	require.Equal(t, int32(1), child.runtimeSourceCalls(), "both calls share one setup")
 	rows := storedRows(t, st.sqlDB, "agent-twice")
 	require.Equal(t, []string{"user", "assistant", "user", "user", "assistant"}, roles(rows))
-	first, second := decodeEnvelope(t, rows[2]), decodeEnvelope(t, rows[3])
-	require.NotEqual(t, first.ExecutionID, second.ExecutionID)
-	require.NotEqual(t, first.ExecutionID, "")
-	require.Equal(t, []string{"1|completed"}, runStatesAfter(t, st, first.ExecutionID))
-	require.Equal(t, []string{"1|completed"}, runStatesAfter(t, st, second.ExecutionID))
+	first := decodeUpdate(t, resultText(toolResultOf(rows[2])))
+	second := decodeUpdate(t, resultText(toolResultOf(rows[3])))
+	require.Equal(t, backend.TaskEventStarted, first.Event)
+	require.Equal(t, backend.TaskEventStarted, second.Event)
+	require.NotEqual(t, first.TaskID, second.TaskID)
+	require.NotEqual(t, first.TaskID, "")
+	require.Equal(t, []string{"completed"}, runStatesAfter(t, st, first.TaskID))
+	require.Equal(t, []string{"completed"}, runStatesAfter(t, st, second.TaskID))
 
 	// Each child's request is its own alone, each task keeps its own
 	// conversation: its request and its answer.
@@ -1851,7 +2093,7 @@ func TestParallelCallsShareSetupButNotTasks(t *testing.T) {
 	slices.Sort(assigned)
 	require.Equal(t, []string{"look up a", "look up b"}, assigned)
 	var kept []string
-	for _, id := range []string{first.ExecutionID, second.ExecutionID} {
+	for _, id := range []string{first.TaskID, second.TaskID} {
 		task := taskRows(t, st.sqlDB, id)
 		require.Equal(t, []string{"user", "assistant"}, roles(task), "task %s keeps its own conversation", id)
 		require.Equal(t, "done", task[1].Content)
@@ -1867,9 +2109,14 @@ func runStatesAfter(t *testing.T, st *subagentStack, executionID string) []strin
 	t.Helper()
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
-			`SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID) == "completed"
+			`SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID) == "completed"
 	}, 5*time.Second, 10*time.Millisecond)
-	return runStates(t, st.sqlDB, executionID)
+	states := runStates(t, st.sqlDB, executionID)
+	for i := range states {
+		_, state, _ := strings.Cut(states[i], "|")
+		states[i] = state
+	}
+	return states
 }
 
 // scalarQuiet is scalar without failing the test inside an Eventually.
@@ -1934,12 +2181,25 @@ func taskToolSchema(t *testing.T, call modeldouble.Call) (string, []string) {
 		}
 		sc, err := tool.ToJSONSchema()
 		require.NoError(t, err)
-		subagent, ok := sc.Properties.Get("subagent")
-		require.True(t, ok, "the task tool declares a subagent parameter")
+		require.Len(t, sc.OneOf, 5, "one exact branch per (kind, action)")
+		var runBranch *jsonschema.Schema
+		for _, branch := range sc.OneOf {
+			action, ok := branch.Properties.Get("action")
+			require.True(t, ok, "every branch names its action")
+			require.Len(t, action.Enum, 1)
+			if action.Enum[0] == "run" {
+				runBranch = branch
+			}
+		}
+		require.NotNil(t, runBranch, "the run branch exists")
+		payload, ok := runBranch.Properties.Get("payload")
+		require.True(t, ok, "the run branch requires payload")
+		subagent, ok := payload.Properties.Get("subagentname")
+		require.True(t, ok, "the run payload declares subagentname")
 		enum := make([]string, 0, len(subagent.Enum))
 		for _, v := range subagent.Enum {
 			name, ok := v.(string)
-			require.True(t, ok, "subagent enum entry %v is not a string", v)
+			require.True(t, ok, "subagentname enum entry %v is not a string", v)
 			enum = append(enum, name)
 		}
 		return tool.Desc, enum
@@ -1951,7 +2211,7 @@ func taskToolSchema(t *testing.T, call modeldouble.Call) (string, []string) {
 // runStatesQuiet is runStates without failing inside an Eventually.
 func runStatesQuiet(sqlDB *sql.DB, executionID string) []string {
 	rows, err := sqlDB.Query(
-		`SELECT run_no || '|' || state FROM subagent_task_runs WHERE execution_id = ? ORDER BY run_no`, executionID)
+		`SELECT run_id || '|' || state FROM subagent_task_runs WHERE task_id = ? ORDER BY run_id`, executionID)
 	if err != nil {
 		return nil
 	}
@@ -1976,7 +2236,7 @@ func TestDeletedSubagentStopsChildWithoutReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 			openaiAnswer("after"),
 		},
@@ -2014,7 +2274,7 @@ func TestDisabledSubagentStopsChildAtNextSave(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 			openaiAnswer("after"),
 		},
@@ -2030,7 +2290,7 @@ func TestDisabledSubagentStopsChildAtNextSave(t *testing.T) {
 	st.child.OpenGate("never")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
-			`SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE execution_id = ?`, executionID) == "stopped|subagent disabled"
+			`SELECT state || '|' || COALESCE(reason, '') FROM subagent_task_runs WHERE task_id = ?`, executionID) == "stopped|subagent disabled"
 	}, 5*time.Second, 10*time.Millisecond)
 	time.Sleep(120 * time.Millisecond)
 	require.Empty(t, hostRows(t, st.sqlDB, "agent-disabled"))
@@ -2048,7 +2308,7 @@ func TestLiveJoinAfterDisableIsNotFound(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 		},
 		[]modeldouble.Reply{parked()})
 	hold := st.holdNextOutcome()
@@ -2063,13 +2323,13 @@ func TestLiveJoinAfterDisableIsNotFound(t *testing.T) {
 		 WHERE agent_id = 'agent-livejoin-disabled' AND subagent_id = 'researcher'`)
 	require.NoError(t, err)
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("done"),
 	)
 	hold.open()
 	require.Equal(t, "done", parentAnswer(t, c))
 
-	require.Equal(t, `task: execution "`+executionID+`" not found for this agent`,
+	require.Equal(t, `task: task_id "`+executionID+`" not found for this agent`,
 		toolFailure(t, storedRows(t, st.sqlDB, "agent-livejoin-disabled")))
 	require.Equal(t, int32(1), child.runtimeSourceCalls(), "the refused live join resolved no setup")
 	require.Equal(t, 1, st.child.CallCount(), "the child stays parked and reads no new request")
@@ -2083,7 +2343,7 @@ func TestJoinedRequestUnreadStartsTheNextTurnAtCapOne(t *testing.T) {
 	child := newChildFixture()
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		),
 		stackLLM(t,
@@ -2098,7 +2358,7 @@ func TestJoinedRequestUnreadStartsTheNextTurnAtCapOne(t *testing.T) {
 	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also pricing")),
 		openaiAnswer("joined it"),
 	)
 	_, answer = st.run(t, "agent-unread1", "conn-2", "also")
@@ -2110,7 +2370,7 @@ func TestJoinedRequestUnreadStartsTheNextTurnAtCapOne(t *testing.T) {
 		states := runStates(t, st.sqlDB, executionID)
 		return len(states) == 2 && states[0] == "1|completed" && states[1] == "2|completed"
 	}, 5*time.Second, 10*time.Millisecond, "the joined request's next turn must start at the cap")
-	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread1' AND is_host = 1`)
+	eventuallyCount(t, st.sqlDB, 3, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread1' AND is_host = 1`)
 	require.Equal(t, 2, st.child.CallCount())
 }
 
@@ -2123,7 +2383,7 @@ func TestJoinedRequestUnreadScrubsNextRunRequest(t *testing.T) {
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{
@@ -2136,7 +2396,7 @@ func TestJoinedRequestUnreadScrubsNextRunRequest(t *testing.T) {
 	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also use " + secret})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also use "+secret)),
 		openaiAnswer("joined it"),
 	)
 	_, answer = st.run(t, "agent-join-scrub", "conn-2", "also")
@@ -2149,7 +2409,7 @@ func TestJoinedRequestUnreadScrubsNextRunRequest(t *testing.T) {
 		return len(states) == 2 && states[0] == "1|completed" && states[1] == "2|completed"
 	}, 5*time.Second, 10*time.Millisecond)
 	runRequest := scalar(t, st.sqlDB,
-		`SELECT request FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID)
+		`SELECT request FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID)
 	require.NotContains(t, runRequest, "also use "+secret, "the next run stored the raw joined request")
 	require.Equal(t, "also use [REDACTED:secret]", runRequest)
 }
@@ -2163,7 +2423,7 @@ func TestChildLiveModelInputUsesScrubbedRequests(t *testing.T) {
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", callArgs(map[string]string{"subagent": "Researcher", "request": "handle " + secret})),
+			openaiTool("call-1", "task", runTaskArgs(t, "Researcher", "handle "+secret)),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{
@@ -2176,7 +2436,7 @@ func TestChildLiveModelInputUsesScrubbedRequests(t *testing.T) {
 	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also " + secret})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "also "+secret)),
 		openaiAnswer("joined it"),
 	)
 	_, answer = st.run(t, "agent-live-scrub", "conn-2", "also")
@@ -2211,7 +2471,7 @@ func TestJoinOnStoppingChildStartsTheNextTurn(t *testing.T) {
 	child.lookup.started = make(chan struct{}, 1)
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{
@@ -2232,12 +2492,13 @@ func TestJoinOnStoppingChildStartsTheNextTurn(t *testing.T) {
 	require.True(t, st.mgr.StopSubagentTask("agent-join-stop", executionID))
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "after the stop"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "after the stop")),
 		openaiAnswer("continued"),
 		openaiAnswer("noted"),
 	)
-	// Release the child once its stopping turn's saved request row
-	// exists, so the next turn starts from the replayed thread.
+	// Release the child once the continue call accepted the request into
+	// the durable inbox: the stopping turn never reads it, so the next
+	// turn starts from it after the stop settles.
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
@@ -2245,7 +2506,7 @@ func TestJoinOnStoppingChildStartsTheNextTurn(t *testing.T) {
 		for time.Now().Before(deadline) {
 			var n int
 			err := st.sqlDB.QueryRow(
-				`SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND payload LIKE '%after the stop%'`, executionID).Scan(&n)
+				`SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = ? AND request = 'after the stop'`, executionID).Scan(&n)
 			if err == nil && n > 0 {
 				break
 			}
@@ -2259,13 +2520,18 @@ func TestJoinOnStoppingChildStartsTheNextTurn(t *testing.T) {
 
 	// The stopping turn ended stopped; the request it would never read
 	// started the next turn, whose report reaches the parent.
-	eventuallyCount(t, st.sqlDB, 1,
+	eventuallyCount(t, st.sqlDB, 3,
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-join-stop' AND is_host = 1`)
 	require.Equal(t, []string{"1|stopped", "2|completed"}, runStates(t, st.sqlDB, executionID))
 	require.Equal(t, "after the stop", scalar(t, st.sqlDB,
-		`SELECT request FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID))
+		`SELECT request FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-join-stop")
-	require.Contains(t, hosts[0].Text, "joined report")
+	require.Equal(t, backend.TaskEventStopped, hosts[0].Update.Event)
+	require.Equal(t, backend.TaskEventStarted, hosts[1].Update.Event)
+	require.Equal(t, backend.TaskEventFinished, hosts[2].Update.Event)
+	require.Contains(t, hosts[2].Text, "joined report")
+	require.Equal(t, "0", scalar(t, st.sqlDB,
+		`SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = ?`, executionID))
 	require.Equal(t, 1, rowCount(t, st.sqlDB,
 		`SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND payload LIKE '%after the stop%'`, executionID))
 }
@@ -2285,7 +2551,7 @@ func TestParentStopCancelsTaskWaitingOnStoppingChild(t *testing.T) {
 	const agentID = "agent-join-cancel"
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{
@@ -2306,16 +2572,16 @@ func TestParentStopCancelsTaskWaitingOnStoppingChild(t *testing.T) {
 	require.True(t, st.mgr.StopSubagentTask(agentID, executionID))
 
 	st.parent.Load(
-		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "after the stop"})),
+		openaiTool("call-2", "task", continueTaskArgs(t, executionID, "after the stop")),
 		openaiAnswer("never reached"),
 	)
 	c, sc := wsPair(t)
 	second := submitStackEntry(t, st.mgr, agentID, "conn-2", sc, "also", &st.entry)
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
-			`SELECT COUNT(*) FROM thread_messages WHERE task_id = ? AND payload LIKE '%after the stop%'`,
+			`SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = ? AND request = 'after the stop'`,
 			executionID) == "1"
-	}, 5*time.Second, 5*time.Millisecond, "the task call saved its join row before waiting on the stopping child")
+	}, 5*time.Second, 5*time.Millisecond, "the task call saved its prompt before waiting on the stopping child")
 
 	st.mgr.Interrupt(agentID)
 	require.Eventually(t, func() bool {
@@ -2326,23 +2592,26 @@ func TestParentStopCancelsTaskWaitingOnStoppingChild(t *testing.T) {
 
 	// The held child is untouched and no second child turn started.
 	require.Equal(t, "running|0", scalar(t, st.sqlDB,
-		`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`,
+		`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ? AND run_id = 1`,
 		executionID), "Stop of the parent run must not cancel the child")
 	require.Zero(t, rowCount(t, st.sqlDB,
-		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID),
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID),
 		"a cancelled join wait must not start the next child turn")
 
 	releaseChild()
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
-			`SELECT state FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`, executionID) == "stopped"
+			`SELECT state FROM subagent_task_runs WHERE task_id = ? AND run_id = 1`, executionID) == "stopped"
 	}, 5*time.Second, 10*time.Millisecond, "the held child turn settles stopped after release")
 	time.Sleep(50 * time.Millisecond)
 	require.Zero(t, rowCount(t, st.sqlDB,
-		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID),
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = ? AND run_id = 2`, executionID),
 		"the stopped child's saved join row starts no turn on its own")
 	require.Zero(t, rowCount(t, st.sqlDB,
 		`SELECT COUNT(*) FROM queue_items WHERE agent_id = ? AND kind = 'host'`, agentID))
+	require.Equal(t, "1", scalar(t, st.sqlDB,
+		`SELECT COUNT(*) FROM subagent_task_inbox WHERE task_id = ?`, executionID),
+		"the accepted prompt stays in the durable inbox for a later continue")
 }
 
 // TestHostItemWithoutResultsSettlesQuietly: a host item that carries no
@@ -2385,7 +2654,7 @@ func TestPillEventCarriesScrubbedInitialPrompt(t *testing.T) {
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare key=`+secret+`"}`),
+			openaiTool("call-1", "task", runTaskArgs(t, "Researcher", "compare key="+secret)),
 			openaiAnswer("started it"),
 		},
 		[]modeldouble.Reply{parked()})
@@ -2405,17 +2674,6 @@ func TestPillEventCarriesScrubbedInitialPrompt(t *testing.T) {
 	require.Equal(t, "started it", parentAnswer(t, c))
 }
 
-// waitOutcomeText is the stored wait call's outcome text for the agent.
-func waitOutcomeText(t *testing.T, sqlDB *sql.DB, agentID string) string {
-	t.Helper()
-	for _, row := range storedRows(t, sqlDB, agentID) {
-		if result := toolResultOf(row); result != nil && result.Name == "wait" {
-			return resultText(result)
-		}
-	}
-	return ""
-}
-
 // stateOf is one queue item's stored state.
 func stateOf(t *testing.T, sqlDB *sql.DB, itemID string) string {
 	t.Helper()
@@ -2431,7 +2689,7 @@ func TestHostItemRunFailureStopsRetrying(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("started it"), modeldouble.Done()),
 		},
 		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
@@ -2456,7 +2714,7 @@ func TestHostItemRunFailureStopsRetrying(t *testing.T) {
 	require.Equal(t, 5, rowCount(t, st.sqlDB, hosts), "no retry past the wake bound")
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-hostfail' AND is_host = 1`))
 	require.Equal(t, "running|1", scalar(t, st.sqlDB,
-		`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ?`, executionID),
+		`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE task_id = ?`, executionID),
 		"the saved outcome waits for the next run's hook or the boot check")
 }
 
@@ -2493,7 +2751,7 @@ func TestHostItemRunUsesParentPromptModel(t *testing.T) {
 			child := newChildFixture()
 			st := newSubagentStack(t, child,
 				[]modeldouble.Reply{
-					openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+					openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 					openaiAnswer("started it"),
 				},
 				[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
@@ -2524,10 +2782,10 @@ func TestHostItemRunUsesParentPromptModel(t *testing.T) {
 // 64 KiB ceiling, above the test feed's read limit.
 func TestWaitResultOverflowDeliversReportsAsHostMessages(t *testing.T) {
 	child := newChildFixture()
-	report := strings.Repeat("REPORTLINE-0123456789\n", 3500)
+	report := strings.Repeat("REPORTLINE-\"0123456789\\\n", 3500)
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		windowedLLM(t, 200000,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`)),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`)),
 		stackLLM(t, modeldouble.Turn(modeldouble.Hold("report"), modeldouble.Text(report), modeldouble.Done())),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentWaitCap = 1500 * time.Millisecond })
 	hold := st.holdNextOutcome()
@@ -2538,7 +2796,7 @@ func TestWaitResultOverflowDeliversReportsAsHostMessages(t *testing.T) {
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(
-		openaiTool("call-2", "wait", waitArgs(executionID)),
+		openaiTool("call-2", "task", waitTaskArgs(t, executionID)),
 		openaiAnswer("done"))
 	hold.open()
 	eventuallyCount(t, st.sqlDB, 1,
@@ -2552,15 +2810,17 @@ func TestWaitResultOverflowDeliversReportsAsHostMessages(t *testing.T) {
 		return scalarQuiet(st.sqlDB, `SELECT state FROM queue_items WHERE id = ?`, itemID) == "completed"
 	}, 5*time.Second, 10*time.Millisecond, "the parent run settled")
 
-	outcome := waitOutcomeText(t, st.sqlDB, "agent-waitcap")
+	outcome := resultText(toolResultForCall(t, storedRows(t, st.sqlDB, "agent-waitcap"), "task", "call-2"))
 	require.Contains(t, outcome, "result unavailable", "the oversized wait result became the overflow notice")
-	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
+	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-waitcap")
 	require.Len(t, hosts, 1, "the report arrives as a host message instead of being dropped")
-	require.Contains(t, hosts[0].Text, "REPORTLINE-0123456789")
+	require.LessOrEqual(t, len(hosts[0].Text), backend.MaxDeliveredBytes,
+		"the escaped host update stays within the delivered-output ceiling")
+	require.Contains(t, hosts[0].Text, "REPORTLINE-")
 	parentCalls := st.parent.Calls()
 	require.GreaterOrEqual(t, len(parentCalls), 3)
-	require.Contains(t, conversationText(parentCalls[len(parentCalls)-1]), "REPORTLINE-0123456789",
+	require.Contains(t, conversationText(parentCalls[len(parentCalls)-1]), "REPORTLINE-",
 		"the report reached the parent model before its next call")
 }
 
@@ -2571,7 +2831,7 @@ func TestWaitInvalidIdKeepsTakenReport(t *testing.T) {
 	child := newChildFixture()
 	st := wireSubagentStackConfigured(t, child, everyAgent,
 		stackLLM(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`)),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`)),
 		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentWaitCap = 1500 * time.Millisecond })
 	hold := st.holdNextOutcome()
@@ -2585,15 +2845,15 @@ func TestWaitInvalidIdKeepsTakenReport(t *testing.T) {
 	// call.
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1,
-		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND finished_ms IS NOT NULL`, executionID)
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = ? AND finished_ms IS NOT NULL`, executionID)
 
 	st.parent.Load(
-		openaiTool("call-2", "wait", `{"execution_ids":["`+executionID+`","no-such-task"]}`),
+		openaiTool("call-2", "task", waitTaskArgs(t, executionID, "no-such-task")),
 		openaiAnswer("done"))
 	hold.open()
 	require.Equal(t, "done", parentAnswer(t, c))
 
-	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
+	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-waitbad")
 	require.Len(t, hosts, 1, "the taken report arrives as a host message after the failed wait")
 	require.Contains(t, hosts[0].Text, "Provider A wins")
@@ -2608,7 +2868,7 @@ func TestStopAnswersReportPendingTaskWithItsStatus(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 		},
 		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	hold := st.holdNextOutcome()
@@ -2622,20 +2882,22 @@ func TestStopAnswersReportPendingTaskWithItsStatus(t *testing.T) {
 	// call: its report waits in the inbox, not yet hand-over-able.
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1,
-		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND finished_ms IS NOT NULL`, executionID)
-	require.Equal(t, "running", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
+		`SELECT COUNT(*) FROM subagent_task_runs WHERE task_id = ? AND finished_ms IS NOT NULL`, executionID)
+	require.Equal(t, "running", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID))
 
 	st.parent.Load(
-		openaiTool("call-2", "stop", stopArgs(executionID)),
+		openaiTool("call-2", "task", stopTaskArgs(t, executionID)),
 		openaiAnswer("done"))
 	hold.open()
 	require.Equal(t, "done", parentAnswer(t, c))
 
 	rows := storedRows(t, st.sqlDB, "agent-stoppending")
-	require.Equal(t, `[{"subagent":"Researcher","execution_id":"`+executionID+`","status":"completed"}]`,
-		outcomeText(t, rows, "stop"))
+	entries := decodeEntries(t, resultText(toolResultForCall(t, rows, "task", "call-2")))
+	require.Len(t, entries, 1)
+	require.Equal(t, backend.TaskStatus{TaskID: executionID, Status: backend.TaskStatusCompleted},
+		decodeStatus(t, string(entries[0])))
 	// The report itself still arrives, as a host message.
-	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
+	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-stoppending")
 	require.Len(t, hosts, 1)
 	require.Contains(t, hosts[0].Text, "Provider A wins")
@@ -2649,7 +2911,7 @@ func TestStopHoldSurvivesSubagentReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			parked(),
 			openaiAnswer("host noted"),
 			openaiAnswer("B ran"),
@@ -2678,7 +2940,7 @@ func TestStopHoldSurvivesSubagentReport(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, "accepted", stateOf(t, st.sqlDB, second), "the host item left the stop hold set")
-	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
+	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE task_id = ?`, executionID))
 
 	// The user's next prompt clears the hold; the held prompt runs.
 	third := newItemID()
@@ -2688,32 +2950,44 @@ func TestStopHoldSurvivesSubagentReport(t *testing.T) {
 }
 
 // TestRenamedSubagentKeepsTheTurnsAdvertisedName: the parent turn's
-// advertisement snapshot names the subagent for that whole turn — its
-// running envelope and host report keep the turn-start name even when
+// advertisement snapshot names the subagent for that whole turn — the
+// started task's running-pill event keeps the turn-start name even when
 // the stored configuration was renamed before the first task call.
 func TestRenamedSubagentKeepsTheTurnsAdvertisedName(t *testing.T) {
 	child := newChildFixture()
 	child.dbName = "Renamed Researcher"
 	st := newSubagentStack(t, child,
 		[]modeldouble.Reply{
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("started it"),
 			openaiAnswer("noted"),
 		},
 		[]modeldouble.Reply{openaiAnswer("child report")})
-	itemID, answer := st.run(t, "agent-rename", "conn-1", "go")
-	require.Equal(t, "started it", answer)
+	c, sc := wsPair(t)
+	itemID := submitStackEntry(t, st.mgr, "agent-rename", "conn-1", sc, "go", &st.entry)
+	var started *wstypes.SubagentTaskStartedEvent
+	for started == nil {
+		ev := readEvent(t, c)
+		if ev.Type != wstypes.EventTypeSubagentTaskStarted {
+			continue
+		}
+		payload := eventPayload[wstypes.SubagentTaskStartedEvent](t, ev)
+		started = &payload
+	}
+	require.Equal(t, "started it", parentAnswer(t, c))
 	require.NotEmpty(t, taskID(t, st, itemID))
+	require.Equal(t, "Researcher", started.SubagentName, "the running task keeps the turn-start name")
+	require.NotContains(t, started.SubagentName, "Renamed Researcher")
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-rename' AND is_host = 1`)
 
 	rows := storedRows(t, st.sqlDB, "agent-rename")
-	envelope := outcomeText(t, rows, "task")
-	require.Contains(t, envelope, `"subagent":"Researcher"`, "the running envelope keeps the turn-start name")
-	require.NotContains(t, envelope, "Renamed Researcher")
+	upd := decodeUpdate(t, outcomeText(t, rows, "task"))
+	require.Equal(t, started.TaskID, upd.TaskID)
+	require.NotContains(t, outcomeText(t, rows, "task"), "Renamed Researcher")
 	hosts := hostRows(t, st.sqlDB, "agent-rename")
 	require.Len(t, hosts, 1)
-	require.Equal(t, "Researcher", hosts[0].Subagent, "the host report keeps the turn-start name")
+	require.Equal(t, backend.TaskEventFinished, hosts[0].Update.Event)
 	require.NotContains(t, hosts[0].Text, "Renamed Researcher")
 	require.Equal(t, int32(1), child.runtimeSourceCalls(), "one setup per parent run")
 }
@@ -2737,7 +3011,7 @@ func TestNewTaskRefusedAfterMembershipDisabled(t *testing.T) {
 	}
 	st = wireSubagentStackConfigured(t, child, refs,
 		stackLLM(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			openaiTool("call-1", "task", `{"action":"run","kind":"subagent","payload":{"subagentname":"Researcher","prompt":"compare providers"}}`),
 			openaiAnswer("continued")),
 		stackLLM(t, parked()), nil)
 	_, answer := st.run(t, "agent-disabled-new", "conn-1", "go")

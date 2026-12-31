@@ -1,17 +1,17 @@
 package backend
 
 // Bounded inspection of a saved subagent task: the read-only half of
-// the parent's subagent surface. The task tool's row carries a call's
-// execution reference and status, and the report arrives as a host
-// message or a wait result; this tool exists for the optional extra
-// look — a recent window of the child's own conversation, its executed
-// tools, per-run status, and the saved report.
+// the parent's task surface, behind the `task` tool's read action. The
+// task tool's result carries a task's id and status, and the report
+// arrives as a host message or a wait result; this read exists for the
+// optional extra look — a recent window of the child's own
+// conversation, its executed tools, run status, and the saved report.
 //
 // The read goes straight to the task's stored rows across every thread
 // on its chain. It never runs the replay projection, so a tool row
 // marked elided is returned as stored rather than replaced by the
 // read_tool_output placeholder: that placeholder belongs to the owner's
-// own model loop, and this tool already reads the child's rows directly.
+// own model loop, and this read already reads the child's rows directly.
 
 import (
 	"context"
@@ -27,12 +27,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/threadpage"
-	"github.com/radch-ai/ava/backend/internal/tooladmission"
 )
 
 const (
@@ -59,8 +57,6 @@ const (
 	inspectTextFloor = 64
 	// maxInspectCursorBytes bounds an opaque cursor before base64 decode.
 	maxInspectCursorBytes = 512
-	// maxInspectExecutionIDBytes bounds execution-id tool input.
-	maxInspectExecutionIDBytes = 256
 )
 
 // ErrInvalidCursor names a cursor this task cannot resolve: malformed,
@@ -78,6 +74,7 @@ type SubagentTaskWindow struct {
 
 // SubagentTaskInspection is one window of a task's saved work.
 type SubagentTaskInspection struct {
+	TaskID  string              `json:"task_id"`
 	Entries []SubagentTaskEntry `json:"entries"`
 	// Cursor names the oldest returned entry; empty when the window
 	// reaches the task's first entry.
@@ -97,22 +94,22 @@ type SubagentTaskInspection struct {
 }
 
 // LiveTask is one child task as the liveness read sees it: a running
-// child turn, or a report not yet delivered. The list shape is the
-// execution id, subagent and running flag; SubagentID is the task's
-// recorded subagent, so the list can be scoped to the calling turn's
-// enabled set like every by-id read, and is never serialized.
+// child turn, or a report not yet delivered. The list shape is the task
+// id, subagent and running flag; SubagentID is the task's recorded
+// subagent, so the list can be scoped to the calling turn's enabled set
+// like every by-id read, and is never serialized.
 type LiveTask struct {
-	ExecutionID string `json:"execution_id"`
-	Subagent    string `json:"subagent"`
-	SubagentID  string `json:"-"`
-	Running     bool   `json:"running"`
+	TaskID     string `json:"task_id"`
+	Subagent   string `json:"subagent"`
+	SubagentID string `json:"-"`
+	Running    bool   `json:"running"`
 }
 
-// TaskLiveness is the in-memory registry half the shared read tool
-// consults: whether a task is live is never read from the database.
+// TaskLiveness is the in-memory registry half the shared read consults:
+// whether a task is live is never read from the database.
 type TaskLiveness interface {
 	LiveTasks(agentID string) []LiveTask
-	TaskState(executionID string) (running, reportPending bool)
+	TaskState(taskID string) (running, reportPending bool)
 }
 
 // SubagentTaskList is the no-id read's answer: the calling agent's live
@@ -123,7 +120,6 @@ type SubagentTaskList struct {
 
 // SubagentTaskEntry is one stored row as the parent may see it.
 type SubagentTaskEntry struct {
-	Run  int64  `json:"run"`
 	Kind string `json:"kind"` // user | assistant | summary | tool | error
 	// Content is the row's text for conversation kinds.
 	Content string `json:"content,omitempty"`
@@ -150,23 +146,23 @@ type SubagentTaskLatest struct {
 }
 
 // GetSubagentTaskOwner resolves a task's subagent under the calling
-// agent's authority alone. The shared read tool has no subagent from
-// the model's call, so it learns the task first and checks the recorded
+// agent's authority alone. The shared read has no subagent from the
+// model's call, so it learns the task first and checks the recorded
 // subagent against the run's enabled set itself. An unknown id and a
 // foreign caller are the same not-found outcome.
-func (s *RunService) GetSubagentTaskOwner(ctx context.Context, executionID, callingAgentID string) (string, error) {
-	return s.taskOwnerOf(ctx, executionID, callingAgentID)
+func (s *RunService) GetSubagentTaskOwner(ctx context.Context, taskID, callingAgentID string) (string, error) {
+	return s.taskOwnerOf(ctx, taskID, callingAgentID)
 }
 
 // InspectSubagentTask reads one owner-scoped window of a task's saved
 // conversation across its whole thread chain. The ownership guard is
-// the same one execution uses: (execution id, calling agent, target
+// the same one task runs use: (task id, calling agent, target
 // subagent); an unknown task and a mismatch are the same not-found
 // outcome. No private row is read before that check. One backward
 // keyset scan over the task's stored rows and tool intents builds every
 // window — the cursorless read and a cursor's read are the same code
 // path — so a long task never loads its whole chain to answer one read.
-func (s *RunService) InspectSubagentTask(ctx context.Context, executionID, callingAgentID, subagentID string,
+func (s *RunService) InspectSubagentTask(ctx context.Context, taskID, callingAgentID, subagentID string,
 	window SubagentTaskWindow) (*SubagentTaskInspection, error) {
 	// The cursor names a row, never a query: validate it before anything is
 	// loaded, so a malformed or foreign cursor costs no read at all.
@@ -174,12 +170,12 @@ func (s *RunService) InspectSubagentTask(ctx context.Context, executionID, calli
 	anchorID := ""
 	if window.Cursor != "" {
 		var err error
-		anchorID, err = decodeInspectCursor(executionID, window.Cursor)
+		anchorID, err = decodeInspectCursor(taskID, window.Cursor)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if _, err := ownedTask(ctx, s.queries, executionID, callingAgentID, subagentID); err != nil {
+	if _, err := ownedTask(ctx, s.queries, taskID, callingAgentID, subagentID); err != nil {
 		return nil, err
 	}
 	if anchorID != "" {
@@ -187,7 +183,7 @@ func (s *RunService) InspectSubagentTask(ctx context.Context, executionID, calli
 		// resolve its current stamp so a moved row keeps the cursor valid.
 		createdAt, err := s.queries.GetTaskInspectAnchor(ctx, db.GetTaskInspectAnchorParams{
 			AnchorID: anchorID,
-			TaskID:   executionID,
+			TaskID:   taskID,
 		})
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrInvalidCursor
@@ -196,23 +192,23 @@ func (s *RunService) InspectSubagentTask(ctx context.Context, executionID, calli
 		}
 		before = inspectAnchor{createdAt: createdAt, id: anchorID}
 	}
-	runs, err := s.queries.ListSubagentTaskRuns(ctx, executionID)
+	runs, err := s.queries.ListSubagentTaskRuns(ctx, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("load subagent task runs: %w", err)
 	}
 	statuses := make(map[int64]string, len(runs))
 	for _, run := range runs {
-		statuses[run.RunNo] = run.State
+		statuses[run.RunID] = run.State
 	}
 	limit, maxChars := inspectBounds(window)
-	page, err := s.scanInspectEntries(ctx, executionID, statuses, before, limit)
+	page, err := s.scanInspectEntries(ctx, taskID, statuses, before, limit)
 	if err != nil {
 		return nil, err
 	}
 	dropped := false
 	start := 0
 	for {
-		out := inspectWindow(page.entries, page.keys, runs, executionID, start, maxChars, page.hasOlder)
+		out := inspectWindow(page.entries, page.keys, runs, taskID, start, maxChars, page.hasOlder)
 		out.Truncated = out.Truncated || dropped
 		encoded, _ := json.Marshal(out)
 		if len(encoded) <= MaxInspectBytes {
@@ -240,8 +236,8 @@ func (s *RunService) InspectSubagentTask(ctx context.Context, executionID, calli
 // cursor is part of the measured result, and the stored rows are never
 // touched.
 func inspectWindow(entries []SubagentTaskEntry, keys []inspectAnchor, runs []db.ListSubagentTaskRunsRow,
-	executionID string, start, maxChars int, hasOlder bool) *SubagentTaskInspection {
-	out := &SubagentTaskInspection{Latest: inspectLatest(runs), Entries: []SubagentTaskEntry{}}
+	taskID string, start, maxChars int, hasOlder bool) *SubagentTaskInspection {
+	out := &SubagentTaskInspection{TaskID: taskID, Latest: inspectLatest(runs), Entries: []SubagentTaskEntry{}}
 	if out.Latest.Report != "" {
 		out.Latest.Report, out.TruncatedReport = truncateInspectText(out.Latest.Report, maxChars)
 	}
@@ -257,7 +253,7 @@ func inspectWindow(entries []SubagentTaskEntry, keys []inspectAnchor, runs []db.
 			}
 		}
 		if start > 0 || hasOlder {
-			out.Cursor = encodeInspectCursor(executionID, keys[start].id)
+			out.Cursor = encodeInspectCursor(taskID, keys[start].id)
 		}
 	}
 	return out
@@ -333,7 +329,7 @@ type inspectOutcome struct {
 // intent row and surfaces at its own position, marked unconfirmed —
 // never as success, never as proof the tool did not run. Nothing beyond
 // the window's neighbourhood is read.
-func (s *RunService) scanInspectEntries(ctx context.Context, executionID string,
+func (s *RunService) scanInspectEntries(ctx context.Context, taskID string,
 	statuses map[int64]string, before inspectAnchor, limit int) (*inspectPage, error) {
 	rowPos, intentPos := before, before
 	var rowBuf []db.ListTaskChainRowsRow
@@ -346,7 +342,7 @@ func (s *RunService) scanInspectEntries(ctx context.Context, executionID string,
 				return db.ListTaskChainRowsRow{}, false, nil
 			}
 			buf, err := s.queries.ListTaskChainRows(ctx, db.ListTaskChainRowsParams{
-				TaskID:          sql.NullString{String: executionID, Valid: true},
+				TaskID:          sql.NullString{String: taskID, Valid: true},
 				BeforeCreatedAt: rowPos.createdAt,
 				BeforeID:        rowPos.id,
 				RowLimit:        inspectScanBatch,
@@ -371,7 +367,7 @@ func (s *RunService) scanInspectEntries(ctx context.Context, executionID string,
 				return db.ListSubagentTaskIntentsRow{}, false, nil
 			}
 			buf, err := s.queries.ListSubagentTaskIntents(ctx, db.ListSubagentTaskIntentsParams{
-				ExecutionID:        executionID,
+				TaskID:             taskID,
 				BeforeStartedMs:    intentPos.createdAt,
 				BeforeInvocationID: intentPos.id,
 				RowLimit:           inspectScanBatch,
@@ -448,8 +444,8 @@ func (s *RunService) scanInspectEntries(ctx context.Context, executionID string,
 			continue
 		}
 		entries = append(entries, SubagentTaskEntry{
-			Run: cur.RunNo, Kind: "tool", ToolName: cur.Name, Args: cur.Args,
-			Status: statuses[cur.RunNo], Unconfirmed: true,
+			Kind: "tool", ToolName: cur.Name, Args: cur.Args,
+			Status: statuses[cur.RunID], Unconfirmed: true,
 		})
 		keys = append(keys, intentKey)
 	}
@@ -471,7 +467,7 @@ func (s *RunService) scanInspectEntries(ctx context.Context, executionID string,
 	for i := range outcomes {
 		outcomes[i].index = len(entries) - 1 - outcomes[i].index
 	}
-	if err := s.resolveInspectCalls(ctx, executionID, entries, outcomes); err != nil {
+	if err := s.resolveInspectCalls(ctx, taskID, entries, outcomes); err != nil {
 		return nil, err
 	}
 	return &inspectPage{entries: entries, keys: keys, hasOlder: hasOlder}, nil
@@ -486,8 +482,8 @@ func (s *RunService) scanInspectEntries(ctx context.Context, executionID string,
 // unconfirmed call from a settled one even when a provider reuses call ids.
 func inspectRowEntry(row db.ListTaskChainRowsRow, statuses map[int64]string,
 	recorded map[string]struct{}) (SubagentTaskEntry, bool, *inspectOutcome, error) {
-	run := inspectRunNo(row.RunID)
-	entry := SubagentTaskEntry{Run: run, Status: statuses[run]}
+	runID, _ := strconv.ParseInt(row.RunID, 10, 64)
+	entry := SubagentTaskEntry{Status: statuses[runID]}
 	if row.Error.Valid {
 		entry.Kind = "error"
 		entry.Content = row.Error.String
@@ -531,7 +527,7 @@ func inspectRowEntry(row db.ListTaskChainRowsRow, statuses map[int64]string,
 // run-scoped lookup the display page uses: declarations accrue in row
 // order, so an outcome pairs with the latest declaration at or before
 // its own position, exactly as replay does.
-func (s *RunService) resolveInspectCalls(ctx context.Context, executionID string,
+func (s *RunService) resolveInspectCalls(ctx context.Context, taskID string,
 	entries []SubagentTaskEntry, outcomes []inspectOutcome) error {
 	if len(outcomes) == 0 {
 		return nil
@@ -552,7 +548,7 @@ func (s *RunService) resolveInspectCalls(ctx context.Context, executionID string
 	}
 	rows, err := s.queries.ListToolResultsForCalls(ctx, db.ListToolResultsForCallsParams{
 		AgentID: sql.NullString{},
-		TaskID:  sql.NullString{String: executionID, Valid: true},
+		TaskID:  sql.NullString{String: taskID, Valid: true},
 		RunIds:  string(runJSON),
 		CallIds: string(callJSON),
 	})
@@ -583,18 +579,6 @@ func (s *RunService) resolveInspectCalls(ctx context.Context, executionID string
 		entries[o.index].Args = call.Arguments
 	}
 	return nil
-}
-
-// inspectRunNo parses the run number from a row's run id. The child
-// sink stamps it as "<execution id>/<run>"; a row that does not parse
-// belongs to no recorded run and reports as run 0.
-func inspectRunNo(runID string) int64 {
-	if i := strings.LastIndexByte(runID, '/'); i >= 0 {
-		if n, err := strconv.ParseInt(runID[i+1:], 10, 64); err == nil {
-			return n
-		}
-	}
-	return 0
 }
 
 // inspectLatest reports the newest run's recorded outcome.
@@ -655,14 +639,14 @@ func truncateInspectText(s string, maxChars int) (string, bool) {
 // joined row can move while it still exists, and validation resolves
 // the id's current placement. The model never computes a cursor; it
 // reuses one this read issued.
-func encodeInspectCursor(executionID, rowID string) string {
-	raw := executionID + "\x00" + rowID
+func encodeInspectCursor(taskID, rowID string) string {
+	raw := taskID + "\x00" + rowID
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
 // decodeInspectCursor reads back one cursor and binds it to its task. A
 // malformed cursor and another task's cursor are the same refusal.
-func decodeInspectCursor(executionID, cursor string) (string, error) {
+func decodeInspectCursor(taskID, cursor string) (string, error) {
 	if cursor == "" || len(cursor) > maxInspectCursorBytes {
 		return "", ErrInvalidCursor
 	}
@@ -671,154 +655,57 @@ func decodeInspectCursor(executionID, cursor string) (string, error) {
 		return "", ErrInvalidCursor
 	}
 	parts := strings.Split(string(raw), "\x00")
-	if len(parts) != 2 || parts[0] != executionID || parts[1] == "" {
+	if len(parts) != 2 || parts[0] != taskID || parts[1] == "" {
 		return "", ErrInvalidCursor
 	}
 	return parts[1], nil
 }
 
-// InspectSource is the durable half the shared read tool reads through:
+// InspectSource is the durable half the shared read consults:
 // *RunService satisfies it.
 type InspectSource interface {
-	GetSubagentTaskOwner(ctx context.Context, executionID, callingAgentID string) (string, error)
-	InspectSubagentTask(ctx context.Context, executionID, callingAgentID, subagentID string,
+	GetSubagentTaskOwner(ctx context.Context, taskID, callingAgentID string) (string, error)
+	InspectSubagentTask(ctx context.Context, taskID, callingAgentID, subagentID string,
 		window SubagentTaskWindow) (*SubagentTaskInspection, error)
 }
 
-// ReadExecutionDescription is read_subagent_execution's static description.
-const ReadExecutionDescription = "Reads a saved subagent task you started: its recent conversation, " +
-	"executed tool calls, per-run status, saved report, and whether it is still running. " +
-	"Pass the execution_id a task call returned, or omit it to list your running tasks and " +
-	"reports not yet delivered. Returns a bounded window; pass the returned cursor to read " +
-	"earlier entries. A tool call with no recorded outcome is marked unconfirmed — whether it " +
-	"executed is unknown, so verify external state before repeating it. Use it to diagnose a " +
-	"failure or assess progress; to continue the task, call task with its execution_id and a " +
-	"new request — you never need to read and re-send its history."
-
-// readExecutionInfo is read_subagent_execution's static description.
-var readExecutionInfo = &schema.ToolInfo{
-	Name: "read_subagent_execution",
-	Desc: ReadExecutionDescription,
-	ParamsOneOf: schema.NewParamsOneOfByParams(map[string]*schema.ParameterInfo{
-		"execution_id": {
-			Type: schema.String,
-			Desc: "The execution id a task call returned.",
-		},
-		"cursor": {
-			Type: schema.String,
-			Desc: "Cursor from a previous read; returns the window just before it.",
-		},
-		"limit": {
-			Type: schema.Integer,
-			Desc: "Maximum entries to return.",
-		},
-		"max_chars": {
-			Type: schema.Integer,
-			Desc: "Maximum characters per message, argument, result, or report.",
-		},
-	}),
-}
-
-// readExecutionTool is one parent run's shared inspection entry. The
-// calling agent and this run's enabled subagents are bound at
-// registration: the backend enforces task ownership, the bound set
-// enforces availability. Nothing of the child's runtime is resolved.
-type readExecutionTool struct {
-	source         InspectSource
-	liveness       TaskLiveness
-	callingAgentID string
-	enabled        map[string]struct{}
-}
-
-// NewReadExecutionTool builds the shared read-only entry. An empty
-// enabled set admits nothing: a run with no subagent has no task this
-// tool could legitimately return.
-func NewReadExecutionTool(source InspectSource, liveness TaskLiveness, callingAgentID string, enabledSubagentIDs []string) tool.InvokableTool {
-	enabled := make(map[string]struct{}, len(enabledSubagentIDs))
-	for _, id := range enabledSubagentIDs {
-		enabled[id] = struct{}{}
-	}
-	return &readExecutionTool{source: source, liveness: liveness, callingAgentID: callingAgentID, enabled: enabled}
-}
-
-// Info answers the static description.
-func (t *readExecutionTool) Info(context.Context) (*schema.ToolInfo, error) {
-	return readExecutionInfo, nil
-}
-
-// decodeReadArguments requires a JSON object before decoding the read
-// tool's arguments: JSON null otherwise becomes an omitted-id list.
-func decodeReadArguments(args string, dst any) error {
-	var raw json.RawMessage
-	if err := json.Unmarshal([]byte(args), &raw); err != nil {
-		return err
-	}
-	if len(raw) == 0 || raw[0] != '{' {
-		return errors.New("expected a JSON object")
-	}
-	return json.Unmarshal(raw, dst)
-}
-
-// InvokableRun answers the model's call. A call without an id lists the
-// calling agent's live tasks and undelivered reports from the registry
-// alone; a call with an id reads the owner-scoped inspection and adds
-// its liveness flags. Every failure is a returned error whose text
-// starts with the tool name — a malformed argument, an unknown or
-// foreign task, a task whose subagent is not enabled in this run, an
-// invalid cursor. A disabled task is answered exactly as an unknown
-// one: the two must not be distinguishable.
-func (t *readExecutionTool) InvokableRun(ctx context.Context, args string, _ ...tool.Option) (string, error) {
-	var call struct {
-		ExecutionID string `json:"execution_id"`
-		Cursor      string `json:"cursor"`
-		Limit       int    `json:"limit"`
-		MaxChars    int    `json:"max_chars"`
-	}
-	if err := decodeReadArguments(args, &call); err != nil {
-		return "", fmt.Errorf("read_subagent_execution: decode arguments: %w", err)
-	}
-	if len(call.ExecutionID) > maxInspectExecutionIDBytes {
-		return "", fmt.Errorf("read_subagent_execution: execution_id exceeds %d bytes", maxInspectExecutionIDBytes)
-	}
-	if len(call.Cursor) > maxInspectCursorBytes {
-		return "", fmt.Errorf("read_subagent_execution: cursor exceeds %d bytes", maxInspectCursorBytes)
-	}
-	if call.ExecutionID == "" {
-		// The list answers only for the subagents enabled in this turn's
-		// registered toolset, like every by-id read.
+// ReadSubagentTask answers one `task` read action. A call without a
+// task id lists the calling agent's live and undelivered-outcome tasks
+// scoped to the run's enabled subagents, from the liveness registry
+// alone; a call with a task id reads the owner-scoped inspection and
+// adds its liveness flags. The task's recorded subagent is checked
+// against the same enabled set: a task whose subagent is not enabled in
+// this run is refused, never read. Nothing is claimed and no event is
+// emitted.
+func ReadSubagentTask(ctx context.Context, source InspectSource, liveness TaskLiveness,
+	callingAgentID string, enabledSubagentIDs []string, taskID string, window SubagentTaskWindow) (any, error) {
+	if taskID == "" {
 		visible := make([]LiveTask, 0)
-		for _, task := range t.liveness.LiveTasks(t.callingAgentID) {
-			if _, ok := t.enabled[task.SubagentID]; ok {
-				visible = append(visible, task)
+		if liveness != nil {
+			for _, task := range liveness.LiveTasks(callingAgentID) {
+				if slices.Contains(enabledSubagentIDs, task.SubagentID) {
+					visible = append(visible, task)
+				}
 			}
 		}
-		encoded, err := json.Marshal(SubagentTaskList{Tasks: visible})
-		if err != nil {
-			return "", fmt.Errorf("read_subagent_execution: encode result: %w", err)
-		}
-		return tooladmission.DeliveredOutcome(string(encoded)), nil
+		return &SubagentTaskList{Tasks: visible}, nil
 	}
-	subagentID, err := t.source.GetSubagentTaskOwner(ctx, call.ExecutionID, t.callingAgentID)
+	if len(window.Cursor) > maxInspectCursorBytes {
+		return nil, fmt.Errorf("subagent task %q: cursor exceeds %d bytes", taskID, maxInspectCursorBytes)
+	}
+	subagentID, err := source.GetSubagentTaskOwner(ctx, taskID, callingAgentID)
 	if err != nil {
-		return "", fmt.Errorf("read_subagent_execution: %w", err)
+		return nil, err
 	}
-	if _, ok := t.enabled[subagentID]; !ok {
-		return "", fmt.Errorf("read_subagent_execution: subagent task %q: %w", call.ExecutionID, ErrUnknownTask)
+	if !slices.Contains(enabledSubagentIDs, subagentID) {
+		return nil, fmt.Errorf("subagent task %q: %w", taskID, ErrSubagentUnavailable)
 	}
-	out, err := t.source.InspectSubagentTask(ctx, call.ExecutionID, t.callingAgentID, subagentID, SubagentTaskWindow{
-		Cursor:   call.Cursor,
-		Limit:    call.Limit,
-		MaxChars: call.MaxChars,
-	})
+	out, err := source.InspectSubagentTask(ctx, taskID, callingAgentID, subagentID, window)
 	if err != nil {
-		return "", fmt.Errorf("read_subagent_execution: %w", err)
+		return nil, err
 	}
-	out.Running, out.ReportPending = t.liveness.TaskState(call.ExecutionID)
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return "", fmt.Errorf("read_subagent_execution: encode result: %w", err)
+	if liveness != nil {
+		out.Running, out.ReportPending = liveness.TaskState(taskID)
 	}
-	// The inspection already bounds itself; this is the last-resort
-	// ceiling every delivered outcome passes through.
-	return tooladmission.DeliveredOutcome(string(encoded)), nil
+	return out, nil
 }

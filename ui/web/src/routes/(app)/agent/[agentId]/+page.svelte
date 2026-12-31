@@ -16,7 +16,7 @@
 	import AgentShell from './AgentShell.svelte'
 	import QueueList from './QueueList.svelte'
 	import StopDrawer from './StopDrawer.svelte'
-	import SubagentsPill from './SubagentsPill.svelte'
+	import TasksPill from './TasksPill.svelte'
 	import TextArea from './TextArea.svelte'
 
 	let { data }: { data: PageData } = $props()
@@ -294,18 +294,17 @@
 	queueRows={conversation.queueLen()}
 >
 	<div class="mx-auto w-full md:max-w-[calc(var(--content-max-width)+2rem)]">
-		{#if conversation.stopDrawerOpen &&
-			conversation.runningSubagents.length > 0}
+		{#if conversation.stopDrawerOpen && conversation.runningTasks.length > 0}
 			<StopDrawer
-				names={conversation.runningSubagents.map((run) => run.subagentName)}
-				onStopThem={() => conversation.stopAllSubagents()}
+				names={conversation.runningTasks.map((task) => task.subagentName)}
+				onStopThem={() => conversation.stopAllTasks()}
 			/>
 		{/if}
-		{#if conversation.runningSubagents.length > 0}
+		{#if conversation.runningTasks.length > 0}
 			<div class="mb-2 flex justify-end">
-				<SubagentsPill
-					runs={conversation.runningSubagents}
-					onStop={(executionId) => conversation.stopSubagent(executionId)}
+				<TasksPill
+					tasks={conversation.runningTasks}
+					onStop={(taskId) => conversation.stopTask(taskId)}
 				/>
 			</div>
 		{/if}

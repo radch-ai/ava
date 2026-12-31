@@ -186,7 +186,7 @@ WHERE placed.id = sqlc.arg(anchor_id);
 WITH RECURSIVE chain(thread_id, depth) AS (
     SELECT a.active_thread_id AS thread_id, 0 AS depth FROM agents a WHERE a.id = sqlc.arg(id)
     UNION ALL
-    SELECT t.thread_id, 0 FROM subagent_tasks t WHERE t.execution_id = sqlc.arg(id)
+    SELECT t.thread_id, 0 FROM subagent_tasks t WHERE t.task_id = sqlc.arg(id)
     UNION ALL
     SELECT t.previous_thread_id AS thread_id, chain.depth + 1 AS depth
     FROM threads t JOIN chain ON t.id = chain.thread_id

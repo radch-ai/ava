@@ -322,36 +322,6 @@ func (m *midLoopCompactor) personaPrefixLen(state *adk.TypedChatModelAgentState[
 	return offset
 }
 
-// forgetOlderJoined drops a saved joined request from the fixed older
-// prefix when the inbox moves its stale replayed copy to the live tail:
-// the compaction boundary must follow the reordered state so the cut
-// keeps the current request and does not summarize the moved row.
-func (m *midLoopCompactor) forgetOlderJoined(invocationID string) {
-	if m == nil || invocationID == "" || len(m.olderMessages) == 0 {
-		return
-	}
-	kept := make([]*schema.AgenticMessage, 0, len(m.olderMessages))
-	removed := 0
-	for _, msg := range m.olderMessages {
-		if msg != nil && msg.Role == schema.AgenticRoleTypeUser {
-			if id, ok := msg.Extra[backend.ExtraParentInvocation].(string); ok && id == invocationID {
-				removed++
-				continue
-			}
-		}
-		kept = append(kept, msg)
-	}
-	if removed == 0 {
-		return
-	}
-	m.olderMessages = kept
-	m.olderPrefixCount -= removed
-	if m.olderPrefixCount < 0 {
-		m.olderPrefixCount = 0
-	}
-	m.olderIsSummaryOnly = len(kept) == 1 && summarySeed(kept[0])
-}
-
 // wireMessages strips the leading system instruction frames when
 // estimateWireTokens receives that same instruction separately; state
 // carries the persona frame, so counting it in both places double-counts

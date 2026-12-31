@@ -1981,7 +1981,7 @@ func TestSyncReplayFailureAnswersAndCloses(t *testing.T) {
 }
 
 // TestStopSubagentTaskFrameKeepsTheSocketOpen: a synchronized socket's
-// stop_subagent_task frame for an unknown execution id — or a malformed
+// stop_subagent_task frame for an unknown task id — or a malformed
 // payload — is answered by nothing and closes nothing; the socket goes
 // on serving its own frames.
 func TestStopSubagentTaskFrameKeepsTheSocketOpen(t *testing.T) {
@@ -1992,11 +1992,11 @@ func TestStopSubagentTaskFrameKeepsTheSocketOpen(t *testing.T) {
 
 	writeFrame(t, conn, map[string]any{
 		"type": "stop_subagent_task", "agent_id": "_superagent",
-		"data": map[string]any{"execution_id": "nope"},
+		"data": map[string]any{"task_id": "nope"},
 	})
 	writeFrame(t, conn, map[string]any{
 		"type": "stop_subagent_task", "agent_id": "_superagent",
-		"data": map[string]any{"execution_id": 7},
+		"data": map[string]any{"task_id": 7},
 	})
 
 	itemID := sendPrompt(t, conn, "_superagent", "r1", "hello", nil)

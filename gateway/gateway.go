@@ -619,7 +619,7 @@ func handleWS(interval time.Duration, logger zerolog.Logger, mgr *agent.UserAgen
 					logger.Warn().Err(err).Msg("malformed stop_subagent_task message")
 					continue
 				}
-				mgr.StopSubagentTask(env.AgentID, msg.ExecutionID)
+				mgr.StopSubagentTask(env.AgentID, msg.TaskID)
 			default:
 				logger.Debug().Str("type", string(env.Type)).Msg("unknown message type")
 			}

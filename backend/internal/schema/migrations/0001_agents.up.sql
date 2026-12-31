@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS subagents (
 CREATE TABLE IF NOT EXISTS threads (
     id                  TEXT NOT NULL,
     agent_id            TEXT REFERENCES agents(id) ON DELETE CASCADE,
-    task_id             TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+    task_id             TEXT REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
     created_at          BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)),
     previous_thread_id  TEXT,
@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS threads (
 -- threads.task_id references the header, and SQLite refuses DML on a
 -- child table while an FK parent is missing (the superagent seed in
 -- 0006 inserts threads).
---   - execution_id is the stable parent-visible reference; thread_id
+--   - task_id is the stable parent-visible reference; thread_id
 --     names the task's current thread (deferred, like the agent
 --     pointer: header and first thread land in one transaction)
 --   - parent_item_id / parent_invocation_id are plain references on
@@ -124,26 +124,27 @@ CREATE TABLE IF NOT EXISTS threads (
 --     Both parents are defined here so the full FK graph exists
 --     during earlier seeds and the populated down stack.
 CREATE TABLE IF NOT EXISTS subagent_tasks (
-    execution_id         TEXT NOT NULL PRIMARY KEY,
+    task_id              TEXT NOT NULL PRIMARY KEY,
     parent_agent_id      TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     parent_item_id       TEXT NOT NULL,
     parent_invocation_id TEXT NOT NULL,
     subagent_id          TEXT NOT NULL REFERENCES subagents(id) ON DELETE CASCADE,
     thread_id            TEXT NOT NULL,
     created_ms           INTEGER NOT NULL,
-    FOREIGN KEY (execution_id, thread_id) REFERENCES threads(task_id, id)
+    FOREIGN KEY (task_id, thread_id) REFERENCES threads(task_id, id)
         DEFERRABLE INITIALLY DEFERRED
 );
 
 CREATE INDEX IF NOT EXISTS idx_subagent_tasks_subagent
     ON subagent_tasks (subagent_id);
 
--- One child turn on a task: the request the parent supplied, the
+-- One child run on a task: the request the parent supplied, the
 -- parent call that asked for it, and, once the child has finished, the
--- final report it wrote.
+-- final report it wrote. run_id is database-assigned and increases
+-- across tasks; it orders runs within a task and is never exposed.
 CREATE TABLE IF NOT EXISTS subagent_task_runs (
-    execution_id  TEXT NOT NULL REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
-    run_no        INTEGER NOT NULL CHECK (run_no > 0),
+    run_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id       TEXT NOT NULL REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
     state         TEXT NOT NULL CHECK (state IN
                    ('running', 'completed', 'failed', 'stopped', 'interrupted')),
     request       TEXT NOT NULL,
@@ -155,34 +156,45 @@ CREATE TABLE IF NOT EXISTS subagent_task_runs (
     final_report  TEXT,
     started_ms    INTEGER NOT NULL,
     finished_ms   INTEGER,
-    reason        TEXT,
-    PRIMARY KEY (execution_id, run_no)
+    reason        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagent_task_runs_task
+    ON subagent_task_runs (task_id, run_id);
+
+-- Accepted follow-up prompts awaiting the child's next model request:
+-- keyed by task, in acceptance order. A pending prompt is not a
+-- transcript row until the child drains it.
+CREATE TABLE IF NOT EXISTS subagent_task_inbox (
+    task_id              TEXT NOT NULL REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
+    position             INTEGER NOT NULL CHECK (position >= 0),
+    request              TEXT NOT NULL,
+    parent_item_id       TEXT NOT NULL,
+    parent_invocation_id TEXT NOT NULL,
+    accepted_ms          INTEGER NOT NULL,
+    PRIMARY KEY (task_id, position)
 );
 
 -- Tool-call bookkeeping: the intent row precedes dispatch, the
 -- outcome precedes the next model request. 'finished' with no
 -- recorded result is an outcome nobody observed.
 CREATE TABLE IF NOT EXISTS subagent_task_tool_invocations (
-    execution_id  TEXT NOT NULL,
-    run_no        INTEGER NOT NULL,
+    run_id        INTEGER NOT NULL,
     invocation_id TEXT NOT NULL,
     call_id       TEXT NOT NULL,
     name          TEXT NOT NULL,
     args          TEXT NOT NULL,
     state         TEXT NOT NULL CHECK (state IN ('open', 'finished')),
     started_ms    INTEGER NOT NULL,
-    PRIMARY KEY (execution_id, invocation_id),
-    FOREIGN KEY (execution_id, run_no)
-        REFERENCES subagent_task_runs(execution_id, run_no) ON DELETE CASCADE
+    PRIMARY KEY (run_id, invocation_id),
+    FOREIGN KEY (run_id)
+        REFERENCES subagent_task_runs(run_id) ON DELETE CASCADE
 );
-
-CREATE INDEX IF NOT EXISTS idx_subagent_task_tool_invocations_run
-    ON subagent_task_tool_invocations (execution_id, run_no);
 
 -- The inspection scan's intent stream: ListSubagentTaskIntents' exact
 -- predicate and keyset order.
 CREATE INDEX IF NOT EXISTS idx_subagent_task_tool_invocations_scan
-    ON subagent_task_tool_invocations (execution_id, started_ms, invocation_id);
+    ON subagent_task_tool_invocations (run_id, started_ms, invocation_id);
 
 -- User-installed MCP servers: the parent entity of kind='mcp' catalog
 -- rows. Ids are UUIDs minted at creation and never change while the

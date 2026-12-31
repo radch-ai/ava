@@ -1398,6 +1398,35 @@ func TestEscapedCredentialArgumentDenied(t *testing.T) {
 	}
 }
 
+func TestBoundTextToRespectsBudget(t *testing.T) {
+	marker := "…[truncated by output limit]"
+	input := strings.Repeat("abcé", 100)
+	for _, max := range []int{len(marker) + 10, len(marker), 5, 0} {
+		got := tooladmission.BoundTextTo(input, max)
+		if len(got) > max {
+			t.Fatalf("BoundTextTo max=%d len=%d, want <= max", max, len(got))
+		}
+		switch {
+		case max <= 0:
+			if got != "" {
+				t.Fatalf("BoundTextTo max=%d = %q, want empty", max, got)
+			}
+		case max <= len(marker):
+			if got != marker[:max] {
+				t.Fatalf("BoundTextTo max=%d = %q, want marker prefix %q", max, got, marker[:max])
+			}
+		default:
+			if !strings.HasSuffix(got, marker) {
+				t.Fatalf("BoundTextTo max=%d = %q, want truncation marker suffix", max, got)
+			}
+		}
+	}
+	short := "short"
+	if got := tooladmission.BoundTextTo(short, len(marker)+10); got != short {
+		t.Fatalf("BoundTextTo short = %q, want unchanged", got)
+	}
+}
+
 // The delivered-output boundary: exactly MaxDeliveredBytes passes through
 // untouched — the truncation marker is reserved for anything past it.
 func TestOutcomeExactLimitPasses(t *testing.T) {

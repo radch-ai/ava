@@ -15,7 +15,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_messages_task_row
 -- and a reference can only name a row and a thread of that owner.
 CREATE TABLE thread_context_refs (
   agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
-  task_id TEXT REFERENCES subagent_tasks(execution_id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES subagent_tasks(task_id) ON DELETE CASCADE,
   thread_id TEXT NOT NULL,
   position INTEGER NOT NULL CHECK (position >= 0),
   message_id TEXT NOT NULL,

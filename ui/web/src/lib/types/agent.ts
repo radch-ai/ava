@@ -42,7 +42,6 @@ export type {
 	ThreadMessage,
 	ThreadPage,
 	ThreadRole,
-	ThreadSubagentResult,
 	ThreadTool
 } from '#lib/types/gen/apitypes.gen'
 
@@ -58,7 +57,6 @@ import type {
 	ModelEntry,
 	SoulConfig,
 	SubagentEditableFields,
-	ThreadSubagentResult,
 	ThreadTool
 } from '#lib/types/gen/apitypes.gen'
 
@@ -81,20 +79,18 @@ export interface ThreadItem {
 	/** Marks a compaction successor's seeded summary row: rendered
 	 * collapsed behind its boundary, never as prose. */
 	isSummary?: boolean
-	/** Host-written rows: a subagent result message, rendered as a
-	 * card, never as a user bubble. */
+	/** Host-written rows: an Ava task update, rendered as a task row,
+	 * never as a user bubble. */
 	isHost?: boolean
-	/** Host rows only: the child task the report row names. */
-	subagentResult?: ThreadSubagentResult
 }
 
 /**
- * One running subagent task as the pill and the Stop drawer render it,
- * mapped from the gateway's subagent_task_started event.
+ * One running task as the pill and the Stop drawer render it, mapped
+ * from the gateway's subagent_task_started event.
  */
-export interface RunningSubagent {
-	executionId: string
-	subagentId: string
+export interface RunningTask {
+	taskId: string
+	kind: string
 	subagentName: string
 	initialPrompt: string
 	model: string

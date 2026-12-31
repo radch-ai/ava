@@ -63,5 +63,11 @@ func DeliveredOutcome(s string) string { return tooladmission.DeliveredOutcome(s
 // truncation marker. Free text is cut, never replaced by a structured
 // denial — a child's report is an answer, not a protocol payload.
 func BoundHandoffText(content string) string {
-	return tooladmission.BoundText(content)
+	return BoundHandoffTextTo(content, MaxDeliveredBytes)
+}
+
+// BoundHandoffTextTo bounds free text to an explicit byte budget with
+// the same UTF-8-safe cut and truncation marker.
+func BoundHandoffTextTo(content string, maxBytes int) string {
+	return tooladmission.BoundTextTo(content, maxBytes)
 }
