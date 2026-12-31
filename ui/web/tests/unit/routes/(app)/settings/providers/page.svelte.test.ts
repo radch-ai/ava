@@ -153,9 +153,7 @@ describe('Providers & Models page', () => {
 		await page.getByRole('button', { name: 'Add provider' }).click()
 		// Defaults to the Responses protocol.
 		const protocol = page.getByLabelText('Protocol')
-		await expect
-			.element(protocol)
-			.toHaveTextContent('OpenAI Responses')
+		await expect.element(protocol).toHaveTextContent('OpenAI Responses')
 		await protocol.click()
 		await page
 			.getByRole('option', { name: 'Anthropic-compatible (Messages)' })
@@ -180,9 +178,7 @@ describe('Providers & Models page', () => {
 
 		await page.getByRole('button', { name: 'Edit' }).click()
 		const protocol = page.getByLabelText('Protocol')
-		await expect
-			.element(protocol)
-			.toHaveTextContent('OpenAI Responses')
+		await expect.element(protocol).toHaveTextContent('OpenAI Responses')
 		await protocol.click()
 		await page
 			.getByRole('option', { name: 'Anthropic-compatible (Messages)' })
