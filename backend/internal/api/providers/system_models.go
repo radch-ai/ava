@@ -95,7 +95,8 @@ type cappedBody struct {
 
 // resolvedModels returns the live model list, cached for a short
 // window so selector, expand, and save-time probes don't re-hit the
-// provider; a failed fetch is cached briefly too, so an unreachable
+// provider; a failed fetch is cached briefly too — unless the caller
+// canceled it, which is not the endpoint's failure — so an unreachable
 // endpoint cannot stall every resolution with a full-length timeout.
 // The cache key carries the protocol (the same URL means different
 // routes), the base URL, and a digest of the provider key — never the
@@ -122,9 +123,13 @@ func resolvedModels(ctx context.Context, baseURL, apiKey string, protocol apityp
 
 	models, err := listModels(ctx, baseURL, apiKey, protocol)
 	if err != nil {
-		modelCacheMu.Lock()
-		modelCache[key] = modelCacheEntry{err: err, fetched: time.Now()}
-		modelCacheMu.Unlock()
+		// Caching a caller's cancellation would blank the provider's
+		// models for every reader for the failure window.
+		if ctx.Err() == nil {
+			modelCacheMu.Lock()
+			modelCache[key] = modelCacheEntry{err: err, fetched: time.Now()}
+			modelCacheMu.Unlock()
+		}
 		return nil, err
 	}
 	modelCacheMu.Lock()

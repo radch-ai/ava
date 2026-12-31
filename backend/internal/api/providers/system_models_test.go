@@ -6,6 +6,7 @@ package providers
 // provider speaks the OpenAI /models shape.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -293,6 +294,45 @@ func TestSystemModelsCachesFetchFailures(t *testing.T) {
 	}
 	if got := hits.Load(); got != attempts {
 		t.Fatalf("endpoint hits = %d after a cached failure, want %d — no new traffic", got, attempts)
+	}
+}
+
+// A listing its caller canceled — a browser that navigated away
+// mid-refresh — must not blank the provider's models for other readers.
+func TestSystemModelsCanceledFetchIsNotCached(t *testing.T) {
+	var hits atomic.Int32
+	arrived := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(arrived)
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"m-1"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	canceled := make(chan error, 1)
+	go func() {
+		_, err := resolvedModels(ctx, srv.URL, "", apitypes.ProviderProtocolOpenAIResponses)
+		canceled <- err
+	}()
+	<-arrived
+	cancel()
+	if err := <-canceled; err == nil {
+		t.Fatalf("canceled fetch = nil error, want failure")
+	}
+	models, err := resolvedModels(t.Context(), srv.URL, "", apitypes.ProviderProtocolOpenAIResponses)
+	if err != nil {
+		t.Fatalf("fetch after a canceled one = %v, want the live listing — a canceled caller is not the endpoint's failure", err)
+	}
+	if got := modelIDs(models); len(got) != 1 || got[0] != "m-1" {
+		t.Fatalf("models after a canceled fetch = %v, want [m-1]", got)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("endpoint hits = %d, want 2 — the canceled failure must not be served from the cache", got)
 	}
 }
 
