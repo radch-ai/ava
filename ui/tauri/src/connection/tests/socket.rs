@@ -64,10 +64,10 @@ fn logout() -> ApiRequest {
 fn event_channel() -> (Channel<SocketEvent>, UnboundedReceiver<SocketEvent>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let channel = Channel::new(move |body| {
-        if let InvokeResponseBody::Json(json) = body {
-            if let Ok(event) = serde_json::from_str::<SocketEvent>(&json) {
-                let _ = tx.send(event);
-            }
+        if let InvokeResponseBody::Json(json) = body
+            && let Ok(event) = serde_json::from_str::<SocketEvent>(&json)
+        {
+            let _ = tx.send(event);
         }
         Ok(())
     });

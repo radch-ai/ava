@@ -27,10 +27,11 @@ pub fn run() {
             connection::socket::socket_close
         ])
         .on_page_load(|webview, payload| {
-            if webview.label() == "main" && payload.event() == PageLoadEvent::Started {
-                if let Some(connection) = webview.try_state::<Arc<connection::Connection>>() {
-                    connection.close_sockets();
-                }
+            if webview.label() == "main"
+                && payload.event() == PageLoadEvent::Started
+                && let Some(connection) = webview.try_state::<Arc<connection::Connection>>()
+            {
+                connection.close_sockets();
             }
         })
         .run(tauri::generate_context!())
