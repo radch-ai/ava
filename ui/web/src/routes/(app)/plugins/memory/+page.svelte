@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { CheckCircle2, CircleAlert, Trash2 } from '@lucide/svelte'
+	import { untrack } from 'svelte'
 	import ModelSelector from '#components/ModelSelector.svelte'
 	import * as AlertDialog from '#components/ui/alert-dialog'
 	import { Button } from '#components/ui/button'
@@ -14,7 +15,6 @@
 		testMemoryConnection
 	} from '#lib/services/memory'
 	import type {
-		MemoryConfig,
 		MemoryMode,
 		MemoryTestResult,
 		MemoryUpdateCheckResponse,
@@ -22,22 +22,31 @@
 		PutMemoryRequest
 	} from '#lib/types/memory'
 	import { errorMessage } from '#lib/utils/errors'
+	import { invalidate } from '$app/navigation'
 	import type { PageData } from './$types'
 
 	let { data }: { data: PageData } = $props()
 
-	// The draft is local state; only Save persists it. The saved
-	// snapshot drives the update section — unsaved edits never change
-	// what those actions target.
-	let saved = $state<MemoryConfig | null>(data.config)
-	let mode = $state<MemoryMode>(data.config?.mode ?? 'off')
-	let baseUrl = $state(data.config?.baseUrl ?? '')
-	// Blank key keeps the stored one — the server never echoes keys,
-	// only apiKeySet.
-	let apiKey = $state('')
-	let runtimePath = $state(data.config?.runtimePath || data.defaultRuntimePath)
-	let installIfMissing = $state(data.config?.installIfMissing ?? false)
-	let model = $state<ModelSelection>(data.config?.model ?? null)
+	// The draft is local state seeded once from the server snapshot; only
+	// Save persists it. It resets only where this page re-fetches
+	// 'memory:config', never when an ancestor load re-runs.
+	let mode = $state<MemoryMode>(untrack(() => data.config?.mode ?? 'off'))
+	let external = $state<{ baseUrl: string; apiKey: string }>(
+		untrack(() => ({ baseUrl: data.config?.baseUrl ?? '', apiKey: '' }))
+	)
+	let local = $state<{
+		runtimePath: string
+		installIfMissing: boolean
+		model: ModelSelection
+	}>(
+		untrack(() => ({
+			runtimePath: data.config?.runtimePath || data.defaultRuntimePath,
+			installIfMissing: data.config?.installIfMissing ?? false,
+			model: data.config?.model ?? null
+		}))
+	)
+	// Survives the refetch that follows a save; cleared by the next edit.
+	let justSaved = $state(false)
 
 	let actionError = $state<string | null>(null)
 	let testResult = $state<MemoryTestResult | null>(null)
@@ -75,33 +84,28 @@
 	]
 
 	function draft(): PutMemoryRequest {
-		const external = mode === 'external'
-		const local = mode === 'local'
+		const externalOn = mode === 'external'
+		const localOn = mode === 'local'
 		return {
 			mode,
-			baseUrl: external ? baseUrl.trim() : '',
-			apiKey: external ? apiKey : '',
-			runtimePath: local ? runtimePath.trim() : '',
-			installIfMissing: local ? installIfMissing : false,
-			model: local && model ? model : undefined
+			baseUrl: externalOn ? external.baseUrl.trim() : '',
+			apiKey: externalOn ? external.apiKey : '',
+			runtimePath: localOn ? local.runtimePath.trim() : '',
+			installIfMissing: localOn ? local.installIfMissing : false,
+			model: localOn && local.model ? local.model : undefined
 		}
 	}
 
-	// A save re-applies the server's snapshot to the draft: the API key
-	// input clears (stored), and the saved-state sections re-derive.
-	function applySaved(next: {
-		config: MemoryConfig
-		defaultRuntimePath: string
-	}): void {
-		saved = next.config
-		mode = next.config.mode
-		baseUrl = next.config.baseUrl ?? ''
-		apiKey = ''
-		runtimePath = next.config.runtimePath || next.defaultRuntimePath
-		installIfMissing = next.config.installIfMissing
-		model = next.config.model ?? null
-		updateCheck = null
-		updateResult = null
+	// After a re-fetch the form shows the server's snapshot: the API key
+	// input clears and the saved-state sections read `data` directly.
+	function resetDraft(): void {
+		mode = data.config?.mode ?? 'off'
+		external = { baseUrl: data.config?.baseUrl ?? '', apiKey: '' }
+		local = {
+			runtimePath: data.config?.runtimePath || data.defaultRuntimePath,
+			installIfMissing: data.config?.installIfMissing ?? false,
+			model: data.config?.model ?? null
+		}
 	}
 
 	async function test(): Promise<boolean> {
@@ -127,7 +131,14 @@
 			// PUT re-tests enabled modes server-side, so there is no
 			// browser preflight to duplicate. Off saves without one.
 			testResult = null
-			applySaved(await saveMemory(draft()))
+			await saveMemory(draft())
+			// The PUT response is not used: the load is the one source of
+			// truth for saved state.
+			await invalidate('memory:config')
+			resetDraft()
+			updateCheck = null
+			updateResult = null
+			justSaved = true
 		} catch (e) {
 			actionError = errorMessage(e, 'Failed to save memory configuration')
 		} finally {
@@ -171,7 +182,7 @@
 		actionError = null
 		try {
 			await deleteMemoryApiKey()
-			if (saved) saved = { ...saved, apiKeySet: false }
+			await invalidate('memory:config')
 		} catch (e) {
 			actionError = errorMessage(e, 'Failed to remove the stored API key')
 		} finally {
@@ -183,7 +194,9 @@
 	}
 
 	const updateOwned = $derived(
-		saved !== null && saved.mode === 'local' && saved.avaProvisioned
+		data.config !== null &&
+			data.config.mode === 'local' &&
+			data.config.avaProvisioned
 	)
 
 	// One management action at a time. Server-side serialization still
@@ -221,6 +234,9 @@
 				{actionError}
 			</p>
 		{/if}
+		{#if justSaved}
+			<p class="text-muted-foreground text-sm">Saved.</p>
+		{/if}
 
 		<section class="space-y-3">
 			<h2 class="text-sm font-medium">Deployment</h2>
@@ -244,7 +260,10 @@
 								value={option.value}
 								bind:group={mode}
 								disabled={option.value === 'local' && localUnsupported}
-								onchange={() => (testResult = null)}
+								onchange={() => {
+									testResult = null
+									justSaved = false
+								}}
 							>
 							{option.label}
 						</span>
@@ -261,14 +280,17 @@
 						<Label for="memory-base-url">Base URL</Label>
 						<Input
 							id="memory-base-url"
-							bind:value={baseUrl}
+							bind:value={external.baseUrl}
 							placeholder="https://hindsight.example.com"
-							oninput={() => (testResult = null)}
+							oninput={() => {
+								testResult = null
+								justSaved = false
+							}}
 						/>
 					</div>
 					<div class="flex items-center justify-between">
 						<Label for="memory-api-key">API key</Label>
-						{#if saved?.apiKeySet}
+						{#if data.config?.apiKeySet}
 							<Button
 								variant="ghost"
 								size="icon"
@@ -285,9 +307,12 @@
 						<Input
 							id="memory-api-key"
 							type="password"
-							bind:value={apiKey}
-							oninput={() => (testResult = null)}
-							placeholder={saved?.apiKeySet
+							bind:value={external.apiKey}
+							oninput={() => {
+								testResult = null
+								justSaved = false
+							}}
+							placeholder={data.config?.apiKeySet
 								? 'Stored — leave blank to keep'
 								: 'Paste API key (optional)'}
 						/>
@@ -300,9 +325,12 @@
 							<Label for="memory-runtime-path">Runtime path</Label>
 							<Input
 								id="memory-runtime-path"
-								bind:value={runtimePath}
+								bind:value={local.runtimePath}
 								placeholder={data.defaultRuntimePath}
-								oninput={() => (testResult = null)}
+								oninput={() => {
+									testResult = null
+									justSaved = false
+								}}
 							/>
 							<p class="text-muted-foreground text-xs">
 								Prefilled to ava's data directory. Point it at an existing
@@ -310,7 +338,7 @@
 							</p>
 						</div>
 						<label class="flex items-start gap-2 text-xs">
-							<input type="checkbox" bind:checked={installIfMissing}>
+							<input type="checkbox" bind:checked={local.installIfMissing}>
 							<span>
 								Install if missing — ava may provision the runtime at that path
 								when testing or saving. Ava never installs over an unrelated
@@ -322,8 +350,11 @@
 						<Label for="memory-model">Memory model</Label>
 						<div id="memory-model">
 							<ModelSelector
-								bind:value={model}
-								onChange={() => (testResult = null)}
+								bind:value={local.model}
+								onChange={() => {
+									testResult = null
+									justSaved = false
+								}}
 							/>
 						</div>
 						<p class="text-muted-foreground text-xs">

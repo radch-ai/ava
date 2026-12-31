@@ -6,7 +6,6 @@ import type { MemoryConfig, MemoryUpdateResponse } from '#lib/types/memory'
 import MemoryPage from '#routes/plugins/memory/+page.svelte'
 
 vi.mock('#lib/services/memory', () => ({
-	getMemory: vi.fn(),
 	saveMemory: vi.fn(),
 	testMemoryConnection: vi.fn(),
 	checkMemoryUpdates: vi.fn(),
@@ -20,14 +19,20 @@ vi.mock('#lib/services/providers', () => ({
 	getModels: vi.fn(async () => ({ groups: [] }))
 }))
 
+// The page re-fetches `memory:config` after a save or key removal; the
+// reload itself is simulated by rerendering with the response data.
+vi.mock('$app/navigation', () => ({
+	invalidate: vi.fn()
+}))
+
 import {
 	applyMemoryUpdate,
 	checkMemoryUpdates,
 	deleteMemoryApiKey,
-	getMemory,
 	saveMemory,
 	testMemoryConnection
 } from '#lib/services/memory'
+import { invalidate } from '$app/navigation'
 
 interface TestPageData {
 	config: MemoryConfig | null
@@ -86,7 +91,7 @@ function snapshotOf(config: MemoryConfig) {
 describe('memory page', () => {
 	beforeEach(() => {
 		vi.clearAllMocks()
-		vi.mocked(getMemory).mockResolvedValue(snapshotOf(OFF))
+		vi.mocked(invalidate).mockResolvedValue(undefined)
 		vi.mocked(testMemoryConnection).mockResolvedValue({
 			ok: true,
 			message: 'Connected.'
@@ -191,6 +196,9 @@ describe('memory page', () => {
 		await page.getByRole('button', { name: 'Save' }).click()
 
 		await vi.waitFor(() => expect(saveMemory).toHaveBeenCalled())
+		await vi.waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('memory:config')
+		)
 		expect(testMemoryConnection).not.toHaveBeenCalled()
 		expect(vi.mocked(saveMemory).mock.calls[0][0]).toMatchObject({
 			mode: 'external',
@@ -210,6 +218,7 @@ describe('memory page', () => {
 			.element(page.getByText('Hindsight rejected the API key'))
 			.toBeVisible()
 		expect(testMemoryConnection).not.toHaveBeenCalled()
+		expect(invalidate).not.toHaveBeenCalled()
 	})
 
 	it('saves Off without a connection test', async () => {
@@ -401,9 +410,15 @@ describe('memory page', () => {
 			releaseUrl:
 				'https://github.com/vectorize-io/hindsight/releases/tag/v0.4.13'
 		})
-		vi.mocked(saveMemory).mockResolvedValue(snapshotOf(LOCAL_PROVISIONED))
-		render(TestMemoryPage, {
+		const view = render(TestMemoryPage, {
 			data: createData({ config: LOCAL_PROVISIONED })
+		})
+		vi.mocked(invalidate).mockImplementation(async () => {
+			await view.rerender({
+				data: createData({
+					config: { ...LOCAL_PROVISIONED, runtimePath: '/srv/other' }
+				})
+			})
 		})
 
 		await page.getByRole('button', { name: 'Check for updates' }).click()
@@ -411,8 +426,9 @@ describe('memory page', () => {
 			.element(page.getByRole('link', { name: 'Release notes' }))
 			.toBeVisible()
 
+		await page.getByLabelText('Runtime path').fill('/srv/other')
 		await page.getByRole('button', { name: 'Save' }).click()
-		await vi.waitFor(() => expect(saveMemory).toHaveBeenCalled())
+		await vi.waitFor(() => expect(invalidate).toHaveBeenCalled())
 		await expect
 			.element(page.getByRole('link', { name: 'Release notes' }))
 			.not.toBeInTheDocument()
@@ -435,7 +451,14 @@ describe('memory page', () => {
 
 	it('removes the stored key immediately after confirmation', async () => {
 		vi.mocked(deleteMemoryApiKey).mockResolvedValue(undefined)
-		render(TestMemoryPage, { data: createData({ config: EXTERNAL }) })
+		const view = render(TestMemoryPage, {
+			data: createData({ config: EXTERNAL })
+		})
+		vi.mocked(invalidate).mockImplementation(async () => {
+			await view.rerender({
+				data: createData({ config: { ...EXTERNAL, apiKeySet: false } })
+			})
+		})
 		await page.getByLabelText('Base URL').fill('https://draft.example.com')
 
 		await page.getByRole('button', { name: 'Remove stored API key' }).click()
@@ -445,6 +468,9 @@ describe('memory page', () => {
 		await page.getByRole('button', { name: 'Remove key' }).click()
 
 		await vi.waitFor(() => expect(deleteMemoryApiKey).toHaveBeenCalledTimes(1))
+		await vi.waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('memory:config')
+		)
 		// The dialog never outlives its action.
 		await expect
 			.element(page.getByText(/takes effect immediately/))
@@ -473,6 +499,7 @@ describe('memory page', () => {
 		await expect
 			.element(page.getByLabelText('API key', { exact: true }))
 			.toHaveAttribute('placeholder', 'Stored — leave blank to keep')
+		expect(invalidate).not.toHaveBeenCalled()
 	})
 
 	it('canceling key removal makes no request', async () => {
@@ -485,5 +512,104 @@ describe('memory page', () => {
 			.element(page.getByText(/takes effect immediately/))
 			.not.toBeInTheDocument()
 		expect(deleteMemoryApiKey).not.toHaveBeenCalled()
+	})
+
+	it('seeds the draft from the load snapshot', async () => {
+		render(TestMemoryPage, { data: createData({ config: EXTERNAL }) })
+		await expect
+			.element(page.getByRole('radio', { name: 'External HTTP' }))
+			.toBeChecked()
+		await expect
+			.element(page.getByLabelText('Base URL'))
+			.toHaveValue('https://hindsight.example.com')
+
+		cleanup()
+		render(TestMemoryPage, { data: createData({ config: LOCAL_PROVISIONED }) })
+		await expect
+			.element(page.getByRole('radio', { name: 'Local runtime' }))
+			.toBeChecked()
+		await expect
+			.element(page.getByLabelText('Runtime path'))
+			.toHaveValue('/var/lib/ava/hindsight')
+		await expect.element(page.getByRole('checkbox')).toBeChecked()
+	})
+
+	it('resets the draft from the refetched snapshot after a save', async () => {
+		const view = render(TestMemoryPage, {
+			data: createData({ config: EXTERNAL })
+		})
+		vi.mocked(invalidate).mockImplementation(async () => {
+			await view.rerender({
+				data: createData({
+					config: { ...EXTERNAL, baseUrl: 'https://saved.example.com' }
+				})
+			})
+		})
+		await page.getByLabelText('Base URL').fill('https://draft.example.com ')
+		await page.getByLabelText('API key', { exact: true }).fill('secret')
+		await page.getByRole('button', { name: 'Save' }).click()
+
+		await vi.waitFor(() =>
+			expect(invalidate).toHaveBeenCalledWith('memory:config')
+		)
+		await expect
+			.element(page.getByLabelText('Base URL'))
+			.toHaveValue('https://saved.example.com')
+		await expect
+			.element(page.getByLabelText('API key', { exact: true }))
+			.toHaveValue('')
+		await expect.element(page.getByText('Saved.')).toBeVisible()
+	})
+
+	it('clears the saved banner on the next draft edit', async () => {
+		const view = render(TestMemoryPage, {
+			data: createData({ config: EXTERNAL })
+		})
+		vi.mocked(invalidate).mockImplementation(async () => {
+			await view.rerender({ data: createData({ config: EXTERNAL }) })
+		})
+		await page.getByRole('button', { name: 'Save' }).click()
+		await expect.element(page.getByText('Saved.')).toBeVisible()
+
+		await page.getByLabelText('Base URL').fill('https://next.example.com')
+		await expect.element(page.getByText('Saved.')).not.toBeInTheDocument()
+	})
+
+	it('keeps the draft when data is replaced without a memory:config refetch', async () => {
+		const view = render(TestMemoryPage, {
+			data: createData({ config: EXTERNAL })
+		})
+		await page.getByLabelText('Base URL').fill('https://draft.example.com')
+
+		// An ancestor load re-ran: SvelteKit hands the page a new data object
+		// whose page-level fields are unchanged.
+		await view.rerender({ data: createData({ config: EXTERNAL }) })
+
+		await expect
+			.element(page.getByLabelText('Base URL'))
+			.toHaveValue('https://draft.example.com')
+		expect(invalidate).not.toHaveBeenCalled()
+	})
+
+	it('replaces the form when the refetch fails after a save', async () => {
+		const view = render(TestMemoryPage, {
+			data: createData({ config: EXTERNAL })
+		})
+		vi.mocked(invalidate).mockImplementation(async () => {
+			await view.rerender({
+				data: createData({
+					config: null,
+					error: 'Failed to load memory configuration'
+				})
+			})
+		})
+		await page.getByRole('button', { name: 'Save' }).click()
+
+		await expect
+			.element(page.getByText('Failed to load memory configuration'))
+			.toBeVisible()
+		await expect
+			.element(page.getByRole('button', { name: 'Save' }))
+			.not.toBeInTheDocument()
 	})
 })
