@@ -25,7 +25,7 @@ Derive both destinations from the selected address. For `https://ava.example.com
 
 The adapter sends `POST /api/auth/exchange` and `GET /api/auth/me` to the selected origin. The exchange must return an empty `200 OK` and the `ava_session` cookie; the session probe still requires an empty `200 OK`.
 
-Rust keeps the session credential in the OS keychain for the selected origin and attaches it to API requests and the WebSocket handshake without exposing it to the WebView. The stored credential is the `ava_session` cookie value. Relaunching the app resumes the session; a rejected session discards the stored credential and returns to sign-in. Never persist the sign-in token.
+Rust saves the `ava_session` cookie value in the OS credential store for the selected origin when storage is available. Rust attaches the session to API requests and the WebSocket handshake without exposing it to the WebView. A saved session can resume on relaunch. A rejected session is discarded and returns the user to sign-in. Never persist the sign-in token.
 
 The server does not expire sessions today, so a saved session lasts until sign-out or server-side revocation.
 
@@ -33,7 +33,9 @@ One connection context owns the destination and session for both transports. Nev
 
 ## Credential store
 
-One shared credential store adapter backs every platform: depend on `keyring-core` directly and add one store crate per target under `[target.'cfg(...)'.dependencies]` in `ui/tauri/Cargo.toml`. Never use the `keyring` umbrella crate or its `v1`/`cli` features: `v1` rejects iOS and Android at compile time, and `cli`'s `use_native_store` falls back to the non-secure sample store on iOS. Target-gated dependencies keep non-matching stores out of builds and packages for other operating systems.
+Use one shared adapter backed by `keyring-core`. Declare each store crate under its own `[target.'cfg(...)'.dependencies]` section in `ui/tauri/Cargo.toml` so only its target builds and packages it.
+
+macOS is the only wired store. The other rows describe the stores to use when adding session persistence on those targets.
 
 | Target | Store crate | Feature |
 |---|---|---|
@@ -43,11 +45,10 @@ One shared credential store adapter backs every platform: depend on `keyring-cor
 | Windows | `windows-native-keyring-store` | — |
 | Linux | `zbus-secret-service-keyring-store` | `crypto-rust` |
 
-The store is created once at startup and wrapped by the `Credentials` trait object (`load`, `save`, `delete`), keyed by service `ai.radch.ava` and the selected origin. When the store cannot be created or a write fails, sign-in still succeeds for the current launch and the session is not persisted. Adding a target follows `docs/dev/credential-store.md`.
+The store is created once at startup and wrapped by the `Credentials` trait object (`load`, `save`, `delete`), keyed by service `ai.radch.ava` and the selected origin. When the store cannot be created or a write fails, sign-in still succeeds for the current launch and the session is not persisted. Follow the [credential-store guide](../dev/credential-store.md) when adding a target.
 
 Platform notes:
 
-- macOS uses the legacy keychain store. The protected data store on macOS needs sandboxing and a provisioning profile.
 - iOS has only the protected data store. `Store::new()` selects the local store (no iCloud sync). Items live in the app's access group; full features need a provisioning profile; the default access policy is accessible while the device is unlocked.
 - Android encrypts a SharedPreferences file with an Android Keystore key and needs an application context (`Store::new_with_context`, or an initialized `ndk-context`).
 - Linux talks to the Secret Service over D-Bus, so a running GNOME Keyring or KWallet is required.
