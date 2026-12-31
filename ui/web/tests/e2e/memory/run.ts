@@ -557,30 +557,53 @@ export function findProviderRow(
 	return row
 }
 
+const AUTHED_JSON_TIMEOUT_MS = 20_000
+
 /**
  * GET one api path as the browser would: the UI token is exchanged for
  * the session cookie first. The cookie stays in this process.
  */
-async function authedJSON<T>(
+export async function authedJSON<T>(
 	backendOrigin: string,
 	uiToken: string,
-	path: string
+	path: string,
+	timeoutMs = AUTHED_JSON_TIMEOUT_MS
 ): Promise<T> {
-	const exchange = await fetch(`${backendOrigin}/api/auth/exchange`, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify({ token: uiToken })
-	})
-	if (!exchange.ok) throw new Error(`auth exchange failed: ${exchange.status}`)
-	const cookie = exchange.headers
-		.getSetCookie()
-		.map((entry) => entry.split(';')[0])
-		.join('; ')
-	const response = await fetch(`${backendOrigin}${path}`, {
-		headers: { cookie }
-	})
-	if (!response.ok) throw new Error(`GET ${path} failed: ${response.status}`)
-	return (await response.json()) as T
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	let stage = 'POST /api/auth/exchange'
+	try {
+		const exchange = await fetch(`${backendOrigin}/api/auth/exchange`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ token: uiToken }),
+			signal: controller.signal
+		})
+		void exchange.body?.cancel()
+		if (!exchange.ok)
+			throw new Error(`auth exchange failed: ${exchange.status}`)
+		const cookie = exchange.headers
+			.getSetCookie()
+			.map((entry) => entry.split(';')[0])
+			.join('; ')
+		stage = `GET ${path}`
+		const response = await fetch(`${backendOrigin}${path}`, {
+			headers: { cookie },
+			signal: controller.signal
+		})
+		if (!response.ok) {
+			void response.body?.cancel()
+			throw new Error(`GET ${path} failed: ${response.status}`)
+		}
+		return (await response.json()) as T
+	} catch (err) {
+		if (controller.signal.aborted) {
+			throw new Error(`${stage} timed out after ${timeoutMs}ms`, { cause: err })
+		}
+		throw err
+	} finally {
+		clearTimeout(timer)
+	}
 }
 
 async function main(): Promise<number> {

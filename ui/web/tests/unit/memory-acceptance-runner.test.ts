@@ -5,12 +5,19 @@
  */
 
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import {
+	createServer,
+	type IncomingMessage,
+	type ServerResponse
+} from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
+	authedJSON,
 	type DevSeeds,
 	findProviderRow,
 	type PlaywrightJourney,
@@ -22,13 +29,39 @@ import {
 } from '../e2e/memory/run'
 
 let tempDir = ''
+const serverClosers: Array<() => Promise<void>> = []
 
 afterEach(async () => {
+	let close = serverClosers.pop()
+	while (close) {
+		await close()
+		close = serverClosers.pop()
+	}
 	if (tempDir) {
 		await rm(tempDir, { recursive: true, force: true })
 		tempDir = ''
 	}
 })
+
+async function loopbackServer(
+	handler: (req: IncomingMessage, res: ServerResponse) => void
+): Promise<string> {
+	const server = createServer(handler)
+	const listening = Promise.withResolvers<void>()
+	server.listen(0, '127.0.0.1', listening.resolve)
+	await listening.promise
+	const address = server.address() as AddressInfo
+	serverClosers.push(() => {
+		const closed = Promise.withResolvers<void>()
+		server.closeAllConnections()
+		server.close((error) => {
+			if (error) closed.reject(error)
+			else closed.resolve()
+		})
+		return closed.promise
+	})
+	return `http://127.0.0.1:${address.port}`
+}
 
 describe('pickDevProvider', () => {
 	it('reaches both seeded providers without a fixed preference', () => {
@@ -153,6 +186,110 @@ describe('sanitizedLogTail', () => {
 		]) {
 			expect(out).not.toContain(secret)
 		}
+	})
+})
+
+describe('authedJSON', () => {
+	const TIMEOUT_MS = 100
+
+	it('forwards the exchange cookie and returns parsed JSON', async () => {
+		let cookieHeader: string | undefined
+		const origin = await loopbackServer((req, res) => {
+			if (req.url === '/api/auth/exchange' && req.method === 'POST') {
+				res.writeHead(200, {
+					'content-type': 'application/json',
+					'set-cookie': 'sid=session-1; Path=/; HttpOnly'
+				})
+				res.end('{}')
+				return
+			}
+			if (req.url === '/api/providers' && req.method === 'GET') {
+				cookieHeader = req.headers.cookie
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({ providers: [{ id: 'p1' }] }))
+				return
+			}
+			res.writeHead(404)
+			res.end()
+		})
+
+		const body = await authedJSON<{ providers: Array<{ id: string }> }>(
+			origin,
+			'ui-token',
+			'/api/providers',
+			TIMEOUT_MS
+		)
+
+		expect(cookieHeader).toBe('sid=session-1')
+		expect(body).toEqual({ providers: [{ id: 'p1' }] })
+	})
+
+	it('times out when the auth exchange never responds', async () => {
+		const origin = await loopbackServer(() => {})
+		await expect(
+			authedJSON(origin, 'ui-token', '/api/providers', TIMEOUT_MS)
+		).rejects.toThrow(`POST /api/auth/exchange timed out after ${TIMEOUT_MS}ms`)
+	})
+
+	it('times out when GET headers never arrive', async () => {
+		const origin = await loopbackServer((req, res) => {
+			if (req.url === '/api/auth/exchange') {
+				res.writeHead(200, {
+					'content-type': 'application/json',
+					'set-cookie': 'sid=session-1; Path=/'
+				})
+				res.end('{}')
+				return
+			}
+			// Never write headers for the GET request.
+		})
+		await expect(
+			authedJSON(origin, 'ui-token', '/api/providers', TIMEOUT_MS)
+		).rejects.toThrow(`GET /api/providers timed out after ${TIMEOUT_MS}ms`)
+	})
+
+	it('times out when the GET body stalls after headers', async () => {
+		const origin = await loopbackServer((req, res) => {
+			if (req.url === '/api/auth/exchange') {
+				res.writeHead(200, {
+					'content-type': 'application/json',
+					'set-cookie': 'sid=session-1; Path=/'
+				})
+				res.end('{}')
+				return
+			}
+			res.writeHead(200, { 'content-type': 'application/json' })
+			res.write('{"providers":[')
+		})
+		await expect(
+			authedJSON(origin, 'ui-token', '/api/providers', TIMEOUT_MS)
+		).rejects.toThrow(`GET /api/providers timed out after ${TIMEOUT_MS}ms`)
+	})
+
+	it('preserves non-2xx failures instead of reporting a timeout', async () => {
+		const exchangeOrigin = await loopbackServer((_req, res) => {
+			res.writeHead(401)
+			res.end()
+		})
+		await expect(
+			authedJSON(exchangeOrigin, 'ui-token', '/api/providers', TIMEOUT_MS)
+		).rejects.toThrow('auth exchange failed: 401')
+
+		const getOrigin = await loopbackServer((req, res) => {
+			if (req.url === '/api/auth/exchange') {
+				res.writeHead(200, {
+					'content-type': 'application/json',
+					'set-cookie': 'sid=session-1; Path=/'
+				})
+				res.end('{}')
+				return
+			}
+			res.writeHead(500)
+			res.end()
+		})
+		await expect(
+			authedJSON(getOrigin, 'ui-token', '/api/providers', TIMEOUT_MS)
+		).rejects.toThrow('GET /api/providers failed: 500')
 	})
 })
 
