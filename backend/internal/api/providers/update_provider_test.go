@@ -819,8 +819,8 @@ func TestUpdateProviderDropsDocumentsOfOldBaseURL(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "b.json")); err != nil {
 		t.Errorf("b.json after moving to base2: %v, want present", err)
 	}
-	if got, ok := store.For(base2, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 2000 {
-		t.Errorf("Limits(m) on base2 = (%+v, %v), want context 2000", got, ok)
+	if got := store.For(base2, apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 2000 {
+		t.Errorf("Context(m) on base2 = %d, want 2000", got)
 	}
 }
 

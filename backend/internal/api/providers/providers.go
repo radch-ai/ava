@@ -146,8 +146,8 @@ func ResolveWindow(declared []apitypes.ProviderModel, docs *modelcatalog.Documen
 			return model.ContextWindow, WindowSourceDeclared
 		}
 	}
-	if limits, ok := docs.Limits(id); ok && limits.Context > 0 {
-		return limits.Context, WindowSourceCatalog
+	if c := docs.Context(id); c > 0 {
+		return c, WindowSourceCatalog
 	}
 	return 0, ""
 }
@@ -158,8 +158,8 @@ func ResolveWindow(declared []apitypes.ProviderModel, docs *modelcatalog.Documen
 // one; the gateway applies its construction fallback. A custom declared
 // entry never sets this — output has no operator override.
 func ResolveOutputWindow(outputs map[string]int, docs *modelcatalog.Documents, id string) int {
-	if limits, ok := docs.Limits(id); ok && limits.Output > 0 {
-		return limits.Output
+	if o := docs.Output(id); o > 0 {
+		return o
 	}
 	if output := outputs[id]; output > 0 && output <= apitypes.MaxModelContextWindow {
 		return output

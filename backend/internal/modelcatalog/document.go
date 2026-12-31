@@ -47,70 +47,102 @@ func decodeDocument(id string, body []byte) (*document, error) {
 	return &doc, nil
 }
 
-// limits answers the limits the document states for one model id.
-// false means the document does not list the model; a listed model
-// with an absent or invalid value still answers ok with a zero field.
-func (d *document) limits(id string) (Limits, bool) {
+// context answers the usable context window the document states for
+// one model id; 0 means the document does not list the model or states
+// no usable value.
+func (d *document) context(id string) int {
 	m, ok := d.Models[id]
 	if !ok {
-		return Limits{}, false
+		return 0
 	}
-	return Limits{
-		Context: validLimit(m.Limit.Context),
-		Output:  validLimit(m.Limit.Output),
-	}, true
+	return validLimit(m.Limit.Context)
 }
 
-// chatModels lists the document's chat models, sorted by id — the
-// picker's filter: documents also carry image, video, transcription
-// and embedding models.
-func (d *document) chatModels() []string {
-	ids := make([]string, 0, len(d.Models))
-	for id, m := range d.Models {
-		if m.Type == "chat" {
-			ids = append(ids, id)
-		}
+// output answers the usable output cap the document states for one
+// model id; 0 means the document does not list the model or states no
+// usable value.
+func (d *document) output(id string) int {
+	m, ok := d.Models[id]
+	if !ok {
+		return 0
 	}
-	sort.Strings(ids)
-	return ids
+	return validLimit(m.Limit.Output)
+}
+
+// isChat reports whether the document lists id as a chat model.
+func (d *document) isChat(id string) bool {
+	m, ok := d.Models[id]
+	return ok && m.Type == "chat"
 }
 
 // Documents is the claimant documents for one configured provider base
 // URL, ordered by provider id ascending. A nil view knows nothing.
+// Limits resolve per field: the first claimant document that states a
+// usable value for that field wins.
 type Documents struct {
 	docs []*document
 }
 
-// Limits answers the first claimant document that states the model id.
-func (d *Documents) Limits(id string) (Limits, bool) {
+// Context answers the context window: the first claimant document that
+// states a usable value for id; 0 means none does.
+func (d *Documents) Context(id string) int {
 	if d == nil || id == "" {
-		return Limits{}, false
+		return 0
 	}
 	for _, doc := range d.docs {
-		if limits, ok := doc.limits(id); ok {
-			return limits, true
+		if c := doc.context(id); c > 0 {
+			return c
 		}
 	}
-	return Limits{}, false
+	return 0
 }
 
-// ChatModels answers the picker list: the claimant document with the
-// most chat models, the lower provider id on a tie. false means no
-// claimant document is stored.
-func (d *Documents) ChatModels() ([]string, bool) {
+// Output answers the output cap: the first claimant document that
+// states a usable value for id; 0 means none does.
+func (d *Documents) Output(id string) int {
+	if d == nil || id == "" {
+		return 0
+	}
+	for _, doc := range d.docs {
+		if o := doc.output(id); o > 0 {
+			return o
+		}
+	}
+	return 0
+}
+
+// ChatModels answers the picker list: the chat model ids present in
+// every stored claimant document, sorted ascending. An empty answer
+// means no catalog answer: nothing is stored, or the stored documents
+// share no chat model.
+func (d *Documents) ChatModels() []string {
 	if d == nil || len(d.docs) == 0 {
-		return nil, false
+		return nil
 	}
-	best := d.docs[0].chatModels()
-	for _, doc := range d.docs[1:] {
-		if ids := doc.chatModels(); len(ids) > len(best) {
-			best = ids
+	first := d.docs[0]
+	out := make([]string, 0, len(first.Models))
+	for id := range first.Models {
+		if !first.isChat(id) {
+			continue
+		}
+		shared := true
+		for _, doc := range d.docs[1:] {
+			if !doc.isChat(id) {
+				shared = false
+				break
+			}
+		}
+		if shared {
+			out = append(out, id)
 		}
 	}
-	return best, true
+	sort.Strings(out)
+	return out
 }
 
-// Found reports whether at least one claimant document is stored.
+// Found reports whether at least one claimant document is stored. It is
+// the storage probe: a stored document may still answer no models and no
+// limits.
 func (d *Documents) Found() bool {
 	return d != nil && len(d.docs) > 0
 }

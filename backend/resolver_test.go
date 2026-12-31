@@ -670,8 +670,7 @@ func TestBootPassRefreshesExistingProviderDocument(t *testing.T) {
 	}
 	defer svc.CloseTools()
 	waitFor(t, func() bool {
-		got, _ := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m")
-		return got.Context == 2000
+		return store.For(base, apitypes.ProviderProtocolOpenAIResponses).Context("m") == 2000
 	})
 }
 

@@ -436,8 +436,8 @@ func TestCreateProviderFetchesCatalogBeforeSaving(t *testing.T) {
 		t.Errorf("hits = (api %d, index %d), want (0, 0): the save never fetches the map or index",
 			server.APIHits(), server.IndexHits())
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (modelcatalog.Limits{Context: 1000, Output: 100}) {
-		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true)", got, ok)
+	if docs := store.For(base, apitypes.ProviderProtocolOpenAIResponses); docs.Context("m") != 1000 || docs.Output("m") != 100 {
+		t.Errorf("limits(m) = (context %d, output %d), want (1000, 100)", docs.Context("m"), docs.Output("m"))
 	}
 }
 

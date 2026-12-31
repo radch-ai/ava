@@ -34,39 +34,21 @@ func TestDocumentLimitsDropInvalidValues(t *testing.T) {
 		t.Fatalf("decodeDocument: %v", err)
 	}
 	for _, tc := range []struct {
-		id   string
-		want Limits
+		id      string
+		context int
+		output  int
 	}{
-		{"ok", Limits{Context: 200000, Output: 64000}},
-		{"big", Limits{}},
-		{"zero", Limits{}},
-		{"null", Limits{Output: 4096}},
+		{"ok", 200000, 64000},
+		{"big", 0, 0},
+		{"zero", 0, 0},
+		{"null", 0, 4096},
+		{"missing", 0, 0},
 	} {
-		got, ok := doc.limits(tc.id)
-		if !ok || got != tc.want {
-			t.Errorf("limits(%q) = (%+v, %v), want (%+v, true)", tc.id, got, ok, tc.want)
+		if got := doc.context(tc.id); got != tc.context {
+			t.Errorf("context(%q) = %d, want %d", tc.id, got, tc.context)
 		}
-	}
-	if _, ok := doc.limits("missing"); ok {
-		t.Error("limits(missing) = ok, want false")
-	}
-}
-
-func TestDocumentChatModelsAreSortedAndTypedOnly(t *testing.T) {
-	doc, err := decodeDocument("p", []byte(`{
-		"id": "p",
-		"models": {
-			"b": {"type": "chat"},
-			"a": {"type": "chat"},
-			"v": {"type": "image"},
-			"e": {"type": "embedding"}
+		if got := doc.output(tc.id); got != tc.output {
+			t.Errorf("output(%q) = %d, want %d", tc.id, got, tc.output)
 		}
-	}`))
-	if err != nil {
-		t.Fatalf("decodeDocument: %v", err)
-	}
-	got := doc.chatModels()
-	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
-		t.Errorf("chatModels = %v, want [a b]", got)
 	}
 }

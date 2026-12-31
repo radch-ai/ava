@@ -6,9 +6,12 @@ package providers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -278,5 +281,28 @@ func TestResolveOutputWindowPrefersDocumentOverListing(t *testing.T) {
 	}
 	if got := ResolveOutputWindow(map[string]int{"m": 500}, nil, "m"); got != 500 {
 		t.Errorf("ResolveOutputWindow without document = %d, want the listing's 500", got)
+	}
+}
+
+func TestResolveModelsWithoutSharedClaimantModelsAnswersNone(t *testing.T) {
+	root, _ := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
+	base := root + "/v1"
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a", "b"}})
+	if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(`{"id":"a","models":{"a1":{"type":"chat"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.json"), []byte(`{"id":"b","models":{"b1":{"type":"chat"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: modelcatalogtest.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected catalog request %s", r.URL)
+		return nil, errors.New("unexpected catalog request")
+	})}
+	store := modelcatalog.NewStore(dir, client, zerolog.Nop())
+
+	models, source, err := resolveModels(t.Context(), base, "", apitypes.ProviderProtocolOpenAIResponses, store)
+	if len(models) != 0 || source != apitypes.ModelSourceNone || listingStatus(err) != http.StatusNotFound {
+		t.Errorf("disjoint claimants: models=%v source=%q err=%v, want no models, source none, listing 404 kept", models, source, err)
 	}
 }

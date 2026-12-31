@@ -476,11 +476,12 @@ func smallestWindow(raws map[string]string) int {
 
 // resolveModels returns a provider's system models, where they came
 // from, and the live listing's error: the live listing (cached briefly,
-// sorted by id) when it served any; otherwise the provider's stored
-// models.dev document matched by base URL when the listing was empty or
-// its route absent (404/405) and a claimant document is stored — its
-// chat models, sorted by id. A rejected key — 401/403 or an error body
-// — or any other failure never falls back. A nil store matches nothing.
+// sorted by id) when it served any; otherwise the chat model ids shared
+// by every stored claimant document matched to the base URL, when the
+// listing was empty or its route absent (404/405). No shared id answers
+// none, keeping the listing's error. A rejected key — 401/403 or an
+// error body — or any other failure never falls back. A nil store
+// matches nothing.
 func resolveModels(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol, catalog *modelcatalog.Store) ([]modelInfo, apitypes.ModelSource, error) {
 	models, err := resolvedModels(ctx, baseURL, apiKey, protocol)
 	if len(models) > 0 {
@@ -491,8 +492,8 @@ func resolveModels(ctx context.Context, baseURL, apiKey string, protocol apitype
 			return nil, apitypes.ModelSourceNone, err
 		}
 	}
-	ids, ok := catalog.For(baseURL, protocol).ChatModels()
-	if !ok {
+	ids := catalog.For(baseURL, protocol).ChatModels()
+	if len(ids) == 0 {
 		return nil, apitypes.ModelSourceNone, err
 	}
 	out := make([]modelInfo, len(ids))

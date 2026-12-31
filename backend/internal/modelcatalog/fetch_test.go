@@ -125,8 +125,8 @@ func TestEnsureFetchesMissingAndChangedDocuments(t *testing.T) {
 	if server.DocHits("a") != 1 {
 		t.Fatalf("DocHits after first Ensure = %d, want 1", server.DocHits("a"))
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (Limits{Context: 1000, Output: 100}) {
-		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true)", got, ok)
+	if docs := store.For(base, apitypes.ProviderProtocolOpenAIResponses); docs.Context("m") != 1000 || docs.Output("m") != 100 {
+		t.Errorf("limits(m) = (context %d, output %d), want (1000, 100)", docs.Context("m"), docs.Output("m"))
 	}
 	if info, err := os.Stat(filepath.Join(dir, "a.json")); err != nil {
 		t.Fatalf("stat a.json: %v", err)
@@ -157,8 +157,8 @@ func TestEnsureFetchesMissingAndChangedDocuments(t *testing.T) {
 	if server.DocHits("a") != 2 {
 		t.Errorf("DocHits after hash change = %d, want 2", server.DocHits("a"))
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 2000 {
-		t.Errorf("Limits(m) = (%+v, %v), want context 2000 after the refetch", got, ok)
+	if got := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 2000 {
+		t.Errorf("Context(m) = %d, want 2000 after the refetch", got)
 	}
 }
 
@@ -185,8 +185,8 @@ func TestFetchMissingDownloadsOnlyUnstoredDocuments(t *testing.T) {
 	if server.DocHits("a") != 1 {
 		t.Errorf("DocHits(a) after FetchMissing = %d, want 1 (the stored document is kept)", server.DocHits("a"))
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 1000 {
-		t.Errorf("Limits(m) = (%+v, %v), want the stored context 1000", got, ok)
+	if got := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 1000 {
+		t.Errorf("Context(m) = %d, want the stored context 1000", got)
 	}
 	// A later process finds the document gone: only that one downloads.
 	if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
@@ -199,8 +199,8 @@ func TestFetchMissingDownloadsOnlyUnstoredDocuments(t *testing.T) {
 	if server.DocHits("a") != 2 {
 		t.Errorf("DocHits(a) = %d, want 2 (the missing document downloads)", server.DocHits("a"))
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 2000 {
-		t.Errorf("Limits(m) = (%+v, %v), want context 2000 from the downloaded document", got, ok)
+	if got := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 2000 {
+		t.Errorf("Context(m) = %d, want 2000 from the downloaded document", got)
 	}
 }
 
@@ -254,8 +254,8 @@ func TestRefreshKeepsStoredMapWhenDownloadFails(t *testing.T) {
 	if sick.IndexHits() != 1 || sick.DocHits("a") != 0 {
 		t.Errorf("hits = (index %d, doc a %d), want (1, 0)", sick.IndexHits(), sick.DocHits("a"))
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (Limits{Context: 1000, Output: 100}) {
-		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true) from the stored document", got, ok)
+	if docs := store.For(base, apitypes.ProviderProtocolOpenAIResponses); docs.Context("m") != 1000 || docs.Output("m") != 100 {
+		t.Errorf("limits(m) = (context %d, output %d), want (1000, 100) from the stored document", docs.Context("m"), docs.Output("m"))
 	}
 }
 
@@ -291,8 +291,8 @@ func TestRefreshKeepsStoredIndexWhenFetchFails(t *testing.T) {
 	if sick.IndexHits() != 1 || sick.DocHits("a") != 0 {
 		t.Errorf("hits = (index %d, doc a %d), want (1, 0)", sick.IndexHits(), sick.DocHits("a"))
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (Limits{Context: 1000, Output: 100}) {
-		t.Errorf("Limits(m) = (%+v, %v), want ({1000 100}, true) from the stored document", got, ok)
+	if docs := store.For(base, apitypes.ProviderProtocolOpenAIResponses); docs.Context("m") != 1000 || docs.Output("m") != 100 {
+		t.Errorf("limits(m) = (context %d, output %d), want (1000, 100) from the stored document", docs.Context("m"), docs.Output("m"))
 	}
 }
 
@@ -326,8 +326,8 @@ func TestEnsureKeepsStoredDocumentWhenRefetchFails(t *testing.T) {
 	if err := store.Ensure(t.Context(), base); err == nil {
 		t.Fatal("Ensure with a failing document = nil, want an error")
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got != (Limits{Context: 1000, Output: 100}) {
-		t.Errorf("Limits(m) = (%+v, %v), want the stored ({1000 100}, true)", got, ok)
+	if docs := store.For(base, apitypes.ProviderProtocolOpenAIResponses); docs.Context("m") != 1000 || docs.Output("m") != 100 {
+		t.Errorf("limits(m) = (context %d, output %d), want the stored (1000, 100)", docs.Context("m"), docs.Output("m"))
 	}
 }
 

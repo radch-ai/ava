@@ -56,8 +56,8 @@ func TestCatalogRefreshLoopPassesUntilStopped(t *testing.T) {
 	if server.DocHits("a") != 1 {
 		t.Errorf("DocHits(a) = %d, want 1: an unchanged document downloads once", server.DocHits("a"))
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 1000 {
-		t.Errorf("Limits(m) = (%+v, %v), want context 1000 from the pass's document", got, ok)
+	if got := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 1000 {
+		t.Errorf("Context(m) = %d, want 1000 from the pass's document", got)
 	}
 }
 

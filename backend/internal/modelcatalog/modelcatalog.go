@@ -39,15 +39,6 @@ func providerEndpoint(id string) string {
 	return providersEndpoint + id + ".json"
 }
 
-// Limits are the two token limits a model entry can state: the input
-// context window and the output cap. Zero means the entry did not
-// report that limit — the values are independent, and a missing one
-// never borrows the other.
-type Limits struct {
-	Context int `json:"context,omitempty"`
-	Output  int `json:"output,omitempty"`
-}
-
 // validLimit maps one stated number to a usable limit; absent, zero, or
 // absurd values mean "not reported".
 func validLimit(value *int) int {

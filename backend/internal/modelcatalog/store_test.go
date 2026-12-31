@@ -33,35 +33,97 @@ func writeDoc(t *testing.T, dir, name, body string) {
 	}
 }
 
-func TestStoreLimitsUseFirstClaimantStatingTheModel(t *testing.T) {
+func TestStoreLimitsUseFirstClaimantStatingAUsableValue(t *testing.T) {
 	dir := t.TempDir()
 	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
-	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a-only":{"type":"chat","limit":{"context":2000}}}}`)
-	writeDoc(t, dir, "b.json", `{"id":"b","models":{"shared":{"type":"chat","limit":{"context":1000}}}}`)
+	writeDoc(t, dir, "a.json", `{"id":"a","models":{"shared":{"type":"chat","limit":{"context":0,"output":500}},"reverse":{"type":"chat","limit":{"context":3000}},"a-only":{"type":"chat","limit":{"context":2000}}}}`)
+	writeDoc(t, dir, "b.json", `{"id":"b","models":{"shared":{"type":"chat","limit":{"context":1000,"output":700}},"reverse":{"type":"chat","limit":{"context":9000,"output":800}}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
 	docs := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses)
-	if got, ok := docs.Limits("shared"); !ok || got != (Limits{Context: 1000}) {
-		t.Errorf("Limits(shared) = (%+v, %v), want ({Context:1000}, true) from b", got, ok)
+	if got := docs.Context("shared"); got != 1000 {
+		t.Errorf("Context(shared) = %d, want 1000 from b: a's stated 0 is unusable", got)
 	}
-	if got, ok := docs.Limits("a-only"); !ok || got != (Limits{Context: 2000}) {
-		t.Errorf("Limits(a-only) = (%+v, %v), want ({Context:2000}, true) from a", got, ok)
+	if got := docs.Output("shared"); got != 500 {
+		t.Errorf("Output(shared) = %d, want 500 from a, the first usable value", got)
 	}
-	if _, ok := docs.Limits("nope"); ok {
-		t.Error("Limits(nope) = ok, want false")
+	if got := docs.Context("reverse"); got != 3000 {
+		t.Errorf("Context(reverse) = %d, want 3000 from a, the first usable value", got)
+	}
+	if got := docs.Output("reverse"); got != 800 {
+		t.Errorf("Output(reverse) = %d, want 800 from b: a states no output", got)
+	}
+	if got := docs.Context("a-only"); got != 2000 {
+		t.Errorf("Context(a-only) = %d, want 2000 from a", got)
+	}
+	if got := docs.Context("nope"); got != 0 {
+		t.Errorf("Context(nope) = %d, want 0", got)
+	}
+	if got := docs.Output("nope"); got != 0 {
+		t.Errorf("Output(nope) = %d, want 0", got)
 	}
 }
 
-func TestStoreChatModelsUseLargestClaimant(t *testing.T) {
+func TestStoreChatModelsAreTheClaimantIntersection(t *testing.T) {
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
+	writeDoc(t, dir, "a.json", `{"id":"a","models":{"z-shared":{"type":"chat"},"a1":{"type":"chat"},"a-shared":{"type":"chat"},"img":{"type":"image"}}}`)
+	writeDoc(t, dir, "b.json", `{"id":"b","models":{"z-shared":{"type":"chat"},"b1":{"type":"chat"},"a-shared":{"type":"chat"},"img":{"type":"image"}}}`)
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
+
+	ids := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels()
+	if !slices.Equal(ids, []string{"a-shared", "z-shared"}) {
+		t.Errorf("ChatModels = %v, want [a-shared z-shared] sorted", ids)
+	}
+}
+
+func TestStoreChatModelsAreEmptyWhenClaimantsDisagree(t *testing.T) {
 	dir := t.TempDir()
 	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
 	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a1":{"type":"chat"}}}`)
-	writeDoc(t, dir, "b.json", `{"id":"b","models":{"b2":{"type":"chat"},"b1":{"type":"chat"},"img":{"type":"image"}}}`)
+	writeDoc(t, dir, "b.json", `{"id":"b","models":{"b1":{"type":"chat"}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
-	ids, ok := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels()
-	if !ok || !slices.Equal(ids, []string{"b1", "b2"}) {
-		t.Errorf("ChatModels = (%v, %v), want ([b1 b2], true) from b", ids, ok)
+	if ids := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels(); len(ids) != 0 {
+		t.Errorf("ChatModels = %v, want empty", ids)
+	}
+}
+
+func TestStoreChatModelsDropModelsNotChatEverywhere(t *testing.T) {
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
+	writeDoc(t, dir, "a.json", `{"id":"a","models":{"shared":{"type":"chat"}}}`)
+	writeDoc(t, dir, "b.json", `{"id":"b","models":{"shared":{"type":"image"}}}`)
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
+
+	if ids := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels(); len(ids) != 0 {
+		t.Errorf("ChatModels = %v, want empty: shared is chat in one document only", ids)
+	}
+}
+
+func TestStoreChatModelsIntersectV1ClaimantsOnly(t *testing.T) {
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"plain"}, "https://h/api/v1": {"v1a", "v1b"}})
+	writeDoc(t, dir, "plain.json", `{"id":"plain","models":{"plain-only":{"type":"chat"}}}`)
+	writeDoc(t, dir, "v1a.json", `{"id":"v1a","models":{"shared":{"type":"chat"}}}`)
+	writeDoc(t, dir, "v1b.json", `{"id":"v1b","models":{"shared":{"type":"chat"},"v1b-only":{"type":"chat"}}}`)
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
+
+	ids := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).ChatModels()
+	if !slices.Equal(ids, []string{"shared"}) {
+		t.Errorf("anthropic ChatModels = %v, want [shared] from the /v1 claimants", ids)
+	}
+}
+
+func TestStoreChatModelsUseStoredDocumentsOnly(t *testing.T) {
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://h/api": {"a", "b"}})
+	writeDoc(t, dir, "a.json", `{"id":"a","models":{"a1":{"type":"chat"}}}`)
+	store := NewStore(dir, offlineClient(t), zerolog.Nop())
+
+	ids := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels()
+	if !slices.Equal(ids, []string{"a1"}) {
+		t.Errorf("ChatModels = %v, want [a1]: b's document is not stored", ids)
 	}
 }
 
@@ -72,19 +134,17 @@ func TestStoreForAnthropicPrefersV1(t *testing.T) {
 	writeDoc(t, dir, "v1.json", `{"id":"v1","models":{"m":{"type":"chat","limit":{"context":1000}}}}`)
 	store := NewStore(dir, offlineClient(t), zerolog.Nop())
 
-	got, ok := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).Limits("m")
-	if !ok || got.Context != 1000 {
-		t.Errorf("anthropic Limits(m) = (%+v, %v), want 1000 from the /v1 claimant", got, ok)
+	if got := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).Context("m"); got != 1000 {
+		t.Errorf("anthropic Context(m) = %d, want 1000 from the /v1 claimant", got)
 	}
-	got, ok = store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Limits("m")
-	if !ok || got.Context != 2000 {
-		t.Errorf("openai Limits(m) = (%+v, %v), want 2000 from the plain claimant", got, ok)
+	if got := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 2000 {
+		t.Errorf("openai Context(m) = %d, want 2000 from the plain claimant", got)
 	}
-	if got, ok := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).Limits("plain-only"); ok {
-		t.Errorf("anthropic Limits(plain-only) = (%+v, %v), want miss: the plain claimant is the fallback, never merged", got, ok)
+	if got := store.For("https://h/api", apitypes.ProviderProtocolAnthropic).Context("plain-only"); got != 0 {
+		t.Errorf("anthropic Context(plain-only) = %d, want 0: the plain claimant is the fallback, never merged", got)
 	}
-	if got, ok := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Limits("plain-only"); !ok || got.Context != 3000 {
-		t.Errorf("openai Limits(plain-only) = (%+v, %v), want 3000 from the plain claimant", got, ok)
+	if got := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Context("plain-only"); got != 3000 {
+		t.Errorf("openai Context(plain-only) = %d, want 3000 from the plain claimant", got)
 	}
 }
 
@@ -110,11 +170,14 @@ func TestStoreForOpenAIUsesConfiguredBaseOnly(t *testing.T) {
 
 func TestNilStoreKnowsNothing(t *testing.T) {
 	var s *Store
-	if _, ok := s.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Limits("m"); ok {
-		t.Error("nil store Limits = ok, want false")
+	if got := s.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 0 {
+		t.Errorf("nil store Context = %d, want 0", got)
 	}
-	if _, ok := s.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels(); ok {
-		t.Error("nil store ChatModels = ok, want false")
+	if got := s.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).Output("m"); got != 0 {
+		t.Errorf("nil store Output = %d, want 0", got)
+	}
+	if ids := s.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses).ChatModels(); len(ids) != 0 {
+		t.Errorf("nil store ChatModels = %v, want empty", ids)
 	}
 	if got := s.Claimants("https://h/api"); got != nil {
 		t.Errorf("nil store Claimants = %v, want nil", got)
@@ -141,11 +204,11 @@ func TestStoreRemoveDeletesFiles(t *testing.T) {
 		t.Errorf("a.json after Remove: %v, want not-exist", err)
 	}
 	docs := store.For("https://h/api", apitypes.ProviderProtocolOpenAIResponses)
-	if _, ok := docs.Limits("a-only"); ok {
-		t.Error("removed document still answers")
+	if got := docs.Context("a-only"); got != 0 {
+		t.Errorf("Context(a-only) after Remove = %d, want 0", got)
 	}
-	if got, ok := docs.Limits("shared"); !ok || got.Context != 1000 {
-		t.Errorf("Limits(shared) after Remove = (%+v, %v), want 1000 from b", got, ok)
+	if got := docs.Context("shared"); got != 1000 {
+		t.Errorf("Context(shared) after Remove = %d, want 1000 from b", got)
 	}
 }
 
@@ -167,8 +230,8 @@ func TestEnsureAttemptsEveryClaimant(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "plain.json")); err != nil {
 		t.Errorf("plain.json after Ensure: %v, want stored", err)
 	}
-	if got, ok := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Limits("m"); !ok || got.Context != 1000 {
-		t.Errorf("openai Limits(m) = (%+v, %v), want 1000 from the plain claimant", got, ok)
+	if got := store.For(base, apitypes.ProviderProtocolOpenAIResponses).Context("m"); got != 1000 {
+		t.Errorf("openai Context(m) = %d, want 1000 from the plain claimant", got)
 	}
 }
 
