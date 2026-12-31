@@ -38,12 +38,12 @@ type ResolvedModel struct {
 // system models are never stored — so membership is not checked.
 //
 // The context window is resolved, never assumed: a declared entry,
-// then the catalog, then the endpoint's own live listing — the only
-// tier that costs a fetch, taken last so local answers win. Nothing
-// known answers zero rather than guessing, because prompt runs consume
-// no window; the compact lane names the failure. The Anthropic output
-// cap comes from the catalog or the same listing fetch; OpenAI keeps it
-// zero.
+// then the provider's stored models.dev document, then the endpoint's
+// own live listing — the only tier that costs a fetch, taken last so
+// local answers win. Nothing known answers zero rather than guessing,
+// because prompt runs consume no window; the compact lane names the
+// failure. The Anthropic output cap comes from the document or the same
+// listing fetch; OpenAI keeps it zero.
 func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntry) (ResolvedModel, error) {
 	if entry == nil {
 		def, err := s.queries.GetDefaultModel(ctx)
@@ -74,10 +74,11 @@ func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntr
 		return ResolvedModel{}, fmt.Errorf("decode models for provider %s: %w", entry.ProviderID, err)
 	}
 	protocol := apitypes.ProviderProtocol(row.Protocol)
-	window, _ := providers.ResolveWindow(declared, s.catalog, entry.ID)
+	docs := s.catalog.For(row.BaseUrl, protocol)
+	window, _ := providers.ResolveWindow(declared, docs, entry.ID)
 	var output int
 	if protocol == apitypes.ProviderProtocolAnthropic {
-		output = providers.ResolveOutputWindow(nil, s.catalog, entry.ID)
+		output = providers.ResolveOutputWindow(nil, docs, entry.ID)
 	}
 	if window <= 0 || (protocol == apitypes.ProviderProtocolAnthropic && output <= 0) {
 		// Last tier: the endpoint's own listing, fetched live and
@@ -86,12 +87,11 @@ func (s *RunService) ResolveModel(ctx context.Context, entry *apitypes.ModelEntr
 		// model, prompt runs continue on zero.
 		windows, outputs := providers.ListingLimits(ctx, row.BaseUrl, string(key), protocol)
 		if window <= 0 {
-			// Last context tier: the listing must name this exact id —
-			// the suffix fallback belongs to the catalog alone.
+			// Last context tier: the listing must name this exact id.
 			window = windows[entry.ID]
 		}
 		if protocol == apitypes.ProviderProtocolAnthropic && output <= 0 {
-			// The listing tier only: the catalog was already read
+			// The listing tier only: the document was already read
 			// above, so the fetch supplies the missing cap alone.
 			output = providers.ResolveOutputWindow(outputs, nil, entry.ID)
 		}

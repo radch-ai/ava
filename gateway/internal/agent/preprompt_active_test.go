@@ -47,7 +47,7 @@ func TestProcessRunMarksActiveBeforePrep(t *testing.T) {
 		},
 		resolveModel: func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			return backend.ResolvedModel{
-				ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
+				ProviderProtocol:    apitypes.ProviderProtocolOpenAIResponses,
 				BaseURL:             "http://127.0.0.1:1",
 				APIKey:              "sk-test",
 				Model:               "test-model",

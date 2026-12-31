@@ -19,8 +19,7 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 )
 
 type pendingPromptJournal struct {
@@ -44,7 +43,7 @@ func TestPrePromptCountsPendingInboxReports(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			sess := testprovidertest.Session(t, testprovider.CompletedResponse("resp-sum", "summary"))
+			llm := modeldouble.New(modeldouble.Say("summary"))
 			journal := &pendingPromptJournal{fakeJournal: newFakeJournal()}
 			_, err := journal.AcceptItem(ctx, "a", "item-1", "prompt", "prompt", nil)
 			require.NoError(t, err)
@@ -82,14 +81,14 @@ func TestPrePromptCountsPendingInboxReports(t *testing.T) {
 				journal:        journal,
 				registry:       reg,
 				logger:         zerolog.Nop(),
+				modelFactory:   llm.Factory(),
 				activeThreadID: func(context.Context, string) (string, error) { return "thread-a", nil },
 				getAgentThread: func(context.Context, string, string) (backend.AgentThread, error) {
 					return thread(), nil
 				},
 				resolveModel: func(context.Context, *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 					return backend.ResolvedModel{
-						ProviderProtocol:    apitypes.ProviderProtocolOpenAI,
-						BaseURL:             sess.URL(),
+						ProviderProtocol:    apitypes.ProviderProtocolOpenAIResponses,
 						APIKey:              "sk-test",
 						Model:               "test-model",
 						ContextWindowTokens: 2000,
@@ -101,7 +100,7 @@ func TestPrePromptCountsPendingInboxReports(t *testing.T) {
 			require.Equal(t, tc.wantRotated, journal.rotated.Load(),
 				"only the request with a pending inbox report crosses the compaction threshold")
 			if tc.wantRotated {
-				require.Equal(t, 1, sess.ModelCallCount(), "the pre-prompt summary call ran")
+				require.Equal(t, 1, llm.CallCount(), "the pre-prompt summary call ran")
 			}
 		})
 	}

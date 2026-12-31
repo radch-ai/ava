@@ -88,10 +88,11 @@ func TestConnectionLocalUsesOwnedRuntime(t *testing.T) {
 	m, _ := newTestManager(t, t.TempDir())
 	script := hindsightHelperScript(t)
 	p, err := m.startLocal(context.Background(), runtimeSpec{
-		entrypoint: script,
-		modelURL:   "https://llm.example/v1",
-		modelID:    "glm-4.7",
-		modelKey:   "sk-runtime-test",
+		entrypoint:    script,
+		modelURL:      "https://llm.example/v1",
+		modelID:       "glm-4.7",
+		modelKey:      "sk-runtime-test",
+		modelProtocol: apitypes.ProviderProtocolOpenAIResponses,
 	})
 	if err != nil {
 		t.Fatalf("start local runtime: %v", err)

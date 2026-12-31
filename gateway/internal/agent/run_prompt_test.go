@@ -6,19 +6,17 @@ package agent_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 )
 
 // fixedConfig serves one config to every lane.
@@ -37,10 +35,10 @@ func TestRunLeadsModelCallWithPersona(t *testing.T) {
 			ToolsContext:          textPtr("Prefer search."),
 		},
 	}
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hello from the model"))
+	d := stackLLM(t, modeldouble.Say("hello from the model"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-openai")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{GetAgentConfig: fixedConfig(cfg)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{GetAgentConfig: fixedConfig(cfg)})
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-persona", "conn-1", sc, "hi", &entry, "")
@@ -48,24 +46,22 @@ func TestRunLeadsModelCallWithPersona(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "hello from the model", p.Content)
 
-	// The generation request only: registration's listing probe is
-	// recorded control-plane traffic, not a model call.
-	posts := stackRequests(t, sess, http.MethodPost, "/responses")
-	require.NotEmpty(t, posts)
-	var req responsesRequest
-	require.NoError(t, json.Unmarshal([]byte(posts[0].Body), &req))
-	require.NotEmpty(t, req.Input)
-	require.Equal(t, "system", req.Input[0].Role)
-	require.Equal(t, agent.BuildSystemPrompt(cfg), contentText(t, req.Input[0].Content))
-	require.GreaterOrEqual(t, len(req.Input), 2)
-	require.Equal(t, "user", req.Input[1].Role)
+	// The generation call only: registration's listing probe is
+	// control-plane traffic, not a recorded model call.
+	calls := d.Calls()
+	require.NotEmpty(t, calls)
+	require.NotEmpty(t, calls[0].Input)
+	require.Equal(t, schema.AgenticRoleTypeSystem, calls[0].Input[0].Role)
+	require.Equal(t, agent.BuildSystemPrompt(cfg), modelInputText(calls[0].Input[0]))
+	require.GreaterOrEqual(t, len(calls[0].Input), 2)
+	require.Equal(t, schema.AgenticRoleTypeUser, calls[0].Input[1].Role)
 }
 
 func TestRunConfigFetchFailureStillAnswers(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "still answering"))
+	d := stackLLM(t, modeldouble.Say("still answering"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-openai")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		GetAgentConfig: func(ctx context.Context, agentID string) (*apitypes.AgentConfig, error) {
 			return nil, errors.New("db down")
 		},
@@ -80,32 +76,17 @@ func TestRunConfigFetchFailureStillAnswers(t *testing.T) {
 
 	// Persona-less but never rule-less: the system message is the
 	// notices section alone, exactly what an empty agent config builds.
-	posts := stackRequests(t, sess, http.MethodPost, "/responses")
-	require.NotEmpty(t, posts)
-	var req responsesRequest
-	require.NoError(t, json.Unmarshal([]byte(posts[0].Body), &req))
-	require.GreaterOrEqual(t, len(req.Input), 2)
-	require.Equal(t, "system", req.Input[0].Role)
-	require.Equal(t, agent.BuildSystemPrompt(nil), contentText(t, req.Input[0].Content))
-	require.Equal(t, "user", req.Input[1].Role)
-}
-
-// claudePersonaRequest is the Messages request shape the persona twin
-// reads: the hoisted system blocks and each message's role.
-type claudePersonaRequest struct {
-	System []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"system"`
-	Messages []struct {
-		Role string `json:"role"`
-	} `json:"messages"`
+	calls := d.Calls()
+	require.NotEmpty(t, calls)
+	require.GreaterOrEqual(t, len(calls[0].Input), 2)
+	require.Equal(t, schema.AgenticRoleTypeSystem, calls[0].Input[0].Role)
+	require.Equal(t, agent.BuildSystemPrompt(nil), modelInputText(calls[0].Input[0]))
+	require.Equal(t, schema.AgenticRoleTypeUser, calls[0].Input[1].Role)
 }
 
 // The Anthropic twin of the persona pin: the same config over a
-// Messages-protocol stack — the persona hoists to the top-level system
-// field exactly once, and the messages start at the user turn with no
-// in-band system copy.
+// Messages-protocol stack — the persona rides one leading system
+// message, and the messages start at the user turn.
 func TestRunLeadsModelCallWithPersonaAnthropic(t *testing.T) {
 	cfg := &apitypes.AgentConfig{
 		AgentEditableFields: apitypes.AgentEditableFields{
@@ -115,10 +96,10 @@ func TestRunLeadsModelCallWithPersonaAnthropic(t *testing.T) {
 			ToolsContext:          textPtr("Prefer search."),
 		},
 	}
-	sess := anthropicSession(t, testprovider.ClaudeTextStream("resp-a1", "anthropic answer"))
+	d := anthropicLLM(t, modeldouble.Say("anthropic answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{GetAgentConfig: fixedConfig(cfg)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{GetAgentConfig: fixedConfig(cfg)})
 
 	c, sc := wsPair(t)
 
@@ -128,17 +109,20 @@ func TestRunLeadsModelCallWithPersonaAnthropic(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "anthropic answer", p.Content)
 
-	posts := stackRequests(t, sess, http.MethodPost, "/v1/messages")
-	require.NotEmpty(t, posts)
-	var req claudePersonaRequest
-	require.NoError(t, json.Unmarshal([]byte(posts[0].Body), &req))
-	require.Len(t, req.System, 1, "the persona rides the top-level system exactly once")
-	require.Equal(t, agent.BuildSystemPrompt(cfg), req.System[0].Text)
-	require.NotEmpty(t, req.Messages)
-	require.Equal(t, "user", req.Messages[0].Role)
-	for _, m := range req.Messages {
-		require.NotEqual(t, "system", m.Role, "no in-band system copy may ride the messages")
+	calls := d.Calls()
+	require.NotEmpty(t, calls)
+	require.NotEmpty(t, calls[0].Input)
+	require.Equal(t, schema.AgenticRoleTypeSystem, calls[0].Input[0].Role)
+	require.Equal(t, agent.BuildSystemPrompt(cfg), modelInputText(calls[0].Input[0]))
+	require.GreaterOrEqual(t, len(calls[0].Input), 2)
+	require.Equal(t, schema.AgenticRoleTypeUser, calls[0].Input[1].Role)
+	systems := 0
+	for _, m := range calls[0].Input {
+		if m.Role == schema.AgenticRoleTypeSystem {
+			systems++
+		}
 	}
+	require.Equal(t, 1, systems, "the persona rides one leading system message")
 }
 
 // The MCP section joins the instruction the pre-run measurement reads;
@@ -152,10 +136,10 @@ func TestRunCarriesMcpServersSectionOnce(t *testing.T) {
 	servers := []backend.RunServer{{
 		ID: "gh", Name: "GitHub MCP", Prefix: "GitHub_MCP", Instructions: "Use issues.",
 	}}
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hi"))
+	d := stackLLM(t, modeldouble.Say("hi"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		GetAgentConfig: fixedConfig(cfg),
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{Servers: servers}, nil
@@ -167,10 +151,10 @@ func TestRunCarriesMcpServersSectionOnce(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "hi", p.Content)
 
-	reqs := stackRecorded(t, sess)
-	require.NotEmpty(t, reqs)
-	require.NotEmpty(t, reqs[0].Input)
-	content := contentText(t, reqs[0].Input[0].Content)
+	calls := d.Calls()
+	require.NotEmpty(t, calls)
+	require.NotEmpty(t, calls[0].Input)
+	content := callSystemText(calls[0])
 	want := agent.BuildSystemPrompt(cfg) + "\n\n" + agent.McpServersSection(servers)
 	require.Equal(t, want, content)
 	require.Equal(t, 1, strings.Count(content, "## Attached MCP Servers"))

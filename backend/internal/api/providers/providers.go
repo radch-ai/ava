@@ -67,14 +67,12 @@ func buildProvider(ctx context.Context, queries *db.Queries, vaultStore *vault.S
 }
 
 // parseProviderProtocol maps a request spelling to the stored
-// protocol: absent means openai, anything else must name a const.
-// false means the request is invalid.
+// protocol: absent means openai-responses, anything else must name a
+// const. false means the request is invalid.
 func parseProviderProtocol(raw string) (apitypes.ProviderProtocol, bool) {
 	switch apitypes.ProviderProtocol(strings.TrimSpace(raw)) {
-	case "":
-		return apitypes.ProviderProtocolOpenAI, true
-	case apitypes.ProviderProtocolOpenAI:
-		return apitypes.ProviderProtocolOpenAI, true
+	case "", apitypes.ProviderProtocolOpenAIResponses:
+		return apitypes.ProviderProtocolOpenAIResponses, true
 	case apitypes.ProviderProtocolAnthropic:
 		return apitypes.ProviderProtocolAnthropic, true
 	}
@@ -138,32 +136,30 @@ const (
 )
 
 // ResolveWindow answers a model's context window and the tier that
-// supplied it: the model entry's declared window, then the catalog.
-// A zero window means nothing knows — callers decide whether that is a
-// failure or a report. Errors never teach a limit: a number quoted in a
-// rejection is not a capacity.
-func ResolveWindow(declared []apitypes.ProviderModel, catalog *modelcatalog.Catalog, id string) (int, string) {
+// supplied it: the model entry's declared window, then the provider's
+// stored models.dev document. A zero window means nothing knows —
+// callers decide whether that is a failure or a report. Errors never
+// teach a limit: a number quoted in a rejection is not a capacity.
+func ResolveWindow(declared []apitypes.ProviderModel, docs *modelcatalog.Documents, id string) (int, string) {
 	for _, model := range declared {
 		if model.ID == id && model.ContextWindow > 0 {
 			return model.ContextWindow, WindowSourceDeclared
 		}
 	}
-	if limits, ok := catalog.Lookup(id); ok && limits.Context > 0 {
-		return limits.Context, WindowSourceCatalog
+	if c := docs.Context(id); c > 0 {
+		return c, WindowSourceCatalog
 	}
 	return 0, ""
 }
 
 // ResolveOutputWindow answers a model's output cap from the metadata
-// sources: the catalog's positive limit.output, then the provider
-// listing's max_tokens. A zero answer means nothing reported one; the
-// gateway applies its construction fallback. A custom declared entry
-// never sets this — output has no operator override.
-func ResolveOutputWindow(outputs map[string]int, catalog *modelcatalog.Catalog, id string) int {
-	if catalog != nil {
-		if limits, ok := catalog.Lookup(id); ok && limits.Output > 0 {
-			return limits.Output
-		}
+// sources: the provider document's positive limit.output, then the
+// provider listing's max_tokens. A zero answer means nothing reported
+// one; the gateway applies its construction fallback. A custom declared
+// entry never sets this — output has no operator override.
+func ResolveOutputWindow(outputs map[string]int, docs *modelcatalog.Documents, id string) int {
+	if o := docs.Output(id); o > 0 {
+		return o
 	}
 	if output := outputs[id]; output > 0 && output <= apitypes.MaxModelContextWindow {
 		return output

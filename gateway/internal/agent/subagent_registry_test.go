@@ -1683,7 +1683,7 @@ func stubSetupRuntime() backend.SubagentRuntime {
 			SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 		},
 		Model: backend.ResolvedModel{
-			ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+			ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 			BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 		},
 	}
@@ -1692,7 +1692,7 @@ func stubSetupRuntime() backend.SubagentRuntime {
 func stubSetupCache() *setupCache {
 	return newSetupCache(func(context.Context, string, *apitypes.ModelEntry) (backend.SubagentRuntime, error) {
 		return stubSetupRuntime(), nil
-	})
+	}, nil)
 }
 
 func addUnreadJoined(t *testing.T, reg *taskRegistry, join joinedRequest) *liveChild {
@@ -1980,11 +1980,11 @@ func TestTaskAndJoinedTurnShareTheExecutionTurnLock(t *testing.T) {
 					SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 				},
 				Model: backend.ResolvedModel{
-					ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+					ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 					BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 				},
 			}, nil
-		}),
+		}, nil),
 	}
 	set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
 
@@ -2134,11 +2134,11 @@ func TestTaskJoinStoreFailureIsReturnedNotTreatedAsSettled(t *testing.T) {
 					SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 				},
 				Model: backend.ResolvedModel{
-					ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+					ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 					BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 				},
 			}, nil
-		}),
+		}, nil),
 	}
 	set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
 	_, err := (&taskTool{set: set}).InvokableRun(context.Background(), `{"execution_id":"exec-1","request":"x"}`)
@@ -2160,11 +2160,11 @@ func TestStartJoinedTurnChecksAccessBeforeSetup(t *testing.T) {
 				SubagentIdentity: apitypes.SubagentIdentity{ID: "researcher", Name: "Researcher"},
 			},
 			Model: backend.ResolvedModel{
-				ProviderProtocol: apitypes.ProviderProtocolOpenAI,
+				ProviderProtocol: apitypes.ProviderProtocolOpenAIResponses,
 				BaseURL:          "http://127.0.0.1:1", Model: "child-model",
 			},
 		}, nil
-	})
+	}, nil)
 	set := &subagentToolset{tasks: tasks, reg: reg, logger: zerolog.Nop(), cache: cache}
 	set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
 	startJoinedTurn(context.Background(), set, old, &subagentSetup{name: "Researcher", scrub: identityScrub}, nil)
@@ -2184,7 +2184,7 @@ func TestStartJoinedTurnLoadsHistoryBeforeSetupResolution(t *testing.T) {
 	cache := newSetupCache(func(context.Context, string, *apitypes.ModelEntry) (backend.SubagentRuntime, error) {
 		setupCalls++
 		return backend.SubagentRuntime{}, nil
-	})
+	}, nil)
 	set := &subagentToolset{tasks: tasks, reg: reg, logger: zerolog.Nop(), cache: cache}
 	set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
 
@@ -2296,7 +2296,7 @@ func TestStartJoinedTurnSetupDoesNotBlockUnrelatedStart(t *testing.T) {
 				enterOnce.Do(func() { close(setupEntered) })
 				<-releaseSetup
 				return base.source(ctx, id, inherited)
-			})
+			}, nil)
 			set := &subagentToolset{tasks: tasks, reg: reg, logger: zerolog.Nop(), cache: cache}
 			set.bind(backend.SubagentTaskParent{AgentID: "a", ItemID: "item-1"}, nil)
 
@@ -2447,7 +2447,7 @@ func TestTaskContinuationLoadsHistoryBeforeSetupResolution(t *testing.T) {
 			cache := newSetupCache(func(context.Context, string, *apitypes.ModelEntry) (backend.SubagentRuntime, error) {
 				setupCalls++
 				return backend.SubagentRuntime{}, nil
-			})
+			}, nil)
 			set := &subagentToolset{
 				refs:   []backend.SubagentRef{{ID: "researcher", Name: "Researcher"}},
 				tasks:  tasks,

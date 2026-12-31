@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,9 +22,8 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // fakeTool is an invokable test tool: it answers a fixed result and
@@ -98,29 +96,14 @@ func fixedTools(ts ...tool.InvokableTool) agent.AgentToolsFunc {
 	}
 }
 
-// stackRecorded parses the generation requests the session served, in
-// order — the listing probe a registration causes is control-plane
-// traffic, not a model call.
-func stackRecorded(t *testing.T, sess *testprovidertest.Provider) []responsesRequest {
-	t.Helper()
-	raw := stackRequests(t, sess, http.MethodPost, "/responses")
-	out := make([]responsesRequest, 0, len(raw))
-	for _, r := range raw {
-		var req responsesRequest
-		require.NoError(t, json.Unmarshal([]byte(r.Body), &req))
-		out = append(out, req)
-	}
-	return out
-}
-
 // A selected tool that cannot describe itself fails the run before
 // the model is called — never silently dropped from the offered set.
 func TestToolMetadataFailureFailsRun(t *testing.T) {
 	broken := &fakeTool{name: "echo_tool", infoErr: errors.New("schema unavailable")}
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(broken)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(broken)})
 
 	c, sc := wsPair(t)
 
@@ -130,17 +113,17 @@ func TestToolMetadataFailureFailsRun(t *testing.T) {
 	require.Equal(t, wstypes.EventTypeError, ev.Type)
 	require.Contains(t,
 		eventPayload[wstypes.ErrorEvent](t, ev).Message, "schema unavailable")
-	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
+	require.Zero(t, d.CallCount(), "the model must not be called")
 }
 
 // backend.RunTools crosses the module boundary as parallel slices; a
 // mismatched pair must fail the run, never panic mid-wrap.
 func TestMismatchedToolResolutionFailsRun(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool"}
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{Impls: []tool.InvokableTool{echo}}, nil
 		},
@@ -154,17 +137,17 @@ func TestMismatchedToolResolutionFailsRun(t *testing.T) {
 	require.Equal(t, wstypes.EventTypeError, ev.Type)
 	require.Contains(t, eventPayload[wstypes.ErrorEvent](t, ev).Message,
 		"impl/info length mismatch")
-	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
+	require.Zero(t, d.CallCount(), "the model must not be called")
 }
 
 func TestToolTurnFeedsResultAndStreamsAnswer(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "final answer"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("final answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-tools", "conn-1", sc, "search for otters", &entry)
@@ -175,21 +158,14 @@ func TestToolTurnFeedsResultAndStreamsAnswer(t *testing.T) {
 	// The tool ran once with the model's arguments.
 	require.Equal(t, []string{`{"query":"plush otters"}`}, echo.ranWith())
 
-	reqs := stackRecorded(t, sess)
-	require.Len(t, reqs, 2, "model called twice: tool turn then answer turn")
+	calls := d.Calls()
+	require.Len(t, calls, 2, "model called twice: tool turn then answer turn")
 	// Turn one offered exactly the enabled tool.
-	require.Len(t, reqs[0].Tools, 1)
-	require.Equal(t, "echo_tool", reqs[0].Tools[0].Name)
+	require.Len(t, calls[0].Tools, 1)
+	require.Equal(t, "echo_tool", calls[0].Tools[0].Name)
 	// Turn two carried the tool's result back to the model.
-	var toolMsg *responsesInput
-	for i := range reqs[1].Input {
-		if reqs[1].Input[i].Type == "function_call_output" {
-			toolMsg = &reqs[1].Input[i]
-		}
-	}
-	require.NotNil(t, toolMsg, "second turn carries a tool output item")
-	require.Len(t, toolMsg.Output, 1)
-	require.Equal(t, "tool says hi", toolMsg.Output[0].Text)
+	require.Equal(t, []string{"tool says hi"}, callToolOutputs(calls[1]),
+		"second turn carries the tool result")
 }
 
 // countingInfoTool counts metadata reads: the run must resolve the
@@ -209,12 +185,12 @@ func TestToolResolutionCountedPerRun(t *testing.T) {
 	echo := &countingInfoTool{fakeTool: &fakeTool{name: "echo_tool", result: "tool says hi"}}
 	snapshot := fixedTools(echo)
 	var resolves atomic.Int64
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "final answer"))
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("final answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error) {
 			resolves.Add(1)
 			return snapshot(ctx, agentID, trigger, memoryEnabled)
@@ -235,10 +211,10 @@ func TestToolResolutionCountedPerRun(t *testing.T) {
 func TestFetchedToolsAreAllOffered(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "unused"}
 	weather := &fakeTool{name: "weather_tool", result: "sunny"}
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "no tools needed"))
+	d := stackLLM(t, modeldouble.Say("no tools needed"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo, weather)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo, weather)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-filter", "conn-1", sc, "hi", &entry)
@@ -246,19 +222,18 @@ func TestFetchedToolsAreAllOffered(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "no tools needed", p.Content)
 
-	reqs := stackRecorded(t, sess)
-	require.Len(t, reqs, 1)
-	require.Len(t, reqs[0].Tools, 2, "everything the fetch returned is offered")
-	require.Equal(t, "echo_tool", reqs[0].Tools[0].Name)
-	require.Equal(t, "weather_tool", reqs[0].Tools[1].Name)
+	calls := d.Calls()
+	require.Len(t, calls, 1)
+	require.Equal(t, []string{"echo_tool", "weather_tool"}, callToolNames(calls[0]),
+		"everything the fetch returned is offered")
 }
 
 func TestEmptyFetchAttachesNoTools(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "unused"}
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "plain answer"))
+	d := stackLLM(t, modeldouble.Say("plain answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools()})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-notools", "conn-1", sc, "hi", &entry)
@@ -266,9 +241,9 @@ func TestEmptyFetchAttachesNoTools(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "plain answer", p.Content)
 
-	reqs := stackRecorded(t, sess)
-	require.Len(t, reqs, 1)
-	require.Empty(t, reqs[0].Tools, "empty fetch attaches nothing")
+	calls := d.Calls()
+	require.Len(t, calls, 1)
+	require.Empty(t, calls[0].Tools, "empty fetch attaches nothing")
 	require.Empty(t, echo.ranWith())
 }
 
@@ -279,45 +254,46 @@ func TestToolFailureIsAResultAndRunCompletes(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		protocol apitypes.ProviderProtocol
-		session  func(*testing.T) *testprovidertest.Provider
-		check    func(*testing.T, *testprovidertest.Provider)
+		session  func(*testing.T) *double
+		check    func(*testing.T, *double)
 	}{
 		{
 			name:     "openai",
-			protocol: apitypes.ProviderProtocolOpenAI,
-			session: func(t *testing.T) *testprovidertest.Provider {
-				return testprovidertest.Session(t,
-					testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-					testprovider.TextStream("resp-2", "final_answer", "recovered"))
+			protocol: apitypes.ProviderProtocolOpenAIResponses,
+			session: func(t *testing.T) *double {
+				return stackLLM(t,
+					modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+					modeldouble.Say("recovered"))
 			},
-			check: func(t *testing.T, sess *testprovidertest.Provider) {
-				reqs := stackRecorded(t, sess)
-				require.Len(t, reqs, 2, "model called twice: tool turn then answer turn")
-				require.Equal(t, []string{"search backend down"}, toolOutputTexts(t, reqs[1]))
+			check: func(t *testing.T, d *double) {
+				calls := d.Calls()
+				require.Len(t, calls, 2, "model called twice: tool turn then answer turn")
+				require.Equal(t, []string{"search backend down"}, callToolOutputs(calls[1]))
 			},
 		},
 		{
 			name:     "anthropic",
 			protocol: apitypes.ProviderProtocolAnthropic,
-			session: func(t *testing.T) *testprovidertest.Provider {
-				return anthropicSession(t,
-					testprovider.ClaudeToolUseStream("resp-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-					testprovider.ClaudeTextStream("resp-2", "recovered"))
+			session: func(t *testing.T) *double {
+				return anthropicLLM(t,
+					modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+					modeldouble.Say("recovered"))
 			},
-			check: func(t *testing.T, sess *testprovidertest.Provider) {
-				posts := stackRequests(t, sess, http.MethodPost, "/v1/messages")
-				require.Len(t, posts, 2)
-				require.Contains(t, posts[1].Body, "search backend down")
-				require.NotContains(t, posts[1].Body, `"is_error":true`, "no error flag on the wire")
+			check: func(t *testing.T, d *double) {
+				calls := d.Calls()
+				require.Len(t, calls, 2, "model called twice: tool turn then answer turn")
+				require.Equal(t, apitypes.ProviderProtocolAnthropic, calls[1].Model.ProviderProtocol)
+				require.Equal(t, []string{"search backend down"}, callToolOutputs(calls[1]),
+					"the model reads the failure as the tool's output")
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			echo := &fakeTool{name: "echo_tool", err: errors.New("search backend down")}
-			sess := tc.session(t)
+			d := tc.session(t)
 			b := newStackBackend(t)
-			entry := registerProvider(t, b, sess, tc.protocol, "sk-test")
-			mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+			entry := registerLLM(t, b, d, tc.protocol, "sk-test")
+			mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 			c, sc := wsPair(t)
 			itemID := submitStackEntry(t, mgr, "agent-toolfail", "conn-1", sc, "search for otters", &entry)
@@ -337,7 +313,7 @@ func TestToolFailureIsAResultAndRunCompletes(t *testing.T) {
 			require.Equal(t, apitypes.ThreadRoleAssistant, rows[3].Role)
 			require.Equal(t, "recovered", rows[3].Content)
 
-			tc.check(t, sess)
+			tc.check(t, d)
 		})
 	}
 }
@@ -345,10 +321,10 @@ func TestToolFailureIsAResultAndRunCompletes(t *testing.T) {
 // A failed fetch fails the run outright — never a silent tool-less
 // default — and the model is never called.
 func TestToolFetchFailureFailsRun(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			return backend.RunTools{}, errors.New("tools store unreachable")
 		},
@@ -362,17 +338,17 @@ func TestToolFetchFailureFailsRun(t *testing.T) {
 	require.Equal(t, wstypes.EventTypeError, ev.Type)
 	require.Contains(t,
 		eventPayload[wstypes.ErrorEvent](t, ev).Message, "tools store unreachable")
-	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
+	require.Zero(t, d.CallCount(), "the model must not be called")
 }
 
 // A stop during tool setup is a quiet stop: no error event, no
 // error row — the user message stands alone.
 func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	entered := make(chan struct{})
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		// Prep resolves the registered model, then parks in the tools
 		// fetch before the durable start.
 		ResolveModel: b.runs.ResolveModel,
@@ -417,7 +393,7 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 	rows := storedRows(t, b.sqlDB, "agent-toolstop")
 	require.Empty(t, rows, "a stop during prep writes nothing")
 	require.Equal(t, "accepted", itemStates(t, b.sqlDB, "agent-toolstop")[itemID])
-	require.Empty(t, stackRecorded(t, sess), "the model must not be called")
+	require.Zero(t, d.CallCount(), "the model must not be called")
 }
 
 // After a tool turn commits, a mid-run join's prefix carries only
@@ -426,17 +402,18 @@ func TestInterruptDuringToolFetchEmitsNothing(t *testing.T) {
 // them instead of repeating them.
 func TestPrefixExcludesCommittedTurns(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool says hi"}
-	turn1 := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")},
-		testprovider.MessageItemEvents(0, "msg-1", "final_answer", "turn one text ")...)
-	turn1 = append(turn1, testprovider.CallItemEvents(1, "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`)...)
-	turn1 = append(turn1, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
-	sess := testprovidertest.Session(t, testprovider.Stream(turn1...), heldText("release", "final answer"))
-	unpark := func() { sess.OpenGate("release") }
+	d := stackLLM(t,
+		modeldouble.Turn(
+			modeldouble.Text("turn one text "),
+			modeldouble.Tool("call-1", "echo_tool", `{"query":"plush otters"}`),
+			modeldouble.Done(schema.TokenUsage{PromptTokens: 12, CompletionTokens: 3, TotalTokens: 15})),
+		modeldouble.Held("release", "final answer"))
+	unpark := func() { d.OpenGate("release") }
 	t.Cleanup(unpark)
 
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 	c1, sc1 := wsPair(t)
 	itemID := submitStackEntry(t, mgr, "agent-prefix", "conn-1", sc1, "search", &entry)
 

@@ -10,14 +10,17 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
-// GetProviderModels answers the provider's fetched system model ids:
-// the live list, keyed or keyless — empty when nothing is known or
-// the endpoint rejects us. Custom ids are not repeated. Unknown id is
-// a 404.
-func GetProviderModels(queries *db.Queries, vaultStore *vault.Store) api.Handler {
+// GetProviderModels answers the provider's system model ids and where
+// they came from: the live list, keyed or keyless, or the chat model ids
+// shared by every stored claimant document matched to the base URL when
+// the listing was empty or absent — none when nothing is known, no model
+// is shared, or the endpoint rejects us. Custom ids are not repeated.
+// Unknown id is a 404.
+func GetProviderModels(queries *db.Queries, vaultStore *vault.Store, catalog *modelcatalog.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		id := r.PathValue("id")
 
@@ -34,9 +37,9 @@ func GetProviderModels(queries *db.Queries, vaultStore *vault.Store) api.Handler
 			_ = api.WriteError(w, http.StatusInternalServerError, "Internal server error")
 			return err
 		}
-		models := systemModels(r.Context(), row.BaseUrl, key,
-			apitypes.ProviderProtocol(row.Protocol))
+		models, source := systemModelsWithSource(r.Context(), row.BaseUrl, key,
+			apitypes.ProviderProtocol(row.Protocol), catalog)
 		return api.WriteJSON(w, http.StatusOK,
-			apitypes.ProviderModelsResponse{SystemModels: systemModelIDs(models)})
+			apitypes.ProviderModelsResponse{SystemModels: systemModelIDs(models), Source: source})
 	}
 }

@@ -10,7 +10,7 @@ package agent_test
 import (
 	"context"
 	"database/sql"
-	"net/http"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +25,8 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
 )
 
 // countingThreadSource wraps the backend's thread read, counting every
@@ -64,17 +64,18 @@ func laneStatusUntil(t *testing.T, c *websocket.Conn, pred func(wstypes.LaneStat
 // away, so a stop during prep serves no answer at all. The prompt run's
 // streamed answer follows, and the returned entry is what the caller
 // submits.
-func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summary string) (apitypes.ModelEntry, chan struct{}, func()) {
+func parkedSummaryStack(t *testing.T, b *stackBackend, d *double, answer, summary string) (apitypes.ModelEntry, chan struct{}, func()) {
 	t.Helper()
-	replies := []testprovider.Reply{testprovider.Gate("parked")}
+	var prep modeldouble.Reply
 	if summary != "" {
-		replies = append(replies, testprovider.CompletedResponse("resp-sum", summary))
+		prep = mlHeldSummary("parked", summary)
+	} else {
+		prep = modeldouble.Held("parked")
 	}
-	replies = append(replies, testprovider.TextStream("resp-run", "final_answer", answer))
-	sess := windowedSession(t, window, replies...)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d.Load(prep, modeldouble.Say(answer))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
-	// parked closes once the prep request has reached the mock and is
+	// parked closes once the prep request has reached the double and is
 	// waiting on its gate.
 	parked := make(chan struct{})
 	done := make(chan struct{})
@@ -85,9 +86,7 @@ func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summa
 				return
 			case <-time.After(10 * time.Millisecond):
 			}
-			// The registration's listing probe is recorded too: wait for
-			// the prep model call, not any request.
-			if sess.ModelCallCount() > 0 {
+			if d.CallCount() > 0 {
 				close(parked)
 				return
 			}
@@ -95,15 +94,15 @@ func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summa
 	}()
 	// An empty summary never answers: the gate stays shut for the test's
 	// whole body, so the prep call ends only when the stop takes its
-	// request away. Cleanup opens it so a parked handler can exit.
+	// request away. Cleanup opens it so a parked call can exit.
 	release := func() {
 		if summary != "" {
-			sess.OpenGate("parked")
+			d.OpenGate("parked")
 		}
 	}
 	t.Cleanup(func() {
 		close(done)
-		sess.OpenGate("parked")
+		d.OpenGate("parked")
 	})
 	return entry, parked, release
 }
@@ -116,15 +115,14 @@ func parkedSummaryStack(t *testing.T, b *stackBackend, window int, answer, summa
 func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppcompact")
-	sess := windowedSession(t, 1500, testprovider.CompletedResponse("resp-sum", "auto summary"), testprovider.TextStream("resp-run", "final_answer", "the answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 1500, modeldouble.Say("auto summary"), modeldouble.Say("the answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppcompact", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	mgr := laneCompactManager(t, svc, nil)
+	mgr := laneCompactManager(t, svc, llm, nil)
 	before := activeThreadID(t, sqlDB, "agent-ppcompact")
 
 	c, sc := wsPair(t)
@@ -163,7 +161,7 @@ func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 
 	// The provider saw the summarization first, then the run whose
 	// transcript leads with the summary ahead of the prompt.
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 2)
 	require.Contains(t, bodies[0], "compressing an agent conversation")
 	require.Contains(t, bodies[1], "auto summary")
@@ -178,11 +176,10 @@ func TestPrePromptCompactAtThresholdRotatesUnconditionally(t *testing.T) {
 func TestPrePromptCompactionFinishesBeforeRecall(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-pprecall")
-	sess := windowedSession(t, 1500,
-		testprovider.CompletedResponse("resp-sum", "auto summary"),
-		testprovider.TextStream("resp-run", "final_answer", "the answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 1500,
+		modeldouble.Say("auto summary"),
+		modeldouble.Say("the answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-pprecall", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -211,13 +208,13 @@ func TestPrePromptCompactionFinishesBeforeRecall(t *testing.T) {
 		observations = append(observations, obs)
 		mu.Unlock()
 	}
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		Tools:          svc.AgentTools,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
 		Memory:         mem,
-	}, &journalHook{LifecycleJournal: svc})
+	}, llm), &journalHook{LifecycleJournal: svc})
 	before := activeThreadID(t, sqlDB, "agent-pprecall")
 
 	c, sc := wsPair(t)
@@ -243,7 +240,7 @@ func TestPrePromptCompactionFinishesBeforeRecall(t *testing.T) {
 	mem.mu.Unlock()
 	require.Equal(t, 1, recalls, "one automatic recall stage per run")
 
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 2)
 	summaryAt := strings.Index(bodies[1], "auto summary")
 	blockAt := strings.Index(bodies[1], "prefers concise answers")
@@ -263,15 +260,14 @@ func TestPrePromptShakeBelowCompactThreshold(t *testing.T) {
 	oldBulk := strings.Repeat("measurement observation record ", 200)
 	newBulk := strings.Repeat("fresh protected payload ", 200)
 	b := contextStack(t, "agent-ppshake")
-	sess := windowedSession(t, 3000, testprovider.TextStream("resp-run", "final_answer", "answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 3000, modeldouble.Say("answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppshake", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: oldBulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: newBulk},
 	})
-	mgr := laneCompactManager(t, svc, nil)
+	mgr := laneCompactManager(t, svc, llm, nil)
 	before := activeThreadID(t, sqlDB, "agent-ppshake")
 
 	c, sc := wsPair(t)
@@ -287,7 +283,7 @@ func TestPrePromptShakeBelowCompactThreshold(t *testing.T) {
 	require.Nil(t, threadChangedDivider(t, svc, "agent-ppshake", before),
 		"no rotation below the compact threshold")
 
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 1, "no summarization below the compact threshold")
 	require.Contains(t, bodies[0], "[elided tool output:")
 	require.Contains(t, bodies[0], "read_tool_output")
@@ -311,14 +307,13 @@ func TestPrePromptShakeNoElidableIsSilent(t *testing.T) {
 			return b.runs.ShakeAgentContext(ctx, agentID)
 		},
 	}
-	sess := windowedSession(t, 3000, testprovider.TextStream("resp-run", "final_answer", "answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 3000, modeldouble.Say("answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-ppsilent", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-only", name: "fetch", result: bulk},
 	})
-	mgr := laneCompactManager(t, b.runs, hook)
+	mgr := laneCompactManager(t, b.runs, llm, hook)
 	before := activeThreadID(t, sqlDB, "agent-ppsilent")
 
 	c, sc := wsPair(t)
@@ -335,7 +330,7 @@ func TestPrePromptShakeNoElidableIsSilent(t *testing.T) {
 		`SELECT COUNT(*) FROM lifecycle_journal WHERE agent_id = 'agent-ppsilent' AND kind = 'thread_changed'`).
 		Scan(&changed))
 	require.Zero(t, changed, "the silent exit journals nothing observable")
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 1)
 	require.Contains(t, bodies[0], "measurement observation record",
 		"the protected payload stays in context")
@@ -347,14 +342,14 @@ func TestPrePromptShakeNoElidableIsSilent(t *testing.T) {
 func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppcold")
-	sess := windowedSession(t, 1500, testprovider.CompletedResponse("resp-sum", "carried summary"), testprovider.TextStream("resp-run", "final_answer", "the answer"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 1500, modeldouble.Say("carried summary"), modeldouble.Say("the answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-ppcold", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	mgr := laneCompactManager(t, b.runs, nil)
+	mgr := laneCompactManager(t, b.runs, llm, nil)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-ppcold", "conn-1", sc, "continue", &entry, "")
@@ -378,17 +373,16 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 	require.Equal(t, "the answer", messageText(msgs[2]))
 
 	// And the next run on the fresh lane reasons over the summary.
-	freshSess := windowedSession(t, 128<<10, testprovider.TextStream("resp-run", "final_answer", "cold answer"))
-	fresh := stackSessionMock(t, freshSess)
-	entry = registerProvider(t, b, freshSess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	coldMgr := laneCompactManager(t, cold, nil)
+	fresh := windowedLLM(t, 128<<10, modeldouble.Say("cold answer"))
+	entry = registerLLM(t, b, fresh, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	coldMgr := laneCompactManager(t, cold, fresh, nil)
 	c2, sc2 := wsPair(t)
 	next, err := admitItem(t, coldMgr, "agent-ppcold", "conn-2", sc2, "next", &entry, "")
 	require.NoError(t, err)
 	_, nextSettled := readUntilMessage(t, c2)
 	require.Equal(t, "cold answer", nextSettled.Content)
 	require.Equal(t, successor, activeThreadID(t, sqlDB, "agent-ppcold"))
-	bodies := fresh.received()
+	bodies := fresh.inputs()
 	require.Len(t, bodies, 1)
 	require.Contains(t, bodies[0], "carried summary")
 	require.NotContains(t, bodies[0], "measurement observation record")
@@ -402,19 +396,18 @@ func TestPrePromptRestartReplayCarriesSummaryPromptAnswer(t *testing.T) {
 func TestPrePromptWindowUnresolvableSkipsAutomation(t *testing.T) {
 	b := contextStack(t, "agent-ppzero")
 	var reads atomic.Int32
-	sess := windowedSession(t, 0, testprovider.TextStream("resp-run", "final_answer", "answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 0, modeldouble.Say("answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppzero", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-1", name: "fetch", result: "payload"},
 	})
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		Tools:          svc.AgentTools,
 		GetAgentThread: countingThreadSource(svc, &reads),
 		ActiveThreadID: svc.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: svc})
+	}, llm), &journalHook{LifecycleJournal: svc})
 	before := activeThreadID(t, sqlDB, "agent-ppzero")
 
 	c, sc := wsPair(t)
@@ -427,7 +420,7 @@ func TestPrePromptWindowUnresolvableSkipsAutomation(t *testing.T) {
 		"the no-action path performs exactly one projected thread read")
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-ppzero"))
 	require.Equal(t, map[string]int{"row-1": 0}, toolStates(t, sqlDB, "agent-ppzero"))
-	require.Len(t, llm.received(), 1)
+	require.Equal(t, 1, llm.CallCount())
 }
 
 // A summarization failure degrades: the prompt runs uncompacted in the
@@ -435,18 +428,17 @@ func TestPrePromptWindowUnresolvableSkipsAutomation(t *testing.T) {
 func TestPrePromptCompactFailureDegrades(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppdegrade")
-	sess := windowedSession(t, 1500,
-		// A 400 whose phrasing matches no overflow shape: a plain failure.
-		testprovider.JSONReply(http.StatusBadRequest, `{"error":{"message":"the summarizer exploded"}}`),
-		testprovider.TextStream("resp-run", "final_answer", "uncompacted answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 1500,
+		// A failure whose message matches no overflow shape: a plain failure.
+		modeldouble.Fail(errors.New("the summarizer exploded")),
+		modeldouble.Say("uncompacted answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-ppdegrade", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	mgr := laneCompactManager(t, b.runs, nil)
+	mgr := laneCompactManager(t, b.runs, llm, nil)
 	before := activeThreadID(t, sqlDB, "agent-ppdegrade")
 
 	c, sc := wsPair(t)
@@ -459,7 +451,7 @@ func TestPrePromptCompactFailureDegrades(t *testing.T) {
 		"the degrade keeps the original thread")
 	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, "agent-ppdegrade")[prompt],
 		"an unrequested maintenance failure must not fail the prompt")
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 2, "the failed summarization and the run")
 	require.Contains(t, bodies[0], "compressing an agent conversation",
 		"the failed request was the summarization")
@@ -472,11 +464,10 @@ func TestPrePromptCompactFailureDegrades(t *testing.T) {
 // is nothing to summarize — and runs as the one provider request.
 func TestPrePromptEmptyHistorySkipsCompact(t *testing.T) {
 	b := contextStack(t, "agent-ppempty")
-	sess := windowedSession(t, 200, testprovider.TextStream("resp-run", "final_answer", "answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 200, modeldouble.Say("answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
-	mgr := laneCompactManager(t, b.runs, nil)
+	mgr := laneCompactManager(t, b.runs, llm, nil)
 	before := activeThreadID(t, sqlDB, "agent-ppempty")
 
 	c, sc := wsPair(t)
@@ -486,10 +477,10 @@ func TestPrePromptEmptyHistorySkipsCompact(t *testing.T) {
 	_, settled := readUntilMessage(t, c)
 	require.Equal(t, "answer", settled.Content)
 
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 1, "exactly one provider request: the run")
 	require.Contains(t, bodies[0], giant)
-	require.Contains(t, bodies[0], `"stream":true`, "the one request is the run")
+	require.Equal(t, modeldouble.ModeStream, llm.Calls()[0].Mode, "the one request is the run")
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-ppempty"))
 	var threads int
 	require.NoError(t, sqlDB.QueryRow(
@@ -503,12 +494,11 @@ func TestPrePromptEmptyHistorySkipsCompact(t *testing.T) {
 // history, so the one provider request is the run itself.
 func TestPrePromptSummaryOnlyHistorySkipsCompact(t *testing.T) {
 	b := contextStack(t, "agent-ppsummary")
-	sess := windowedSession(t, 200, testprovider.TextStream("resp-run", "final_answer", "answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 200, modeldouble.Say("answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-ppsummary", "prior summary of earlier work")
-	mgr := laneCompactManager(t, b.runs, nil)
+	mgr := laneCompactManager(t, b.runs, llm, nil)
 	before := activeThreadID(t, sqlDB, "agent-ppsummary")
 
 	c, sc := wsPair(t)
@@ -518,10 +508,10 @@ func TestPrePromptSummaryOnlyHistorySkipsCompact(t *testing.T) {
 	_, settled := readUntilMessage(t, c)
 	require.Equal(t, "answer", settled.Content)
 
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 1, "exactly one provider request: the run")
 	require.Contains(t, bodies[0], giant)
-	require.Contains(t, bodies[0], `"stream":true`, "the one request is the run")
+	require.Equal(t, modeldouble.ModeStream, llm.Calls()[0].Mode, "the one request is the run")
 	require.Equal(t, before, activeThreadID(t, sqlDB, "agent-ppsummary"))
 	require.Equal(t, apitypes.ItemCompleted, itemStates(t, sqlDB, "agent-ppsummary")[prompt])
 	var changed int
@@ -538,16 +528,15 @@ func TestPrePromptSummaryOnlyHistorySkipsCompact(t *testing.T) {
 func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-pponce")
-	sess := windowedSession(t, 1500, testprovider.CompletedResponse("resp-sum", "auto summary"), testprovider.TextStream("resp-run", "final_answer", "the answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 1500, modeldouble.Say("auto summary"), modeldouble.Say("the answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-pponce", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
 	giant := strings.Repeat("enormous prompt text ", 220)
-	mgr := laneCompactManager(t, b.runs, nil)
+	mgr := laneCompactManager(t, b.runs, llm, nil)
 	before := activeThreadID(t, sqlDB, "agent-pponce")
 
 	c, sc := wsPair(t)
@@ -556,7 +545,7 @@ func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 	_, settled := readUntilMessage(t, c)
 	require.Equal(t, "the answer", settled.Content)
 
-	bodies := llm.received()
+	bodies := llm.inputs()
 	require.Len(t, bodies, 2, "one summarization request, then the run")
 	require.Contains(t, bodies[0], "compressing an agent conversation",
 		"the first request was the summarization")
@@ -576,13 +565,14 @@ func TestPrePromptCompactsOnceThenProceedsOnOversizedPrompt(t *testing.T) {
 func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppstatus")
-	entry, parked, release := parkedSummaryStack(t, b, 1500, "the answer", "parked summary")
+	llm := windowedLLM(t, 1500)
+	entry, parked, release := parkedSummaryStack(t, b, llm, "the answer", "parked summary")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppstatus", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	mgr := laneCompactManager(t, svc, nil)
+	mgr := laneCompactManager(t, svc, llm, nil)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-ppstatus", "conn-1", sc, "continue", &entry, "")
@@ -613,19 +603,18 @@ func TestPrePromptCompactingLaneStatusLifecycle(t *testing.T) {
 func TestPrePromptCommandItemsExempt(t *testing.T) {
 	b := contextStack(t, "agent-ppcmd")
 	var reads atomic.Int32
-	sess := windowedSession(t, 128<<10, testprovider.CompletedResponse("resp-sum", "cmd summary"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 128<<10, modeldouble.Say("cmd summary"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppcmd", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "payload"},
 	})
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		Tools:          svc.AgentTools,
 		GetAgentThread: countingThreadSource(svc, &reads),
 		ActiveThreadID: svc.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: svc})
+	}, llm), &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
 	shakeID, err := admitItem(t, mgr, "agent-ppcmd", "conn-1", sc, "/shake", nil, wstypes.QueueItemKindShake)
@@ -639,7 +628,7 @@ func TestPrePromptCommandItemsExempt(t *testing.T) {
 
 	require.Equal(t, int32(1), reads.Load(),
 		"only the compact lane's own read; no prompt prep ran")
-	require.Len(t, llm.received(), 1, "one summarization, no prompt prep")
+	require.Equal(t, 1, llm.CallCount(), "one summarization, no prompt prep")
 }
 
 // A stop that lands after prep committed a rotation keeps that commit:
@@ -649,10 +638,10 @@ func TestPrePromptStopReturnsQueuedAfterRotation(t *testing.T) {
 	const agentID = "agent-ppstopq"
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, agentID)
-	sess := windowedSession(t, 1500,
-		testprovider.CompletedResponse("resp-sum", "auto summary"),
-		testprovider.TextStream("resp-run", "final_answer", "the answer"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 1500,
+		modeldouble.Say("auto summary"),
+		modeldouble.Say("the answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, agentID, []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
@@ -671,12 +660,12 @@ func TestPrePromptStopReturnsQueuedAfterRotation(t *testing.T) {
 		}
 		return svc.GetAgentThread(ctx, agentID, threadID)
 	}
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		Tools:          svc.AgentTools,
 		ActiveThreadID: svc.ActiveThreadID,
 		GetAgentThread: loader,
-	}, &journalHook{LifecycleJournal: svc})
+	}, llm), &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, agentID, "conn-1", sc, "continue", &entry, "")
@@ -715,10 +704,10 @@ func TestPrePromptStopReturnsQueuedAfterRotation(t *testing.T) {
 func TestPrePromptSendNowDuringPrep(t *testing.T) {
 	const agentID = "agent-ppsendnowprep"
 	b := contextStack(t, agentID)
-	sess := windowedSession(t, 128<<10,
-		testprovider.TextStream("resp-b", "final_answer", "B answer"),
-		testprovider.TextStream("resp-a", "final_answer", "A answer"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 128<<10,
+		modeldouble.Say("B answer"),
+		modeldouble.Say("A answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 
 	var loads atomic.Int32
@@ -736,11 +725,11 @@ func TestPrePromptSendNowDuringPrep(t *testing.T) {
 		}
 		return svc.GetAgentThread(ctx, agentID, threadID)
 	}
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		ActiveThreadID: svc.ActiveThreadID,
 		GetAgentThread: loader,
-	}, &journalHook{LifecycleJournal: svc})
+	}, llm), &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
 	first, err := admitItem(t, mgr, agentID, "conn-1", sc, "first prompt", &entry, "")
@@ -786,17 +775,17 @@ func threadKind(t *testing.T, sqlDB *sql.DB, agentID, threadID string) string {
 func TestPrePromptSummaryCarriesUnansweredCallWithNotice(t *testing.T) {
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppnotice")
-	sess := windowedSession(t, 1500,
-		testprovider.CompletedResponse("resp-sum", "auto summary"),
-		testprovider.TextStream("resp-run", "final_answer", "the answer"))
+	llm := windowedLLM(t, 1500,
+		modeldouble.Say("auto summary"),
+		modeldouble.Say("the answer"))
 	// Inserted on the empty thread, so its stamp sorts it first.
 	insertOrphanCall(t, b.sqlDB, "agent-ppnotice", "agent-ppnotice-t1", "orphan-call")
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	seedConversation(t, b.sqlDB, "agent-ppnotice", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	mgr := laneCompactManager(t, b.runs, nil)
+	mgr := laneCompactManager(t, b.runs, llm, nil)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-ppnotice", "conn-1", sc, "continue", &entry, "")
@@ -804,11 +793,11 @@ func TestPrePromptSummaryCarriesUnansweredCallWithNotice(t *testing.T) {
 	_, settled := readUntilMessage(t, c)
 	require.Equal(t, "the answer", settled.Content)
 
-	reqs := stackRequests(t, sess, http.MethodPost, "/responses")
+	reqs := llm.inputs()
 	require.Len(t, reqs, 2, "summarization, then the run")
-	require.Contains(t, reqs[0].Body, "[tool echo_tool] [tool call: outcome unknown]",
+	require.Contains(t, reqs[0], "[tool echo_tool] [tool call: outcome unknown]",
 		"the summary transcript must carry Ava's record")
-	require.Contains(t, reqs[0].Body, "Ava has no recorded result for this call.")
+	require.Contains(t, reqs[0], "Ava has no recorded result for this call.")
 }
 
 // The pre-prompt summary knows the summarization's own provider key:
@@ -818,16 +807,16 @@ func TestPrePromptSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 	const key = "tenant-secret-1-xyz987654"
 	bulk := strings.Repeat("measurement observation record ", 140)
 	b := contextStack(t, "agent-ppkey")
-	sess := windowedSession(t, 1500,
-		testprovider.CompletedResponse("resp-sum", "auto summary includes "+key),
-		testprovider.TextStream("resp-run", "final_answer", "the answer"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, key)
+	llm := windowedLLM(t, 1500,
+		modeldouble.Say("auto summary includes "+key),
+		modeldouble.Say("the answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, key)
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-ppkey", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: bulk},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: bulk},
 	})
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel: svc.ResolveModel,
 		Tools: func(ctx context.Context, agentID, trigger string, memoryEnabled bool) (backend.RunTools, error) {
 			tools, err := svc.AgentTools(ctx, agentID, trigger, memoryEnabled)
@@ -839,7 +828,7 @@ func TestPrePromptSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 		},
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: svc})
+	}, llm), &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-ppkey", "conn-1", sc, "continue", &entry, "")

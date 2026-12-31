@@ -100,6 +100,17 @@ func SeedAgent(t *testing.T, sqlDB *sql.DB, arg db.CreateAgentParams) {
 	}
 }
 
+// SeedProvider inserts one provider row — a single row, as a save leaves
+// it: protocol and models take their column defaults.
+func SeedProvider(t *testing.T, sqlDB *sql.DB, id, name, baseURL string) {
+	t.Helper()
+	if _, err := sqlDB.ExecContext(context.Background(),
+		`INSERT INTO providers (id, name, base_url) VALUES (?, ?, ?)`,
+		id, name, baseURL); err != nil {
+		t.Fatalf("seed provider: insert: %v", err)
+	}
+}
+
 // SeedSubagent inserts one subagent configuration — a single row:
 // subagents have no thread or heartbeat fixtures.
 func SeedSubagent(t *testing.T, sqlDB *sql.DB, arg db.CreateSubagentParams) {

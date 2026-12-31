@@ -13,16 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestRunBroadcastsWorkingTransitions(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "working done"))
+	d := stackLLM(t, modeldouble.Say("working done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -50,10 +49,10 @@ func TestRunBroadcastsWorkingTransitions(t *testing.T) {
 // the bracket's active stays true while the worker lives, so the
 // strip would show a live lane forever without an exit broadcast.
 func TestWorkerExitLowersLane(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "done"))
+	d := stackLLM(t, modeldouble.Say("done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 

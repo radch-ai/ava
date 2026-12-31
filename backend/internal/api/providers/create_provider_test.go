@@ -4,21 +4,30 @@ package providers
 // the save-time connection check.
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
+
+	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog/modelcatalogtest"
 	"github.com/radch-ai/ava/backend/internal/testdb"
-	"github.com/radch-ai/ava/utils/testprovider"
 )
 
-// A keyless create still probes: a no-auth endpoint (local
-// OpenAI-compatible server) saves; a dead URL saves nothing.
-func TestCreateProviderKeylessProbes(t *testing.T) {
+// A keyless create probes with the first listed model: a no-auth endpoint
+// (local OpenAI-compatible server) saves; a dead URL saves nothing.
+func TestCreateProviderKeylessProbesWithListModel(t *testing.T) {
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"local-m1"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Ollama","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
+		`{"name":"Ollama","baseUrl":"`+base+`/v1"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("no-auth status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
@@ -29,6 +38,10 @@ func TestCreateProviderKeylessProbes(t *testing.T) {
 	// The id is a minted uuid - nothing derives from the name.
 	if created.ID == "" || created.ID == "ollama" {
 		t.Errorf("id = %q, want a non-empty uuid distinct from the name", created.ID)
+	}
+	if sent := posts(*requests); len(sent) != 1 ||
+		!strings.Contains(sent[0], "POST /v1/responses model=local-m1 auth=no ") {
+		t.Errorf("probe POSTs = %v, want one keyless probe with local-m1", sent)
 	}
 
 	rec = do(t, sqlDB, http.MethodGet, "/providers", "")
@@ -53,10 +66,10 @@ func TestCreateProviderKeylessProbes(t *testing.T) {
 }
 
 // The protocol rides the row: anthropic saves and echoes back, an
-// absent protocol means openai, and any other spelling is a 400 that
-// saves nothing.
+// absent protocol means openai-responses, and any other spelling is a
+// 400 that saves nothing.
 func TestCreateProviderProtocol(t *testing.T) {
-	anthropicURL := anthropicFixture(t, "").URL()
+	anthropicURL, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Claude","baseUrl":"`+anthropicURL+`","protocol":"anthropic"}`)
@@ -68,7 +81,7 @@ func TestCreateProviderProtocol(t *testing.T) {
 		t.Errorf("list missing %s (got %s)", want, body(rec))
 	}
 
-	url := keylessOpenAI(t).URL()
+	url := listOnlyBase(t)
 	sqlDB = testdb.Open(t, true)
 	rec = do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Default","baseUrl":"`+url+`"}`)
@@ -76,17 +89,19 @@ func TestCreateProviderProtocol(t *testing.T) {
 		t.Fatalf("default status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
 	rec = do(t, sqlDB, http.MethodGet, "/providers", "")
-	if want := `"name":"Default","baseUrl":"` + url + `","protocol":"openai"`; !strings.Contains(body(rec), want) {
+	if want := `"name":"Default","baseUrl":"` + url + `","protocol":"openai-responses"`; !strings.Contains(body(rec), want) {
 		t.Errorf("list missing %s (got %s)", want, body(rec))
 	}
 
-	rec = do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Bogus","baseUrl":"`+url+`","protocol":"bogus"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("bogus status = %d, want 400", rec.Code)
-	}
-	if got, want := body(rec), `{"message":"protocol must be openai or anthropic"}`; got != want {
-		t.Errorf("bogus body = %s, want %s", got, want)
+	for _, rejected := range []string{"bogus", "openai"} {
+		rec = do(t, sqlDB, http.MethodPost, "/providers",
+			`{"name":"Bogus","baseUrl":"`+url+`","protocol":"`+rejected+`"}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", rejected, rec.Code)
+		}
+		if got, want := body(rec), `{"message":"protocol must be openai-responses or anthropic"}`; got != want {
+			t.Errorf("%s body = %s, want %s", rejected, got, want)
+		}
 	}
 	var n int
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM providers`).Scan(&n); err != nil {
@@ -98,12 +113,12 @@ func TestCreateProviderProtocol(t *testing.T) {
 }
 
 // An Anthropic create accepts a full Messages URL, stores the
-// normalized base, and probes the /v1/models route keyless.
+// normalized base, and verifies keyless: one listing read, then one prompt probe.
 func TestCreateProviderAnthropicProbe(t *testing.T) {
-	sess := anthropicFixture(t, "")
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`/v1/messages","protocol":"anthropic"}`)
+		`{"name":"Claude","baseUrl":"`+base+`/v1/messages","protocol":"anthropic"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
@@ -111,18 +126,22 @@ func TestCreateProviderAnthropicProbe(t *testing.T) {
 	if err := sqlDB.QueryRow(`SELECT base_url FROM providers`).Scan(&stored); err != nil {
 		t.Fatalf("read base_url: %v", err)
 	}
-	if stored != sess.URL() {
-		t.Errorf("stored base_url = %q, want normalized %q", stored, sess.URL())
+	if stored != base {
+		t.Errorf("stored base_url = %q, want normalized %q", stored, base)
+	}
+	if sent := posts(*requests); len(sent) != 1 ||
+		!strings.Contains(sent[0], "POST /v1/messages model=claude-m auth=no ") {
+		t.Errorf("probe POSTs = %v, want one keyless anthropic probe with claude-m", sent)
 	}
 }
 
 // An auth-required Anthropic listing rejects a keyless save with the
 // standard connection error and writes nothing; the keyed retry saves.
 func TestCreateProviderAnthropicKeyRequired(t *testing.T) {
-	sess := anthropicFixture(t, "k-1", testprovider.ModelSpec{ID: "claude-both", Context: 200000, Output: 64000})
+	base, _ := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`","protocol":"anthropic"}`)
+		`{"name":"Claude","baseUrl":"`+base+`","protocol":"anthropic"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("keyless status = %d, want 400 (body %s)", rec.Code, body(rec))
 	}
@@ -138,7 +157,7 @@ func TestCreateProviderAnthropicKeyRequired(t *testing.T) {
 	}
 
 	rec = do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`","apiKey":"k-1","protocol":"anthropic"}`)
+		`{"name":"Claude","baseUrl":"`+base+`","apiKey":"k-1","protocol":"anthropic"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("keyed status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
@@ -147,13 +166,18 @@ func TestCreateProviderAnthropicKeyRequired(t *testing.T) {
 // A keyed create probes first: success saves, a rejected key saves
 // nothing.
 func TestCreateProviderProbe(t *testing.T) {
-	url := keyedOpenAI(t).URL()
+	base, requests := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"m1"}]}`})
+	url := base + "/v1"
 
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
 		`{"name":"Fake","baseUrl":"`+url+`","apiKey":"k-1"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("ok-key status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if sent := posts(*requests); len(sent) != 1 ||
+		!strings.Contains(sent[0], "POST /v1/responses model=m1 auth=yes ") {
+		t.Errorf("probe POSTs = %v, want one keyed probe with m1", sent)
 	}
 
 	sqlDB = testdb.Open(t, true)
@@ -178,6 +202,44 @@ func TestCreateProviderProbe(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("vault entries after rejected create = %d, want 0 (nothing sealed)", n)
+	}
+}
+
+// A rejected key corrected in the next attempt saves: the cached listing
+// failure is keyed by the key digest, so it cannot mask a retry.
+func TestCreateProviderWrongKeyThenRightKey(t *testing.T) {
+	base, _ := probeServer(t, probeServerOpts{key: "k-1", listing: `{"data":[{"id":"m1"}]}`})
+	url := base + "/v1"
+	sqlDB := testdb.Open(t, true)
+
+	rec := do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Fake","baseUrl":"`+url+`","apiKey":"wrong"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong-key status = %d, want 400 (body %s)", rec.Code, body(rec))
+	}
+	rec = do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Fake","baseUrl":"`+url+`","apiKey":"k-1"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("right-key retry status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+}
+
+// No model is known from the listing or the catalog, and a create has no
+// custom models yet: the provider saves as is, without any prompt.
+func TestCreateProviderNoModelSavesWithoutProbe(t *testing.T) {
+	base, requests := probeServer(t, probeServerOpts{
+		key:           "k-1",
+		listingStatus: http.StatusNotFound,
+		probe:         func(string) int { return http.StatusInternalServerError },
+	})
+	sqlDB := testdb.Open(t, true)
+	rec := do(t, sqlDB, http.MethodPost, "/providers",
+		`{"name":"Listless","baseUrl":"`+base+`/v1","apiKey":"k-1"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("listless status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if sent := posts(*requests); len(sent) != 0 {
+		t.Errorf("probe POSTs = %v, want none when no model is known", sent)
 	}
 }
 
@@ -232,22 +294,26 @@ func TestCreateProviderValidation(t *testing.T) {
 }
 
 // A URL that looks like an Anthropic operation but is not one — /models
-// without /v1 — is not repaired: the probe composes /models/v1/models,
-// fails, and writes nothing.
+// without /v1 — is not repaired: the listing composed under it is absent
+// and nothing else knows a model, so the provider saves with the base
+// kept as typed.
 func TestCreateProviderAnthropicNonOperationURLNotRepaired(t *testing.T) {
-	sess := anthropicFixture(t, "")
+	base, requests := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"claude-m"}]}`})
 	sqlDB := testdb.Open(t, true)
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Claude","baseUrl":"`+sess.URL()+`/models","protocol":"anthropic"}`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 (body %s)", rec.Code, body(rec))
+		`{"name":"Claude","baseUrl":"`+base+`/models","protocol":"anthropic"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
 	}
-	var n int
-	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM providers`).Scan(&n); err != nil {
-		t.Fatalf("count providers: %v", err)
+	var stored string
+	if err := sqlDB.QueryRow(`SELECT base_url FROM providers`).Scan(&stored); err != nil {
+		t.Fatalf("read base_url: %v", err)
 	}
-	if n != 0 {
-		t.Errorf("providers after rejected probe = %d, want 0", n)
+	if stored != base+"/models" {
+		t.Errorf("stored base_url = %q, want the unrepaired %q", stored, base+"/models")
+	}
+	if sent := posts(*requests); len(sent) != 0 {
+		t.Errorf("probe POSTs = %v, want none when no model is known", sent)
 	}
 }
 
@@ -257,7 +323,7 @@ func TestCreateProviderAnthropicNonOperationURLNotRepaired(t *testing.T) {
 func TestProviderVaultReadFailureFailsClosed(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Fake","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
+		`{"name":"Fake","baseUrl":"`+listOnlyBase(t)+`"}`)
 	id := createdID(t, created)
 	if _, err := sqlDB.Exec(
 		`INSERT INTO vault_entries (vault, name, kind, envelope, meta, updated_at)
@@ -270,7 +336,7 @@ func TestProviderVaultReadFailureFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		method, target, body string
 	}{
-		{http.MethodPatch, "/providers/" + id, `{"protocol":"openai"}`},
+		{http.MethodPatch, "/providers/" + id, `{"protocol":"anthropic"}`},
 		{http.MethodGet, "/models", ""},
 		{http.MethodGet, "/providers/" + id + "/models", ""},
 	} {
@@ -287,7 +353,7 @@ func TestProviderVaultReadFailureFailsClosed(t *testing.T) {
 func TestUpdateProviderRepairsTamperedKey(t *testing.T) {
 	sqlDB := testdb.Open(t, true)
 	created := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Fake","baseUrl":"`+keylessOpenAI(t).URL()+`"}`)
+		`{"name":"Fake","baseUrl":"`+listOnlyBase(t)+`"}`)
 	id := createdID(t, created)
 	tamper := func() {
 		t.Helper()
@@ -328,7 +394,7 @@ func TestCreateProviderKeyWriteFailureLeavesNoRow(t *testing.T) {
 		t.Fatalf("install trigger: %v", err)
 	}
 	rec := do(t, sqlDB, http.MethodPost, "/providers",
-		`{"name":"Fake","baseUrl":"`+keylessOpenAI(t).URL()+`","apiKey":"k-1"}`)
+		`{"name":"Fake","baseUrl":"`+listOnlyBase(t)+`","apiKey":"k-1"}`)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("create with a failing key write = %d, want 500 (body %s)", rec.Code, body(rec))
 	}
@@ -342,4 +408,173 @@ func TestCreateProviderKeyWriteFailureLeavesNoRow(t *testing.T) {
 	if providers != 0 || keys != 0 {
 		t.Fatalf("after a failed key write providers=%d keys=%d, want 0/0", providers, keys)
 	}
+}
+
+// Saving a provider fetches its missing models.dev document before the
+// connection check, so the probe model can come from the document even
+// when the endpoint has no listing route. The map is read from disk.
+func TestCreateProviderFetchesCatalogBeforeSaving(t *testing.T) {
+	root, _ := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
+	base := root + "/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		Docs: map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`},
+	})
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, server.Client(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Catalog","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if server.DocHits("a") != 1 {
+		t.Errorf("DocHits(a) = %d, want 1 (the add path fetches the missing document)", server.DocHits("a"))
+	}
+	if server.APIHits() != 0 || server.IndexHits() != 0 {
+		t.Errorf("hits = (api %d, index %d), want (0, 0): the save never fetches the map or index",
+			server.APIHits(), server.IndexHits())
+	}
+	if docs := store.For(base, apitypes.ProviderProtocolOpenAIResponses); docs.Context("m") != 1000 || docs.Output("m") != 100 {
+		t.Errorf("limits(m) = (context %d, output %d), want (1000, 100)", docs.Context("m"), docs.Output("m"))
+	}
+}
+
+// A base URL the stored map does not know: nothing is fetched, the
+// provider saves, and the next refresh pass picks it up.
+func TestCreateProviderUnknownBaseURLFetchesNothing(t *testing.T) {
+	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	base := root + "/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		Docs: map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`},
+	})
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{"https://known.example/v1": {"a"}})
+	store := modelcatalog.NewStore(dir, server.Client(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Unknown","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if server.APIHits() != 0 || server.IndexHits() != 0 || server.DocHits("a") != 0 {
+		t.Errorf("hits = (api %d, index %d, doc a %d), want all 0", server.APIHits(), server.IndexHits(), server.DocHits("a"))
+	}
+	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+		t.Error("For after an unknown base URL = found, want no document")
+	}
+}
+
+// A failed catalog fetch never blocks the save: the provider is stored
+// with no document, and its live listing keeps working.
+func TestCreateProviderSavesWhenCatalogFetchFails(t *testing.T) {
+	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	base := root + "/v1"
+	server := modelcatalogtest.NewServer(t, modelcatalogtest.Fixture{
+		Docs:      map[string]string{"a": `{"id":"a","models":{"m":{"type":"chat"}}}`},
+		DocStatus: map[string]int{"a": http.StatusInternalServerError},
+	})
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, server.Client(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Catalog","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if server.DocHits("a") != 1 {
+		t.Errorf("DocHits(a) = %d, want 1 (the save tried)", server.DocHits("a"))
+	}
+	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+		t.Error("For after a failed catalog fetch = found, want no document")
+	}
+}
+
+// shortCatalogBudget shrinks the save path's catalog wait so a hanging
+// models.dev costs the test milliseconds, not seconds.
+func shortCatalogBudget(t *testing.T) {
+	t.Helper()
+	previous := catalogFetchTimeout
+	catalogFetchTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { catalogFetchTimeout = previous })
+}
+
+// A hanging models.dev must not stall the save: the wait is bounded, the
+// connection check runs, and the provider is stored with no document.
+func TestCreateProviderBoundsCatalogFetch(t *testing.T) {
+	shortCatalogBudget(t)
+	root, _ := probeServer(t, probeServerOpts{listing: `{"data":[{"id":"m1"}]}`})
+	base := root + "/v1"
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, modelcatalogtest.HangingClient(), zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	start := time.Now()
+	rec := doWithCatalog(t, sqlDB, store, http.MethodPost, "/providers",
+		`{"name":"Slow catalog","baseUrl":"`+base+`"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("save took %s with a hanging catalog, want within the budget", elapsed)
+	}
+	if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+		t.Error("For after a hung catalog fetch = found, want no document")
+	}
+}
+
+// The document fetch is detached from the request: the save waits its
+// budget, the request context ends with the handler, and the fetch still
+// runs to completion on its own context.
+func TestCreateProviderFetchOutlivesTheRequest(t *testing.T) {
+	shortCatalogBudget(t)
+	root, _ := probeServer(t, probeServerOpts{listingStatus: http.StatusNotFound})
+	base := root + "/v1"
+	release := make(chan struct{})
+	client := &http.Client{Transport: modelcatalogtest.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-release
+		if err := r.Context().Err(); err != nil {
+			t.Errorf("document request context ended before the fetch: %v", err)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"a","models":{"m":{"type":"chat","limit":{"context":1000,"output":100}}}}`)),
+			Request:    r,
+		}, nil
+	})}
+	dir := t.TempDir()
+	modelcatalogtest.SeedURLMap(t, dir, map[string][]string{base: {"a"}})
+	store := modelcatalog.NewStore(dir, client, zerolog.Nop())
+	sqlDB := testdb.Open(t, true)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	req := httptest.NewRequest(http.MethodPost, "/providers",
+		strings.NewReader(`{"name":"Slow","baseUrl":"`+base+`"}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	providerAPIWithCatalog(t, sqlDB, store).ServeHTTP(rec, req)
+	cancel()
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201 (body %s)", rec.Code, body(rec))
+	}
+	close(release)
+	waitForStored(t, store, base)
+}
+
+// waitForStored polls until the store holds a document for base.
+func waitForStored(t *testing.T, store *modelcatalog.Store, base string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if store.For(base, apitypes.ProviderProtocolOpenAIResponses).Found() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("document not stored within 5s")
 }

@@ -16,13 +16,11 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestResponsesModelSendsResponsesAPIOnly(t *testing.T) {
-	s := testprovidertest.Session(t, testprovider.TextStream("resp_1", "final_answer", "Hello"))
-	model, err := createModel(context.Background(), backend.ResolvedModel{
+	s := sseServer(t, openaiTextStream("resp_1", "final_answer", "Hello"))
+	model, err := NewModel(context.Background(), backend.ResolvedModel{
 		BaseURL: s.URL(), APIKey: "sk-test", Model: "test-model",
 	})
 	if err != nil {
@@ -106,7 +104,7 @@ func TestResponsesModelSendsResponsesAPIOnly(t *testing.T) {
 	}
 }
 
-func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
+func TestNewModelRejectsEmptyEndpoints(t *testing.T) {
 	cases := []struct {
 		name string
 		cfg  backend.ResolvedModel
@@ -116,13 +114,13 @@ func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
 		{"model", backend.ResolvedModel{BaseURL: "http://example.test", APIKey: "k"}, "model cannot be empty"},
 	}
 	for _, protocol := range []apitypes.ProviderProtocol{
-		apitypes.ProviderProtocolOpenAI,
+		apitypes.ProviderProtocolOpenAIResponses,
 		apitypes.ProviderProtocolAnthropic,
 	} {
 		for _, tc := range cases {
 			t.Run(string(protocol)+"/"+tc.name, func(t *testing.T) {
 				tc.cfg.ProviderProtocol = protocol
-				bridge, err := createModel(context.Background(), tc.cfg)
+				bridge, err := NewModel(context.Background(), tc.cfg)
 				if err == nil || err.Error() != tc.want {
 					t.Fatalf("error = %v, want %q", err, tc.want)
 				}
@@ -138,8 +136,8 @@ func TestCreateModelRejectsEmptyEndpoints(t *testing.T) {
 // Nothing forces strict and the optional property never becomes
 // required.
 func TestOpenAIToolSchemaLeavesStrictUnset(t *testing.T) {
-	s := testprovidertest.Session(t, testprovider.TextStream("resp_1", "final_answer", "ok"))
-	bridge, err := createModel(context.Background(), backend.ResolvedModel{
+	s := sseServer(t, openaiTextStream("resp_1", "final_answer", "ok"))
+	bridge, err := NewModel(context.Background(), backend.ResolvedModel{
 		BaseURL: s.URL(), APIKey: "sk-test", Model: "test-model",
 	})
 	if err != nil {
@@ -250,7 +248,7 @@ func TestRefuseRedirectsClosesBodyWithoutDraining(t *testing.T) {
 // the provider key to whatever host the answer names.
 func TestBridgeRefusesRedirects(t *testing.T) {
 	for _, protocol := range []apitypes.ProviderProtocol{
-		apitypes.ProviderProtocolOpenAI, apitypes.ProviderProtocolAnthropic,
+		apitypes.ProviderProtocolOpenAIResponses, apitypes.ProviderProtocolAnthropic,
 	} {
 		t.Run(string(protocol), func(t *testing.T) {
 			var steals atomic.Int32
@@ -265,7 +263,7 @@ func TestBridgeRefusesRedirects(t *testing.T) {
 			}))
 			defer redirector.Close()
 
-			m, err := createModel(context.Background(), backend.ResolvedModel{
+			m, err := NewModel(context.Background(), backend.ResolvedModel{
 				BaseURL: redirector.URL, APIKey: "sk-test", Model: "test-model",
 				ProviderProtocol: protocol,
 			})

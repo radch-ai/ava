@@ -25,9 +25,8 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // seedRun is one conversation run the lane's shake reads: a prompt, an
@@ -109,18 +108,18 @@ func seedConversation(t *testing.T, sqlDB *sql.DB, agentID string, runs []seedRu
 // laneShakeManager wires the lane to a real backend whose shakes and
 // retrieval reads are the backend's own, with resolution through the
 // registered provider row.
-func laneShakeManager(t *testing.T, svc *backend.RunService, hook *journalHook) *agent.UserAgentManager {
+func laneShakeManager(t *testing.T, svc *backend.RunService, d *double, hook *journalHook) *agent.UserAgentManager {
 	t.Helper()
 	if hook == nil {
 		hook = &journalHook{}
 	}
 	hook.LifecycleJournal = svc
-	return hookedManager(t, &agent.UserAgentManagerOptions{
+	return hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		Tools:          svc.AgentTools,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
-	}, hook)
+	}, d), hook)
 }
 
 // drainToTerminal collects every lifecycle kind it passes and returns
@@ -173,7 +172,8 @@ func TestShakeLaneElidesWithoutModel(t *testing.T) {
 		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: big},
 	})
 	var resolves atomic.Int32
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	d := stackLLM(t)
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel: func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
 			resolves.Add(1)
 			return svc.ResolveModel(ctx, entry)
@@ -181,7 +181,7 @@ func TestShakeLaneElidesWithoutModel(t *testing.T) {
 		Tools:          svc.AgentTools,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: svc})
+	}, d), &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
 	itemID, err := admitItem(t, mgr, "agent-shake", "conn-1", sc, "/shake", nil, wstypes.QueueItemKindShake)
@@ -196,6 +196,7 @@ func TestShakeLaneElidesWithoutModel(t *testing.T) {
 	require.Empty(t, terminal.Rows, "a shake commits no row")
 
 	require.Zero(t, resolves.Load(), "a shake never resolves a model")
+	require.Zero(t, d.CallCount(), "a shake never calls the model")
 	require.Equal(t, "agent-shake-t1", activeThreadRow(t, sqlDB, "agent-shake"))
 	require.Equal(t, map[string]int{
 		"row-big":   1, // old and large: elided
@@ -236,15 +237,14 @@ func TestShakeLaneElidesWithoutModel(t *testing.T) {
 // The queue continues behind a shake: the next prompt runs normally.
 func TestShakeLaneQueueContinues(t *testing.T) {
 	b := contextStack(t, "agent-shakeq")
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "after shake"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t, modeldouble.Say("after shake"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-shakeq", []seedRun{
 		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: strings.Repeat("x", 3000)},
 		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
 	})
-	mgr := laneShakeManager(t, b.runs, nil)
+	mgr := laneShakeManager(t, b.runs, d, nil)
 
 	c, sc := wsPair(t)
 	shakeID, err := admitItem(t, mgr, "agent-shakeq", "conn-1", sc, "/shake", nil, wstypes.QueueItemKindShake)
@@ -256,7 +256,7 @@ func TestShakeLaneQueueContinues(t *testing.T) {
 	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "after shake", p.Content)
-	require.Len(t, llm.recorded(), 1, "only the prompt calls the model")
+	require.Equal(t, 1, d.CallCount(), "only the prompt calls the model")
 }
 
 // A failed shake is a message-level failure: the queued prompt on the
@@ -267,7 +267,7 @@ func TestShakeLaneFailurePauses(t *testing.T) {
 	failing := func(context.Context, string, string) (int, *backend.JournalBatch, error) {
 		return 0, nil, errSink
 	}
-	mgr := laneShakeManager(t, svc, &journalHook{shakeThread: failing})
+	mgr := laneShakeManager(t, svc, stackLLM(t), &journalHook{shakeThread: failing})
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-shakef", "conn-1", sc, "/shake", nil, wstypes.QueueItemKindShake)
@@ -301,7 +301,7 @@ func TestShakeLaneCancelBeforeCommitIsQuietStop(t *testing.T) {
 		<-ctx.Done()
 		return 0, nil, ctx.Err()
 	}
-	mgr := laneShakeManager(t, svc, &journalHook{shakeThread: blocked})
+	mgr := laneShakeManager(t, svc, stackLLM(t), &journalHook{shakeThread: blocked})
 
 	c, sc := wsPair(t)
 	itemID, err := admitItem(t, mgr, "agent-shakec", "conn-1", sc, "/shake", nil, wstypes.QueueItemKindShake)
@@ -323,17 +323,17 @@ func TestShakeLaneCancelBeforeCommitIsQuietStop(t *testing.T) {
 func TestShakeLaneRetrievalTurn(t *testing.T) {
 	big := strings.Repeat("x", 3000)
 	b := contextStack(t, "agent-shaker")
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-call-restore", "call-restore", "read_tool_output", `{"reference":"row-big"}`),
-		testprovider.TextStream("resp-2", "final_answer", "restored"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-restore", "read_tool_output", `{"reference":"row-big"}`),
+		modeldouble.Say("restored"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-shaker", []seedRun{
 		{runID: "t1", callID: "call-big", rowID: "row-big", name: "fetch", result: big},
 		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
 	})
 	// The model's first turn restores the reference, the second answers.
-	mgr := laneShakeManager(t, b.runs, nil)
+	mgr := laneShakeManager(t, b.runs, d, nil)
 
 	c, sc := wsPair(t)
 	shakeID, err := admitItem(t, mgr, "agent-shaker", "conn-1", sc, "/shake", nil, wstypes.QueueItemKindShake)
@@ -354,9 +354,8 @@ func TestShakeLaneRetrievalTurn(t *testing.T) {
 // offers read_tool_output with it.
 func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 	b := contextStack(t, "agent-shakecold")
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "cold answer"))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t, modeldouble.Say("cold answer"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	big := strings.Repeat("x", 3000)
 	seedConversation(t, sqlDB, "agent-shakecold", []seedRun{
@@ -364,7 +363,7 @@ func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 		{runID: "t2", callID: "call-tail", rowID: "row-tail", name: "fetch", result: "tail"},
 	})
 	c, sc := wsPair(t)
-	first := laneShakeManager(t, b.runs, nil)
+	first := laneShakeManager(t, b.runs, d, nil)
 	shakeID, err := admitItem(t, first, "agent-shakecold", "conn-1", sc, "/shake", nil, wstypes.QueueItemKindShake)
 	require.NoError(t, err)
 	drainToTerminal(t, c, shakeID)
@@ -372,12 +371,12 @@ func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 	// A fresh backend and manager over the same store: the read is cold.
 	_, _, cold, err := backend.New(sqlDB, zerolog.Nop(), testKey, backend.DefaultToolLimits(), "", nil, backend.OAuthConfig{}, "")
 	require.NoError(t, err)
-	coldMgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	coldMgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   cold.ResolveModel,
 		Tools:          cold.AgentTools,
 		GetAgentThread: cold.GetAgentThread,
 		ActiveThreadID: cold.ActiveThreadID,
-	}, &journalHook{LifecycleJournal: cold})
+	}, d), &journalHook{LifecycleJournal: cold})
 
 	// A fresh connection: the restarted manager owns the queue state.
 	c2, sc2 := wsPair(t)
@@ -385,27 +384,12 @@ func TestShakeLaneColdRestartKeepsReference(t *testing.T) {
 	_, p := readUntilMessage(t, c2)
 	require.Equal(t, "cold answer", p.Content)
 
-	reqs := llm.recorded()
-	require.Len(t, reqs, 1)
-	var names []string
-	for _, tool := range reqs[0].Tools {
-		names = append(names, tool.Name)
-	}
-	require.Contains(t, names, "read_tool_output",
+	calls := d.Calls()
+	require.Len(t, calls, 1)
+	require.Contains(t, callToolNames(calls[0]), "read_tool_output",
 		"the restored context offers read_tool_output")
 	needle := placeholder("row-big", len(big))
-	var carried bool
-	for _, in := range reqs[0].Input {
-		for _, out := range in.Output {
-			if strings.Contains(out.Text, needle) {
-				carried = true
-			}
-		}
-		if in.Type == "message" && strings.Contains(contentText(t, in.Content), needle) {
-			carried = true
-		}
-	}
-	require.True(t, carried, "the cold request carries the elision placeholder")
+	require.Contains(t, d.inputs()[0], needle, "the cold request carries the elision placeholder")
 }
 
 // toolRowResults lists every tool outcome's recorded result text in
@@ -429,19 +413,18 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 	const raw = "sk-abcdefghijklmnop1234" // the pattern battery's api_key shape
 	padded := strings.Repeat("p", 3000) + " " + raw
 	b := contextStack(t, "agent-shakeredact")
-	sess := testprovidertest.Session(t,
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"plush otters"}`),
-		testprovider.TextStream("resp-2", "final_answer", "done"),        // run A settles
-		testprovider.TextStream("resp-3", "final_answer", "tail answer")) // run B: the protected active tail
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t,
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"plush otters"}`),
+		modeldouble.Say("done"),        // run A settles
+		modeldouble.Say("tail answer")) // run B: the protected active tail
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 
 	// The leaky echo rides beside the internal tool through the real
 	// resolution, so capture, scrub, elision, and restore all take the
 	// production path.
 	leaky := &fakeTool{name: "echo_tool", result: padded}
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
@@ -458,7 +441,7 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 			resolved.Infos = append(resolved.Infos, info)
 			return resolved, nil
 		},
-	}, &journalHook{LifecycleJournal: svc})
+	}, d), &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
 	first, err := admitItem(t, mgr, "agent-shakeredact", "conn-1", sc, "run the echo", &entry, "")
@@ -483,9 +466,9 @@ func TestShakeLaneRestoreKeepsRedaction(t *testing.T) {
 		 AND function_tool_result_call_id IS NOT NULL AND elided = 1`).
 		Scan(&rowID), "the shake elided the echo outcome")
 
-	llm.Load(
-		testprovider.ToolStream("resp-4", "fc-call-restore", "call-restore", "read_tool_output", fmt.Sprintf(`{"reference":%q}`, rowID)),
-		testprovider.TextStream("resp-5", "final_answer", "restored"))
+	d.Load(
+		modeldouble.ToolCall("call-restore", "read_tool_output", fmt.Sprintf(`{"reference":%q}`, rowID)),
+		modeldouble.Say("restored"))
 	third, err := admitItem(t, mgr, "agent-shakeredact", "conn-1", sc, "restore it", &entry, "")
 	require.NoError(t, err)
 	terminal, _ := drainToTerminal(t, c, third)

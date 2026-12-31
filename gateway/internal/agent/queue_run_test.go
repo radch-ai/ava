@@ -14,9 +14,8 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // The preparing snapshot hides the claimed entry and the durable
@@ -24,9 +23,9 @@ import (
 // subscriber sees the prompt land at the point of no return.
 func TestClaimHidesEntryAndStartedPrecedesFirstChunk(t *testing.T) {
 	b := newStackBackend(t)
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "quick answer"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	d := stackLLM(t, modeldouble.Say("quick answer"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, mgr, "agent-claim-order", "conn-1", sc, "visible early", &entry)
@@ -60,12 +59,12 @@ func TestClaimHidesEntryAndStartedPrecedesFirstChunk(t *testing.T) {
 
 func TestSendNowInterruptsActiveAndRunsSelectedNext(t *testing.T) {
 	b := newStackBackend(t)
-	parkedSess := testprovidertest.Session(t, parkedText("slow "))
-	parkedEntry := registerProvider(t, b, parkedSess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	quickSess := testprovidertest.Session(t,
-		testprovider.TextStream("resp-1", "final_answer", "quick answer"),
-		testprovider.TextStream("resp-2", "final_answer", "quick answer"))
-	quickEntry := registerProvider(t, b, quickSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	parked := stackLLM(t, modeldouble.Held("never", "slow "))
+	parkedEntry := registerLLM(t, b, parked, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	quick := stackLLM(t,
+		modeldouble.Say("quick answer"),
+		modeldouble.Say("quick answer"))
+	quickEntry := registerLLM(t, b, quick, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	var quickHits atomic.Int32
 	resolve := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
@@ -75,7 +74,7 @@ func TestSendNowInterruptsActiveAndRunsSelectedNext(t *testing.T) {
 		return b.runs.ResolveModel(ctx, entry)
 	}
 
-	mgr := stackLaneManager(t, b, resolve)
+	mgr := routedLane(t, b, resolve, providerRoute(parked, map[string]*double{quickEntry.ProviderID: quick}))
 
 	c, sc := wsPair(t)
 

@@ -14,9 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // nextLaneStatus reads events until the next lane_status and returns
@@ -41,11 +40,10 @@ func nextLaneStatus(t *testing.T, c *websocket.Conn) wstypes.LaneStatus {
 // The same pin on the mock: a reasoning item, then an answer, flips
 // the lane's reasoning flag on and off.
 func TestRunSignalsReasoningPhasesOnTheMock(t *testing.T) {
-	s := testprovidertest.Session(t,
-		testprovider.ReasoningStream("resp-1", "rs-1", "enc-1", "pondering", "the answer"))
+	d := stackLLM(t, modeldouble.Reasoning("pondering", "enc-1", "the answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-reason-mock", "conn-1", sc, "hi", &entry)
@@ -71,13 +69,10 @@ func TestRunSignalsReasoningPhasesOnTheMock(t *testing.T) {
 func TestReasoningSignalResetsWhenTheStreamEndsUnanswered(t *testing.T) {
 	// A response that closes after reasoning, without ever answering,
 	// still lowers the flag — the run cannot end mid-thought.
-	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")},
-		testprovider.ReasoningItemEvents(0, "rs-1", "enc-1", "only thinking")...)
-	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
-	s := testprovidertest.Session(t, testprovider.Stream(events...))
+	d := stackLLM(t, modeldouble.Turn(modeldouble.Think("only thinking", "enc-1"), modeldouble.Done()))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 

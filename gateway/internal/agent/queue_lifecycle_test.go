@@ -16,9 +16,8 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // failThenQuick resolver: fails until flipped, then serves through the
@@ -38,11 +37,11 @@ func (f *failThenQuick) resolve(ctx context.Context, entry *apitypes.ModelEntry)
 
 func TestPausedPendingWorkStaysIntact(t *testing.T) {
 	b := newStackBackend(t)
-	quickSess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "resumed"))
-	entry := registerProvider(t, b, quickSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t, modeldouble.Say("resumed"))
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	r := &failThenQuick{runs: b.runs}
 
-	mgr := stackLaneManager(t, b, r.resolve)
+	mgr := llmLaneManager(t, b, d, r.resolve)
 
 	c, sc := wsPair(t)
 
@@ -90,7 +89,7 @@ func TestEmptyQueueFailureKeepsHoldClearAndStateSurvivesEviction(t *testing.T) {
 		return r.resolve(ctx, entry)
 	}
 
-	mgr := stackLaneManager(t, b, resolver)
+	mgr := llmLaneManager(t, b, stackLLM(t), resolver)
 
 	c, sc := wsPair(t)
 
@@ -124,10 +123,10 @@ func TestEmptyQueueFailureKeepsHoldClearAndStateSurvivesEviction(t *testing.T) {
 
 func TestStopInterruptsAndHoldsQueue(t *testing.T) {
 	b := newStackBackend(t)
-	parkedSess := testprovidertest.Session(t, parkedText("slow "))
-	parkedEntry := registerProvider(t, b, parkedSess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	quickSess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "quick answer"))
-	quickEntry := registerProvider(t, b, quickSess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	parked := stackLLM(t, modeldouble.Held("never", "slow "))
+	parkedEntry := registerLLM(t, b, parked, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	quick := stackLLM(t, modeldouble.Say("quick answer"))
+	quickEntry := registerLLM(t, b, quick, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	var quickHits atomic.Int32
 	resolver := func(ctx context.Context, entry *apitypes.ModelEntry) (backend.ResolvedModel, error) {
@@ -136,7 +135,7 @@ func TestStopInterruptsAndHoldsQueue(t *testing.T) {
 		}
 		return b.runs.ResolveModel(ctx, entry)
 	}
-	mgr := stackLaneManager(t, b, resolver)
+	mgr := routedLane(t, b, resolver, providerRoute(parked, map[string]*double{quickEntry.ProviderID: quick}))
 
 	c, sc := wsPair(t)
 

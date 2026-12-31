@@ -58,11 +58,13 @@ const (
 )
 
 // ModelConfig is the resolved LLM a local runtime is configured with.
-// It is in-process only: the key never crosses a wire.
+// It is in-process only: the key never crosses a wire. Protocol is the
+// resolved provider's protocol; the local runtime is configured from it.
 type ModelConfig struct {
-	BaseURL string
-	APIKey  string
-	Model   string
+	BaseURL  string
+	APIKey   string
+	Model    string
+	Protocol apitypes.ProviderProtocol
 }
 
 // Manager is the plugin's one state machine. It serializes Test, Save,
@@ -158,6 +160,10 @@ var ErrRuntimeUnavailable = errors.New("local memory runtime is not running")
 // errLocalUnsupported refuses the local runtime on platforms where ava
 // cannot verify a stop. Off and External stay available everywhere.
 var errLocalUnsupported = StateError("local memory runtime is only supported on Linux — use External HTTP mode on this platform")
+
+// errLocalNeedsKey refuses a keyless model before any runtime work:
+// Hindsight refuses to start without an LLM key for either provider.
+var errLocalNeedsKey = StateError("Local Memory requires an API key on the selected model's provider.")
 
 // memoryUnitKey is the Local runtime's key in the supervisor.
 const memoryUnitKey = "memory-local"

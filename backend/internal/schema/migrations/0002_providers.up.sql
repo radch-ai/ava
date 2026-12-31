@@ -7,8 +7,8 @@ CREATE TABLE IF NOT EXISTS providers (
     id                          TEXT NOT NULL PRIMARY KEY,
     name                        TEXT NOT NULL,
     base_url                    TEXT NOT NULL,
-    protocol                    TEXT NOT NULL DEFAULT 'openai'
-        CHECK (protocol IN ('openai', 'anthropic')),
+    protocol                    TEXT NOT NULL DEFAULT 'openai-responses'
+        CHECK (protocol IN ('openai-responses', 'anthropic')),
     models                      TEXT NOT NULL DEFAULT '[]',
     created_at                  BIGINT NOT NULL
         DEFAULT (CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))

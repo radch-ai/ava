@@ -12,8 +12,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -26,55 +26,54 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
 )
 
-// mlSummarizerCalls counts the summarization requests the mock received.
-func mlSummarizerCalls(llm *mockLLM) int {
+// mlSummarizerCalls counts the summarization calls the double received.
+func mlSummarizerCalls(llm *double) int {
 	n := 0
-	for _, body := range llm.received() {
-		if strings.Contains(body, "compressing an agent conversation") {
+	for _, in := range llm.inputs() {
+		if strings.Contains(in, "compressing an agent conversation") {
 			n++
 		}
 	}
 	return n
 }
 
-// mlStreamCalls counts the streamed requests the mock received.
-func mlStreamCalls(llm *mockLLM) int {
+// mlStreamCalls counts the streamed calls the double received.
+func mlStreamCalls(llm *double) int {
 	n := 0
-	for _, body := range llm.received() {
-		if strings.Contains(body, `"stream":true`) {
+	for _, call := range llm.Calls() {
+		if call.Mode == modeldouble.ModeStream {
 			n++
 		}
 	}
 	return n
 }
 
-// midLoopRequest is one model request as the test reads it back.
+// midLoopRequest is one model call as the test reads it back.
 type midLoopRequest struct {
 	roles []string
 	tools []string
 	first string // the first input item's text when its role is system
 }
 
-// streamingRequests snapshots every model request's roles, tools, and
+// mlStreamingRequests snapshots every model call's roles, tools, and
 // its leading system text, so a test can prove the instruction survived
 // a rotation.
-func (s *mockLLM) streamingRequests(t *testing.T) []midLoopRequest {
-	t.Helper()
+func mlStreamingRequests(llm *double) []midLoopRequest {
 	var out []midLoopRequest
-	for _, req := range s.recorded() {
-		entry := midLoopRequest{roles: make([]string, 0, len(req.Input))}
-		for _, in := range req.Input {
-			entry.roles = append(entry.roles, in.Role)
+	for _, call := range llm.Calls() {
+		entry := midLoopRequest{roles: make([]string, 0, len(call.Input))}
+		for _, in := range call.Input {
+			entry.roles = append(entry.roles, string(in.Role))
 		}
-		for _, tool := range req.Tools {
+		for _, tool := range call.Tools {
 			entry.tools = append(entry.tools, tool.Name)
 		}
-		if len(req.Input) > 0 && req.Input[0].Role == "system" && len(req.Input[0].Content) > 0 {
-			entry.first = contentText(t, req.Input[0].Content)
+		if len(call.Input) > 0 && call.Input[0].Role == schema.AgenticRoleTypeSystem {
+			entry.first = messageText(call.Input[0])
 		}
 		out = append(out, entry)
 	}
@@ -85,10 +84,10 @@ func (s *mockLLM) streamingRequests(t *testing.T) []midLoopRequest {
 // every rotation: each request carrying the lane's own tool must open
 // with the system prompt. tools filters the lane's requests;
 // instruction is the text that prompt must carry.
-func requireInstructionOnRequests(t *testing.T, llm *mockLLM, tool, instruction string) {
+func requireInstructionOnRequests(t *testing.T, llm *double, tool, instruction string) {
 	t.Helper()
 	matched := 0
-	for i, req := range llm.streamingRequests(t) {
+	for i, req := range mlStreamingRequests(llm) {
 		if !slices.Contains(req.tools, tool) {
 			continue
 		}
@@ -105,67 +104,71 @@ func requireInstructionOnRequests(t *testing.T, llm *mockLLM, tool, instruction 
 // completion. ---
 
 // mlTurnUsage splits a reported turn total the way the lane accounts it.
-func mlTurnUsage(usage int) testprovider.Usage {
+func mlTurnUsage(usage int) schema.TokenUsage {
 	if usage == 0 {
-		return testprovider.Usage{}
+		return schema.TokenUsage{}
 	}
-	return testprovider.Usage{Input: usage - 10, Output: 10}
+	return schema.TokenUsage{PromptTokens: usage - 10, CompletionTokens: 10, TotalTokens: usage}
 }
 
 // mlToolTurn is one streamed turn: a tool call per id, ending completed
 // with the reported usage; usage 0 reports none.
-func mlToolTurn(name string, callIDs []string, usage int) testprovider.Reply {
-	events := []testprovider.Event{testprovider.CreatedEvent("resp-ml")}
-	for i, id := range callIDs {
-		events = append(events, testprovider.CallItemEvents(i, "fc-"+id, id, name, `{"query":"run it"}`)...)
+func mlToolTurn(name string, callIDs []string, usage int) modeldouble.Reply {
+	steps := make([]modeldouble.Step, 0, len(callIDs)+1)
+	for _, id := range callIDs {
+		steps = append(steps, modeldouble.Tool(id, name, `{"query":"run it"}`))
 	}
-	events = append(events, testprovider.CompletedEvent("resp-ml", mlTurnUsage(usage)))
-	return testprovider.Stream(events...)
+	steps = append(steps, modeldouble.Done(mlTurnUsage(usage)))
+	return modeldouble.Turn(steps...)
 }
 
 // mlToolTurnArgs is mlToolTurn with model-authored arguments large
 // enough to move the estimator — the fallback path's fuel.
-func mlToolTurnArgs(name, callID, arguments string, usage int) testprovider.Reply {
-	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-ml")},
-		testprovider.CallItemEvents(0, "fc-"+callID, callID, name, arguments)...)
-	events = append(events, testprovider.CompletedEvent("resp-ml", mlTurnUsage(usage)))
-	return testprovider.Stream(events...)
+func mlToolTurnArgs(name, callID, arguments string, usage int) modeldouble.Reply {
+	return modeldouble.Turn(modeldouble.Tool(callID, name, arguments), modeldouble.Done(mlTurnUsage(usage)))
 }
 
 // mlToolTurnContent is mlToolTurn with assistant content riding the
 // same response — user-visible bulk the in-range reduction cannot shrink.
-func mlToolTurnContent(name string, callIDs []string, content string, usage int) testprovider.Reply {
-	events := []testprovider.Event{testprovider.CreatedEvent("resp-ml")}
-	for i, id := range callIDs {
-		events = append(events, testprovider.CallItemEvents(i, "fc-"+id, id, name, `{"query":"run it"}`)...)
+func mlToolTurnContent(name string, callIDs []string, content string, usage int) modeldouble.Reply {
+	steps := make([]modeldouble.Step, 0, len(callIDs)+2)
+	for _, id := range callIDs {
+		steps = append(steps, modeldouble.Tool(id, name, `{"query":"run it"}`))
 	}
-	events = append(events, testprovider.MessageItemEvents(len(callIDs), "msg-ml", "final_answer", content)...)
-	events = append(events, testprovider.CompletedEvent("resp-ml", mlTurnUsage(usage)))
-	return testprovider.Stream(events...)
+	steps = append(steps, modeldouble.Text(content), modeldouble.Done(mlTurnUsage(usage)))
+	return modeldouble.Turn(steps...)
 }
 
 // mlFinal is the terminal answer, with optional reported usage.
-func mlFinal(content string, usage int) testprovider.Reply {
-	reply := testprovider.TextStream("resp-ml", "final_answer", content)
+func mlFinal(content string, usage int) modeldouble.Reply {
 	if usage > 0 {
-		reply = testprovider.WithUsage(reply, testprovider.Usage{Input: usage - 5, Output: 5})
+		return modeldouble.Turn(modeldouble.Text(content),
+			modeldouble.Done(schema.TokenUsage{PromptTokens: usage - 5, CompletionTokens: 5, TotalTokens: usage}))
 	}
-	return reply
+	return modeldouble.Turn(modeldouble.Text(content), modeldouble.Done())
 }
 
 // mlSummary is one non-streamed summarizer completion.
-func mlSummary(text string) testprovider.Reply {
-	return testprovider.CompletedResponse("resp-sum", text)
+func mlSummary(text string) modeldouble.Reply {
+	return modeldouble.Say(text)
+}
+
+// mlHeldSummary is one text answer that parks on gate before its
+// content: the held summarizer completion of a prep or checkpoint, or a
+// held final answer. The call is recorded, then waits for OpenGate.
+func mlHeldSummary(gate, text string) modeldouble.Reply {
+	return modeldouble.Turn(modeldouble.Hold(gate), modeldouble.Text(text), modeldouble.Done())
 }
 
 // midLoopManager wires the lane over the real backend — resolution
 // through the registered provider row, the window its listing names —
 // and one counting fake tool.
-func midLoopManager(t *testing.T, svc *backend.RunService, echo *fakeTool, reads *atomic.Int32) *agent.UserAgentManager {
+func midLoopManager(t *testing.T, svc *backend.RunService, d *double, echo *fakeTool, reads *atomic.Int32) *agent.UserAgentManager {
 	t.Helper()
 	hook := &journalHook{}
 	hook.LifecycleJournal = svc
 	opts := &agent.UserAgentManagerOptions{
+		ModelFactory:   d.Factory(),
 		ResolveModel:   svc.ResolveModel,
 		ActiveThreadID: svc.ActiveThreadID,
 	}
@@ -250,14 +253,14 @@ func userRowID(t *testing.T, sqlDB *sql.DB, agent, item string) string {
 func TestMidLoopBelowThresholdNoRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "moderate outcome"}
 	b := contextStack(t, "agent-mlbelow")
-	sess := windowedSession(t, 100000, mlToolTurn("echo_tool", []string{"call-1"}, 300), mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 100000, mlToolTurn("echo_tool", []string{"call-1"}, 300), mlFinal("the answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlbelow", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	var reads atomic.Int32
-	mgr := midLoopManager(t, b.runs, echo, &reads)
+	mgr := midLoopManager(t, b.runs, llm, echo, &reads)
 	before := activeThreadID(t, sqlDB, "agent-mlbelow")
 
 	c, sc := wsPair(t)
@@ -274,14 +277,13 @@ func TestMidLoopBelowThresholdNoRotation(t *testing.T) {
 func TestMidLoopExactThresholdTriggers(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small outcome"}
 	b := contextStack(t, "agent-mlexact")
-	sess := windowedSession(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1600), mlSummary("mid summary"), mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1600), mlSummary("mid summary"), mlFinal("the answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlexact", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlexact")
 
 	c, sc := wsPair(t)
@@ -304,16 +306,17 @@ func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40) // ~180 tokens
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlrotate")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1", "call-2"}, 1560), // 78% + delta crosses
-		mlSummary("mid summary"), mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+		mlSummary("mid summary"),
+		mlHeldSummary("release", "the answer"), // park the post-rotation request
+		mlFinal("behind answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlrotate", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	source := activeThreadID(t, sqlDB, "agent-mlrotate")
 
 	c, sc := wsPair(t)
@@ -345,6 +348,7 @@ func TestMidLoopReportedUsagePlusToolDeltaRotates(t *testing.T) {
 	require.Equal(t, userRowID(t, sqlDB, "agent-mlrotate", prompt), refs[0])
 
 	// The run finishes in the successor; one user row, no tool rerun.
+	llm.OpenGate("release")
 	terminal, _ := drainToTerminal(t, c, prompt)
 	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
 	require.Equal(t, successor, terminal.ThreadID)
@@ -399,14 +403,13 @@ func TestMidLoopEstimatorFallbackRotates(t *testing.T) {
 	blob := strings.Repeat("measurement observation record ", 300) // ~900 BPE tokens
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlfallback")
-	sess := windowedSession(t, 1000, mlToolTurnArgs("echo_tool", "call-1", `{"query":"`+blob+`"}`, 0), mlSummary("fallback summary"), mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 1000, mlToolTurnArgs("echo_tool", "call-1", `{"query":"`+blob+`"}`, 0), mlSummary("fallback summary"), mlFinal("the answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlfallback", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlfallback")
 
 	c, sc := wsPair(t)
@@ -446,16 +449,15 @@ func TestMidLoopRollingRetainsLatestBatch(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlrolling")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: trigger
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlrolling", "prior summary")
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	source := activeThreadID(t, sqlDB, "agent-mlrolling")
 
 	c, sc := wsPair(t)
@@ -496,19 +498,18 @@ func TestMidLoopRollingRetainsLatestBatch(t *testing.T) {
 func TestMidLoopOneOperationPerCheckpoint(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlone")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900), // 95%: trigger at checkpoint one
 		mlSummary("first summary"),
 		mlToolTurn("echo_tool", []string{"call-2"}, 1900), // still 95%: a later turn
 		mlSummary("second summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlone", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlone", "conn-1", sc, "continue", &entry, "")
@@ -530,13 +531,13 @@ func TestMidLoopOneOperationPerCheckpoint(t *testing.T) {
 func TestMidLoopUnknownWindowSkips(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlzero")
-	sess := windowedSession(t, 0, mlToolTurn("echo_tool", []string{"call-1"}, 999999), mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 0, mlToolTurn("echo_tool", []string{"call-1"}, 999999), mlFinal("the answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlzero", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlzero")
 
 	c, sc := wsPair(t)
@@ -553,13 +554,13 @@ func TestMidLoopUnknownWindowSkips(t *testing.T) {
 func TestMidLoopSummarizerFailureDegrades(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mldegrade")
-	sess := windowedSession(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlSummary(""), mlFinal("the answer", 0)) // empty summary: the engine's no-content failure
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlSummary(""), mlFinal("the answer", 0)) // empty summary: the engine's no-content failure
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mldegrade", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mldegrade")
 
 	c, sc := wsPair(t)
@@ -579,24 +580,22 @@ func TestMidLoopSummarizerFailureDegrades(t *testing.T) {
 func TestMidLoopRotationFailureDegrades(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlrotfail")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900),
-		testprovider.Gate("parked"),
-		mlSummary("mid summary"),
+		mlHeldSummary("parked", "mid summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlrotfail", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlrotfail")
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlrotfail", "conn-1", sc, "continue", &entry, "")
 	require.NoError(t, err)
-	waitForRequests(t, llm, 2)
+	waitCalls(t, llm, 2)
 	// The rotation is parked behind its summarization: forge an open
 	// invocation for the running item, so the commit's between-turns
 	// guard rejects the attempt instead of crossing it.
@@ -620,17 +619,16 @@ func TestMidLoopRotationFailureDegrades(t *testing.T) {
 func TestMidLoopProviderRejectionAfterRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlrej")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900), // 95%: rotate
 		mlSummary("mid summary"),
-		testprovider.JSONReply(http.StatusBadRequest, `{"error":{"message":"maximum context length exceeded","type":"invalid_request_error"}}`))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+		modeldouble.Fail(errors.New("maximum context length exceeded")))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlrej", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlrej", "conn-1", sc, "continue", &entry, "")
@@ -651,14 +649,13 @@ func TestMidLoopStopDuringSummarizeCancels(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlstop1")
-	sess := windowedSession(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1560), testprovider.Gate("parked"), mlSummary("mid summary"), mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1560), mlHeldSummary("parked", "mid summary"), mlFinal("the answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlstop1", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlstop1")
 
 	c, sc := wsPair(t)
@@ -666,7 +663,7 @@ func TestMidLoopStopDuringSummarizeCancels(t *testing.T) {
 	require.NoError(t, err)
 	behind, err := admitItem(t, mgr, "agent-mlstop1", "conn-1", sc, "behind", &entry, "")
 	require.NoError(t, err)
-	waitForRequests(t, llm, 2)
+	waitCalls(t, llm, 2)
 	mgr.Interrupt("agent-mlstop1")
 	llm.OpenGate("parked")
 
@@ -690,18 +687,20 @@ func TestMidLoopStopDuringSummarizeCancels(t *testing.T) {
 func TestMidLoopStopAfterCommitKeepsSuccessor(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlstop2")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900),
 		mlSummary("mid summary"),
-		testprovider.Gate("second"), // park the second model request
-		mlToolTurn("echo_tool", []string{"call-2"}, 1900))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+		modeldouble.Turn( // park the second model request: the held stream yields a tool turn
+			modeldouble.Hold("second"),
+			modeldouble.Tool("call-2", "echo_tool", `{"query":"run it"}`),
+			modeldouble.Done(mlTurnUsage(1900))),
+		mlFinal("the answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlstop2", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlstop2", "conn-1", sc, "continue", &entry, "")
@@ -727,19 +726,18 @@ func TestMidLoopStopAfterCommitKeepsSuccessor(t *testing.T) {
 func TestMidLoopCompactingStatusWhileWorking(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlstatus")
-	sess := windowedSession(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1900), testprovider.Gate("parked"), mlSummary("mid summary"), mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 2000, mlToolTurn("echo_tool", []string{"call-1"}, 1900), mlHeldSummary("parked", "mid summary"), mlFinal("the answer", 0))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlstatus", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, "agent-mlstatus", "conn-1", sc, "continue", &entry, "")
 	require.NoError(t, err)
-	waitForRequests(t, llm, 2)
+	waitCalls(t, llm, 2)
 
 	var during []wstypes.LaneStatus
 	compacting := laneStatusUntil(t, c, func(s wstypes.LaneStatus) bool { return s.Compacting }, &during)
@@ -758,18 +756,16 @@ func TestMidLoopCompactingStatusWhileWorking(t *testing.T) {
 func TestMidLoopReconnectAfterRotation(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mljoin")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1900),
 		mlSummary("mid summary"),
-		testprovider.Gate("second"),
-		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+		mlHeldSummary("second", "the answer"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-mljoin", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c1, sc1 := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mljoin", "conn-1", sc1, "continue", &entry, "")
@@ -819,17 +815,15 @@ func TestMidLoopReconnectAfterRollingRotation(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mljoinroll")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 		mlSummary("rolling summary"),
-		testprovider.Gate("post"), // park the post-rotation request
-		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+		mlHeldSummary("post", "the answer")) // park the post-rotation request
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedSummaryOnlyThread(t, sqlDB, "agent-mljoinroll", "prior summary")
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c1, sc1 := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mljoinroll", "conn-1", sc1, "continue", &entry, "")
@@ -876,7 +870,7 @@ func TestMidLoopRollingReductionUsesNeutralOmission(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 300)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlnote")
-	sess := windowedSession(t, 1300,
+	llm := windowedLLM(t, 1300,
 		// reported usage below the trigger; the estimated delta over
 		// the big turn-1 result still trips the first rotation
 		mlToolTurn("echo_tool", []string{"call-1"}, 1000),
@@ -885,11 +879,10 @@ func TestMidLoopRollingReductionUsesNeutralOmission(t *testing.T) {
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),
 		mlSummary("rolling two"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlnote", "prior summary")
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlnote", "conn-1", sc, "continue", &entry, "")
@@ -910,8 +903,10 @@ func TestMidLoopRollingReductionUsesNeutralOmission(t *testing.T) {
 	// preflight overflows on and the reduction replaces.
 	var noted int
 	nonStreaming := 0
-	for _, b := range llm.received() {
-		if strings.Contains(b, `"stream":true`) {
+	bodies := llm.inputs()
+	calls := llm.Calls()
+	for i, b := range bodies {
+		if calls[i].Mode == modeldouble.ModeStream {
 			continue
 		}
 		nonStreaming++
@@ -934,16 +929,15 @@ func TestMidLoopOversizedRangeDegradesWithoutRetry(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 600)
 	echo := &fakeTool{name: "echo_tool", result: "small"}
 	b := contextStack(t, "agent-mlbig")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurnContent("echo_tool", []string{"call-1"}, big, 1000), // 50%: no trigger
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),             // 85%: trigger
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlbig", "prior summary")
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	before := activeThreadID(t, sqlDB, "agent-mlbig")
 
 	c, sc := wsPair(t)
@@ -967,16 +961,15 @@ func TestMidLoopRollingContinuationCarriesUserFrame(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mluserframe")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mluserframe", "prior summary")
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mluserframe", "conn-1", sc, "continue", &entry, "")
@@ -987,19 +980,19 @@ func TestMidLoopRollingContinuationCarriesUserFrame(t *testing.T) {
 
 	// The summarizer's requests carry no tools; the three model
 	// requests do, so tools mark the model-call spine.
-	var modelReqs []responsesRequest
-	for _, req := range llm.recorded() {
-		if len(req.Tools) == 0 {
-			continue // the summarizer's non-streaming request
+	var modelReqs []modeldouble.Call
+	for _, call := range llm.Calls() {
+		if len(call.Tools) == 0 {
+			continue // the summarizer's tool-less request
 		}
-		modelReqs = append(modelReqs, req)
+		modelReqs = append(modelReqs, call)
 	}
 	require.Len(t, modelReqs, 3, "two tool turns plus the final answer")
-	post := modelReqs[2]
-	require.Equal(t, "user", post.Input[0].Role,
+	post := modelReqs[2].Input
+	require.Equal(t, schema.AgenticRoleTypeUser, post[0].Role,
 		"the rolling checkpoint rides as a user-side frame")
-	require.Equal(t, "rolling summary", contentText(t, post.Input[0].Content))
-	require.Equal(t, "function_call", post.Input[1].Type,
+	require.Equal(t, "rolling summary", messageText(post[0]))
+	require.NotNil(t, inputToolCall(post[1]),
 		"the retained batch's call group follows the frame")
 }
 
@@ -1010,17 +1003,16 @@ func TestMidLoopRotationsUnchanged(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlv8")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1", "call-2"}, 1560),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedConversation(t, sqlDB, "agent-mlv8", []seedRun{
 		{runID: "t1", callID: "call-seed", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	source := activeThreadID(t, sqlDB, "agent-mlv8")
 
 	c, sc := wsPair(t)
@@ -1057,10 +1049,10 @@ func TestMidLoopRotationsUnchanged(t *testing.T) {
 
 	// The summarizer ran once, without tools.
 	require.Equal(t, 1, mlSummarizerCalls(llm))
-	var summarizer []responsesRequest
-	for _, req := range llm.recorded() {
-		if len(req.Tools) == 0 {
-			summarizer = append(summarizer, req)
+	var summarizer []modeldouble.Call
+	for _, call := range llm.Calls() {
+		if len(call.Tools) == 0 {
+			summarizer = append(summarizer, call)
 		}
 	}
 	require.Len(t, summarizer, 1, "exactly the summarization call carries no tools")
@@ -1072,15 +1064,15 @@ func TestMidLoopRollingRotationsUnchanged(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlv8roll")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1000),
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB := b.sqlDB
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlv8roll", "prior summary")
-	mgr := midLoopManager(t, b.runs, echo, nil)
+	mgr := midLoopManager(t, b.runs, llm, echo, nil)
 	source := activeThreadID(t, sqlDB, "agent-mlv8roll")
 
 	c, sc := wsPair(t)
@@ -1139,12 +1131,12 @@ func rowThreadOf(t *testing.T, sqlDB *sql.DB, rowID string) string {
 func TestMidLoopRollingCompactionOnFirstPrompt(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "outcome"}
 	b := newStackBackend(t)
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1680),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	prompt := submitStackEntry(t, mgr, "agent-mlfirst", "conn-1", sc, "first prompt", &entry)
@@ -1170,18 +1162,18 @@ func TestMidLoopOrdinaryCutKeepsPromptAfterFilteredHistory(t *testing.T) {
 	}
 	echo := &fakeTool{name: "echo_tool", result: "small outcome"}
 	b := contextStack(t, "agent-mlcut")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1700),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	seedConversation(t, b.sqlDB, "agent-mlcut", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: "small"},
 	})
 	// The call left without a result: stored, and replayed with Ava's record.
 	insertOrphanCall(t, b.sqlDB, "agent-mlcut", "agent-mlcut-t1", "orphan-call")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{
 		GetAgentConfig: fixedConfig(cfg),
 		Tools:          fixedTools(echo),
 	})
@@ -1191,32 +1183,37 @@ func TestMidLoopOrdinaryCutKeepsPromptAfterFilteredHistory(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "the answer", p.Content)
 
-	reqs := stackRecorded(t, sess)
-	require.Len(t, reqs, 3, "tool turn, summarization, continuation")
+	calls := llm.Calls()
+	require.Len(t, calls, 3, "tool turn, summarization, continuation")
 	var texts []string
-	for _, in := range reqs[2].Input {
-		if len(in.Content) == 0 {
-			continue
+	for _, in := range calls[2].Input {
+		if text := messageText(in); text != "" {
+			texts = append(texts, text)
 		}
-		texts = append(texts, contentText(t, in.Content))
 	}
 	require.Contains(t, texts, "continue",
 		"the current prompt must survive the mid-loop cut: %v", texts)
-	// The seventh row is back in: the first request carries the call and
+	// The seventh row is back in: the first call carries the call and
 	// its record, the summary names the record, and the cut over that
 	// view still keeps the prompt.
-	bodies := stackRequests(t, sess, http.MethodPost, "/responses")
-	require.Contains(t, bodies[0].Body, "orphan-call")
-	require.Contains(t, bodies[0].Body, "[tool call: outcome unknown]")
-	require.Contains(t, bodies[1].Body, "[tool echo_tool] [tool call: outcome unknown]",
+	var answered bool
+	for i, m := range calls[0].Input {
+		if call := inputToolCall(m); call != nil && call.CallID == "orphan-call" {
+			answered = i+1 < len(calls[0].Input) && inputToolResult(calls[0].Input[i+1]) != nil
+		}
+	}
+	require.True(t, answered, "the replayed unanswered call is answered by Ava's record")
+	bodies := llm.inputs()
+	require.Contains(t, bodies[0], "[tool call: outcome unknown]")
+	require.Contains(t, bodies[1], "[tool echo_tool] [tool call: outcome unknown]",
 		"the summary range carries the record")
-	require.GreaterOrEqual(t, len(reqs[2].Input), 3)
-	require.Equal(t, "system", reqs[2].Input[0].Role,
+	require.GreaterOrEqual(t, len(calls[2].Input), 3)
+	require.Equal(t, schema.AgenticRoleTypeSystem, calls[2].Input[0].Role,
 		"the continuation must lead with the persona")
-	require.Equal(t, agent.BuildSystemPrompt(cfg), contentText(t, reqs[2].Input[0].Content))
-	require.Equal(t, "user", reqs[2].Input[1].Role,
+	require.Equal(t, agent.BuildSystemPrompt(cfg), messageText(calls[2].Input[0]))
+	require.Equal(t, schema.AgenticRoleTypeUser, calls[2].Input[1].Role,
 		"the summary's user frame follows the persona")
-	require.Equal(t, "mid summary", contentText(t, reqs[2].Input[1].Content))
+	require.Equal(t, "mid summary", messageText(calls[2].Input[1]))
 }
 
 // The cut counts the replay view, not the stored rows: a declaration a
@@ -1225,11 +1222,11 @@ func TestMidLoopOrdinaryCutKeepsPromptAfterFilteredHistory(t *testing.T) {
 func TestMidLoopOrdinaryCutCountsTheViewNotStoredRows(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "small outcome"}
 	b := contextStack(t, "agent-mlcount")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1700),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	// Stored on the empty thread, so it sorts first: it declares call-2
 	// before the second run redeclares it with its result.
 	insertOrphanCall(t, b.sqlDB, "agent-mlcount", "agent-mlcount-t1", "call-2")
@@ -1237,21 +1234,20 @@ func TestMidLoopOrdinaryCutCountsTheViewNotStoredRows(t *testing.T) {
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 		{runID: "t2", callID: "call-2", rowID: "row-new", name: "fetch", result: "small"},
 	})
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
+	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{Tools: fixedTools(echo)})
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-mlcount", "conn-1", sc, "continue", &entry)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "the answer", p.Content)
 
-	reqs := stackRecorded(t, sess)
-	require.Len(t, reqs, 3, "tool turn, summarization, continuation")
+	calls := llm.Calls()
+	require.Len(t, calls, 3, "tool turn, summarization, continuation")
 	var texts []string
-	for _, in := range reqs[2].Input {
-		if len(in.Content) == 0 {
-			continue
+	for _, in := range calls[2].Input {
+		if text := messageText(in); text != "" {
+			texts = append(texts, text)
 		}
-		texts = append(texts, contentText(t, in.Content))
 	}
 	require.Contains(t, texts, "continue",
 		"the current prompt must survive the mid-loop cut: %v", texts)
@@ -1270,12 +1266,12 @@ func TestMidLoopRollingKeepsPersonaPrefix(t *testing.T) {
 	}
 	echo := &fakeTool{name: "echo_tool", result: "outcome"}
 	b := newStackBackend(t)
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1680),
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{
 		GetAgentConfig: fixedConfig(cfg),
 		Tools:          fixedTools(echo),
 	})
@@ -1287,22 +1283,19 @@ func TestMidLoopRollingKeepsPersonaPrefix(t *testing.T) {
 	require.NotEqual(t, "agent-mlpersona-t1", activeThreadID(t, b.sqlDB, "agent-mlpersona"),
 		"the long first run must rotate through the rolling fallback")
 
-	reqs := stackRecorded(t, sess)
-	require.Len(t, reqs, 3, "tool turn, summarization, continuation")
-	continuation := reqs[2].Input
+	calls := llm.Calls()
+	require.Len(t, calls, 3, "tool turn, summarization, continuation")
+	continuation := calls[2].Input
 	require.GreaterOrEqual(t, len(continuation), 2)
-	require.Equal(t, "system", continuation[0].Role,
+	require.Equal(t, schema.AgenticRoleTypeSystem, continuation[0].Role,
 		"the continuation must lead with the persona")
-	require.Equal(t, agent.BuildSystemPrompt(cfg), contentText(t, continuation[0].Content))
-	require.Equal(t, "user", continuation[1].Role)
-	require.Equal(t, "mid summary", contentText(t, continuation[1].Content))
+	require.Equal(t, agent.BuildSystemPrompt(cfg), messageText(continuation[0]))
+	require.Equal(t, schema.AgenticRoleTypeUser, continuation[1].Role)
+	require.Equal(t, "mid summary", messageText(continuation[1]))
 	persona := agent.BuildSystemPrompt(cfg)
 	count := 0
 	for _, in := range continuation {
-		if len(in.Content) == 0 {
-			continue
-		}
-		if contentText(t, in.Content) == persona {
+		if messageText(in) == persona {
 			count++
 		}
 	}
@@ -1315,16 +1308,16 @@ func TestMidLoopSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 	const key = "tenant-secret-1-xyz987654"
 	echo := &fakeTool{name: "echo_tool", result: "small outcome"}
 	b := contextStack(t, "agent-mlkey")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1600),
 		mlSummary("mid summary includes "+key),
 		mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, key)
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, key)
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-mlkey", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		ActiveThreadID: svc.ActiveThreadID,
 		GetAgentThread: svc.GetAgentThread,
@@ -1336,7 +1329,7 @@ func TestMidLoopSummaryRedactsProviderKeyAroundShortKnownValue(t *testing.T) {
 			tools.Scrubber = backend.NewScrubber([]string{"1"})
 			return tools, nil
 		},
-	}, &journalHook{LifecycleJournal: svc})
+	}, llm), &journalHook{LifecycleJournal: svc})
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlkey", "conn-1", sc, "continue", &entry, "")

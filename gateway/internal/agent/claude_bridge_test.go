@@ -1,7 +1,7 @@
 package agent
 
 // Claude bridge pins: the wire the pinned Messages bridge emits through
-// createModel — persona hoisting, the completion gate in both modes, the
+// NewModel — persona hoisting, the completion gate in both modes, the
 // tool loop, the max_tokens request cap, the unset thinking mode, strict
 // left to the provider, and keyless auth headers.
 
@@ -18,23 +18,12 @@ import (
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-func claudeSession(t *testing.T, replies ...testprovider.Reply) *testprovidertest.Provider {
+func claudeBridge(t *testing.T, p *sseProvider, apiKey string, maxOutput int) model.BaseModel[*schema.AgenticMessage] {
 	t.Helper()
-	return testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolAnthropic,
-		Models:   []testprovider.ModelSpec{{ID: "test-model", Context: 200000, Output: 64000}},
-		Replies:  replies,
-	})
-}
-
-func claudeBridge(t *testing.T, session *testprovidertest.Provider, apiKey string, maxOutput int) model.BaseModel[*schema.AgenticMessage] {
-	t.Helper()
-	bridge, err := createModel(context.Background(), backend.ResolvedModel{
-		BaseURL: session.URL(), APIKey: apiKey, Model: "test-model",
+	bridge, err := NewModel(context.Background(), backend.ResolvedModel{
+		BaseURL: p.URL(), APIKey: apiKey, Model: "test-model",
 		ProviderProtocol: apitypes.ProviderProtocolAnthropic,
 		MaxOutputTokens:  maxOutput,
 	})
@@ -44,16 +33,16 @@ func claudeBridge(t *testing.T, session *testprovidertest.Provider, apiKey strin
 	return bridge
 }
 
-func onlyClaudeRequest(t *testing.T, s *testprovidertest.Provider) testprovider.Request {
+func onlyClaudeRequest(t *testing.T, p *sseProvider) wireRequest {
 	t.Helper()
-	reqs := s.Requests()
+	reqs := p.Requests()
 	if len(reqs) != 1 {
 		t.Fatalf("recorded %d requests, want 1", len(reqs))
 	}
 	return reqs[0]
 }
 
-func claudeRequestBody(t *testing.T, req testprovider.Request) map[string]any {
+func claudeRequestBody(t *testing.T, req wireRequest) map[string]any {
 	t.Helper()
 	if !strings.HasSuffix(req.Path, "/v1/messages") {
 		t.Fatalf("path = %q, want the Messages route", req.Path)
@@ -94,7 +83,7 @@ func concatClaudeStream(t *testing.T, bridge model.BaseModel[*schema.AgenticMess
 // The persona rides the top-level system field exactly once; messages
 // start at the first user turn with no in-band system entry.
 func TestClaudePersonaHoistedToSystem(t *testing.T) {
-	s := claudeSession(t, testprovider.ClaudeJSONReply("msg_1", "hi", "end_turn"))
+	s := sseServer(t, claudeJSON("msg_1", "hi", "end_turn"))
 	bridge := claudeBridge(t, s, "sk-test", 4096)
 
 	out, err := bridge.Generate(context.Background(), []*schema.AgenticMessage{
@@ -132,9 +121,9 @@ func TestClaudePersonaHoistedToSystem(t *testing.T) {
 // Non-streamed completion: end_turn settles, max_tokens after partial
 // text does not.
 func TestClaudeCompletionGateNonStreamed(t *testing.T) {
-	s := claudeSession(t,
-		testprovider.ClaudeJSONReply("msg_ok", "done", "end_turn"),
-		testprovider.ClaudeJSONReply("msg_cut", "partial", "max_tokens"),
+	s := sseServer(t,
+		claudeJSON("msg_ok", "done", "end_turn"),
+		claudeJSON("msg_cut", "partial", "max_tokens"),
 	)
 	bridge := claudeBridge(t, s, "sk-test", 4096)
 	input := []*schema.AgenticMessage{schema.UserAgenticMessage("hi")}
@@ -157,12 +146,12 @@ func TestClaudeCompletionGateNonStreamed(t *testing.T) {
 
 // Streamed completion follows the same rule.
 func TestClaudeCompletionGateStreamed(t *testing.T) {
-	truncated := append([]testprovider.Event{testprovider.ClaudeMessageStart("msg_2")},
-		testprovider.ClaudeTextBlock(0, "partial")...)
-	truncated = append(truncated, testprovider.ClaudeStop("max_tokens")...)
-	s := claudeSession(t,
-		testprovider.ClaudeTextStream("msg_1", "done"),
-		testprovider.ClaudeStream(truncated...),
+	truncated := claudeStream(append(
+		append([]string{claudeMessageStartFrame("msg_2")}, claudeTextBlockFrames(0, "partial")...),
+		claudeStopFrames("max_tokens")...)...)
+	s := sseServer(t,
+		claudeTextStream("msg_1", "done"),
+		truncated,
 	)
 	bridge := claudeBridge(t, s, "sk-test", 4096)
 	input := []*schema.AgenticMessage{schema.UserAgenticMessage("hi")}
@@ -180,7 +169,7 @@ func TestClaudeCompletionGateStreamed(t *testing.T) {
 // A streamed tool_use block becomes a FunctionToolCall and passes the
 // completion gate: the tool loop owns the intermediate request.
 func TestClaudeToolUseStream(t *testing.T) {
-	s := claudeSession(t, testprovider.ClaudeToolUseStream("msg_1", "toolu_1", "fetch", `{"query":"otters"}`))
+	s := sseServer(t, claudeToolUseStream("msg_1", "toolu_1", "fetch", `{"query":"otters"}`))
 	bridge := claudeBridge(t, s, "sk-test", 0)
 
 	out := concatClaudeStream(t, bridge, []*schema.AgenticMessage{schema.UserAgenticMessage("hi")})
@@ -210,10 +199,10 @@ func TestClaudeRequestMaxTokensAndNoThinking(t *testing.T) {
 	// The run cap rides the streamed calls it was specified for; a
 	// non-streamed request may not exceed the provider's non-streaming
 	// ceiling, which the SDK enforces before the wire.
-	fallbackSession := claudeSession(t, testprovider.ClaudeTextStream("msg_1", "ok"))
-	fallback := claudeBridge(t, fallbackSession, "sk-test", 0)
+	fallbackServer := sseServer(t, claudeTextStream("msg_1", "ok"))
+	fallback := claudeBridge(t, fallbackServer, "sk-test", 0)
 	concatClaudeStream(t, fallback, []*schema.AgenticMessage{schema.UserAgenticMessage("hi")})
-	body := claudeRequestBody(t, onlyClaudeRequest(t, fallbackSession))
+	body := claudeRequestBody(t, onlyClaudeRequest(t, fallbackServer))
 	if got := body["max_tokens"]; got != float64(32000) {
 		t.Fatalf("max_tokens = %v, want 32000", got)
 	}
@@ -221,10 +210,10 @@ func TestClaudeRequestMaxTokensAndNoThinking(t *testing.T) {
 		t.Fatalf("body carries thinking, want it unset: %v", body["thinking"])
 	}
 
-	setSession := claudeSession(t, testprovider.ClaudeTextStream("msg_2", "ok"))
-	set := claudeBridge(t, setSession, "sk-test", 64000)
+	setServer := sseServer(t, claudeTextStream("msg_2", "ok"))
+	set := claudeBridge(t, setServer, "sk-test", 64000)
 	concatClaudeStream(t, set, []*schema.AgenticMessage{schema.UserAgenticMessage("hi")})
-	body = claudeRequestBody(t, onlyClaudeRequest(t, setSession))
+	body = claudeRequestBody(t, onlyClaudeRequest(t, setServer))
 	if got := body["max_tokens"]; got != float64(64000) {
 		t.Fatalf("max_tokens = %v, want the resolved 64000", got)
 	}
@@ -233,7 +222,7 @@ func TestClaudeRequestMaxTokensAndNoThinking(t *testing.T) {
 // The wire check for strict: Ava sends the tool schema as-is. Nothing
 // forces strict and the optional property never becomes required.
 func TestClaudeToolSchemaLeavesStrictUnset(t *testing.T) {
-	s := claudeSession(t, testprovider.ClaudeJSONReply("msg_1", "ok", "end_turn"))
+	s := sseServer(t, claudeJSON("msg_1", "ok", "end_turn"))
 	bridge := claudeBridge(t, s, "sk-test", 4096)
 	tool := &schema.ToolInfo{
 		Name: "search",
@@ -278,7 +267,7 @@ func TestClaudeKeylessRequiresSDKCredential(t *testing.T) {
 	// auth logic, so the SDK's meaning is the one users see.
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
-	s := claudeSession(t, testprovider.ClaudeJSONReply("msg_1", "hi", "end_turn"))
+	s := sseServer(t, claudeJSON("msg_1", "hi", "end_turn"))
 	bridge := claudeBridge(t, s, "", 4096)
 	_, err := bridge.Generate(context.Background(), []*schema.AgenticMessage{schema.UserAgenticMessage("hi")})
 	if err == nil {
@@ -303,16 +292,12 @@ func TestClaudeNonStreamingCap(t *testing.T) {
 
 	// Through the installed SDK: the clamped request is accepted and
 	// carries the summarizer budget on the wire.
-	sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: testprovider.ProtocolAnthropic,
-		Models:   []testprovider.ModelSpec{{ID: "claude-opus-4-20250514", Context: 200000, Output: 64000}},
-		Replies:  []testprovider.Reply{testprovider.ClaudeJSONReply("msg-opus", "a summary", "end_turn")},
-	})
+	s := sseServer(t, claudeJSON("msg-opus", "a summary", "end_turn"))
 	cfg := nonStreamingCfg(backend.ResolvedModel{
-		BaseURL: sess.URL(), APIKey: "sk-test", Model: "claude-opus-4-20250514",
+		BaseURL: s.URL(), APIKey: "sk-test", Model: "claude-opus-4-20250514",
 		ProviderProtocol: apitypes.ProviderProtocolAnthropic, MaxOutputTokens: 64000,
 	})
-	bridge, err := createModel(context.Background(), cfg)
+	bridge, err := NewModel(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("create model: %v", err)
 	}
@@ -323,7 +308,7 @@ func TestClaudeNonStreamingCap(t *testing.T) {
 	if err := requireCompletedAnswer(out); err != nil {
 		t.Fatalf("summary completion: %v", err)
 	}
-	body := claudeRequestBody(t, onlyClaudeRequest(t, sess))
+	body := claudeRequestBody(t, onlyClaudeRequest(t, s))
 	if got := body["max_tokens"]; got != float64(8192) {
 		t.Fatalf("max_tokens = %v, want 8192", got)
 	}

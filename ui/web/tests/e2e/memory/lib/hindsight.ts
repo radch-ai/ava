@@ -29,7 +29,7 @@ interface ExternalHindsightOptions {
 	tmpDir: string
 	/** Required for the protected fixture only. */
 	apiKey?: string
-	llm: { baseUrl: string; model: string; apiKey: string }
+	llm: { baseUrl: string; model: string; provider: string; apiKey: string }
 	logFile: string
 }
 
@@ -74,10 +74,10 @@ export async function startExternalHindsight(
 		PG0_HOME: `${options.stateDir}/pg0`,
 		PG0_INSTALLATION_DIR: `${options.stateDir}/pg0-installation`,
 		HINDSIGHT_API_MCP_ENABLED: 'false',
-		HINDSIGHT_API_LLM_PROVIDER: 'openai',
+		HINDSIGHT_API_LLM_PROVIDER: options.llm.provider,
 		HINDSIGHT_API_LLM_MODEL: options.llm.model,
-		HINDSIGHT_API_LLM_API_KEY: options.llm.apiKey,
-		HINDSIGHT_API_LLM_BASE_URL: options.llm.baseUrl
+		HINDSIGHT_API_LLM_BASE_URL: options.llm.baseUrl,
+		HINDSIGHT_API_LLM_API_KEY: options.llm.apiKey
 	}
 	if (options.mode === 'protected') {
 		if (!options.apiKey)

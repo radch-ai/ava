@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/rs/zerolog"
@@ -22,9 +23,9 @@ type config struct {
 	MasterKey  []byte
 	Token      string
 	ToolLimits backend.ToolLimits
-	// ModelCatalogURL is the models.dev snapshot the context-window
-	// catalog refreshes from; empty disables refresh.
-	ModelCatalogURL string
+	// ModelCatalogDisabled turns the models.dev model catalog off: no
+	// provider document is fetched or read.
+	ModelCatalogDisabled bool
 	// RegistryURL overrides the MCP Registry the catalog service
 	// resolves against; empty takes the official registry.
 	RegistryURL string
@@ -54,11 +55,8 @@ type config struct {
 // bindings are the invocation capacity budget: operator-set limits that
 // neither a model nor a server can raise.
 //
-// AVA_MODEL_CATALOG_URL: the models.dev snapshot the context-window
-// catalog refreshes from. Unset takes the upstream default; set but
-// empty disables refresh, leaving the embedded snapshot — the switch
-// has to be expressible, so this read bypasses GetEnv's
-// empty-as-unset rule.
+// AVA_MODEL_CATALOG_DISABLE: turns the models.dev model catalog off.
+// Unset (or empty) keeps it on; a value that is not a bool is fatal.
 //
 // AVA_MCP_REGISTRY_URL: the MCP Registry the plugins catalog resolves
 // listing, detail and install lookups against. Unset (or empty) takes
@@ -66,19 +64,19 @@ type config struct {
 // concatenates the path.
 func loadConfig(logger zerolog.Logger) config {
 	return config{
-		Addr:            utils.GetEnv("AVA_ADDR", ":8080"),
-		DBPath:          utils.GetEnvRequired("AVA_DB", logger),
-		DataDir:         dataDir(logger),
-		MasterKey:       masterKeyFromEnv(logger, "AVA_SECRETS_MASTER_KEY"),
-		Token:           utils.GetEnvRequired("AVA_UI_TOKEN", logger),
-		ToolLimits:      loadToolLimits(logger),
-		RegistryURL:     strings.TrimSuffix(utils.GetEnv("AVA_MCP_REGISTRY_URL", ""), "/"),
-		ModelCatalogURL: modelCatalogURL(),
-		OAuth:           loadOAuthConfig(logger),
+		Addr:        utils.GetEnv("AVA_ADDR", ":8080"),
+		DBPath:      utils.GetEnvRequired("AVA_DB", logger),
+		DataDir:     dataDir(logger),
+		MasterKey:   masterKeyFromEnv(logger, "AVA_SECRETS_MASTER_KEY"),
+		Token:       utils.GetEnvRequired("AVA_UI_TOKEN", logger),
+		ToolLimits:  loadToolLimits(logger),
+		RegistryURL: strings.TrimSuffix(utils.GetEnv("AVA_MCP_REGISTRY_URL", ""), "/"),
+		OAuth:       loadOAuthConfig(logger),
 		// AVA_SUBAGENT_CONCURRENCY: most live subagent tasks one agent runs
 		// at once; a call above it is refused. Positive, like the other
 		// tool limits.
-		SubagentConcurrency: loadPositiveEnvInt(logger, "AVA_SUBAGENT_CONCURRENCY", gateway.DefaultSubagentConcurrency),
+		SubagentConcurrency:  loadPositiveEnvInt(logger, "AVA_SUBAGENT_CONCURRENCY", gateway.DefaultSubagentConcurrency),
+		ModelCatalogDisabled: modelCatalogDisabled(logger),
 	}
 }
 
@@ -105,16 +103,16 @@ func dataDir(logger zerolog.Logger) string {
 	return abs
 }
 
-// defaultModelCatalogURL is the vendored snapshot's upstream.
-const defaultModelCatalogURL = "https://models.dev/api.json"
-
-// modelCatalogURL answers the catalog source: unset takes the upstream
-// default, set-but-empty disables refresh.
-func modelCatalogURL() string {
-	if raw, ok := os.LookupEnv("AVA_MODEL_CATALOG_URL"); ok {
-		return raw
+// modelCatalogDisabled reads AVA_MODEL_CATALOG_DISABLE: unset or empty
+// keeps the models.dev catalog on. A value that is not a bool is fatal,
+// like the other strict bindings — a typo in an off switch must not
+// silently leave the catalog on.
+func modelCatalogDisabled(logger zerolog.Logger) bool {
+	disabled, err := strconv.ParseBool(utils.GetEnv("AVA_MODEL_CATALOG_DISABLE", "false"))
+	if err != nil {
+		logger.Fatal().Err(err).Str("env_var", "AVA_MODEL_CATALOG_DISABLE").Msg("invalid boolean environment variable")
 	}
-	return defaultModelCatalogURL
+	return disabled
 }
 
 // loadOAuthConfig binds the OAuth sign-in settings, fatally answering a

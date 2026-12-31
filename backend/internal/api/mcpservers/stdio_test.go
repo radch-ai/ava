@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
 	"github.com/radch-ai/ava/backend/internal/mcp"
 	"github.com/radch-ai/ava/backend/internal/mcptest"
@@ -638,18 +639,6 @@ func TestProcessEditsClearCatalogSnapshot(t *testing.T) {
 // predates Go 1.26's new(expr)).
 func ptr[T any](v T) *T { return &v }
 
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // copyBinary writes src's bytes to dst with an executable mode.
 func copyBinary(t *testing.T, src, dst string) {
 	t.Helper()
@@ -720,6 +709,14 @@ func processGone(pid int) bool {
 		return s[i+2] == 'Z'
 	}
 	return false
+}
+
+// doSupervised is the route table over a caller-supplied supervisor, so
+// the stdio supervision tests can keep one watcher unit across requests.
+func doSupervised(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, sup *supervisor.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec, _ := serveSupervised(t, sqlDB, manager, sup, canceler, resolver, method, target, body)
+	return rec
 }
 
 // sendSupervised runs one route with a JSON payload over a caller-supplied

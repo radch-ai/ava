@@ -31,6 +31,7 @@ import (
 	"github.com/openai/openai-go/v3/packages/respjson"
 
 	"github.com/radch-ai/ava/backend/apitypes"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 )
 
 // modelInfo is one model the endpoint listed: its id and the limits it
@@ -154,7 +155,7 @@ func evictModelCache(protocol apitypes.ProviderProtocol, baseURL string) {
 // windowFields are the aliases OpenAI-compatible endpoints use for a
 // model's context window. A listing that states several is taken at
 // its smallest: the request must fit the tightest stated bound.
-var windowFields = [...]string{"context_length", "max_context_length", "max_model_len"}
+var windowFields = [...]string{"context_length", "max_context_length", "max_model_len", "context_window"}
 
 // listModels lists the provider's models over its protocol's endpoint;
 // failures map to the connection-check reasons (rejection vs anything
@@ -185,7 +186,20 @@ func listOpenAIModels(ctx context.Context, baseURL, apiKey string) ([]modelInfo,
 	service := openai.NewModelService(opts...)
 	page, err := service.List(ctx)
 	if err != nil {
-		return nil, listingError(apitypes.ProviderProtocolOpenAI, baseURL, err)
+		return nil, listingError(apitypes.ProviderProtocolOpenAIResponses, baseURL, err)
+	}
+	if len(page.Data) == 0 {
+		// The provider answered — with an error, over HTTP 200. The
+		// status is the answer's, not a transport failure's, so a
+		// caller can tell the two apart.
+		if err := errorListing(rawFields(page.JSON.ExtraFields)); err != nil {
+			return nil, err
+		}
+		if field, ok := page.JSON.ExtraFields["models"]; ok && field.Raw() != "" && field.Raw() != "null" {
+			models := alternateListing(field.Raw())
+			sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
+			return models, nil
+		}
 	}
 	models := make([]modelInfo, 0, len(page.Data))
 	for _, entry := range page.Data {
@@ -222,6 +236,11 @@ func listAnthropicModels(ctx context.Context, baseURL, apiKey string) ([]modelIn
 	if err != nil {
 		return nil, listingError(apitypes.ProviderProtocolAnthropic, baseURL, err)
 	}
+	if len(page.Data) == 0 {
+		if err := errorListing(rawFields(page.JSON.ExtraFields)); err != nil {
+			return nil, err
+		}
+	}
 	models := make([]modelInfo, 0, len(page.Data))
 	for _, entry := range page.Data {
 		if entry.ID == "" {
@@ -246,6 +265,131 @@ func positiveLimit(value int64) int {
 	return int(value)
 }
 
+// alternateListing reads the model lists OpenAI-compatible endpoints
+// answer beside data[]: models[] of objects (the id is the first
+// non-empty of id, slug, name and model) or of strings. An entry with no
+// id is skipped; a stated context window rides the entry.
+func alternateListing(raw string) []modelInfo {
+	var objects []map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &objects); err == nil {
+		models := make([]modelInfo, 0, len(objects))
+		for _, object := range objects {
+			id := ""
+			for _, key := range [...]string{"id", "slug", "name", "model"} {
+				if value, ok := object[key]; ok {
+					var s string
+					if json.Unmarshal(value, &s) == nil && s != "" {
+						id = s
+						break
+					}
+				}
+			}
+			if id == "" {
+				continue
+			}
+			raws := make(map[string]string, len(object))
+			for name, value := range object {
+				raws[name] = string(value)
+			}
+			models = append(models, modelInfo{ID: id, Window: smallestWindow(raws)})
+		}
+		return models
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(raw), &ids); err == nil {
+		models := make([]modelInfo, 0, len(ids))
+		for _, id := range ids {
+			if id != "" {
+				models = append(models, modelInfo{ID: id})
+			}
+		}
+		return models
+	}
+	return nil
+}
+
+// errorBody reports a 2xx body that carries an error instead of a model
+// list: an error object or string, a detail, or success:false with a
+// msg or code. The message is capped at 200 bytes.
+func errorBody(raws map[string]string) (string, bool) {
+	raw := func(name string) string {
+		value := raws[name]
+		if value == "" || value == "null" {
+			return ""
+		}
+		return value
+	}
+	if value := raw("error"); value != "" {
+		var object struct {
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(value), &object); err == nil && object.Message != "" {
+			return truncateMessage(object.Message), true
+		}
+		return truncateMessage(unquote(value)), true
+	}
+	if value := raw("detail"); value != "" {
+		return truncateMessage(unquote(value)), true
+	}
+	if raw("success") == "false" {
+		if msg := raw("msg"); msg != "" {
+			return truncateMessage(unquote(msg)), true
+		}
+		if code := raw("code"); code != "" {
+			return truncateMessage("code " + unquote(code)), true
+		}
+	}
+	return "", false
+}
+
+// errorListing reports a 2xx answer whose body is an error instead of a
+// model list: an empty page is then a rejection, not "no models".
+func errorListing(raws map[string]string) error {
+	if msg, ok := errorBody(raws); ok {
+		return &listingStatusError{status: http.StatusOK,
+			msg: fmt.Sprintf("provider answered with an error instead of a model list: %s", msg)}
+	}
+	return nil
+}
+
+// unquote strips JSON string quotes from raw when it is a JSON string;
+// any other JSON value is returned trimmed.
+func unquote(raw string) string {
+	var s string
+	if err := json.Unmarshal([]byte(raw), &s); err == nil {
+		return s
+	}
+	return strings.TrimSpace(raw)
+}
+
+// truncateMessage caps an error message at 200 bytes without splitting a
+// UTF-8 rune.
+func truncateMessage(msg string) string {
+	if len(msg) > 200 {
+		return strings.ToValidUTF8(msg[:200], "")
+	}
+	return msg
+}
+
+// listingStatusError is a listing failure the provider answered with an
+// HTTP status.
+type listingStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *listingStatusError) Error() string { return e.msg }
+
+// listingStatus is the HTTP status a listing failure carried; 0 when
+// the failure carries none (transport or unreadable payload).
+func listingStatus(err error) int {
+	var statusErr *listingStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.status
+	}
+	return 0
+}
+
 // listingError maps an SDK listing failure to the connection-check
 // reasons: rejection, anything else the provider said, unreachable, or
 // an unreadable payload.
@@ -265,10 +409,10 @@ func listingError(protocol apitypes.ProviderProtocol, baseURL string, err error)
 	}
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return fmt.Errorf(
-			"endpoint rejected the request (%d) — key missing or invalid", status)
+		return &listingStatusError{status: status, msg: fmt.Sprintf(
+			"endpoint rejected the request (%d) — key missing or invalid", status)}
 	case status != 0:
-		return fmt.Errorf("provider returned HTTP %d", status)
+		return &listingStatusError{status: status, msg: fmt.Sprintf("provider returned HTTP %d", status)}
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
@@ -296,14 +440,30 @@ func redactedURL(raw string) string {
 // the raw value is what is read; null or a string is not a number and
 // therefore not a capacity.
 func reportedWindow(fields map[string]respjson.Field) int {
+	return smallestWindow(rawFields(fields))
+}
+
+// rawFields keeps each undeclared response field's raw JSON, so the
+// checks that read them serve both SDKs' field types.
+func rawFields[F interface{ Raw() string }](fields map[string]F) map[string]string {
+	raws := make(map[string]string, len(fields))
+	for name, field := range fields {
+		raws[name] = field.Raw()
+	}
+	return raws
+}
+
+// smallestWindow is the smallest positive value among the window
+// aliases in raws; 0 when none states one.
+func smallestWindow(raws map[string]string) int {
 	smallest := 0
 	for _, name := range windowFields {
-		field, ok := fields[name]
-		if !ok || field.Raw() == "" {
+		raw, ok := raws[name]
+		if !ok || raw == "" {
 			continue
 		}
 		var tokens float64
-		if err := json.Unmarshal([]byte(field.Raw()), &tokens); err != nil || tokens <= 0 ||
+		if err := json.Unmarshal([]byte(raw), &tokens); err != nil || tokens <= 0 ||
 			tokens > apitypes.MaxModelContextWindow {
 			continue
 		}
@@ -314,28 +474,49 @@ func reportedWindow(fields map[string]respjson.Field) int {
 	return smallest
 }
 
-// systemModels returns a provider's system models: the live list,
-// cached briefly. Fetch failures serve nil; read paths never surface
-// the error.
-func systemModels(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol) []modelInfo {
-	models, _ := resolvedModels(ctx, baseURL, apiKey, protocol)
-	return models
+// resolveModels returns a provider's system models, where they came
+// from, and the live listing's error: the live listing (cached briefly,
+// sorted by id) when it served any; otherwise the chat model ids shared
+// by every stored claimant document matched to the base URL, when the
+// listing was empty or its route absent (404/405). No shared id answers
+// none, keeping the listing's error. A rejected key — 401/403 or an
+// error body — or any other failure never falls back. A nil store
+// matches nothing.
+func resolveModels(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol, catalog *modelcatalog.Store) ([]modelInfo, apitypes.ModelSource, error) {
+	models, err := resolvedModels(ctx, baseURL, apiKey, protocol)
+	if len(models) > 0 {
+		return models, apitypes.ModelSourceLive, nil
+	}
+	if err != nil {
+		if st := listingStatus(err); st != http.StatusNotFound && st != http.StatusMethodNotAllowed {
+			return nil, apitypes.ModelSourceNone, err
+		}
+	}
+	ids := catalog.For(baseURL, protocol).ChatModels()
+	if len(ids) == 0 {
+		return nil, apitypes.ModelSourceNone, err
+	}
+	out := make([]modelInfo, len(ids))
+	for i, id := range ids {
+		out[i] = modelInfo{ID: id}
+	}
+	return out, apitypes.ModelSourceCatalog, err
 }
 
-// probeConnection verifies a connection: the live model list must be
-// reachable and parseable. Save paths run it before writing; a
-// non-nil error means the save must not happen.
-func probeConnection(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol) error {
-	_, err := resolvedModels(ctx, baseURL, apiKey, protocol)
-	return err
+// systemModelsWithSource is the read paths' view: the models and where
+// they came from, never the live error.
+func systemModelsWithSource(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol, catalog *modelcatalog.Store) ([]modelInfo, apitypes.ModelSource) {
+	models, source, _ := resolveModels(ctx, baseURL, apiKey, protocol, catalog)
+	return models, source
 }
 
 // ListingLimits answers the limits a provider's live listing stated:
 // context windows and output caps, one entry per model that named a
 // capacity — the resolver's last tier. Rides the same brief cache as
-// the read paths; a fetch failure answers empty maps.
+// the read paths; a fetch failure answers empty maps. The catalog
+// fallback is not consulted: the catalog is already an earlier tier.
 func ListingLimits(ctx context.Context, baseURL, apiKey string, protocol apitypes.ProviderProtocol) (windows, outputs map[string]int) {
-	models := systemModels(ctx, baseURL, apiKey, protocol)
+	models, _ := resolvedModels(ctx, baseURL, apiKey, protocol)
 	return reportedWindows(models), reportedOutputs(models)
 }
 

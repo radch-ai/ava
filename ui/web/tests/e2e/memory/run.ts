@@ -8,7 +8,7 @@
  *     bun ui/web/tests/e2e/memory/run.ts
  *
  * Owns one unique OS-temp run root, fresh credentials, the tagged
- * binary build (sqlc + `go build -tags memoryacceptance`), the
+ * binary build (sqlc + `go build -tags dev,memoryacceptance`), the
  * isolated backend, a private UI on an ephemeral origin, the
  * dedicated Playwright journey, and the private vault-audit
  * checkpoints (the tagged Go test in the backend subtree). Teardown —
@@ -31,7 +31,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { runVaultAudit } from './lib/audit'
-import { AvaSupervisor, seedDummyProvider } from './lib/ava'
+import { AvaSupervisor } from './lib/ava'
 import { ControlServer } from './lib/control'
 import {
 	type ExternalHindsight,
@@ -48,11 +48,6 @@ import {
 import { freePort } from './lib/net'
 import { CleanupOwner, portAccepts, watchOwned } from './lib/owner'
 import { readStat, runRootMatcher } from './lib/proc'
-import {
-	DUMMY_MODEL_ID,
-	DUMMY_PROVIDER_NAME,
-	DummyProvider
-} from './lib/provider'
 import {
 	clearRollbackFixture,
 	injectFailingLauncher,
@@ -81,9 +76,51 @@ interface RunPaths {
 interface Credentials {
 	masterKey: string
 	uiToken: string
-	providerKey: string
 	tenantKey: string
 	controlToken: string
+}
+
+export interface DevPair {
+	baseUrl: string
+	/** AVA_DEV_*_API_KEY, forwarded to ava unchanged. */
+	apiKey: string
+	/** AVA_DEV_*_MODEL when set; '' = the first model the provider lists. */
+	model: string
+}
+
+/** The AVA_DEV_* values the `-tags dev` boot seeds; see devSeeds(). */
+export interface DevSeeds {
+	openai: DevPair
+	anthropic: DevPair
+}
+
+export interface DevProvider {
+	pair: keyof DevSeeds
+	name: string
+	protocol: string
+	modelVar: string
+}
+
+export interface ProviderRow {
+	id: string
+	name: string
+	baseUrl: string
+	protocol: string
+}
+
+export interface PlaywrightRun {
+	uiOrigin: string
+	controlOrigin: string
+	controlToken: string
+	artifacts: string
+	tenantKey: string
+	uiToken: string
+}
+
+export interface PlaywrightJourney {
+	provider: string
+	providerId: string
+	model: string
 }
 
 function fail(message: string): never {
@@ -92,9 +129,10 @@ function fail(message: string): never {
 }
 
 /** Sanitized tail of a run log, for failure diagnostics only. */
-function sanitizedLogTail(
+export function sanitizedLogTail(
 	logFile: string,
 	creds: Credentials,
+	seeds: DevSeeds,
 	lines = 40
 ): string {
 	try {
@@ -102,9 +140,10 @@ function sanitizedLogTail(
 		for (const secret of [
 			creds.masterKey,
 			creds.uiToken,
-			creds.providerKey,
 			creds.tenantKey,
-			creds.controlToken
+			creds.controlToken,
+			seeds.openai.apiKey,
+			seeds.anthropic.apiKey
 		]) {
 			if (secret) out = out.split(secret).join('[redacted]')
 		}
@@ -116,8 +155,9 @@ function sanitizedLogTail(
 
 /**
  * Raw tail of a build log for failure diagnostics. Build tools never
- * receive this run's credentials (they are minted later, in-process and
- * passed only to the servers under test), so no redaction applies.
+ * receive this run's credentials: AVA_* is stripped from their environment
+ * in buildBinary, and the keys minted for the servers under test are
+ * passed only to those servers, so no redaction applies.
  */
 function tailOf(logFile: string, lines = 30): string {
 	try {
@@ -210,7 +250,14 @@ async function buildBinary(repoRoot: string, logFile: string): Promise<void> {
 		const { promise, resolve, reject } = Promise.withResolvers<number | null>()
 		const proc = spawn(command, args, {
 			cwd,
-			env: { ...process.env, NO_COLOR: '1' } as Record<string, string>,
+			// The seeded provider keys live in this process's environment;
+			// the build needs none of AVA_* and must not inherit them.
+			env: {
+				...Object.fromEntries(
+					Object.entries(process.env).filter(([key]) => !key.startsWith('AVA_'))
+				),
+				NO_COLOR: '1'
+			} as Record<string, string>,
 			stdio: ['ignore', logFd.fd, logFd.fd]
 		})
 		proc.once('exit', (code) => {
@@ -239,7 +286,7 @@ async function buildBinary(repoRoot: string, logFile: string): Promise<void> {
 			[
 				'build',
 				'-tags',
-				'memoryacceptance',
+				'dev,memoryacceptance',
 				'-o',
 				join(repoRoot, 'bin', 'ava-memory-acceptance'),
 				'./cmd/ava'
@@ -248,7 +295,7 @@ async function buildBinary(repoRoot: string, logFile: string): Promise<void> {
 		)
 		if (build !== 0) {
 			throw new Error(
-				`'go build' (tags memoryacceptance) failed (exit ${build}); log tail:\n${tailOf(logFile)}`
+				`'go build' (tags dev,memoryacceptance) failed (exit ${build}); log tail:\n${tailOf(logFile)}`
 			)
 		}
 	} finally {
@@ -305,6 +352,50 @@ function installSignalHandlers(owner: CleanupOwner): void {
 	})
 }
 
+const PLAYWRIGHT_LLM_CREDENTIAL_ENV_KEYS: Record<string, true> = {
+	OPENAI_API_KEY: true,
+	ANTHROPIC_API_KEY: true,
+	ANTHROPIC_AUTH_TOKEN: true,
+	HINDSIGHT_API_LLM_API_KEY: true
+}
+
+/**
+ * The journey's environment: inherited non-ava/non-vite values excluding
+ * ambient LLM credentials, plus the explicit runner inputs and only the
+ * chosen provider's name/id and model — never an AVA_DEV_* value.
+ */
+export function playwrightEnv(
+	parent: Record<string, string | undefined>,
+	run: PlaywrightRun,
+	journey: PlaywrightJourney
+): Record<string, string> {
+	const inherited: Record<string, string> = {}
+	for (const [key, value] of Object.entries(parent)) {
+		if (
+			value === undefined ||
+			key.startsWith('AVA_') ||
+			key.startsWith('VITE_') ||
+			Object.hasOwn(PLAYWRIGHT_LLM_CREDENTIAL_ENV_KEYS, key)
+		) {
+			continue
+		}
+		inherited[key] = value
+	}
+	return {
+		...inherited,
+		AVA_MEMORY_ACC_UI_ORIGIN: run.uiOrigin,
+		AVA_MEMORY_ACC_CONTROL: run.controlOrigin,
+		AVA_MEMORY_ACC_CONTROL_TOKEN: run.controlToken,
+		AVA_MEMORY_ACC_ARTIFACTS: run.artifacts,
+		AVA_MEMORY_ACC_TENANT_KEY: run.tenantKey,
+		AVA_MEMORY_ACC_PROVIDER: journey.provider,
+		AVA_MEMORY_ACC_PROVIDER_ID: journey.providerId,
+		AVA_MEMORY_ACC_MODEL: journey.model,
+		AVA_UI_TOKEN: run.uiToken,
+		NO_COLOR: '1'
+	}
+}
+
 async function runPlaywright(options: {
 	uiDir: string
 	playwrightBin: string
@@ -357,6 +448,164 @@ async function runPlaywright(options: {
 	return promise
 }
 
+/** The two providers the `-tags dev` boot seeds from AVA_DEV_*. */
+const DEV_PROVIDERS: readonly DevProvider[] = [
+	{
+		pair: 'openai',
+		name: 'Dev (OpenAI)',
+		protocol: 'openai-responses',
+		modelVar: 'AVA_DEV_OPENAI_MODEL'
+	},
+	{
+		pair: 'anthropic',
+		name: 'Dev (Anthropic)',
+		protocol: 'anthropic',
+		modelVar: 'AVA_DEV_ANTHROPIC_MODEL'
+	}
+]
+
+/** Choose one of the seeded dev providers at random; no provider is preferred. */
+export function pickDevProvider(
+	random: () => number = Math.random
+): DevProvider {
+	const provider = DEV_PROVIDERS[Math.floor(random() * DEV_PROVIDERS.length)]
+	if (!provider) throw new Error('no dev providers are configured')
+	return provider
+}
+
+/** AVA_DEV_*_API_KEY value for a provider with no key. */
+const KEYLESS_API_KEY = 'xxx'
+
+/**
+ * The AVA_DEV_* provider configuration, read before anything is built or
+ * started so a missing variable or keyless key fails the run before sqlc or
+ * go build. The two model overrides are optional.
+ */
+function devSeeds(): DevSeeds {
+	const missing: string[] = []
+	const keyless: string[] = []
+	const required = (name: string): string => {
+		const value = process.env[name] ?? ''
+		if (!value) missing.push(name)
+		return value
+	}
+	const key = (name: string): string => {
+		const value = required(name)
+		if (value === KEYLESS_API_KEY) keyless.push(name)
+		return value
+	}
+	const seeds: DevSeeds = {
+		openai: {
+			baseUrl: required('AVA_DEV_OPENAI_BASE_URL'),
+			apiKey: key('AVA_DEV_OPENAI_API_KEY'),
+			model: process.env.AVA_DEV_OPENAI_MODEL ?? ''
+		},
+		anthropic: {
+			baseUrl: required('AVA_DEV_ANTHROPIC_BASE_URL'),
+			apiKey: key('AVA_DEV_ANTHROPIC_API_KEY'),
+			model: process.env.AVA_DEV_ANTHROPIC_MODEL ?? ''
+		}
+	}
+	if (missing.length > 0) {
+		const note =
+			"the OpenAI endpoint must answer POST /responses and the Anthropic endpoint must answer POST /v1/messages (Ava's probes and Hindsight's startup calls)"
+		fail(
+			`AVA_DEV_* must all be set (see .env.example): ${missing.join(', ')}\n[memory-acceptance] ${note}`
+		)
+	}
+	if (keyless.length > 0) {
+		fail(
+			`memory acceptance needs keyed providers (see .env.example); ${KEYLESS_API_KEY} is keyless: ${keyless.join(', ')}`
+		)
+	}
+	return seeds
+}
+
+/** The chosen provider's explicit model when listed, else its first listed model. */
+export function pickDevModel(
+	provider: DevProvider,
+	override: string,
+	listed: readonly string[]
+): string {
+	const first = listed[0]
+	if (!first) {
+		throw new Error(`"${provider.name}" lists no models`)
+	}
+	const model = override || first
+	if (!listed.includes(model)) {
+		throw new Error(
+			`${provider.modelVar}=${model} is not listed by "${provider.name}"`
+		)
+	}
+	return model
+}
+
+/** Find and protocol-check the row the chosen provider's dev seed created. */
+export function findProviderRow(
+	providers: ReadonlyArray<ProviderRow>,
+	provider: DevProvider
+): ProviderRow {
+	const row = providers.find((entry) => entry.name === provider.name)
+	if (!row) {
+		throw new Error(`"${provider.name}" was not seeded by the dev boot`)
+	}
+	if (row.protocol !== provider.protocol) {
+		throw new Error(
+			`"${provider.name}" seeded with protocol ${row.protocol}, want ${provider.protocol}`
+		)
+	}
+	return row
+}
+
+const AUTHED_JSON_TIMEOUT_MS = 20_000
+
+/**
+ * GET one api path as the browser would: the UI token is exchanged for
+ * the session cookie first. The cookie stays in this process.
+ */
+export async function authedJSON<T>(
+	backendOrigin: string,
+	uiToken: string,
+	path: string,
+	timeoutMs = AUTHED_JSON_TIMEOUT_MS
+): Promise<T> {
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	let stage = 'POST /api/auth/exchange'
+	try {
+		const exchange = await fetch(`${backendOrigin}/api/auth/exchange`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ token: uiToken }),
+			signal: controller.signal
+		})
+		void exchange.body?.cancel()
+		if (!exchange.ok)
+			throw new Error(`auth exchange failed: ${exchange.status}`)
+		const cookie = exchange.headers
+			.getSetCookie()
+			.map((entry) => entry.split(';')[0])
+			.join('; ')
+		stage = `GET ${path}`
+		const response = await fetch(`${backendOrigin}${path}`, {
+			headers: { cookie },
+			signal: controller.signal
+		})
+		if (!response.ok) {
+			void response.body?.cancel()
+			throw new Error(`GET ${path} failed: ${response.status}`)
+		}
+		return (await response.json()) as T
+	} catch (err) {
+		if (controller.signal.aborted) {
+			throw new Error(`${stage} timed out after ${timeoutMs}ms`, { cause: err })
+		}
+		throw err
+	} finally {
+		clearTimeout(timer)
+	}
+}
+
 async function main(): Promise<number> {
 	const repoRoot = repoRootFromCwd()
 	const uiDir = join(repoRoot, 'ui', 'web')
@@ -373,12 +622,14 @@ async function main(): Promise<number> {
 			`Playwright is missing at ${playwrightBin} — run 'bun install' in ui/web first`
 		)
 	}
+	const seeds = devSeeds()
+	const provider = pickDevProvider()
+	const selectedSeed = seeds[provider.pair]
 	const osTempParent = await validateOsTempParent()
 	const paths = await createRunPaths(osTempParent)
 	const creds: Credentials = {
 		masterKey: freshMasterKey(),
 		uiToken: freshToken(),
-		providerKey: freshToken(),
 		tenantKey: freshToken(),
 		controlToken: freshToken()
 	}
@@ -393,7 +644,6 @@ async function main(): Promise<number> {
 	installSignalHandlers(owner)
 	owner.registerPath(paths.runRoot, 'acceptance run root')
 
-	const provider = new DummyProvider(creds.providerKey)
 	const ui = new UiApp({
 		repoRoot,
 		uiDir,
@@ -411,6 +661,12 @@ async function main(): Promise<number> {
 		port: ports.backend,
 		uiToken: creds.uiToken,
 		masterKey: creds.masterKey,
+		devEnv: {
+			AVA_DEV_OPENAI_BASE_URL: seeds.openai.baseUrl,
+			AVA_DEV_OPENAI_API_KEY: seeds.openai.apiKey,
+			AVA_DEV_ANTHROPIC_BASE_URL: seeds.anthropic.baseUrl,
+			AVA_DEV_ANTHROPIC_API_KEY: seeds.anthropic.apiKey
+		},
 		home: paths.home,
 		tmpDir: paths.tmp,
 		logFile: join(paths.artifacts, 'ava.log'),
@@ -421,7 +677,7 @@ async function main(): Promise<number> {
 				`[memory-acceptance] ava exited unexpectedly (code=${info.code ?? null} signal=${info.signal ?? null}) — runner teardown will clean recorded Hindsight/PostgreSQL descendants`
 			)
 			console.error(
-				`[memory-acceptance] ava log tail (sanitized):\n${sanitizedLogTail(join(paths.artifacts, 'ava.log'), creds)}`
+				`[memory-acceptance] ava log tail (sanitized):\n${sanitizedLogTail(join(paths.artifacts, 'ava.log'), creds, seeds)}`
 			)
 		}
 	})
@@ -432,9 +688,11 @@ async function main(): Promise<number> {
 	const childExpectations: AvaChildExpectations = {
 		installRoot: installRootFor(paths.data),
 		stateDir: join(paths.data, 'memory', 'hindsight'),
+		// Filled from the chosen seeded provider row once ava is up.
 		llmBaseUrl: '',
-		llmModel: DUMMY_MODEL_ID,
-		llmApiKey: creds.providerKey
+		llmModel: '',
+		llmProvider: '',
+		llmApiKey: selectedSeed.apiKey
 	}
 
 	async function currentExternal(
@@ -465,7 +723,7 @@ async function main(): Promise<number> {
 				const result = await ava.restart()
 				if (!result.childGoneAfterStop) {
 					throw new Error(
-						`managed Hindsight child survived ava's shutdown; ava log tail (sanitized):\n${sanitizedLogTail(join(paths.artifacts, 'ava.log'), creds)}`
+						`managed Hindsight child survived ava's shutdown; ava log tail (sanitized):\n${sanitizedLogTail(join(paths.artifacts, 'ava.log'), creds, seeds)}`
 					)
 				}
 				return {
@@ -494,7 +752,8 @@ async function main(): Promise<number> {
 					llm: {
 						baseUrl: childExpectations.llmBaseUrl,
 						model: childExpectations.llmModel,
-						apiKey: creds.providerKey
+						provider: childExpectations.llmProvider,
+						apiKey: selectedSeed.apiKey
 					},
 					logFile: join(paths.artifacts, `external-${mode}.log`)
 				})
@@ -566,7 +825,7 @@ async function main(): Promise<number> {
 					dbPath: paths.db,
 					masterKey: creds.masterKey,
 					expectKey: expectation === 'stored' ? creds.tenantKey : '',
-					providerKey: withProviderKey ? creds.providerKey : undefined,
+					providerKey: withProviderKey ? selectedSeed.apiKey : undefined,
 					logFile: join(paths.artifacts, `vault-audit-${auditCounter}.log`)
 				})
 				return { ...result, expectation, withProviderKey }
@@ -583,8 +842,7 @@ async function main(): Promise<number> {
 				} catch {
 					return { exists: false, postmasterPid: false, entries: [] }
 				}
-			},
-			providerLog: () => provider.log()
+			}
 		},
 		creds.controlToken
 	)
@@ -596,11 +854,6 @@ async function main(): Promise<number> {
 		await buildBinary(repoRoot, join(paths.artifacts, 'build.log'))
 		owner.registerPath(binaryPath, 'acceptance binary built by this run')
 
-		await provider.start()
-		childExpectations.llmBaseUrl = `${provider.origin}/v1`
-		owner.registerPort(provider.port, 'dummy provider fixture')
-		owner.onCleanup(() => provider.stop(), 'dummy provider fixture')
-
 		owner.onCleanup(() => ui.stop(), 'UI preview server')
 		owner.onCleanup(async () => {
 			await ava.stop()
@@ -611,16 +864,24 @@ async function main(): Promise<number> {
 		await ava.start()
 		owner.registerPort(ports.backend, 'ava backend')
 
-		await seedDummyProvider(
+		const { providers } = await authedJSON<{
+			providers: ProviderRow[]
+		}>(backendOrigin, creds.uiToken, '/api/providers')
+		const selected = findProviderRow(providers, provider)
+		const { systemModels } = await authedJSON<{ systemModels: string[] }>(
 			backendOrigin,
 			creds.uiToken,
-			provider.origin,
-			creds.providerKey,
-			DUMMY_MODEL_ID,
-			DUMMY_PROVIDER_NAME
+			`/api/providers/${selected.id}/models`
 		)
+		childExpectations.llmBaseUrl = selected.baseUrl
+		childExpectations.llmModel = pickDevModel(
+			provider,
+			selectedSeed.model,
+			systemModels
+		)
+		childExpectations.llmProvider = selected.protocol
 		console.log(
-			'[memory-acceptance] dummy provider and model seeded through the real API'
+			`[memory-acceptance] provider "${provider.name}" seeded at ${selected.baseUrl}, model ${childExpectations.llmModel}`
 		)
 
 		console.log('[memory-acceptance] building the UI (bun run build)')
@@ -641,22 +902,22 @@ async function main(): Promise<number> {
 			uiDir,
 			playwrightBin,
 			owner,
-			env: {
-				// The shebang resolves node via PATH; inherited AVA_*/VITE_*
-				// values are dropped so no developer secret reaches it.
-				...Object.fromEntries(
-					Object.entries(process.env).filter(
-						([key]) => !key.startsWith('AVA_') && !key.startsWith('VITE_')
-					)
-				),
-				AVA_MEMORY_ACC_UI_ORIGIN: uiOrigin,
-				AVA_MEMORY_ACC_CONTROL: controlOrigin,
-				AVA_MEMORY_ACC_CONTROL_TOKEN: creds.controlToken,
-				AVA_MEMORY_ACC_ARTIFACTS: paths.playwrightOut,
-				AVA_MEMORY_ACC_TENANT_KEY: creds.tenantKey,
-				AVA_UI_TOKEN: creds.uiToken,
-				NO_COLOR: '1'
-			} as Record<string, string>
+			env: playwrightEnv(
+				process.env,
+				{
+					uiOrigin,
+					controlOrigin,
+					controlToken: creds.controlToken,
+					artifacts: paths.playwrightOut,
+					tenantKey: creds.tenantKey,
+					uiToken: creds.uiToken
+				},
+				{
+					provider: provider.name,
+					providerId: selected.id,
+					model: childExpectations.llmModel
+				}
+			)
 		})
 		journeyExit = avaCrashed && code === 0 ? EXIT_JOURNEY_FAILED : code
 
@@ -665,7 +926,7 @@ async function main(): Promise<number> {
 		} else {
 			console.error(`[memory-acceptance] journey failed (exit ${journeyExit})`)
 			console.error(
-				`[memory-acceptance] ava log tail (sanitized):\n${sanitizedLogTail(join(paths.artifacts, 'ava.log'), creds)}`
+				`[memory-acceptance] ava log tail (sanitized):\n${sanitizedLogTail(join(paths.artifacts, 'ava.log'), creds, seeds)}`
 			)
 		}
 	} catch (err) {
@@ -689,12 +950,14 @@ async function main(): Promise<number> {
 	return journeyExit
 }
 
-main().then(
-	(code) => {
-		process.exitCode = code
-	},
-	(err) => {
-		console.error(`[memory-acceptance] unexpected failure: ${err}`)
-		process.exitCode = EXIT_HARNESS_FAILED
-	}
-)
+if (import.meta.main) {
+	main().then(
+		(code) => {
+			process.exitCode = code
+		},
+		(err) => {
+			console.error(`[memory-acceptance] unexpected failure: ${err}`)
+			process.exitCode = EXIT_HARNESS_FAILED
+		}
+	)
+}

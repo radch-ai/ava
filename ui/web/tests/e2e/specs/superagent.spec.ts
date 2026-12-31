@@ -1,4 +1,5 @@
 // tests/e2e/specs/superagent.spec.ts
+import { seededModelIds } from '../fixtures/seeded-models'
 import { expect, test } from '../setup/fixtures'
 
 test.describe('ava agent', () => {
@@ -38,25 +39,23 @@ test.describe('ava agent', () => {
 		await page.goto('/')
 		await modelsLoaded
 
+		// The picker lists the seeded providers' live models; no id is hardcoded here.
+		const ids = await seededModelIds(page.request)
 		const modelSelector = page.getByRole('combobox').first()
 		await modelSelector.click()
-		const openAi = page.getByRole('option', {
-			name: 'fixture-openai',
-			exact: true
-		})
-		const anthropic = page.getByRole('option', {
-			name: 'fixture-anthropic',
-			exact: true
-		})
-		await expect(openAi).toBeVisible()
-		await expect(anthropic).toBeVisible()
-		await openAi.click()
-		await expect(modelSelector).toHaveText('fixture-openai')
+		for (const id of ids) {
+			await expect(
+				page.getByRole('option', { name: id, exact: true }).first()
+			).toBeVisible()
+		}
+		await page
+			.getByRole('option', { name: ids[0], exact: true })
+			.first()
+			.click()
+		await expect(modelSelector).toHaveText(ids[0])
 
 		await page.reload()
-		await expect(page.getByRole('combobox').first()).toHaveText(
-			'fixture-openai'
-		)
+		await expect(page.getByRole('combobox').first()).toHaveText(ids[0])
 	})
 
 	test('should navigate to ava from sidebar', async ({ page }) => {

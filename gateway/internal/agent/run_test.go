@@ -4,7 +4,7 @@ package agent_test
 // resolve, query, answer broadcast — and failures surface as error
 // events without killing the worker. A message-level failure pauses
 // the queue; an explicit selection resumes it. Tests run the provider
-// stack: the fixture session registers through the real API and runs
+// stack: the fixture registers through the real API and runs
 // resolve through the real backend — only the remote provider is the
 // in-process mock. Resolver-failure sites keep their seam stubs,
 // each with its reason in a comment.
@@ -28,9 +28,8 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // settledRun is a completed run's committed outcome in the shape these
@@ -152,17 +151,29 @@ func submit(t *testing.T, mgr *agent.UserAgentManager, agentID, connID string, c
 	return id
 }
 
-// waitForStackPosts blocks until the session has served n model calls — the
-// listing probe a registration causes never counts.
-func waitForStackPosts(t *testing.T, sess *testprovidertest.Provider, n int) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for sess.ModelCallCount() < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("the model served %d generation requests, want %d", sess.ModelCallCount(), n)
+// providerRoute is the ModelFactory for a lane with more than one
+// registered provider: each resolved endpoint is served by the double
+// registered under its provider id, any other endpoint by fallback.
+func providerRoute(fallback *double, byProvider map[string]*double) agent.ModelFactory {
+	return modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
+		if d, ok := byProvider[cfg.ProviderID]; ok {
+			return d.Model
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return fallback.Model
+	})
+}
+
+// routedLane is llmLaneManager with the caller's factory: the
+// two-provider queue pins that count resolutions on their own resolver
+// while each provider keeps its own script.
+func routedLane(t *testing.T, b *stackBackend, resolve agent.ModelResolver, factory agent.ModelFactory) *agent.UserAgentManager {
+	t.Helper()
+	return hookedManager(t, &agent.UserAgentManagerOptions{
+		ResolveModel:   resolve,
+		GetAgentThread: b.runs.GetAgentThread,
+		ActiveThreadID: b.runs.ActiveThreadID,
+		ModelFactory:   factory,
+	}, &journalHook{LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}})
 }
 
 // wsPair dials a mock server and returns the client and server ends
@@ -216,10 +227,10 @@ func eventPayload[T any](t *testing.T, ev wstypes.Event) T {
 }
 
 func TestRunStreamsChunks(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hello ", "streamed ", "world"))
+	d := stackLLM(t, modeldouble.Say("hello ", "streamed ", "world"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -256,10 +267,10 @@ func TestRunStreamsChunks(t *testing.T) {
 }
 
 func TestRunBroadcastsAnswer(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "hello from the model"))
+	d := stackLLM(t, modeldouble.Say("hello from the model"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -273,9 +284,9 @@ func TestRunBroadcastsAnswer(t *testing.T) {
 }
 
 func TestRunResolverErrorPausesUntilEdit(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "recovered"))
+	d := stackLLM(t, modeldouble.Say("recovered"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	var resolveCalls atomic.Int32
 	resolved := make(chan string, 8)
@@ -294,7 +305,7 @@ func TestRunResolverErrorPausesUntilEdit(t *testing.T) {
 		}
 		return b.runs.ResolveModel(ctx, sel)
 	}
-	mgr := stackLaneManager(t, b, resolver)
+	mgr := llmLaneManager(t, b, d, resolver)
 	sqlDB := b.sqlDB
 
 	c, sc := wsPair(t)
@@ -348,18 +359,18 @@ func TestRunResolverErrorPausesUntilEdit(t *testing.T) {
 }
 
 func TestRunInterruptCancelsQuery(t *testing.T) {
-	sess := testprovidertest.Session(t,
-		testprovider.Gate("first"), // hold the first query open
-		testprovider.TextStream("resp-2", "final_answer", "after interrupt"))
+	d := stackLLM(t,
+		modeldouble.Held("first"), // hold the first query open
+		modeldouble.Say("after interrupt"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
 	submitStackEntry(t, mgr, "agent-int", "conn-1", sc, "hi", &entry)
 
-	waitForStackPosts(t, sess, 1)
+	waitCalls(t, d, 1)
 
 	mgr.Interrupt("agent-int")
 
@@ -393,12 +404,12 @@ func TestRunInterruptCancelsQuery(t *testing.T) {
 // static marker, while the live chunk stream stays the model's text.
 func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
-	sess := testprovidertest.Session(t,
-		testprovider.TextStream("resp-1", "final_answer", "the key is "+secret),
-		heldText("second", "the key is "+secret))
+	d := stackLLM(t,
+		modeldouble.Say("the key is "+secret),
+		modeldouble.Held("second", "the key is "+secret))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-scrub", "conn-1", sc, "hi", &entry)
@@ -406,7 +417,7 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 	require.Equal(t, "the key is [REDACTED:api_key]", p.Content, "the terminal frame rides the scrubbed durable copy")
 
 	submitStackEntry(t, mgr, "agent-scrub", "conn-1", sc, "again", &entry)
-	waitForStackPosts(t, sess, 2)
+	waitCalls(t, d, 2)
 
 	// The chunk on the wire proves the answer already holds text, so
 	// the stop lands mid-answer instead of racing an empty partial.
@@ -440,10 +451,10 @@ func TestAssistantTextScrubbedAtPersistence(t *testing.T) {
 // run instead of the nil fallback's pattern battery.
 func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 	secret := "sk_live_QX9SLYN1SZV7wxyz0"
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "the key is "+secret))
+	d := stackLLM(t, modeldouble.Say("the key is "+secret))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, &agent.UserAgentManagerOptions{
 		Tools: func(context.Context, string, string, bool) (backend.RunTools, error) {
 			// Zero tools, but the scrubber is resolved: the seam
 			// owns scrub policy for this run.
@@ -464,15 +475,12 @@ func TestEmptyToolsetKeepsResolvedScrubber(t *testing.T) {
 // that states no window — must not fail the run. Only window-aware
 // paths (the compact lane) name the failure.
 func TestPromptRunWorksOnUnresolvedWindow(t *testing.T) {
-	// The session's listing names the model without any capacity, so
+	// The fixture's listing names the model without any capacity, so
 	// every resolution tier comes up empty and the window stays zero.
-	sess := testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Models:  []testprovider.ModelSpec{{ID: "test-model"}},
-		Replies: []testprovider.Reply{testprovider.TextStream("resp", "final_answer", "still answering")},
-	})
+	d := windowedLLM(t, 0, modeldouble.Say("still answering"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-zerowin", "conn-1", sc, "hi", &entry)
@@ -552,10 +560,10 @@ func TestRunCanceledDuringResolveSettlesAsStop(t *testing.T) {
 // A fast stream coalesces: the answer costs fewer frames than it has
 // chunks, and content and order are unchanged.
 func TestStreamCoalescesFastChunks(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "a", "b", "c", "d", "e"))
+	d := stackLLM(t, modeldouble.Say("a", "b", "c", "d", "e"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -592,10 +600,10 @@ func TestStreamCoalescesFastChunks(t *testing.T) {
 }
 
 func TestInterruptMidStreamSettlesPartial(t *testing.T) {
-	sess := testprovidertest.Session(t, heldText("mid", "partial ", "answer"))
+	d := stackLLM(t, modeldouble.Held("mid", "partial ", "answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -664,18 +672,20 @@ func TestInterruptMidStreamSettlesPartial(t *testing.T) {
 func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
 	// Two registered providers: the held first query, then the quick
 	// one the recovery prompt selects.
-	held := testprovidertest.Session(t, testprovider.Gate("held"))
-	fast := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "quick reply"))
+	held := stackLLM(t, modeldouble.Held("held"))
+	fast := stackLLM(t, modeldouble.Say("quick reply"))
 	b := newStackBackend(t)
-	heldEntry := registerProvider(t, b, held, apitypes.ProviderProtocolOpenAI, "sk-test")
-	fastEntry := registerProvider(t, b, fast, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	heldEntry := registerLLM(t, b, held, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	fastEntry := registerLLM(t, b, fast, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: providerRoute(held, map[string]*double{fastEntry.ProviderID: fast}),
+	})
 
 	c, sc := wsPair(t)
 
 	submitStackEntry(t, mgr, "agent-stop2", "conn-1", sc, "hi", &heldEntry)
 
-	waitForStackPosts(t, held, 1)
+	waitCalls(t, held, 1)
 
 	mgr.Interrupt("agent-stop2")
 
@@ -710,10 +720,10 @@ func TestInterruptBeforeOutputEmitsNothing(t *testing.T) {
 }
 
 func TestRunSurvivesSubmittingConnectionLoss(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "survivor"))
+	d := stackLLM(t, modeldouble.Say("survivor"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -793,10 +803,10 @@ func (f *failingStart) StartItem(_ context.Context, _, _ string, _ *apitypes.Pro
 var errJournalWrite = errors.New("journal write unavailable")
 
 func TestQueuedPromptsRunOnePerRun(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp-1", "final_answer", "same reply"), testprovider.TextStream("resp-2", "final_answer", "same reply"))
+	d := stackLLM(t, modeldouble.Say("same reply"), modeldouble.Say("same reply"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -835,9 +845,9 @@ func TestQueuedPromptsRunOnePerRun(t *testing.T) {
 }
 
 func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "ordered"))
+	d := stackLLM(t, modeldouble.Say("ordered"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	// Park the answer row's journal write: the terminal event and the
 	// row are one transaction, so while the write is parked neither
@@ -851,11 +861,11 @@ func TestRunPersistsAssistantBeforeFinalEvent(t *testing.T) {
 	}
 	defer parked.unblock() // a write parked past the body drains at teardown
 	mgr := hookedManager(t,
-		&agent.UserAgentManagerOptions{
+		withLLM(&agent.UserAgentManagerOptions{
 			GetAgentThread: b.runs.GetAgentThread,
 			ActiveThreadID: b.runs.ActiveThreadID,
 			ResolveModel:   b.runs.ResolveModel,
-		}, &journalHook{LifecycleJournal: parked})
+		}, d), &journalHook{LifecycleJournal: parked})
 
 	c, sc := wsPair(t)
 
@@ -940,16 +950,13 @@ func TestRunResolveErrorPausesItemBeforeStart(t *testing.T) {
 }
 
 func TestRunErrorPersistsBeforeEvent(t *testing.T) {
-	// A model that answers 500 fails the run after its item started:
+	// A model call that errors fails the run after its item started:
 	// the error row and the failed outcome are one transaction, so
 	// neither exists while the write is parked and the terminal event
 	// never outruns it.
-	sess := testprovidertest.Session(t,
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""))
+	d := stackLLM(t, modeldouble.Fail(errors.New("overloaded")))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	journal := &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}
 	parked := &parkedFinish{
@@ -959,11 +966,11 @@ func TestRunErrorPersistsBeforeEvent(t *testing.T) {
 	}
 	defer parked.unblock()
 	mgr := hookedManager(t,
-		&agent.UserAgentManagerOptions{
+		withLLM(&agent.UserAgentManagerOptions{
 			ResolveModel:   b.runs.ResolveModel,
 			GetAgentThread: b.runs.GetAgentThread,
 			ActiveThreadID: b.runs.ActiveThreadID,
-		}, &journalHook{LifecycleJournal: parked})
+		}, d), &journalHook{LifecycleJournal: parked})
 
 	c, sc := wsPair(t)
 
@@ -1015,23 +1022,20 @@ func TestRunErrorSinkFailureStaysTransient(t *testing.T) {
 	// The started run's outcome write fails like a sick database:
 	// nothing durable can settle the item, so the failure must stay
 	// transient — the user row stands and the item waits for recovery.
-	sess := testprovidertest.Session(t,
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""))
+	d := stackLLM(t, modeldouble.Fail(errors.New("overloaded")))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	hook := &journalHook{LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}}
 	hook.finishItem = func(ctx context.Context, agentID, itemID, outcome, reason string, msgs []backend.ThreadMessageDraft) (*backend.JournalBatch, error) {
 		return nil, errJournalWrite
 	}
 	mgr := hookedManager(t,
-		&agent.UserAgentManagerOptions{
+		withLLM(&agent.UserAgentManagerOptions{
 			ResolveModel:   b.runs.ResolveModel,
 			GetAgentThread: b.runs.GetAgentThread,
 			ActiveThreadID: b.runs.ActiveThreadID,
-		}, hook)
+		}, d), hook)
 
 	c, sc := wsPair(t)
 
@@ -1040,7 +1044,7 @@ func TestRunErrorSinkFailureStaysTransient(t *testing.T) {
 	// The outcome's failed write leaves the failure transient: the event
 	// keeps the original cause, not a generic placeholder.
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
-	require.Contains(t, p.Message, "500", "the transient event must keep the provider's failure cause")
+	require.Contains(t, p.Message, "overloaded", "the transient event must keep the provider's failure cause")
 	require.Equal(t, itemID, p.RunID)
 
 	// The start's user row stands; nothing claims the failure, so the
@@ -1052,15 +1056,12 @@ func TestRunErrorSinkFailureStaysTransient(t *testing.T) {
 }
 
 func TestRunStreamErrorPersistsErrorRow(t *testing.T) {
-	// A model that answers 500 fails the query itself — a later
+	// A model call that errors fails the query itself — a later
 	// failure exit than the resolver.
-	sess := testprovidertest.Session(t,
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""),
-		testprovider.JSONReply(http.StatusInternalServerError, ""))
+	d := stackLLM(t, modeldouble.Fail(errors.New("overloaded")))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 
@@ -1078,9 +1079,9 @@ func TestRunStreamErrorPersistsErrorRow(t *testing.T) {
 }
 
 func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
-	sess := testprovidertest.Session(t, testprovider.TextStream("resp", "final_answer", "never reached"))
+	d := stackLLM(t, modeldouble.Say("never reached"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	// The user-row write fails like a sick database: a prompt that
 	// cannot become durable never reaches the model. The failing hook
@@ -1088,11 +1089,11 @@ func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
 	// backend's.
 	journal := &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}
 	mgr := hookedManager(t,
-		&agent.UserAgentManagerOptions{
+		withLLM(&agent.UserAgentManagerOptions{
 			GetAgentThread: b.runs.GetAgentThread,
 			ActiveThreadID: b.runs.ActiveThreadID,
 			ResolveModel:   b.runs.ResolveModel,
-		}, &journalHook{LifecycleJournal: &failingStart{
+		}, d), &journalHook{LifecycleJournal: &failingStart{
 			LifecycleJournal: journal, err: errJournalWrite,
 		}})
 
@@ -1106,7 +1107,7 @@ func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
 	p := eventPayload[wstypes.ErrorEvent](t, readUntilError(t, c))
 	require.Contains(t, p.Message, "persist item start")
 	require.Contains(t, p.Message, errJournalWrite.Error())
-	require.Empty(t, stackRequests(t, sess, http.MethodPost, "/responses"), "the model must not be called")
+	require.Zero(t, d.CallCount(), "the model must not be called")
 
 	// Nothing durable: the user row rolled back with the failed start.
 	rows := storedRows(t, b.sqlDB, "agent-sinkfail")
@@ -1120,14 +1121,10 @@ func TestUserRowSinkFailureFailsRunBeforeModel(t *testing.T) {
 // never gets it into a stored or streamed failure.
 func TestProviderKeyEchoScrubsFromRunError(t *testing.T) {
 	const key = "tenant-custom-key-7f2c9"
-	body := `{"error":{"message":"credentials ` + key + ` rejected"}}`
-	sess := testprovidertest.Session(t,
-		testprovider.JSONReply(http.StatusInternalServerError, body),
-		testprovider.JSONReply(http.StatusInternalServerError, body),
-		testprovider.JSONReply(http.StatusInternalServerError, body))
+	d := stackLLM(t, modeldouble.Fail(errors.New("credentials "+key+" rejected")))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, key)
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, key)
+	mgr := llmManager(t, b, d, nil)
 
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-keyecho", "conn-1", sc, "hi", &entry)

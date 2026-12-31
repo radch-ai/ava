@@ -233,7 +233,7 @@ var errSummaryStopped = errors.New("summarization stopped")
 func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.ResolvedModel,
 	msgs []*schema.AgenticMessage, scrub *backend.Scrubber) (string, error) {
 	a.setRunAPIKey(cfg.APIKey)
-	return summarize(ctx, cfg, msgs, scrub)
+	return summarize(ctx, a.modelFactory, cfg, msgs, scrub)
 }
 
 // summarize is the shared summarization core: fit check, in-memory
@@ -243,7 +243,8 @@ func (a *UserAgent) summarizeForCompaction(ctx context.Context, cfg backend.Reso
 // and the child entry — runs this; only their durable framing differs.
 // The provider key is added to the scrubber here, so every caller gets
 // it; scrub may be nil, and the pattern battery is the fallback.
-func summarize(ctx context.Context, cfg backend.ResolvedModel,
+// factory builds the summary bridge; nil is NewModel.
+func summarize(ctx context.Context, factory ModelFactory, cfg backend.ResolvedModel,
 	msgs []*schema.AgenticMessage, scrub *backend.Scrubber) (string, error) {
 	// The summary's scrubber knows the request key whatever the caller
 	// resolved: a shorter known value inside the key would otherwise
@@ -280,7 +281,7 @@ func summarize(ctx context.Context, cfg backend.ResolvedModel,
 		}
 	}
 
-	bridge, err := createModel(ctx, nonStreamingCfg(cfg))
+	bridge, err := buildModel(ctx, factory, nonStreamingCfg(cfg))
 	if err != nil {
 		return "", err
 	}
@@ -316,7 +317,7 @@ func summarize(ctx context.Context, cfg backend.ResolvedModel,
 		if runStopped(ctx) {
 			return "", errSummaryStopped
 		}
-		if !isContextOverflow(err) {
+		if !IsContextOverflow(err) {
 			return "", err
 		}
 		// The provider rejected the request against the window
@@ -461,33 +462,4 @@ func reduceForSummary(msgs []*schema.AgenticMessage) []*schema.AgenticMessage {
 		out[i] = &mc
 	}
 	return out
-}
-
-// overflowPhrases are the provider-agnostic shapes an over-window
-// rejection takes. A compact failure that matches one is re-tried once
-// against the reduced projection instead of failing outright.
-var overflowPhrases = [...]string{
-	"context length",
-	"maximum context",
-	"too many tokens",
-	"context window",
-	"prompt is too long",
-	"exceed total limit",
-	"input length",
-}
-
-// isContextOverflow reports whether a model call failed because the
-// request exceeded the model's context window (rather than for any
-// other reason — a bad key, an outage).
-func isContextOverflow(err error) bool {
-	if err == nil {
-		return false
-	}
-	message := strings.ToLower(err.Error())
-	for _, phrase := range overflowPhrases {
-		if strings.Contains(message, phrase) {
-			return true
-		}
-	}
-	return false
 }

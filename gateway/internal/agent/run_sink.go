@@ -45,7 +45,7 @@ func (s laneRunSink) AppendRunMessages(ctx context.Context, runID string,
 		if err != nil {
 			return nil, err
 		}
-		s.lane.dropCommittedPrefix()
+		s.lane.dropCommittedPrefix(true)
 		return batch, nil
 	}, committed)
 }
@@ -61,7 +61,7 @@ func (s laneRunSink) AppendHostMessages(ctx context.Context, runID string,
 		if err != nil {
 			return nil, err
 		}
-		s.lane.dropCommittedPrefix()
+		s.lane.dropCommittedPrefix(false)
 		return batch, nil
 	}, nil)
 }

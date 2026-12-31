@@ -11,16 +11,13 @@ import (
 
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 func TestRetryableProviderFailureIsRetriedOnce(t *testing.T) {
-	s := testprovidertest.Session(t,
-		testprovider.JSONReply(http.StatusInternalServerError, `{"error":{"message":"overloaded"}}`),
-		testprovider.TextStream("resp-2", "final_answer", "the answer"))
+	p := agent.SSEServer(t, agent.OpenAITextStream("resp-2", "final_answer", "the answer"))
+	p.FailNext(1, http.StatusInternalServerError, `{"error":{"message":"overloaded"}}`)
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, s, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerAt(t, b, p.URL(), apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Tools: fixedTools()})
 
 	c, sc := wsPair(t)
@@ -30,7 +27,7 @@ func TestRetryableProviderFailureIsRetriedOnce(t *testing.T) {
 	require.Equal(t, apitypes.ItemCompleted, terminal.Outcome)
 	require.Equal(t, "the answer", terminalText(terminal.Rows))
 
-	requests := stackRequests(t, s, http.MethodPost, "/responses")
+	requests := p.Requests()
 	require.Len(t, requests, 2, "the failed request and its one retry")
 	for _, r := range requests {
 		require.Contains(t, r.Body, `"model":"test-model"`)

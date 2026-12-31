@@ -20,9 +20,8 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // readSyncReady performs one synchronization hand-off at the agent's
@@ -48,15 +47,14 @@ func readSyncReady(t *testing.T, mgr *agent.UserAgentManager, agentID, connID st
 }
 
 func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
-	stream := testprovider.MessageItemEvents(0, "msg_1", "final_answer", "par ", "tial")
-	stream[3].Hold = "mid" // the second delta waits: the prefix ends at "par "
-	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, stream...)
-	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
-	sess := testprovidertest.Session(t, testprovider.Stream(events...))
-	llm := stackSessionMock(t, sess)
+	llm := stackLLM(t, modeldouble.Turn(
+		modeldouble.Text("par "),
+		modeldouble.Hold("mid"), // the second delta waits: the prefix ends at "par "
+		modeldouble.Text("tial"),
+		modeldouble.Done()))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, llm, nil)
 
 	c1, sc1 := wsPair(t)
 	c2, sc2 := wsPair(t)
@@ -113,7 +111,7 @@ func TestHandOffMidRunDeliversQueueThenPrefix(t *testing.T) {
 // caller closes the connection instead of claiming readiness.
 func TestHandOffRefusesStalePosition(t *testing.T) {
 	b := newStackBackend(t)
-	mgr := stackManager(t, b, nil)
+	mgr := llmManager(t, b, stackLLM(t), nil)
 	_, sc := wsPair(t)
 	// An admission advances the committed head.
 	require.NoError(t, mgr.Submit("agent-stale", newItemID(), "hello", nil, ""))
@@ -138,7 +136,7 @@ func TestHandOffRefusesStalePosition(t *testing.T) {
 // queue outlives the worker.
 func TestHandOffWithoutWorkerSubscribes(t *testing.T) {
 	b := newStackBackend(t)
-	mgr := stackManager(t, b, nil)
+	mgr := llmManager(t, b, stackLLM(t), nil)
 	c, sc := wsPair(t)
 	ready := readSyncReady(t, mgr, "agent-nolane", "conn-1", sc, c)
 
@@ -156,22 +154,16 @@ func TestHandOffWithoutWorkerSubscribes(t *testing.T) {
 // registration), no duplicate, no close.
 func TestHandOffChunkContiguity(t *testing.T) {
 	const contiguityChunks = 400
-	deltas := make([]string, contiguityChunks)
-	for i := range deltas {
-		deltas[i] = "x"
-	}
-	stream := testprovider.MessageItemEvents(0, "msg_1", "final_answer", deltas...)
+	steps := make([]modeldouble.Step, 0, 2*contiguityChunks+2)
 	for i := range contiguityChunks {
-		stream[2+i].Hold = "chunk-" + strconv.Itoa(i)
+		steps = append(steps, modeldouble.Hold("chunk-"+strconv.Itoa(i)), modeldouble.Text("x"))
 	}
-	stream[2+contiguityChunks].Hold = "end" // the answer closes only after the joins
-	events := append([]testprovider.Event{testprovider.CreatedEvent("resp-1")}, stream...)
-	events = append(events, testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))
-	sess := testprovidertest.Session(t, testprovider.Stream(events...))
-	llm := stackSessionMock(t, sess)
+	// The answer closes only after the joins.
+	steps = append(steps, modeldouble.Hold("end"), modeldouble.Done())
+	llm := stackLLM(t, modeldouble.Turn(steps...))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, llm, nil)
 
 	c1, sc1 := wsPair(t)
 	submitStackEntry(t, mgr, "agent-join", "conn-1", sc1, "hi", &entry)
@@ -239,8 +231,8 @@ func TestHandOffChunkContiguity(t *testing.T) {
 // stopped preparation.
 func TestHandOffAfterPreStartStopCarriesNoPrefix(t *testing.T) {
 	b := contextStack(t, "agent-prestop")
-	sess := testprovidertest.Session(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	d := stackLLM(t)
+	entry := registerLLM(t, b, d, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 
 	started := make(chan struct{})
 	replay := func(ctx context.Context, _ string, _ string) (backend.AgentThread, error) {
@@ -248,12 +240,12 @@ func TestHandOffAfterPreStartStopCarriesNoPrefix(t *testing.T) {
 		<-ctx.Done()
 		return backend.AgentThread{}, ctx.Err()
 	}
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   b.runs.ResolveModel,
 		Tools:          b.runs.AgentTools,
 		ActiveThreadID: b.runs.ActiveThreadID,
 		GetAgentThread: replay,
-	}, &journalHook{LifecycleJournal: b.runs})
+	}, d), &journalHook{LifecycleJournal: b.runs})
 
 	c, sc := wsPair(t)
 	promptID, err := admitItem(t, mgr, "agent-prestop", "conn-1", sc, "hi", &entry, "")

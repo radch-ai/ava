@@ -123,14 +123,6 @@ func doWithResolver(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler 
 	return rec
 }
 
-// doSupervised is the route table over a caller-supplied supervisor, so
-// the stdio supervision tests can keep one watcher unit across requests.
-func doSupervised(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, sup *supervisor.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	rec, _ := serveSupervised(t, sqlDB, manager, sup, canceler, resolver, method, target, body)
-	return rec
-}
-
 // serveRoutes is the route table plus the handler's returned error —
 // the value the router hands to api.Log.
 func serveRoutes(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, canceler api.Canceler, resolver CatalogResolver, method, target, body string) (*httptest.ResponseRecorder, error) {
@@ -167,6 +159,18 @@ func doErr(t *testing.T, sqlDB *sql.DB, manager *mcp.Manager, method, target, bo
 }
 
 func body(rec *httptest.ResponseRecorder) string { return strings.TrimSpace(rec.Body.String()) }
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
 
 // countTools is the whole-table row count: rollback assertions must see
 // zero rows of any kind, built-in or MCP.

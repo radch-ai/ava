@@ -82,13 +82,14 @@ type setupCell struct {
 // and shares the outcome — success or failure — across concurrent and
 // repeated calls. It dies with the run.
 type setupCache struct {
-	source SubagentRuntimeSource
-	mu     sync.Mutex
-	cells  map[string]*setupCell
+	source  SubagentRuntimeSource
+	factory ModelFactory
+	mu      sync.Mutex
+	cells   map[string]*setupCell
 }
 
-func newSetupCache(source SubagentRuntimeSource) *setupCache {
-	return &setupCache{source: source, cells: make(map[string]*setupCell)}
+func newSetupCache(source SubagentRuntimeSource, factory ModelFactory) *setupCache {
+	return &setupCache{source: source, factory: factory, cells: make(map[string]*setupCell)}
 }
 
 func (c *setupCache) get(ctx context.Context, ref backend.SubagentRef, inherited *apitypes.ModelEntry) (*subagentSetup, error) {
@@ -100,7 +101,7 @@ func (c *setupCache) get(ctx context.Context, ref backend.SubagentRef, inherited
 	}
 	c.mu.Unlock()
 	cell.once.Do(func() {
-		cell.setup, cell.err = buildSubagentSetup(ctx, c.source, ref.ID, ref.Name, inherited)
+		cell.setup, cell.err = buildSubagentSetup(ctx, c.factory, c.source, ref.ID, ref.Name, inherited)
 	})
 	return cell.setup, cell.err
 }
@@ -108,7 +109,7 @@ func (c *setupCache) get(ctx context.Context, ref backend.SubagentRef, inherited
 // buildSubagentSetup resolves one subagent's runtime and connects its
 // model. Nothing here runs the child: an unused entry never reaches it.
 // name is the parent turn's advertised display name for the subagent.
-func buildSubagentSetup(ctx context.Context, source SubagentRuntimeSource,
+func buildSubagentSetup(ctx context.Context, factory ModelFactory, source SubagentRuntimeSource,
 	subagentID, name string, inherited *apitypes.ModelEntry) (*subagentSetup, error) {
 	if source == nil {
 		return nil, errors.New("subagent runtime source is not bound")
@@ -117,7 +118,7 @@ func buildSubagentSetup(ctx context.Context, source SubagentRuntimeSource,
 	if err != nil {
 		return nil, err
 	}
-	bridge, err := createModel(ctx, runtime.Model)
+	bridge, err := buildModel(ctx, factory, runtime.Model)
 	if err != nil {
 		return nil, fmt.Errorf("subagent %q: build model: %w", subagentID, err)
 	}
@@ -398,7 +399,7 @@ func runChildTurn(ctx context.Context, set *subagentToolset, child *liveChild, s
 	var compactor *midLoopCompactor
 	if setup.runtime.Model.ContextWindowTokens > 0 {
 		compactor = &midLoopCompactor{
-			host:               taskCompactionHost{tasks: set.tasks, task: task, scrub: setup.scrub},
+			host:               taskCompactionHost{tasks: set.tasks, task: task, scrub: setup.scrub, factory: set.cache.factory},
 			logger:             set.logger.With().Str("agent_id", child.AgentID).Str("execution_id", task.ExecutionID).Logger(),
 			itemID:             task.RunID(),
 			cfg:                setup.runtime.Model,

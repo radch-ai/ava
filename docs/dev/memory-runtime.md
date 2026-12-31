@@ -115,6 +115,8 @@ timings, update phases, and dependency pins live in the code and its tests.
 - `just memory-acceptance` is opt-in and outside the ordinary Playwright suite.
   It drives a real browser and Hindsight runtime, starting from an older
   fixture release and exercising the real updater; it does not test
-  conversation ingestion or paid inference. Cleanup is verified on normal,
+  conversation ingestion or paid inference. All four `AVA_DEV_*` variables
+  are required and both dev providers are seeded; each Memory run
+  randomly uses one of the two keyed providers. Cleanup is verified on normal,
   failed, cancelled, and unexpected-exit paths, but a hard-killed runner can
   leave temp debris.

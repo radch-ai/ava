@@ -14,15 +14,16 @@ import (
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/internal/api"
 	"github.com/radch-ai/ava/backend/internal/db"
+	"github.com/radch-ai/ava/backend/internal/modelcatalog"
 	"github.com/radch-ai/ava/backend/internal/vault"
 )
 
 // CreateProvider validates the body (non-empty name, http(s) base
-// URL), verifies the connection — keyed or keyless — against the
-// provider's model list before anything is written, and answers 201
-// with the minted uuid id. The row and its sealed key commit in one
+// URL), verifies the connection — keyed or keyless — with one prompt
+// probe when a model is known, before anything is written, and answers
+// 201 with the minted uuid id. The row and its sealed key commit in one
 // transaction: a failed key write leaves no provider behind.
-func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store) api.Handler {
+func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store, catalog *modelcatalog.Store) api.Handler {
 	return func(w http.ResponseWriter, r *http.Request) error {
 		r.Body = http.MaxBytesReader(w, r.Body, maxProviderBodyBytes)
 		var req apitypes.CreateProviderRequest
@@ -41,14 +42,19 @@ func CreateProvider(queries *db.Queries, sqlDB *sql.DB, vaultStore *vault.Store)
 		protocol, ok := parseProviderProtocol(req.Protocol)
 		if !ok {
 			return api.WriteError(w, http.StatusBadRequest,
-				"protocol must be openai or anthropic")
+				"protocol must be openai-responses or anthropic")
 		}
 
 		// The saved value is the SDK base URL: the one candidate is
-		// normalized for the protocol and probed before saving. A
-		// rejected key or URL writes nothing.
+		// normalized for the protocol and verified before saving. A
+		// rejected key or URL writes nothing. The provider's missing
+		// catalog documents are fetched before the connection check —
+		// the save waits a short budget for them, the fetch itself is
+		// detached — so the probe model can come from the stored
+		// document; a failed or slow fetch never blocks the save.
 		baseURL := NormalizeBaseURL(protocol, req.BaseURL)
-		if err := probeConnection(r.Context(), baseURL, req.APIKey, protocol); err != nil {
+		fetchCatalogDocuments(catalog, baseURL)
+		if err := verifySave(r.Context(), baseURL, req.APIKey, protocol, catalog, nil); err != nil {
 			return api.WriteError(w, http.StatusBadRequest,
 				"Connection check failed: "+err.Error())
 		}

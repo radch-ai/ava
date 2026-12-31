@@ -72,11 +72,6 @@ typegen:
     @just require_tool tygo
     tygo generate
 
-# Refresh the embedded models.dev snapshot (flat id -> {context, output} limits).
-vendor-model-catalog:
-    @bin=$(command -v jq || command -v jaq) && test -n "$bin" && tmp=$(mktemp) && curl -fsSL https://models.dev/api.json | "$bin" -c 'reduce to_entries[] as $p ({}; reduce ($p.value.models // {} | to_entries[]) as $m (. ; (.[$m.key] // {"context":0,"output":0}) as $prev | ($m.value.limit.context // 0) as $c | ($m.value.limit.output // 0) as $o | if ($c <= 0 and $o <= 0) then . else .[$m.key] = {"context": (if $c > 0 then (if $prev.context > 0 then ([$prev.context, $c] | min) else $c end) else $prev.context end), "output": (if $o > 0 then (if $prev.output > 0 then ([$prev.output, $o] | min) else $o end) else $prev.output end)} end))' > "$tmp" && mv "$tmp" backend/internal/modelcatalog/catalog.json
-    @wc -c backend/internal/modelcatalog/catalog.json
-
 # Regenerate the committed featured catalog snapshot from the curated
 # manifest (backend/internal/api/catalog/featured.json →
 # featured.snapshot.json) by resolving every reference against the
@@ -115,8 +110,9 @@ build target:
     exec go build -o "bin/$1" "./cmd/$1"
 
 # Run the dev stack under Process Compose: ava (`go run -tags dev`, plus
-# Vite in ui/web). Process Compose loads repo .env and supplies the :memory:
-# default unless AVA_DB is set in the shell or .env.
+# Vite in ui/web). Process Compose loads repo .env, supplies the :memory:
+# default unless AVA_DB is set in the shell or .env, and generates a fresh
+# master key and UI token per run when unset.
 run-dev: sqlc-generate
     @just require_tool process-compose
     exec process-compose up -f process-compose.yaml --tui=false --no-server
@@ -128,6 +124,7 @@ run-preview: (build "ava")
 ## --- test ---
 
 # Run unit tests with race + coverage. Usage: just test [test_path]
+# The live over-window check is behind a build tag: go test -tags liveoverflow ./gateway/internal/livetest/
 test test_path="./...": sqlc-generate
     CGO_ENABLED=1 go test -race -coverprofile="coverage.out" "$1"
     go tool cover -html="coverage.out" -o "coverage.html"
@@ -145,7 +142,7 @@ test-ui-unit:
 # Run Playwright only against the owned real e2e stack.
 test-ui-e2e: sqlc-generate
     @just require_tool process-compose
-    exec process-compose up -f ui/web/tests/e2e/fixtures/process-compose.yaml --tui=false --no-server --disable-dotenv
+    exec process-compose up -f ui/web/tests/e2e/fixtures/process-compose.yaml --tui=false --no-server
 
 # Opt-in real-runtime Memory acceptance (minutes long, several GB):
 # builds the acceptance binary, drives a real browser through a
@@ -161,10 +158,12 @@ validate:
     @just require_tool goimports
     @just sqlc-generate
     go mod tidy
-    # The local memory runtime is Linux-only; its !linux stubs must still compile.
-    GOOS=darwin go build ./backend/...
-    GOOS=windows go build ./backend/...
+    # The local memory runtime is Linux-only; a linux run never sees its !linux / !unix files and tests.
+    GOOS=darwin golangci-lint run --fix ./...
+    GOOS=windows golangci-lint run --fix ./...
     golangci-lint run --fix ./...
+    # The tag-gated files too; ava_webui is left out (it embeds the client build).
+    golangci-lint run --fix --build-tags dev,liveoverflow,memoryacceptance ./...
     go fmt ./...
     goimports -w -local github.com/radch-ai/ava .
 

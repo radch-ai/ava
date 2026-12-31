@@ -101,21 +101,21 @@ func serve(logger zerolog.Logger, ui http.Handler) error {
 	// exits only after the defers have unwound.
 	defer func() { _ = sqlDB.Close() }()
 
-	// The catalog's cache lives beside the database: the directory is
-	// the one this process owns and already exists for a file-backed
-	// store. An in-memory database has no such directory.
-	catalogCache := ""
-	if cfg.DBPath != ":memory:" {
-		catalogCache = filepath.Join(filepath.Dir(cfg.DBPath), "model-catalog.json")
-	}
-	catalog, err := backend.LoadModelCatalog(cfg.ModelCatalogURL, catalogCache, logger)
-	if err != nil {
-		return fmt.Errorf("model catalog load: %w", err)
+	// The catalog's per-provider documents live under the data
+	// directory; backend.New starts the refresh loop that fetches them
+	// — one pass at boot, then one every 24 h.
+	// AVA_MODEL_CATALOG_DISABLE=true turns the catalog tier off entirely.
+	var catalog *backend.ModelCatalog
+	if !cfg.ModelCatalogDisabled {
+		catalog = backend.NewModelCatalog(filepath.Join(cfg.DataDir, "model-catalog"), http.DefaultClient, logger)
 	}
 
 	apiRouter, authSessions, runSvc, err := backend.New(sqlDB, logger, cfg.MasterKey, cfg.ToolLimits, cfg.RegistryURL, catalog, cfg.OAuth, cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("backend init: %w", err)
+	}
+	if err := seedDevProviders(context.Background(), apiRouter, logger); err != nil {
+		return fmt.Errorf("seed providers: %w", err)
 	}
 	authMiddleware, err := auth.NewMiddleware(cfg.Token, authSessions)
 	if err != nil {

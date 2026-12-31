@@ -299,7 +299,7 @@ func startJoinedTurn(writeCtx context.Context, set *subagentToolset, child *live
 		if err := set.tasks.CheckSubagentTaskAccess(ctx, child.ExecutionID, parent.AgentID, child.SubagentID); err != nil {
 			return nil, err
 		}
-		s, err := buildSubagentSetup(ctx, set.cache.source, child.SubagentID, name, inherited)
+		s, err := buildSubagentSetup(ctx, set.cache.factory, set.cache.source, child.SubagentID, name, inherited)
 		if err != nil {
 			return nil, fmt.Errorf("resolve subagent setup: %w", err)
 		}

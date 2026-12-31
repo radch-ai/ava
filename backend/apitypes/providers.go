@@ -2,12 +2,14 @@ package apitypes
 
 // ProviderProtocol is the wire protocol a provider speaks. It is
 // stored on the row and selects both the SDK listing probe and the
-// native Eino bridge a model call builds.
+// native Eino bridge a model call builds. The Responses value is also
+// Hindsight's own provider name, so the Memory runtime is configured
+// from it.
 type ProviderProtocol string
 
 const (
-	ProviderProtocolOpenAI    ProviderProtocol = "openai"
-	ProviderProtocolAnthropic ProviderProtocol = "anthropic"
+	ProviderProtocolOpenAIResponses ProviderProtocol = "openai-responses"
+	ProviderProtocolAnthropic       ProviderProtocol = "anthropic"
 )
 
 // Provider is one catalog connection: display name, base URL and
@@ -68,11 +70,26 @@ type GetModelsResponse struct {
 	Groups []ModelGroup `json:"groups"`
 }
 
+// ModelSource says where a provider's system models came from.
+type ModelSource string
+
+const (
+	// ModelSourceNone is no models: the listing and the catalog both
+	// came up empty, or the connection failed.
+	ModelSourceNone ModelSource = "none"
+	// ModelSourceLive is the provider's own live model listing.
+	ModelSourceLive ModelSource = "live"
+	// ModelSourceCatalog is the provider's stored models.dev document
+	// matched by base URL.
+	ModelSourceCatalog ModelSource = "catalog"
+)
+
 // ProviderModelsResponse is GET /api/providers/{id}/models' body:
-// the provider's live-fetched system model ids — custom ids are not
-// repeated here.
+// the provider's system model ids — custom ids are not repeated here —
+// and where they came from (live listing or catalog fallback).
 type ProviderModelsResponse struct {
-	SystemModels []string `json:"systemModels"`
+	SystemModels []string    `json:"systemModels"`
+	Source       ModelSource `json:"source"`
 }
 
 // CreateProviderResponse is POST /api/providers' 201 body: just the
@@ -95,13 +112,22 @@ type CreateProviderRequest struct {
 	APIKey   string `json:"apiKey"`
 }
 
+// UpdateProviderModel is one entry of a models replace: the stored
+// fields plus isNew, a request-only hint that the entry is not yet
+// stored and must be probed on save. It is never stored or returned.
+type UpdateProviderModel struct {
+	ID            string `json:"id"`
+	ContextWindow int    `json:"contextWindow,omitempty"`
+	IsNew         bool   `json:"isNew,omitempty"`
+}
+
 // UpdateProviderRequest is PATCH /api/providers/{id}'s body: absent
 // fields are no-ops (a withheld apiKey keeps the stored key); models
 // replaces wholesale.
 type UpdateProviderRequest struct {
-	Name     *string          `json:"name"`
-	BaseURL  *string          `json:"baseUrl"`
-	Protocol *string          `json:"protocol"`
-	APIKey   *string          `json:"apiKey"`
-	Models   *[]ProviderModel `json:"models"`
+	Name     *string                `json:"name"`
+	BaseURL  *string                `json:"baseUrl"`
+	Protocol *string                `json:"protocol"`
+	APIKey   *string                `json:"apiKey"`
+	Models   *[]UpdateProviderModel `json:"models"`
 }

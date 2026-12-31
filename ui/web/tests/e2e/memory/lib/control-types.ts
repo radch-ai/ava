@@ -14,7 +14,6 @@ export const INITIAL_VERSION = '1.2.3'
 export const TARGET_VERSION = '1.3.0'
 export const OFFICIAL_RELEASE_URL =
 	'https://github.com/vectorize-io/hindsight/releases/tag/v1.3.0'
-export { DUMMY_MODEL_ID } from './provider'
 
 type ControlOpName =
 	| 'inspectInstallation'
@@ -27,7 +26,6 @@ type ControlOpName =
 	| 'rollbackOutcome'
 	| 'clearRollback'
 	| 'auditVault'
-	| 'providerLog'
 	| 'pg0Inspect'
 
 export interface InstallationView {

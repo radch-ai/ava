@@ -97,6 +97,12 @@ const DefaultSubagentConcurrency = agent.DefaultSubagentConcurrency
 // the caller owns the path it is mounted on, and Drain is the
 // shutdown half — call it after the HTTP server has drained.
 func New(cfg *Config, logger zerolog.Logger) (*Gateway, error) {
+	return newGateway(cfg, logger, nil)
+}
+
+// newGateway builds the gateway with an optional lane model factory;
+// nil selects the production bridges.
+func newGateway(cfg *Config, logger zerolog.Logger, factory agent.ModelFactory) (*Gateway, error) {
 	if cfg == nil {
 		cfg = &Config{}
 	}
@@ -104,7 +110,7 @@ func New(cfg *Config, logger zerolog.Logger) (*Gateway, error) {
 	if cfg.PingInterval > 0 {
 		interval = cfg.PingInterval
 	}
-	mgr := agent.NewUserAgentManager(logger, managerOptions(cfg))
+	mgr := agent.NewUserAgentManager(logger, managerOptions(cfg, factory))
 	return &Gateway{
 		handler: handleWS(interval, logger, mgr),
 		mgr:     mgr,
@@ -115,9 +121,10 @@ func New(cfg *Config, logger zerolog.Logger) (*Gateway, error) {
 // literal, kept beside the Config it copies: a seam bound by the
 // binary must never be dropped here — the wiring test pins each by
 // identity.
-func managerOptions(cfg *Config) *agent.UserAgentManagerOptions {
+func managerOptions(cfg *Config, factory agent.ModelFactory) *agent.UserAgentManagerOptions {
 	return &agent.UserAgentManagerOptions{
 		ResolveModel:        cfg.ResolveModel,
+		ModelFactory:        factory,
 		Journal:             cfg.Journal,
 		GetAgentConfig:      cfg.GetAgentConfig,
 		Tools:               cfg.Tools,

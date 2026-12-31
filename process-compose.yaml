@@ -3,7 +3,15 @@ is_strict: true
 
 processes:
   ava:
-    command: "AVA_DB=\"$${AVA_DB:-:memory:}\" go run -tags dev ./cmd/ava serve"
+    # An unset master key and UI token are fresh per run; the token is printed
+    # as `ava: UI login token: …`. With a file AVA_DB, set
+    # AVA_SECRETS_MASTER_KEY yourself: another key cannot open stored secrets.
+    command: >-
+      key="$${AVA_SECRETS_MASTER_KEY:-$$(openssl rand -hex 32)}";
+      tok="$${AVA_UI_TOKEN:-$$(openssl rand -hex 32)}";
+      echo "ava: UI login token: $$tok" >&2;
+      AVA_DB="$${AVA_DB:-:memory:}" AVA_SECRETS_MASTER_KEY="$$key" AVA_UI_TOKEN="$$tok"
+      exec go run -tags dev ./cmd/ava serve
     availability:
       exit_on_end: true
     shutdown:

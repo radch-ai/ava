@@ -7,17 +7,17 @@ package agent_test
 // reaches the parent later as a host message (or a wait result). The
 // parent never sees the child's transcript.
 //
-// Two provider sessions answer what a test scripted, in request order:
-// the parent's model is the registered provider the lane resolves, the
-// child's is the endpoint its runtime names. Both speak OpenAI
-// Responses; the request reader below decodes that shape.
+// Two doubles answer what a test scripted, in call order: the parent's
+// model is the registered provider the lane resolves, the child's is
+// the endpoint its runtime names. Both are served by the lane's
+// ModelFactory, routed by the resolved endpoint's provider id.
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -33,150 +33,149 @@ import (
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
-// modelRequest is one provider request as the subagent tests read it,
-// whichever protocol carried it: the instruction, the conversation after
-// it in order, and the advertised tool names.
-type modelRequest struct {
-	System string
-	Items  []modelItem
-	Tools  []string
-}
-
-// modelItem is one conversation message: a user's input, an assistant's
-// answer with the tool calls it declared, or the tool outcomes that
-// answered those calls.
-type modelItem struct {
-	Role    string
-	Text    string
-	Calls   []modelCall
-	Results []modelResult
-}
-
-// modelCall is one tool call the model declared.
+// modelCall is one tool call a scripted reply declares.
 type modelCall struct{ ID, Name, Args string }
 
-// modelResult is one tool outcome the model received.
-type modelResult struct{ CallID, Text string }
-
-func (r modelRequest) hasTool(name string) bool {
-	return slices.Contains(r.Tools, name)
-}
-
-// assistantItem returns the trailing assistant item, appending one when
-// the conversation does not end on an assistant message: the calls one
-// response declares ride a single item.
-func (r *modelRequest) assistantItem() *modelItem {
-	if n := len(r.Items); n > 0 && r.Items[n-1].Role == "assistant" {
-		return &r.Items[n-1]
-	}
-	r.Items = append(r.Items, modelItem{Role: "assistant"})
-	return &r.Items[len(r.Items)-1]
-}
-
-// modelRequests parses every model call a session served.
-func modelRequests(t *testing.T, llm *mockLLM) []modelRequest {
-	t.Helper()
-	calls := llm.ModelCalls()
-	out := make([]modelRequest, 0, len(calls))
+// openaiToolCalls scripts one reply declaring the given calls, in order.
+func openaiToolCalls(calls ...modelCall) modeldouble.Reply {
+	steps := make([]modeldouble.Step, 0, len(calls)+1)
 	for _, call := range calls {
-		out = append(out, parseResponsesRequest(t, call.Body))
+		steps = append(steps, modeldouble.Tool(call.ID, call.Name, call.Args))
 	}
-	return out
-}
-
-// parseResponsesRequest reads an OpenAI Responses request: the
-// instruction is a system item, a call a function_call item, and an
-// outcome a function_call_output item.
-func parseResponsesRequest(t *testing.T, body string) modelRequest {
-	t.Helper()
-	var req struct {
-		Input []struct {
-			Type      string          `json:"type"`
-			Role      string          `json:"role"`
-			Content   json.RawMessage `json:"content"`
-			CallID    string          `json:"call_id"`
-			Name      string          `json:"name"`
-			Arguments string          `json:"arguments"`
-			Output    []struct {
-				Text string `json:"text"`
-			} `json:"output"`
-		} `json:"input"`
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(body), &req))
-	var out modelRequest
-	for _, in := range req.Input {
-		switch {
-		case in.Role == "system":
-			out.System += contentText(t, in.Content)
-		case in.Type == "function_call":
-			item := out.assistantItem()
-			item.Calls = append(item.Calls, modelCall{ID: in.CallID, Name: in.Name, Args: in.Arguments})
-		case in.Type == "function_call_output":
-			texts := make([]string, 0, len(in.Output))
-			for _, part := range in.Output {
-				texts = append(texts, part.Text)
-			}
-			out.Items = append(out.Items, modelItem{Role: "user",
-				Results: []modelResult{{CallID: in.CallID, Text: strings.Join(texts, "")}}})
-		case in.Role == "assistant":
-			out.assistantItem().Text += contentText(t, in.Content)
-		default:
-			out.Items = append(out.Items, modelItem{Role: in.Role, Text: contentText(t, in.Content)})
-		}
-	}
-	for _, tool := range req.Tools {
-		out.Tools = append(out.Tools, tool.Name)
-	}
-	return out
-}
-
-// openaiSession opens one scripted OpenAI-protocol provider session.
-func openaiSession(t *testing.T, replies ...testprovider.Reply) *testprovidertest.Provider {
-	return testprovidertest.Session(t, replies...)
-}
-
-// openaiToolCalls scripts one streamed reply declaring the given calls,
-// in order.
-func openaiToolCalls(calls ...modelCall) testprovider.Reply {
-	events := []testprovider.Event{testprovider.CreatedEvent("resp-1")}
-	for i, call := range calls {
-		events = append(events, testprovider.CallItemEvents(i, "fc-"+call.ID, call.ID, call.Name, call.Args)...)
-	}
-	return testprovider.Stream(append(events,
-		testprovider.CompletedEvent("resp-1", testprovider.Usage{Input: 12, Output: 3}))...)
+	return modeldouble.Turn(append(steps, modeldouble.Done())...)
 }
 
 // openaiTool is openaiToolCalls for one call.
-func openaiTool(callID, name, args string) testprovider.Reply {
-	return openaiToolCalls(modelCall{ID: callID, Name: name, Args: args})
+func openaiTool(callID, name, args string) modeldouble.Reply {
+	return modeldouble.ToolCall(callID, name, args)
 }
 
-// openaiAnswer scripts one streamed final answer.
-func openaiAnswer(text string) testprovider.Reply {
-	return testprovider.TextStream("resp-1", "final_answer", text)
+// openaiAnswer scripts one final answer.
+func openaiAnswer(text string) modeldouble.Reply {
+	return modeldouble.Say(text)
 }
 
 // parked is a model call that never answers: it waits on a gate no test
 // opens, so it ends only when its client goes away.
-func parked() testprovider.Reply { return testprovider.Gate("never") }
+func parked() modeldouble.Reply {
+	return modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Done())
+}
 
-// refusal scripts a provider that refuses every attempt with the body:
-// the provider SDKs retry a 5xx, and one scripted reply would hand the
-// retry the fixture's own 404 instead of the cause.
-func refusal(body string) []testprovider.Reply {
-	replies := make([]testprovider.Reply, 4)
-	for i := range replies {
-		replies[i] = testprovider.JSONReply(http.StatusInternalServerError, body)
+// refusal scripts a provider that fails the call with the message.
+func refusal(msg string) []modeldouble.Reply {
+	return []modeldouble.Reply{modeldouble.Fail(errors.New(msg))}
+}
+
+// conversation is a recorded call's input after its instruction
+// message.
+func conversation(c modeldouble.Call) []*schema.AgenticMessage {
+	if len(c.Input) > 0 && c.Input[0].Role == schema.AgenticRoleTypeSystem {
+		return c.Input[1:]
 	}
-	return replies
+	return c.Input
+}
+
+// turns renders a call's conversation as "role:text" per message, the
+// text the model sees: assistant text, user input, and tool outcomes.
+func turns(c modeldouble.Call) []string {
+	msgs := conversation(c)
+	out := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, string(m.Role)+":"+messageText(m))
+	}
+	return out
+}
+
+// conversationText joins a call's conversation text, tool outcomes
+// included, the way the model saw it.
+func conversationText(c modeldouble.Call) string {
+	var out strings.Builder
+	for _, m := range conversation(c) {
+		out.WriteString(messageText(m))
+	}
+	return out.String()
+}
+
+// lastMessage is a call's final conversation message.
+func lastMessage(c modeldouble.Call) *schema.AgenticMessage {
+	msgs := conversation(c)
+	if len(msgs) == 0 {
+		return nil
+	}
+	return msgs[len(msgs)-1]
+}
+
+// outcomeHold parks a lane after a tool outcome commits and before its
+// next model call, so a test can read what the call committed (a
+// started task's id, a finished child's report) and script the reply
+// that names it.
+type outcomeHold struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newOutcomeHold() *outcomeHold {
+	return &outcomeHold{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+// await waits for the held outcome commit.
+func (h *outcomeHold) await(t *testing.T) {
+	t.Helper()
+	select {
+	case <-h.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lane never committed the held tool outcome")
+	}
+}
+
+// open releases the lane to make its next model call.
+func (h *outcomeHold) open() { close(h.release) }
+
+// park blocks the first held outcome commit until release or ctx ends.
+func (h *outcomeHold) park(ctx context.Context) {
+	h.once.Do(func() {
+		close(h.entered)
+		select {
+		case <-h.release:
+		case <-ctx.Done():
+		}
+	})
+}
+
+// holdJournal is the lane's journal with one outcome-hold seam: an
+// armed hold parks the lane after the next tool outcome commits.
+type holdJournal struct {
+	agent.LifecycleJournal
+	mu   sync.Mutex
+	hold *outcomeHold
+}
+
+func (j *holdJournal) armOutcomeHold() *outcomeHold {
+	h := newOutcomeHold()
+	j.mu.Lock()
+	j.hold = h
+	j.mu.Unlock()
+	return h
+}
+
+func (j *holdJournal) RecordToolFinishedWithHandOver(ctx context.Context, agentID, itemID, invocationID, result string,
+	errText *string, tasks []backend.SubagentTask) (*backend.JournalBatch, error) {
+	batch, err := j.LifecycleJournal.RecordToolFinishedWithHandOver(ctx, agentID, itemID, invocationID, result, errText, tasks)
+	if err == nil {
+		j.mu.Lock()
+		h := j.hold
+		j.hold = nil
+		j.mu.Unlock()
+		if h != nil {
+			h.park(ctx)
+		}
+	}
+	return batch, err
 }
 
 // childFixture is the subagent runtime source: the child's identity,
@@ -217,9 +216,9 @@ func newChildFixture() *childFixture {
 	return &childFixture{lookup: &fakeTool{name: "lookup", result: "found: A"}, instructions: "cite everything"}
 }
 
-// runtime is the runtime source for a child whose model answers at url
-// on the protocol.
-func (f *childFixture) runtime(url string, protocol apitypes.ProviderProtocol) agent.SubagentRuntimeSource {
+// runtime is the runtime source for the child whose model is the
+// provider row childEntry names.
+func (f *childFixture) runtime(providerID, url string, protocol apitypes.ProviderProtocol) agent.SubagentRuntimeSource {
 	return func(ctx context.Context, subagentID string, _ *apitypes.ModelEntry) (backend.SubagentRuntime, error) {
 		f.resolved.Add(1)
 		if f.failRuntime.Load() {
@@ -238,7 +237,7 @@ func (f *childFixture) runtime(url string, protocol apitypes.ProviderProtocol) a
 		return backend.SubagentRuntime{
 			Config: &cfg,
 			Model: backend.ResolvedModel{
-				ProviderProtocol: protocol, BaseURL: url, APIKey: "sk-test",
+				ProviderID: providerID, ProviderProtocol: protocol, BaseURL: url, APIKey: "sk-test",
 				Model: "child-model", ContextWindowTokens: f.window,
 			},
 			Tools: tools,
@@ -253,18 +252,20 @@ func (f *childFixture) runtimeSourceCalls() int32 { return f.resolved.Load() }
 // resolves, child the endpoint the child's model talks to, and entry
 // the selection a prompt submits.
 type subagentStack struct {
-	mgr    *agent.UserAgentManager
-	sqlDB  *sql.DB
-	runs   *backend.RunService
-	parent *mockLLM
-	child  *mockLLM
-	entry  apitypes.ModelEntry
+	mgr        *agent.UserAgentManager
+	sqlDB      *sql.DB
+	runs       *backend.RunService
+	journal    *holdJournal
+	parent     *double
+	child      *double
+	entry      apitypes.ModelEntry
+	childEntry apitypes.ModelEntry
 }
 
 // newSubagentStack wires a lane for every agent, with the real backend
 // as the task store.
 func newSubagentStack(t *testing.T, child *childFixture,
-	parentReplies, childReplies []testprovider.Reply) *subagentStack {
+	parentReplies, childReplies []modeldouble.Reply) *subagentStack {
 	t.Helper()
 	return newSubagentStackWithSubagents(t, child, everyAgent, parentReplies, childReplies)
 }
@@ -278,27 +279,29 @@ func everyAgent(context.Context, string) ([]backend.SubagentRef, error) {
 // caller-supplied membership seam, so a test can change availability
 // between runs.
 func newSubagentStackWithSubagents(t *testing.T, child *childFixture,
-	subagents func(context.Context, string) ([]backend.SubagentRef, error),
-	parentReplies, childReplies []testprovider.Reply) *subagentStack {
+	subagents agent.AgentSubagentsSource,
+	parentReplies, childReplies []modeldouble.Reply) *subagentStack {
 	t.Helper()
 	return wireSubagentStack(t, child, subagents,
-		openaiSession(t, parentReplies...), openaiSession(t, childReplies...))
+		stackLLM(t, parentReplies...), stackLLM(t, childReplies...))
 }
 
-// wireSubagentStack is the construction over two provider sessions a
-// test created itself.
+// wireSubagentStack is the construction over two doubles a test created
+// itself.
 func wireSubagentStack(t *testing.T, child *childFixture,
-	subagents func(context.Context, string) ([]backend.SubagentRef, error),
-	parent, childSession *testprovidertest.Provider, base ...tool.InvokableTool) *subagentStack {
+	subagents agent.AgentSubagentsSource,
+	parent, childModel *double, base ...tool.InvokableTool) *subagentStack {
 	t.Helper()
-	return wireSubagentStackConfigured(t, child, subagents, parent, childSession, nil, base...)
+	return wireSubagentStackConfigured(t, child, subagents, parent, childModel, nil, base...)
 }
 
 // wireSubagentStackConfigured is wireSubagentStack with a hook to
-// adjust the manager options and extra base tools.
+// adjust the manager options and extra base tools. The lane's model
+// factory routes the child's provider id to the child's double and
+// every other endpoint to the parent's.
 func wireSubagentStackConfigured(t *testing.T, child *childFixture,
-	subagents func(context.Context, string) ([]backend.SubagentRef, error),
-	parent, childSession *testprovidertest.Provider,
+	subagents agent.AgentSubagentsSource,
+	parent, childModel *double,
 	configure func(*agent.UserAgentManagerOptions), base ...tool.InvokableTool) *subagentStack {
 	t.Helper()
 	b := newStackBackend(t)
@@ -309,7 +312,8 @@ func wireSubagentStackConfigured(t *testing.T, child *childFixture,
 	); err != nil {
 		t.Fatalf("seed subagent: %v", err)
 	}
-	entry := registerProvider(t, b, parent, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, parent, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	childEntry := registerLLM(t, b, childModel, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	// A host-started run resolves the default model, as the composer's
 	// saved selection does in production; these tests submit prompts with
 	// an explicit selection.
@@ -317,25 +321,42 @@ func wireSubagentStackConfigured(t *testing.T, child *childFixture,
 		entry.ID, entry.ProviderID); err != nil {
 		t.Fatalf("set default model: %v", err)
 	}
+	journal := &holdJournal{LifecycleJournal: &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}}
+	st := &subagentStack{
+		sqlDB: b.sqlDB, runs: b.runs, journal: journal,
+		parent: parent, child: childModel, entry: entry, childEntry: childEntry,
+	}
 	opts := &agent.UserAgentManagerOptions{
 		Tools:           fixedTools(base...),
 		Subagents:       subagents,
-		SubagentRuntime: child.runtime(childSession.URL(), apitypes.ProviderProtocolOpenAI),
+		SubagentRuntime: child.runtime(childEntry.ProviderID, childModel.url, apitypes.ProviderProtocolOpenAIResponses),
 		Tasks:           b.runs,
 		SubagentWake:    20 * time.Millisecond,
+		ResolveModel:    b.runs.ResolveModel,
+		ActiveThreadID:  b.runs.ActiveThreadID,
+		GetAgentThread:  b.runs.GetAgentThread,
+		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
+			if cfg.ProviderID == st.childEntry.ProviderID {
+				return st.child.Model
+			}
+			return st.parent.Model
+		}),
 	}
 	if configure != nil {
 		configure(opts)
 	}
-	mgr := stackManager(t, b, opts)
-	return &subagentStack{
-		mgr: mgr, sqlDB: b.sqlDB, runs: b.runs, entry: entry,
-		parent: stackSessionMock(t, parent), child: stackSessionMock(t, childSession),
-	}
+	st.mgr = hookedManager(t, opts, &journalHook{LifecycleJournal: journal})
+	return st
+}
+
+// holdNextOutcome parks the lane after its next tool outcome commits and
+// before its next model call.
+func (st *subagentStack) holdNextOutcome() *outcomeHold {
+	return st.journal.armOutcomeHold()
 }
 
 // load scripts what the parent's and the child's models answer next.
-func (st *subagentStack) load(parent []testprovider.Reply, child ...testprovider.Reply) {
+func (st *subagentStack) load(parent []modeldouble.Reply, child ...modeldouble.Reply) {
 	st.parent.Load(parent...)
 	st.child.Load(child...)
 }
@@ -686,11 +707,11 @@ func (t *gatedTool) InvokableRun(ctx context.Context, _ string, _ ...tool.Option
 func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-sub", "conn-1", sc, "which provider?", &st.entry)
 	require.Equal(t, "started it", parentAnswer(t, c))
@@ -708,20 +729,17 @@ func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 
 	// The child's first request: its own instruction and tools, the
 	// assigned request alone — no caller state, no recursive subagents.
-	waitForRequests(t, st.child, 1)
-	childReqs := modelRequests(t, st.child)
-	require.Len(t, childReqs, 1)
-	first := childReqs[0]
-	require.Contains(t, first.System, "cite everything")
-	require.Contains(t, first.System, "patient")
-	require.NotContains(t, first.System, "Compares providers")
-	require.True(t, first.hasTool("lookup"))
-	require.False(t, first.hasTool("task"))
-	require.Equal(t, []modelItem{{Role: "user", Text: "compare providers"}}, first.Items)
+	waitCalls(t, st.child, 1)
+	first := st.child.Calls()[0]
+	require.Contains(t, callSystemText(first), "cite everything")
+	require.Contains(t, callSystemText(first), "patient")
+	require.NotContains(t, callSystemText(first), "Compares providers")
+	require.Contains(t, callToolNames(first), "lookup")
+	require.NotContains(t, callToolNames(first), "task")
+	require.Equal(t, []string{"user:compare providers"}, turns(first))
 
 	// Release the child once the parent is idle: its report wakes one
 	// host-started run, whose model call sees the host message last.
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.parent.Load(openaiAnswer("thanks"))
 	st.child.OpenGate("never")
 
@@ -729,7 +747,7 @@ func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM queue_items WHERE agent_id = 'agent-sub' AND kind = 'host' AND content = 'subagent results: Researcher'`)
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-sub' AND is_host = 1`)
-	require.Eventually(t, func() bool { return st.parent.ModelCallCount() >= 3 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return st.parent.CallCount() >= 3 }, 5*time.Second, 10*time.Millisecond)
 
 	hosts := hostRows(t, st.sqlDB, "agent-sub")
 	require.Len(t, hosts, 1)
@@ -740,10 +758,12 @@ func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 	require.Equal(t, "completed", scalar(t, st.sqlDB,
 		`SELECT state FROM subagent_task_runs WHERE execution_id = ?`, env.ExecutionID))
 
-	parentReqs := modelRequests(t, st.parent)
-	require.Len(t, parentReqs, 3)
-	last := parentReqs[2].Items[len(parentReqs[2].Items)-1]
-	require.Equal(t, modelItem{Role: "user", Text: hostText}, last)
+	parentCalls := st.parent.Calls()
+	require.Len(t, parentCalls, 3)
+	last := lastMessage(parentCalls[2])
+	require.NotNil(t, last)
+	require.Equal(t, schema.AgenticRoleTypeUser, last.Role)
+	require.Equal(t, hostText, messageText(last))
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM lifecycle_journal WHERE payload LIKE '%found: A%'`),
 		"the child's tool output must not enter the parent's journal")
 }
@@ -753,28 +773,31 @@ func TestTaskCallReturnsBeforeTheChildAnswers(t *testing.T) {
 // child's next model call, and answered by that turn's one report.
 func TestTaskCallJoinsLiveTurn(t *testing.T) {
 	child := newChildFixture()
+	// The child's first call parks until released; its next model call
+	// runs the lookup before the one report.
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("join"),
 		},
-		[]testprovider.Reply{
-			parked(),
-			openaiTool("call-c", "lookup", `{"query":"providers"}`),
+		[]modeldouble.Reply{
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Tool("call-c", "lookup", `{"query":"providers"}`), modeldouble.Done()),
 			openaiAnswer("Provider A wins"),
 		})
+	hold := st.holdNextOutcome()
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-join", "conn-1", sc, "which provider?", &st.entry)
-	// The parent's second request (the one after the task outcome) is
-	// gated: the execution id is read while it waits.
-	waitForRequests(t, st.parent, 2)
+	// The parent is parked after the task outcome commits: the execution
+	// id is read before its next model call is scripted. The child's
+	// first call is in flight before the join lands.
+	hold.await(t)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, itemID)
 
 	st.parent.Load(
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
 		openaiAnswer("joined it"),
 	)
-	st.parent.OpenGate("join")
+	hold.open()
 	require.Equal(t, "joined it", parentAnswer(t, c))
 
 	rows := storedRows(t, st.sqlDB, "agent-join")
@@ -801,13 +824,14 @@ func TestTaskCallJoinsLiveTurn(t *testing.T) {
 	st.parent.Load(openaiAnswer("thanks"))
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-join' AND is_host = 1`)
-	require.Eventually(t, func() bool { return len(modelRequests(t, st.child)) >= 2 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return st.child.CallCount() >= 2 }, 5*time.Second, 10*time.Millisecond)
 
-	childReqs := modelRequests(t, st.child)
-	require.Len(t, childReqs, 2)
-	second := childReqs[1].Items
-	require.NotEmpty(t, second)
-	require.Equal(t, modelItem{Role: "user", Text: "also pricing"}, second[len(second)-1])
+	childCalls := st.child.Calls()
+	require.Len(t, childCalls, 2)
+	second := lastMessage(childCalls[1])
+	require.NotNil(t, second)
+	require.Equal(t, schema.AgenticRoleTypeUser, second.Role)
+	require.Equal(t, "also pricing", messageText(second))
 	require.Equal(t, []string{"1|completed"}, runStates(t, st.sqlDB, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-join")
 	require.Len(t, hosts, 1)
@@ -820,15 +844,15 @@ func TestTaskCallJoinsLiveTurn(t *testing.T) {
 func TestTaskCallJoinsLiveTurnWithoutSetupResolution(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{parked()})
 	itemID, answer := st.run(t, "agent-livejoin-setup", "conn-1", "go")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 	require.Equal(t, int32(1), child.runtimeSourceCalls(), "the initial task resolved its setup once")
 
 	child.failRuntime.Store(true)
@@ -867,7 +891,7 @@ func TestTaskCallArgumentErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			child := newChildFixture()
 			st := newSubagentStack(t, child,
-				[]testprovider.Reply{
+				[]modeldouble.Reply{
 					openaiTool("call-1", "task", tc.args),
 					openaiAnswer("continued"),
 				}, nil)
@@ -896,17 +920,17 @@ func TestTaskCallArgumentErrors(t *testing.T) {
 		}
 		child := newChildFixture()
 		st := newSubagentStackWithSubagents(t, child, refs,
-			[]testprovider.Reply{
+			[]modeldouble.Reply{
 				openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 				openaiAnswer("ok"),
 			},
-			[]testprovider.Reply{parked()})
+			[]modeldouble.Reply{parked()})
 		itemID, answer := st.run(t, "agent-mismatch", "conn-1", "start")
 		require.Equal(t, "ok", answer)
 		executionID := taskID(t, st, itemID)
 
 		want := `task: execution "` + executionID + `" belongs to "Researcher", not "Librarian"`
-		st.load([]testprovider.Reply{
+		st.load([]modeldouble.Reply{
 			openaiTool("call-2", "task", callArgs(map[string]string{
 				"subagent": "Librarian", "execution_id": executionID, "request": "x",
 			})),
@@ -925,7 +949,7 @@ func TestTaskCallArgumentErrors(t *testing.T) {
 func TestTaskCallNotFoundBeforeSetup(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", callArgs(map[string]string{"execution_id": "exec-foreign", "request": "steal"})),
 			openaiAnswer("continued"),
 			openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": "exec-disabled", "request": "steal"})),
@@ -1002,14 +1026,14 @@ func TestTaskCallNotFoundBeforeSetup(t *testing.T) {
 func TestTaskCallAboveCapIsRefused(t *testing.T) {
 	child := newChildFixture()
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
 			),
 			openaiAnswer("one only"),
 		),
-		openaiSession(t, parked()),
+		stackLLM(t, parked()),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentConcurrency = 1 },
 	)
 	_, answer := st.run(t, "agent-cap", "conn-1", "two tasks")
@@ -1038,14 +1062,14 @@ func TestTaskCallAboveCapIsRefused(t *testing.T) {
 func TestParentStopKeepsChildrenRunning(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			parked(),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-stop", "conn-1", sc, "which provider?", &st.entry)
-	waitForRequests(t, st.parent, 2)
+	waitCalls(t, st.parent, 2)
 	executionID := taskID(t, st, itemID)
 
 	st.mgr.Interrupt("agent-stop")
@@ -1057,7 +1081,6 @@ func TestParentStopKeepsChildrenRunning(t *testing.T) {
 
 	// The child finishes later and its report wakes a run of its own.
 	st.parent.Load(openaiAnswer("thanks"))
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-stop' AND is_host = 1`)
 	require.Eventually(t, func() bool {
@@ -1074,12 +1097,12 @@ func TestParentStopKeepsChildrenRunning(t *testing.T) {
 func TestChildFailureIsAFailedReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 			openaiAnswer("noted"),
 		},
-		refusal(`{"error":{"message":"the child provider exploded"}}`))
+		refusal("the child provider exploded"))
 	itemID, answer := st.run(t, "agent-subfail", "conn-1", "which provider?")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
@@ -1103,15 +1126,18 @@ func TestChildFailureIsAFailedReport(t *testing.T) {
 func TestJoinedRequestUnreadStartsTheNextTurn(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done()),
+			openaiAnswer("second report"),
+		})
 	itemID, answer := st.run(t, "agent-unread", "conn-1", "start")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	// The join lands while the child is parked at its answer: its first
 	// model call has already passed the inbox hook, so the request stays
@@ -1130,7 +1156,6 @@ func TestJoinedRequestUnreadStartsTheNextTurn(t *testing.T) {
 	// that next turn actually starts, so later configuration is observed.
 	child.instructions = "cite after join"
 	st.parent.Load(openaiAnswer("first noted"), openaiAnswer("second noted"))
-	st.child.Load(openaiAnswer("first report"), openaiAnswer("second report"))
 	st.child.OpenGate("never")
 
 	require.Eventually(t, func() bool { return len(runStates(t, st.sqlDB, executionID)) == 2 }, 5*time.Second, 10*time.Millisecond)
@@ -1155,15 +1180,15 @@ func TestJoinedRequestUnreadStartsTheNextTurn(t *testing.T) {
 		"the next turn links to the item of the call that submitted the joined request")
 	task := taskRows(t, st.sqlDB, executionID)
 	require.Equal(t, []string{"compare providers", "also pricing"}, prompts(task))
-	childReqs := modelRequests(t, st.child)
-	require.Len(t, childReqs, 2)
-	require.Contains(t, childReqs[1].System, "cite after join", "the joined turn resolves current configuration when it starts")
-	require.NotContains(t, childReqs[1].System, "cite everything", "the first turn's setup is not restored")
-	require.Equal(t, []modelItem{
-		{Role: "user", Text: "compare providers"},
-		{Role: "assistant", Text: "first report"},
-		{Role: "user", Text: "also pricing"},
-	}, childReqs[1].Items, "turn 2 replays the saved thread with the unread request after the previous answer")
+	childCalls := st.child.Calls()
+	require.Len(t, childCalls, 2)
+	require.Contains(t, callSystemText(childCalls[1]), "cite after join", "the joined turn resolves current configuration when it starts")
+	require.NotContains(t, callSystemText(childCalls[1]), "cite everything", "the first turn's setup is not restored")
+	require.Equal(t, []string{
+		"user:compare providers",
+		"assistant:first report",
+		"user:also pricing",
+	}, turns(childCalls[1]), "turn 2 replays the saved thread with the unread request after the previous answer")
 
 	hosts := hostRows(t, st.sqlDB, "agent-unread")
 	require.Len(t, hosts, 2)
@@ -1251,11 +1276,14 @@ func TestUnreadJoinedFollowUpRetriesTransientStartFailure(t *testing.T) {
 	child := newChildFixture()
 	var tasks *failNextTurnTasks
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		),
-		openaiSession(t, parked()),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done()),
+			openaiAnswer("second report"),
+		),
 		func(opts *agent.UserAgentManagerOptions) {
 			tasks = &failNextTurnTasks{TaskStore: opts.Tasks, busyFailures: 1}
 			opts.Tasks = tasks
@@ -1264,7 +1292,7 @@ func TestUnreadJoinedFollowUpRetriesTransientStartFailure(t *testing.T) {
 	itemID, answer := st.run(t, "agent-unread-retry", "conn-1", "start")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
@@ -1274,7 +1302,6 @@ func TestUnreadJoinedFollowUpRetriesTransientStartFailure(t *testing.T) {
 	require.Equal(t, "joined it", answer)
 
 	st.parent.Load(openaiAnswer("first noted"), openaiAnswer("second noted"))
-	st.child.Load(openaiAnswer("first report"), openaiAnswer("second report"))
 	st.child.OpenGate("never")
 
 	require.Eventually(t, func() bool {
@@ -1294,11 +1321,11 @@ func TestUnreadJoinedFollowUpFailureNotifiesParent(t *testing.T) {
 	child := newChildFixture()
 	var tasks *failNextTurnTasks
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		),
-		openaiSession(t, parked()),
+		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done())),
 		func(opts *agent.UserAgentManagerOptions) {
 			tasks = &failNextTurnTasks{TaskStore: opts.Tasks, definiteErr: backend.ErrSubagentUnavailable}
 			opts.Tasks = tasks
@@ -1307,7 +1334,7 @@ func TestUnreadJoinedFollowUpFailureNotifiesParent(t *testing.T) {
 	itemID, answer := st.run(t, "agent-unread-notice", "conn-1", "start")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
@@ -1317,7 +1344,6 @@ func TestUnreadJoinedFollowUpFailureNotifiesParent(t *testing.T) {
 	require.Equal(t, "joined it", answer)
 
 	st.parent.Load(openaiAnswer("noted"), openaiAnswer("noted2"))
-	st.child.Load(openaiAnswer("first report"))
 	st.child.OpenGate("never")
 
 	require.Eventually(t, func() bool {
@@ -1326,11 +1352,11 @@ func TestUnreadJoinedFollowUpFailureNotifiesParent(t *testing.T) {
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-notice' AND is_host = 0 AND payload LIKE '%subagent task notice%'`)
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-notice' AND is_host = 1`)
 	require.Eventually(t, func() bool {
-		reqs := modelRequests(t, st.parent)
-		if len(reqs) == 0 {
+		calls := st.parent.Calls()
+		if len(calls) == 0 {
 			return false
 		}
-		text := modelText(reqs[len(reqs)-1])
+		text := conversationText(calls[len(calls)-1])
 		return strings.Contains(text, "subagent task notice") && strings.Contains(text, executionID)
 	}, 5*time.Second, 10*time.Millisecond)
 
@@ -1338,8 +1364,8 @@ func TestUnreadJoinedFollowUpFailureNotifiesParent(t *testing.T) {
 	require.Equal(t, []string{"1|completed"}, runStates(t, st.sqlDB, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-unread-notice")
 	require.Len(t, hosts, 1)
-	reqs := modelRequests(t, st.parent)
-	last := modelText(reqs[len(reqs)-1])
+	parentCalls := st.parent.Calls()
+	last := conversationText(parentCalls[len(parentCalls)-1])
 	require.Contains(t, last, "subagent task notice")
 	require.Contains(t, last, executionID)
 	require.Contains(t, last, "Follow-up saved but could not start")
@@ -1355,11 +1381,11 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 	var st *subagentStack
 	var tasks *ambiguousDisableTasks
 	st = wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		),
-		openaiSession(t, parked()),
+		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done())),
 		func(opts *agent.UserAgentManagerOptions) {
 			tasks = &ambiguousDisableTasks{TaskStore: opts.Tasks}
 			opts.Tasks = tasks
@@ -1369,7 +1395,7 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 	itemID, answer := st.run(t, "agent-unread-retire", "conn-1", "start")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
@@ -1379,7 +1405,6 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 	require.Equal(t, "joined it", answer)
 
 	st.parent.Load(openaiAnswer("noted"), openaiAnswer("noted2"))
-	st.child.Load(openaiAnswer("first report"))
 	st.child.OpenGate("never")
 
 	require.Eventually(t, func() bool {
@@ -1392,7 +1417,7 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread-retire' AND is_host = 1`)
 	require.Equal(t, 1, tasks.callCount())
-	require.Equal(t, 1, len(modelRequests(t, st.child)), "the disabled committed run spends no child model call")
+	require.Equal(t, 1, st.child.CallCount(), "the disabled committed run spends no child model call")
 }
 
 // TestTaskContinuationUsesSavedThreadAndCurrentConfig: a later parent
@@ -1401,13 +1426,17 @@ func TestUnreadJoinedFollowUpDisablesAfterCommitAndRetiresRun(t *testing.T) {
 func TestTaskContinuationUsesSavedThreadAndCurrentConfig(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("research done"),
 		},
-		[]testprovider.Reply{openaiAnswer("first report")})
+		[]modeldouble.Reply{
+			modeldouble.Turn(modeldouble.Hold("report"), modeldouble.Text("first report"), modeldouble.Done()),
+			openaiAnswer("second report"),
+		})
 	itemID, answer := st.run(t, "agent-cont", "conn-1", "which provider?")
 	require.Equal(t, "research done", answer)
+	st.child.OpenGate("report")
 	executionID := taskID(t, st, itemID)
 	// The first turn's report is delivered while the parent is idle; the
 	// next prompt waits until the host run settled, so the continuation
@@ -1422,20 +1451,19 @@ func TestTaskContinuationUsesSavedThreadAndCurrentConfig(t *testing.T) {
 		openaiAnswer("research done"),
 		openaiAnswer("ack2"),
 	)
-	st.child.Load(openaiAnswer("second report"))
 	secondItem, answer := st.run(t, "agent-cont", "conn-2", "and pricing?")
 	require.Equal(t, "research done", answer)
 
-	childReqs := modelRequests(t, st.child)
-	require.Len(t, childReqs, 2)
-	require.Contains(t, childReqs[0].System, "cite everything")
-	require.Contains(t, childReqs[1].System, "cite the pricing policy")
-	require.NotContains(t, childReqs[1].System, "cite everything", "the first run's instruction must not be restored")
-	require.Equal(t, []modelItem{
-		{Role: "user", Text: "compare providers"},
-		{Role: "assistant", Text: "first report"},
-		{Role: "user", Text: "now pricing"},
-	}, childReqs[1].Items, "the saved child context plus the new request exactly once")
+	childCalls := st.child.Calls()
+	require.Len(t, childCalls, 2)
+	require.Contains(t, callSystemText(childCalls[0]), "cite everything")
+	require.Contains(t, callSystemText(childCalls[1]), "cite the pricing policy")
+	require.NotContains(t, callSystemText(childCalls[1]), "cite everything", "the first run's instruction must not be restored")
+	require.Equal(t, []string{
+		"user:compare providers",
+		"assistant:first report",
+		"user:now pricing",
+	}, turns(childCalls[1]), "the saved child context plus the new request exactly once")
 	require.Equal(t, int32(2), child.runtimeSourceCalls(), "one setup per parent run")
 
 	// The second turn's report is delivered by its own host-started run.
@@ -1464,20 +1492,21 @@ func TestDisabledSubagentRegistersNoEntries(t *testing.T) {
 			}
 			return []backend.SubagentRef{{ID: "researcher", Name: "Researcher", Description: "Compares providers"}}, nil
 		},
-		[]testprovider.Reply{openaiAnswer("plain answer")},
+		[]modeldouble.Reply{openaiAnswer("plain answer")},
 		nil)
 	_, answer := st.run(t, "agent-disabled", "conn-1", "start")
 	require.Equal(t, "plain answer", answer)
 
 	advertise.Store(false)
-	st.load([]testprovider.Reply{openaiAnswer("plain answer again")})
+	st.load([]modeldouble.Reply{openaiAnswer("plain answer again")})
 	_, answer = st.run(t, "agent-disabled", "conn-2", "follow up")
 	require.Equal(t, "plain answer again", answer)
 
-	parentReqs := modelRequests(t, st.parent)
-	require.True(t, parentReqs[0].hasTool("task"), "the enabled team advertises the task entry")
-	require.False(t, parentReqs[1].hasTool("task"), "a disabled team must not advertise the task entry")
-	require.False(t, parentReqs[1].hasTool("read_subagent_execution"))
+	parentCalls := st.parent.Calls()
+	require.Len(t, parentCalls, 2)
+	require.Contains(t, callToolNames(parentCalls[0]), "task", "the enabled team advertises the task entry")
+	require.NotContains(t, callToolNames(parentCalls[1]), "task", "a disabled team must not advertise the task entry")
+	require.NotContains(t, callToolNames(parentCalls[1]), "read_subagent_execution")
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_tasks`))
 }
 
@@ -1490,12 +1519,12 @@ func TestChildSecretsAreScrubbedFromTaskAndReport(t *testing.T) {
 	child.lookup.result = "token=" + secret
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("Research says use the token"),
 			openaiAnswer("noted"),
 		},
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-c", "lookup", `{"query":"providers"}`),
 			openaiAnswer("use token=" + secret),
 		})
@@ -1523,12 +1552,12 @@ func TestChildFailureSecretsAreScrubbedFromError(t *testing.T) {
 	child := newChildFixture()
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("the researcher failed"),
 			openaiAnswer("noted"),
 		},
-		refusal(`{"error":{"message":"upstream rejected key `+secret+`"}}`))
+		refusal("upstream rejected key "+secret))
 	itemID, answer := st.run(t, "agent-suberrscrub", "conn-1", "which provider?")
 	require.Equal(t, "the researcher failed", answer)
 	executionID := taskID(t, st, itemID)
@@ -1561,11 +1590,11 @@ func TestLiveJoinedRequestPersistsAtModelTailAcrossRotation(t *testing.T) {
 	}
 	t.Cleanup(release)
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"first request"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			mlToolTurnArgs("lookup", "call-c", `{"query":"providers"}`, 1700),
 			mlSummary("rolling summary"),
 			mlFinal("Provider A wins", 0),
@@ -1631,20 +1660,26 @@ func TestChildContextProtectionRotatesTaskThread(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	child.lookup.result = big
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			mlToolTurnArgs("task", "call-1", `{"subagent":"Researcher","request":"compare providers"}`, 0),
-			mlFinal("Research says Provider A", 0),
+			modeldouble.Turn(modeldouble.Hold("child-done"), modeldouble.Text("Research says Provider A"), modeldouble.Done()),
 			openaiAnswer("ack"),
 		},
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			mlToolTurnArgs("lookup", "call-c", `{"query":"providers"}`, 1000), // 50%: no trigger
 			mlToolTurnArgs("lookup", "call-d", `{"query":"more"}`, 1700),      // 85%: trigger
 			mlSummary("rolling summary"),
 			mlFinal("Provider A wins", 0),
 		})
-	itemID, answer := st.run(t, "agent-subrotate", "conn-1", "which provider?")
-
-	require.Equal(t, "Research says Provider A", answer)
+	c, sc := wsPair(t)
+	itemID := submitStackEntry(t, st.mgr, "agent-subrotate", "conn-1", sc, "which provider?", &st.entry)
+	// The child's whole turn finishes while the parent's answer is held:
+	// its report is not delivered into the running parent.
+	require.Eventually(t, func() bool {
+		return rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_task_runs WHERE finished_ms IS NOT NULL`) == 1
+	}, 5*time.Second, 10*time.Millisecond, "the child turn finishes while the parent is held")
+	st.parent.OpenGate("child-done")
+	require.Equal(t, "Research says Provider A", parentAnswer(t, c))
 	executionID := taskID(t, st, itemID)
 	// The child runs detached: its report is delivered by a host-started
 	// run, whose completion means the child's turns all settled.
@@ -1701,14 +1736,20 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 	child := newChildFixture()
 	child.window = 2000
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it")),
-		openaiSession(t, mlFinal("run one answer body", 1700)),
+		stackLLM(t, modeldouble.Turn(modeldouble.Hold("child-done"),
+			modeldouble.Text("run one answer body"),
+			modeldouble.Done(schema.TokenUsage{PromptTokens: 1695, CompletionTokens: 5, TotalTokens: 1700}))),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentWake = time.Hour })
 	itemID, answer := st.run(t, "agent-firstcompact", "conn-1", "go")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
+	// The child's first answer is held until the parent run has settled,
+	// so its finished report stays pending instead of landing in the
+	// running parent.
+	st.child.OpenGate("child-done")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
 			`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ? AND run_no = 1`, executionID) == "running|1"
@@ -1721,9 +1762,13 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "second request"})),
 		openaiAnswer("done"),
 	)
-	st.child.Load(mlSummary("first call summary"), openaiAnswer("second report"))
+	st.child.Load(mlSummary("first call summary"),
+		modeldouble.Turn(modeldouble.Hold("answer"), modeldouble.Text("second report"), modeldouble.Done()))
 	_, second := st.run(t, "agent-firstcompact", "conn-2", "continue")
 	require.Equal(t, "done", second)
+	// The parent run has settled before the child answers, so the
+	// continued turn's report stays pending.
+	st.child.OpenGate("answer")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
 			`SELECT state || '|' || (finished_ms IS NOT NULL) FROM subagent_task_runs WHERE execution_id = ? AND run_no = 2`, executionID) == "running|1"
@@ -1731,9 +1776,9 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 
 	require.Equal(t, 1, mlSummarizerCalls(st.child), "the replayed thread's first child model call must compact before it")
 	require.Equal(t, 2, mlStreamCalls(st.child), "one streaming call per child turn")
-	reqs := modelRequests(t, st.child)
-	require.GreaterOrEqual(t, len(reqs), 3, "summary call plus one request per child turn")
-	last := modelText(reqs[len(reqs)-1])
+	childCalls := st.child.Calls()
+	require.GreaterOrEqual(t, len(childCalls), 3, "summary call plus one request per child turn")
+	last := conversationText(childCalls[len(childCalls)-1])
 	require.Contains(t, last, "first call summary", "the first request of the continued turn carries the summary")
 	require.Contains(t, last, "second request")
 	require.NotContains(t, last, "run one answer body", "the replayed answer was summarized away before the request")
@@ -1750,16 +1795,16 @@ func TestChildFirstCallCompactsReplayedThread(t *testing.T) {
 func TestUnusedSubagentIsNeverResolved(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{openaiAnswer("direct answer")}, nil)
+		[]modeldouble.Reply{openaiAnswer("direct answer")}, nil)
 
 	_, answer := st.run(t, "agent-unused", "conn-1", "just answer")
 	require.Equal(t, "direct answer", answer)
 
-	parentReqs := modelRequests(t, st.parent)
-	require.Len(t, parentReqs, 1)
-	require.True(t, parentReqs[0].hasTool("task"), "the entry is advertised all the same")
+	parentCalls := st.parent.Calls()
+	require.Len(t, parentCalls, 1)
+	require.Contains(t, callToolNames(parentCalls[0]), "task", "the entry is advertised all the same")
 	require.Zero(t, child.runtimeSourceCalls(), "an unused entry must not resolve its runtime")
-	require.Empty(t, modelRequests(t, st.child), "an unused entry must never call the child's model")
+	require.Zero(t, st.child.CallCount(), "an unused entry must never call the child's model")
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_tasks`))
 }
 
@@ -1768,7 +1813,7 @@ func TestUnusedSubagentIsNeverResolved(t *testing.T) {
 func TestParallelCallsShareSetupButNotTasks(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
@@ -1777,13 +1822,14 @@ func TestParallelCallsShareSetupButNotTasks(t *testing.T) {
 			openaiAnswer("ack"),
 			openaiAnswer("ack"),
 		},
-		[]testprovider.Reply{
-			openaiAnswer("done"),
-			openaiAnswer("done"),
+		[]modeldouble.Reply{
+			modeldouble.Turn(modeldouble.Hold("report"), modeldouble.Text("done"), modeldouble.Done()),
+			modeldouble.Turn(modeldouble.Hold("report"), modeldouble.Text("done"), modeldouble.Done()),
 		})
 
 	_, answer := st.run(t, "agent-twice", "conn-1", "two lookups")
 	require.Equal(t, "both done", answer)
+	st.child.OpenGate("report")
 
 	require.Equal(t, int32(1), child.runtimeSourceCalls(), "both calls share one setup")
 	rows := storedRows(t, st.sqlDB, "agent-twice")
@@ -1797,9 +1843,10 @@ func TestParallelCallsShareSetupButNotTasks(t *testing.T) {
 	// Each child's request is its own alone, each task keeps its own
 	// conversation: its request and its answer.
 	var assigned []string
-	for _, req := range modelRequests(t, st.child) {
-		require.Len(t, req.Items, 1, "a child's conversation holds its own request alone")
-		assigned = append(assigned, req.Items[0].Text)
+	for _, call := range st.child.Calls() {
+		items := conversation(call)
+		require.Len(t, items, 1, "a child's conversation holds its own request alone")
+		assigned = append(assigned, messageText(items[0]))
 	}
 	slices.Sort(assigned)
 	require.Equal(t, []string{"look up a", "look up b"}, assigned)
@@ -1848,19 +1895,19 @@ func TestTaskDefinitionFollowsRenameNextTurn(t *testing.T) {
 		return []backend.SubagentRef{{ID: "researcher", Name: name, Description: "Compares providers"}}, nil
 	}
 	st := newSubagentStackWithSubagents(t, child, refs,
-		[]testprovider.Reply{openaiAnswer("first")}, nil)
+		[]modeldouble.Reply{openaiAnswer("first")}, nil)
 	_, answer := st.run(t, "agent-rename", "conn-1", "first")
 	require.Equal(t, "first", answer)
 
 	renamed.Store(true)
-	st.load([]testprovider.Reply{openaiAnswer("second")})
+	st.load([]modeldouble.Reply{openaiAnswer("second")})
 	_, answer = st.run(t, "agent-rename", "conn-2", "second")
 	require.Equal(t, "second", answer)
 
-	calls := st.parent.ModelCalls()
+	calls := st.parent.Calls()
 	require.Len(t, calls, 2)
-	descFirst, enumFirst := taskToolSchema(t, calls[0].Body)
-	descSecond, enumSecond := taskToolSchema(t, calls[1].Body)
+	descFirst, enumFirst := taskToolSchema(t, calls[0])
+	descSecond, enumSecond := taskToolSchema(t, calls[1])
 	require.Equal(t, []string{"Researcher"}, enumFirst)
 	require.Equal(t, []string{"Research Bot"}, enumSecond)
 	require.Contains(t, descFirst, "- Researcher: Compares providers\n")
@@ -1878,29 +1925,26 @@ func TestTaskDefinitionFollowsRenameNextTurn(t *testing.T) {
 }
 
 // taskToolSchema reads the task tool's description and subagent enum
-// from one OpenAI Responses request body.
-func taskToolSchema(t *testing.T, body string) (string, []string) {
+// from one recorded call's advertised tools.
+func taskToolSchema(t *testing.T, call modeldouble.Call) (string, []string) {
 	t.Helper()
-	var req struct {
-		Tools []struct {
-			Name        string `json:"name"`
-			Description string `json:"description"`
-			Parameters  struct {
-				Properties struct {
-					Subagent struct {
-						Enum []string `json:"enum"`
-					} `json:"subagent"`
-				} `json:"properties"`
-			} `json:"parameters"`
-		} `json:"tools"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(body), &req))
-	for _, tool := range req.Tools {
-		if tool.Name == "task" {
-			return tool.Description, tool.Parameters.Properties.Subagent.Enum
+	for _, tool := range call.Tools {
+		if tool.Name != "task" {
+			continue
 		}
+		sc, err := tool.ToJSONSchema()
+		require.NoError(t, err)
+		subagent, ok := sc.Properties.Get("subagent")
+		require.True(t, ok, "the task tool declares a subagent parameter")
+		enum := make([]string, 0, len(subagent.Enum))
+		for _, v := range subagent.Enum {
+			name, ok := v.(string)
+			require.True(t, ok, "subagent enum entry %v is not a string", v)
+			enum = append(enum, name)
+		}
+		return tool.Desc, enum
 	}
-	t.Fatalf("no task tool advertised in %s", body)
+	t.Fatalf("no task tool advertised in %v", callToolNames(call))
 	return "", nil
 }
 
@@ -1931,23 +1975,22 @@ func runStatesQuiet(sqlDB *sql.DB, executionID string) []string {
 func TestDeletedSubagentStopsChildWithoutReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 			openaiAnswer("after"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	c, sc := wsPair(t)
 	submitStackEntry(t, st.mgr, "agent-deleted", "conn-1", sc, "go", &st.entry)
 	require.Equal(t, "started it", parentAnswer(t, c))
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	_, err := st.sqlDB.Exec(`DELETE FROM subagents WHERE id = 'researcher'`)
 	require.NoError(t, err)
 	// A fresh subscriber observes the child's end and no delivery error.
 	c2, sc2 := wsPair(t)
 	subscribe(st.mgr, "agent-deleted", "conn-2", sc2)
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	for {
 		ev := readEvent(t, c2)
@@ -1970,21 +2013,20 @@ func TestDeletedSubagentStopsChildWithoutReport(t *testing.T) {
 func TestDisabledSubagentStopsChildAtNextSave(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 			openaiAnswer("after"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-disabled", "conn-1", sc, "go", &st.entry)
 	require.Equal(t, "started it", parentAnswer(t, c))
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	_, err := st.sqlDB.Exec(`UPDATE agent_subagent_memberships SET enabled = 0 WHERE agent_id = 'agent-disabled' AND subagent_id = 'researcher'`)
 	require.NoError(t, err)
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
@@ -1993,7 +2035,7 @@ func TestDisabledSubagentStopsChildAtNextSave(t *testing.T) {
 	time.Sleep(120 * time.Millisecond)
 	require.Empty(t, hostRows(t, st.sqlDB, "agent-disabled"))
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM queue_items WHERE agent_id = 'agent-disabled' AND kind = 'host'`))
-	require.Equal(t, 1, len(modelRequests(t, st.child)), "the child stopped at its next save")
+	require.Equal(t, 1, st.child.CallCount(), "the child stopped at its next save")
 	_, answer := st.run(t, "agent-disabled", "conn-2", "again?")
 	require.Equal(t, "after", answer)
 }
@@ -2005,15 +2047,15 @@ func TestDisabledSubagentStopsChildAtNextSave(t *testing.T) {
 func TestLiveJoinAfterDisableIsNotFound(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("pause"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{parked()})
+	hold := st.holdNextOutcome()
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-livejoin-disabled", "conn-1", sc, "go", &st.entry)
-	waitForRequests(t, st.parent, 2)
-	waitForRequests(t, st.child, 1)
+	hold.await(t)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, itemID)
 
 	_, err := st.sqlDB.Exec(
@@ -2024,13 +2066,13 @@ func TestLiveJoinAfterDisableIsNotFound(t *testing.T) {
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
 		openaiAnswer("done"),
 	)
-	st.parent.OpenGate("pause")
+	hold.open()
 	require.Equal(t, "done", parentAnswer(t, c))
 
 	require.Equal(t, `task: execution "`+executionID+`" not found for this agent`,
 		toolFailure(t, storedRows(t, st.sqlDB, "agent-livejoin-disabled")))
 	require.Equal(t, int32(1), child.runtimeSourceCalls(), "the refused live join resolved no setup")
-	require.Len(t, modelRequests(t, st.child), 1, "the child stays parked and reads no new request")
+	require.Equal(t, 1, st.child.CallCount(), "the child stays parked and reads no new request")
 }
 
 // TestJoinedRequestUnreadStartsTheNextTurnAtCapOne: the cap counts the
@@ -2040,17 +2082,20 @@ func TestLiveJoinAfterDisableIsNotFound(t *testing.T) {
 func TestJoinedRequestUnreadStartsTheNextTurnAtCapOne(t *testing.T) {
 	child := newChildFixture()
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
+		stackLLM(t,
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		),
-		openaiSession(t, parked()),
+		stackLLM(t,
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done()),
+			openaiAnswer("second report"),
+		),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentConcurrency = 1 },
 	)
 	itemID, answer := st.run(t, "agent-unread1", "conn-1", "start")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also pricing"})),
@@ -2060,14 +2105,13 @@ func TestJoinedRequestUnreadStartsTheNextTurnAtCapOne(t *testing.T) {
 	require.Equal(t, "joined it", answer)
 
 	st.parent.Load(openaiAnswer("first noted"), openaiAnswer("second noted"))
-	st.child.Load(openaiAnswer("first report"), openaiAnswer("second report"))
 	st.child.OpenGate("never")
 	require.Eventually(t, func() bool {
 		states := runStates(t, st.sqlDB, executionID)
 		return len(states) == 2 && states[0] == "1|completed" && states[1] == "2|completed"
 	}, 5*time.Second, 10*time.Millisecond, "the joined request's next turn must start at the cap")
 	eventuallyCount(t, st.sqlDB, 2, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-unread1' AND is_host = 1`)
-	require.Equal(t, 2, len(modelRequests(t, st.child)))
+	require.Equal(t, 2, st.child.CallCount())
 }
 
 // TestJoinedRequestUnreadScrubsNextRunRequest: the next turn started
@@ -2078,15 +2122,18 @@ func TestJoinedRequestUnreadScrubsNextRunRequest(t *testing.T) {
 	child := newChildFixture()
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("first report"), modeldouble.Done()),
+			openaiAnswer("second report"),
+		})
 	itemID, answer := st.run(t, "agent-join-scrub", "conn-1", "start")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also use " + secret})),
@@ -2096,7 +2143,6 @@ func TestJoinedRequestUnreadScrubsNextRunRequest(t *testing.T) {
 	require.Equal(t, "joined it", answer)
 
 	st.parent.Load(openaiAnswer("first noted"), openaiAnswer("second noted"))
-	st.child.Load(openaiAnswer("first report"), openaiAnswer("second report"))
 	st.child.OpenGate("never")
 	require.Eventually(t, func() bool {
 		states := runStates(t, st.sqlDB, executionID)
@@ -2116,19 +2162,18 @@ func TestChildLiveModelInputUsesScrubbedRequests(t *testing.T) {
 	child := newChildFixture()
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", callArgs(map[string]string{"subagent": "Researcher", "request": "handle " + secret})),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{
-			parked(),
-			openaiTool("call-c", "lookup", `{"query":"providers"}`),
+		[]modeldouble.Reply{
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Tool("call-c", "lookup", `{"query":"providers"}`), modeldouble.Done()),
 			openaiAnswer("done"),
 		})
 	itemID, answer := st.run(t, "agent-live-scrub", "conn-1", "start")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	st.parent.Load(
 		openaiTool("call-2", "task", callArgs(map[string]string{"execution_id": executionID, "request": "also " + secret})),
@@ -2141,18 +2186,17 @@ func TestChildLiveModelInputUsesScrubbedRequests(t *testing.T) {
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-live-scrub' AND is_host = 1`)
 
-	reqs := modelRequests(t, st.child)
-	require.Len(t, reqs, 2)
-	require.Equal(t, "handle [REDACTED:secret]", reqs[0].Items[len(reqs[0].Items)-1].Text,
+	childCalls := st.child.Calls()
+	require.Len(t, childCalls, 2)
+	firstRequest := lastMessage(childCalls[0])
+	require.NotNil(t, firstRequest)
+	require.Equal(t, "handle [REDACTED:secret]", messageText(firstRequest),
 		"the new task request reaches the model scrubbed")
-	lastJoined := ""
-	for _, item := range reqs[1].Items {
-		require.NotContains(t, item.Text, secret)
-		if item.Role == "user" {
-			lastJoined = item.Text
-		}
-	}
-	require.Equal(t, "also [REDACTED:secret]", lastJoined,
+	require.NotContains(t, conversationText(childCalls[1]), secret)
+	lastJoined := lastMessage(childCalls[1])
+	require.NotNil(t, lastJoined)
+	require.Equal(t, schema.AgenticRoleTypeUser, lastJoined.Role)
+	require.Equal(t, "also [REDACTED:secret]", messageText(lastJoined),
 		"the live joined request reaches the model scrubbed")
 }
 
@@ -2166,11 +2210,11 @@ func TestJoinOnStoppingChildStartsTheNextTurn(t *testing.T) {
 	child.lookup.hold = release
 	child.lookup.started = make(chan struct{}, 1)
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("lookup-1", "lookup", `{"query":"providers"}`),
 			openaiAnswer("joined report"),
 		})
@@ -2240,11 +2284,11 @@ func TestParentStopCancelsTaskWaitingOnStoppingChild(t *testing.T) {
 	child.lookup.started = make(chan struct{}, 1)
 	const agentID = "agent-join-cancel"
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("lookup-1", "lookup", `{"query":"providers"}`),
 			openaiAnswer("child report"),
 		})
@@ -2308,7 +2352,7 @@ func TestParentStopCancelsTaskWaitingOnStoppingChild(t *testing.T) {
 func TestHostItemWithoutResultsSettlesQuietly(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{parked()}, nil)
+		[]modeldouble.Reply{parked()}, nil)
 	c, sc := wsPair(t)
 	subscribe(st.mgr, "agent-emptyhost", "conn-1", sc)
 	hostID := newItemID()
@@ -2318,7 +2362,7 @@ func TestHostItemWithoutResultsSettlesQuietly(t *testing.T) {
 		return scalarQuiet(st.sqlDB,
 			`SELECT state FROM queue_items WHERE agent_id = 'agent-emptyhost' AND id = ?`, hostID) == "cancelled"
 	}, 5*time.Second, 10*time.Millisecond)
-	require.Equal(t, 0, st.parent.ModelCallCount(), "an empty host item never reaches the model")
+	require.Equal(t, 0, st.parent.CallCount(), "an empty host item never reaches the model")
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-emptyhost'`))
 	for {
 		ev, ok := readEventMaybe(t, c, 150*time.Millisecond)
@@ -2340,11 +2384,11 @@ func TestPillEventCarriesScrubbedInitialPrompt(t *testing.T) {
 	child := newChildFixture()
 	child.scrubber = backend.NewScrubber([]string{secret})
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare key=`+secret+`"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{parked()})
 	c, sc := wsPair(t)
 	submitStackEntry(t, st.mgr, "agent-pillscrub", "conn-1", sc, "go", &st.entry)
 	var started *wstypes.SubagentTaskStartedEvent
@@ -2359,19 +2403,6 @@ func TestPillEventCarriesScrubbedInitialPrompt(t *testing.T) {
 	require.NotContains(t, started.InitialPrompt, secret, "the pill event leaked the child's secret")
 	require.Contains(t, started.InitialPrompt, "compare key=")
 	require.Equal(t, "started it", parentAnswer(t, c))
-}
-
-// modelText joins one model request's input texts, tool outcomes
-// included.
-func modelText(req modelRequest) string {
-	var out strings.Builder
-	for _, item := range req.Items {
-		out.WriteString(item.Text)
-		for _, result := range item.Results {
-			out.WriteString(result.Text)
-		}
-	}
-	return out.String()
 }
 
 // waitOutcomeText is the stored wait call's outcome text for the agent.
@@ -2399,25 +2430,23 @@ func stateOf(t *testing.T, sqlDB *sql.DB, itemID string) string {
 func TestHostItemRunFailureStopsRetrying(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			parked(),
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("started it"), modeldouble.Done()),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-hostfail", "conn-1", sc, "which provider?", &st.entry)
-	waitForRequests(t, st.parent, 2)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.parent, 2)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, itemID)
 
 	// The host run resolves the parent prompt's provider; remove that
 	// provider, so every host run fails after its item was accepted.
 	_, err := st.sqlDB.Exec(`DELETE FROM providers WHERE id = ?`, st.entry.ProviderID)
 	require.NoError(t, err)
-	st.parent.Load(openaiAnswer("started it"))
 	st.parent.OpenGate("never")
 	require.Equal(t, apitypes.ItemCompleted, readTerminal(t, c, itemID).Outcome)
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 
 	const hosts = `SELECT COUNT(*) FROM queue_items WHERE agent_id = 'agent-hostfail' AND kind = 'host'`
@@ -2463,17 +2492,16 @@ func TestHostItemRunUsesParentPromptModel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			child := newChildFixture()
 			st := newSubagentStack(t, child,
-				[]testprovider.Reply{
+				[]modeldouble.Reply{
 					openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 					openaiAnswer("started it"),
 				},
-				[]testprovider.Reply{parked()})
+				[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 			itemID, answer := st.run(t, "agent-hostmodel", "conn-1", "go")
 			require.Equal(t, "started it", answer)
 
 			tc.breakDefault(t, st)
 			st.parent.Load(openaiAnswer("report received"))
-			st.child.Load(openaiAnswer("Provider A wins"))
 			st.child.OpenGate("never")
 			require.Eventually(t, func() bool {
 				return scalarQuiet(st.sqlDB,
@@ -2498,31 +2526,28 @@ func TestWaitResultOverflowDeliversReportsAsHostMessages(t *testing.T) {
 	child := newChildFixture()
 	report := strings.Repeat("REPORTLINE-0123456789\n", 3500)
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("batch"),
-			openaiAnswer("done")),
-		openaiSession(t, openaiAnswer(report)),
+		windowedLLM(t, 200000,
+			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`)),
+		stackLLM(t, modeldouble.Turn(modeldouble.Hold("report"), modeldouble.Text(report), modeldouble.Done())),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentWaitCap = 1500 * time.Millisecond })
+	hold := st.holdNextOutcome()
 	itemID := newItemID()
 	require.NoError(t, st.mgr.Submit("agent-waitcap", itemID, "go", &st.entry, ""))
-	waitForRequests(t, st.parent, 2)
-	waitForRequests(t, st.child, 1)
+	hold.await(t)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, itemID)
-	eventuallyCount(t, st.sqlDB, 1,
-		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND finished_ms IS NOT NULL`, executionID)
 
-	// The pending report is large enough to cross a small window's
-	// compaction threshold: when the model's context window is small the
-	// checkpoint spends a call on the summarizer (which the stripped
-	// scripted answer cannot serve, so compaction degrades and the run
-	// continues), and when the window is large no compaction runs. Both
-	// paths end on the scripted answer, two replies covering either.
 	st.parent.Load(
 		openaiTool("call-2", "wait", waitArgs(executionID)),
-		openaiAnswer("done"),
 		openaiAnswer("done"))
-	st.parent.OpenGate("batch")
+	hold.open()
+	eventuallyCount(t, st.sqlDB, 1,
+		`SELECT COUNT(*) FROM tool_invocations WHERE agent_id = 'agent-waitcap' AND call_id = 'call-2'`)
+
+	// The report lands while the wait is watching: the wait takes it, its
+	// oversized result becomes the overflow notice, and the report is
+	// delivered as a host message before the parent's next call.
+	st.child.OpenGate("report")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB, `SELECT state FROM queue_items WHERE id = ?`, itemID) == "completed"
 	}, 5*time.Second, 10*time.Millisecond, "the parent run settled")
@@ -2533,9 +2558,9 @@ func TestWaitResultOverflowDeliversReportsAsHostMessages(t *testing.T) {
 	hosts := hostRows(t, st.sqlDB, "agent-waitcap")
 	require.Len(t, hosts, 1, "the report arrives as a host message instead of being dropped")
 	require.Contains(t, hosts[0].Text, "REPORTLINE-0123456789")
-	reqs := modelRequests(t, st.parent)
-	require.GreaterOrEqual(t, len(reqs), 3)
-	require.Contains(t, modelText(reqs[len(reqs)-1]), "REPORTLINE-0123456789",
+	parentCalls := st.parent.Calls()
+	require.GreaterOrEqual(t, len(parentCalls), 3)
+	require.Contains(t, conversationText(parentCalls[len(parentCalls)-1]), "REPORTLINE-0123456789",
 		"the report reached the parent model before its next call")
 }
 
@@ -2545,20 +2570,19 @@ func TestWaitResultOverflowDeliversReportsAsHostMessages(t *testing.T) {
 func TestWaitInvalidIdKeepsTakenReport(t *testing.T) {
 	child := newChildFixture()
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("batch"),
-			openaiAnswer("done")),
-		openaiSession(t, parked()),
+		stackLLM(t,
+			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`)),
+		stackLLM(t, modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())),
 		func(opts *agent.UserAgentManagerOptions) { opts.SubagentWaitCap = 1500 * time.Millisecond })
+	hold := st.holdNextOutcome()
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-waitbad", "conn-1", sc, "go", &st.entry)
-	waitForRequests(t, st.parent, 2)
-	waitForRequests(t, st.child, 1)
+	hold.await(t)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, itemID)
 
-	// The child ends while the parent is inside its second model call.
-	st.child.Load(openaiAnswer("Provider A wins"))
+	// The child ends while the parent is parked before its second model
+	// call.
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND finished_ms IS NOT NULL`, executionID)
@@ -2566,15 +2590,15 @@ func TestWaitInvalidIdKeepsTakenReport(t *testing.T) {
 	st.parent.Load(
 		openaiTool("call-2", "wait", `{"execution_ids":["`+executionID+`","no-such-task"]}`),
 		openaiAnswer("done"))
-	st.parent.OpenGate("batch")
+	hold.open()
 	require.Equal(t, "done", parentAnswer(t, c))
 
 	require.Equal(t, "completed", scalar(t, st.sqlDB, `SELECT state FROM subagent_task_runs WHERE execution_id = ?`, executionID))
 	hosts := hostRows(t, st.sqlDB, "agent-waitbad")
 	require.Len(t, hosts, 1, "the taken report arrives as a host message after the failed wait")
 	require.Contains(t, hosts[0].Text, "Provider A wins")
-	reqs := modelRequests(t, st.parent)
-	require.Contains(t, modelText(reqs[len(reqs)-1]), "Provider A wins")
+	parentCalls := st.parent.Calls()
+	require.Contains(t, conversationText(parentCalls[len(parentCalls)-1]), "Provider A wins")
 }
 
 // TestStopAnswersReportPendingTaskWithItsStatus: a task whose turn ended
@@ -2583,21 +2607,19 @@ func TestWaitInvalidIdKeepsTakenReport(t *testing.T) {
 func TestStopAnswersReportPendingTaskWithItsStatus(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			testprovider.Gate("stopcall"),
-			openaiAnswer("done"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
+	hold := st.holdNextOutcome()
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-stoppending", "conn-1", sc, "go", &st.entry)
-	waitForRequests(t, st.parent, 2)
-	waitForRequests(t, st.child, 1)
+	hold.await(t)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, itemID)
 
-	// The child ends while the parent's model call is parked: its report
-	// waits in the inbox, not yet hand-over-able.
-	st.child.Load(openaiAnswer("Provider A wins"))
+	// The child ends while the parent is parked before its second model
+	// call: its report waits in the inbox, not yet hand-over-able.
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1,
 		`SELECT COUNT(*) FROM subagent_task_runs WHERE execution_id = ? AND finished_ms IS NOT NULL`, executionID)
@@ -2606,7 +2628,7 @@ func TestStopAnswersReportPendingTaskWithItsStatus(t *testing.T) {
 	st.parent.Load(
 		openaiTool("call-2", "stop", stopArgs(executionID)),
 		openaiAnswer("done"))
-	st.parent.OpenGate("stopcall")
+	hold.open()
 	require.Equal(t, "done", parentAnswer(t, c))
 
 	rows := storedRows(t, st.sqlDB, "agent-stoppending")
@@ -2626,18 +2648,18 @@ func TestStopAnswersReportPendingTaskWithItsStatus(t *testing.T) {
 func TestStopHoldSurvivesSubagentReport(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			parked(),
 			openaiAnswer("host noted"),
 			openaiAnswer("B ran"),
 			openaiAnswer("C ran"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	c, sc := wsPair(t)
 	first := submitStackEntry(t, st.mgr, "agent-hold", "conn-1", sc, "go", &st.entry)
-	waitForRequests(t, st.parent, 2)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.parent, 2)
+	waitCalls(t, st.child, 1)
 	executionID := taskID(t, st, first)
 
 	// A second prompt queues behind the active run; Stop holds it.
@@ -2649,7 +2671,6 @@ func TestStopHoldSurvivesSubagentReport(t *testing.T) {
 
 	// The child finishes while the lane is held: its report still runs a
 	// host item of its own, and the held prompt does not start.
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	eventuallyCount(t, st.sqlDB, 1, `SELECT COUNT(*) FROM thread_messages WHERE agent_id = 'agent-hold' AND is_host = 1`)
 	require.Eventually(t, func() bool {
@@ -2674,12 +2695,12 @@ func TestRenamedSubagentKeepsTheTurnsAdvertisedName(t *testing.T) {
 	child := newChildFixture()
 	child.dbName = "Renamed Researcher"
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 			openaiAnswer("noted"),
 		},
-		[]testprovider.Reply{openaiAnswer("child report")})
+		[]modeldouble.Reply{openaiAnswer("child report")})
 	itemID, answer := st.run(t, "agent-rename", "conn-1", "go")
 	require.Equal(t, "started it", answer)
 	require.NotEmpty(t, taskID(t, st, itemID))
@@ -2715,15 +2736,15 @@ func TestNewTaskRefusedAfterMembershipDisabled(t *testing.T) {
 		return []backend.SubagentRef{{ID: "researcher", Name: "Researcher", Description: "Compares providers"}}, nil
 	}
 	st = wireSubagentStackConfigured(t, child, refs,
-		openaiSession(t,
+		stackLLM(t,
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("continued")),
-		openaiSession(t, parked()), nil)
+		stackLLM(t, parked()), nil)
 	_, answer := st.run(t, "agent-disabled-new", "conn-1", "go")
 	require.Equal(t, "continued", answer)
 	require.Contains(t, toolFailure(t, storedRows(t, st.sqlDB, "agent-disabled-new")),
 		"not enabled for this agent")
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_tasks`), "no task row is committed")
 	require.Zero(t, rowCount(t, st.sqlDB, `SELECT COUNT(*) FROM subagent_task_runs`), "no run is committed")
-	require.Empty(t, modelRequests(t, st.child), "no child model call is spent")
+	require.Zero(t, st.child.CallCount(), "no child model call is spent")
 }

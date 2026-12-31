@@ -16,8 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
 )
 
 // seedParentAgent gives one agent its row and active thread — the shape
@@ -48,15 +48,15 @@ func seedParentAgent(t *testing.T, sqlDB *sql.DB, agentID string) {
 func TestManagerStopSubagentTaskStopsChildWithUserReason(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{parked()})
 	itemID, answer := st.run(t, "agent-stopuser", "conn-1", "go")
 	require.Equal(t, "started it", answer)
 	executionID := taskID(t, st, itemID)
-	waitForRequests(t, st.child, 1)
+	waitCalls(t, st.child, 1)
 
 	require.False(t, st.mgr.StopSubagentTask("agent-stopuser", "nope"), "an unknown id stops nothing")
 	require.True(t, st.mgr.StopSubagentTask("agent-stopuser", executionID))
@@ -78,12 +78,12 @@ func TestManagerStopSubagentTaskStopsChildWithUserReason(t *testing.T) {
 func TestSubagentTaskEventsCarryPillData(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
 			openaiAnswer("started it"),
 			openaiAnswer("noted"),
 		},
-		[]testprovider.Reply{parked()})
+		[]modeldouble.Reply{modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done())})
 	c, sc := wsPair(t)
 	itemID := submitStackEntry(t, st.mgr, "agent-events", "conn-1", sc, "go", &st.entry)
 
@@ -102,9 +102,12 @@ func TestSubagentTaskEventsCarryPillData(t *testing.T) {
 	require.Equal(t, "compare providers", started.InitialPrompt)
 	require.Equal(t, "child-model", started.Model)
 
+	// Let the parent's run settle before the child finishes: a report
+	// ready mid-run would be drained into the parent's next model call
+	// instead of being delivered as a host item.
+	require.Equal(t, "started it", parentAnswer(t, c))
 	// Release the child: its turn settles, so the ended event retires
 	// the same execution id.
-	st.child.Load(openaiAnswer("Provider A wins"))
 	st.child.OpenGate("never")
 	var ended *wstypes.SubagentTaskEndedEvent
 	for ended == nil {
@@ -128,17 +131,20 @@ func TestSubagentTaskEventsCarryPillData(t *testing.T) {
 func TestSyncBacklogCarriesRunningSubagents(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{
+		[]modeldouble.Reply{
 			openaiToolCalls(
 				modelCall{"call-1", "task", `{"subagent":"Researcher","request":"look up a"}`},
 				modelCall{"call-2", "task", `{"subagent":"Researcher","request":"look up b"}`},
 			),
 			openaiAnswer("started it"),
 		},
-		[]testprovider.Reply{parked(), parked()})
+		[]modeldouble.Reply{
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done()),
+			modeldouble.Turn(modeldouble.Hold("never"), modeldouble.Text("Provider A wins"), modeldouble.Done()),
+		})
 	_, answer := st.run(t, "agent-backlog", "conn-1", "two tasks")
 	require.Equal(t, "started it", answer)
-	waitForRequests(t, st.child, 2)
+	waitCalls(t, st.child, 2)
 
 	c2, sc2 := wsPair(t)
 	readSyncReady(t, st.mgr, "agent-backlog", "conn-2", sc2, c2)
@@ -165,7 +171,7 @@ func TestSyncBacklogCarriesRunningSubagents(t *testing.T) {
 func TestDeliverPendingSubagentResultsWakesEachParentOnce(t *testing.T) {
 	child := newChildFixture()
 	st := newSubagentStack(t, child,
-		[]testprovider.Reply{openaiAnswer("noted")}, nil)
+		[]modeldouble.Reply{openaiAnswer("noted")}, nil)
 	ctx := context.Background()
 	_, err := st.sqlDB.Exec(`INSERT INTO subagents (id, name, icon, calling_agent_description,
 		soul_personality, soul_identity, operating_instructions, tools_context)

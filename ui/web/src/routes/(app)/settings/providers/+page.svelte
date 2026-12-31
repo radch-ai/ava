@@ -11,13 +11,32 @@
 	// One form open at a time: null = list only, 'new' = blank form,
 	// otherwise the provider id being edited.
 	let editing = $state<'new' | string | null>(null)
+	// The open form is the row a create just made: its saved line shows.
+	let justSaved = $state(false)
+
+	function open(target: 'new' | string): void {
+		editing = target
+		justSaved = false
+	}
+
+	function close(): void {
+		editing = null
+		justSaved = false
+	}
 
 	// Every mutation ends with invalidateAll: the load refetches the
 	// catalog, rows re-derive from fresh data, and the selector store
-	// picks up the new list.
-	function onsaved(): void {
-		editing = null
+	// picks up the new list. A create that verified nothing becomes an
+	// edit form on the row it made, so the row must exist first.
+	async function onsaved(keepOpen = false, id?: string): Promise<void> {
 		void modelsStore.refresh()
+		if (keepOpen && editing === 'new' && id) {
+			await invalidateAll()
+			editing = id
+			justSaved = true
+			return
+		}
+		if (!keepOpen) close()
 		void invalidateAll()
 	}
 </script>
@@ -30,7 +49,7 @@
 		{#if editing !== 'new'}
 			<Button
 				onclick={() => {
-					editing = 'new'
+					open('new')
 				}}
 			>
 				Add provider
@@ -45,13 +64,13 @@
 	{/if}
 
 	{#if editing === 'new'}
-		<ProviderForm {onsaved} oncancel={() => (editing = null)} />
+		<ProviderForm {onsaved} oncancel={close} />
 	{/if}
 
 	<section class="divide-y rounded-lg border">
 		{#each data.providers as provider (provider.id)}
 			{#if editing === provider.id}
-				<ProviderForm {provider} {onsaved} oncancel={() => (editing = null)} />
+				<ProviderForm {provider} saved={justSaved} {onsaved} oncancel={close} />
 			{:else}
 				<div
 					class="hover:bg-muted/40 flex items-center justify-between gap-4 p-4 transition-colors"
@@ -94,7 +113,7 @@
 						size="sm"
 						variant="outline"
 						onclick={() => {
-							editing = provider.id
+							open(provider.id)
 						}}
 					>
 						<Pencil class="size-3.5" />

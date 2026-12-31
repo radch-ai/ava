@@ -8,7 +8,6 @@ package agent_test
 import (
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -16,13 +15,14 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cloudwego/eino/schema"
+
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/backend/sqlstore"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 // stackBackend is one booted backend: its store, its HTTP API and its
@@ -47,25 +47,6 @@ func newStackBackend(t *testing.T) *stackBackend {
 	return &stackBackend{sqlDB: sqlDB, api: api, runs: runs}
 }
 
-// registerProvider adds one fixture session through the real
-// POST /providers — the API the UI calls — and returns the selection a
-// prompt submits. The probe runs before anything is saved.
-func registerProvider(t *testing.T, b *stackBackend, sess *testprovidertest.Provider,
-	protocol apitypes.ProviderProtocol, key string) apitypes.ModelEntry {
-	t.Helper()
-	return registerProviderAt(t, b, sess.URL(), protocol, key)
-}
-
-// registerProviderAt is registerProvider over an explicit base URL —
-// the full operation URL a user may paste.
-func registerProviderAt(t *testing.T, b *stackBackend, baseURL string,
-	protocol apitypes.ProviderProtocol, key string) apitypes.ModelEntry {
-	t.Helper()
-	id := testprovidertest.SaveProvider(t, b.api, baseURL, string(protocol),
-		fmt.Sprintf("stack-%s", protocol), key)
-	return apitypes.ModelEntry{ProviderID: id, ID: "test-model"}
-}
-
 // stackManager wires one lane over the real backend: the resolver, the
 // thread seams and the journal are the run service's own methods, with
 // the lazy agent seeding every lane test uses. A caller-supplied
@@ -87,30 +68,6 @@ func stackManager(t *testing.T, b *stackBackend, opts *agent.UserAgentManagerOpt
 	}
 	opts.Journal = &lazyJournal{RunService: b.runs, sqlDB: b.sqlDB, seen: make(map[string]struct{})}
 	return agent.NewUserAgentManager(zerolog.Nop(), opts)
-}
-
-// anthropicSession starts one Messages-protocol fixture with the
-// standard test model and the given replies.
-func anthropicSession(t *testing.T, replies ...testprovider.Reply) *testprovidertest.Provider {
-	t.Helper()
-	return testprovidertest.StartSession(t, testprovider.SessionConfig{
-		Protocol: string(apitypes.ProviderProtocolAnthropic),
-		Models:   []testprovider.ModelSpec{{ID: "test-model", Context: 8192, Output: 4096}},
-		Replies:  replies,
-	})
-}
-
-// stackRequests filters one session's recording by method and path
-// suffix — the generation and listing routes a protocol owns.
-func stackRequests(t *testing.T, sess *testprovidertest.Provider, method, suffix string) []testprovider.Request {
-	t.Helper()
-	var out []testprovider.Request
-	for _, r := range sess.Requests() {
-		if r.Method == method && strings.HasSuffix(r.Path, suffix) {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 // claudeRequest is one Messages request body: the model, the hoisted
@@ -142,13 +99,24 @@ type claudeBlock struct {
 	ToolUseID string `json:"tool_use_id,omitempty"`
 }
 
-// stackClaudeRequests parses every Messages request the session
-// received, in order.
-func stackClaudeRequests(t *testing.T, sess *testprovidertest.Provider) []claudeRequest {
+// requestsTo returns the provider's generation requests whose path ends
+// with suffix, in arrival order.
+func requestsTo(p *agent.SSEProvider, suffix string) []agent.WireRequest {
+	var out []agent.WireRequest
+	for _, r := range p.Requests() {
+		if strings.HasSuffix(r.Path, suffix) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// stackClaudeRequests parses every Messages request the inline
+// provider received, in order.
+func stackClaudeRequests(t *testing.T, p *agent.SSEProvider) []claudeRequest {
 	t.Helper()
-	raw := stackRequests(t, sess, http.MethodPost, "/v1/messages")
-	out := make([]claudeRequest, 0, len(raw))
-	for _, r := range raw {
+	var out []claudeRequest
+	for _, r := range requestsTo(p, "/v1/messages") {
 		var req claudeRequest
 		require.NoError(t, json.Unmarshal([]byte(r.Body), &req))
 		out = append(out, req)
@@ -162,14 +130,19 @@ func stackClaudeRequests(t *testing.T, sess *testprovidertest.Provider) []claude
 // cross-protocol prompt is rejected before anything leaves; /new
 // starts an unbound thread the opposite protocol may bind.
 func TestStackTwoProviderAcceptance(t *testing.T) {
-	openaiSess := testprovidertest.Session(t,
-		testprovider.TextStream("resp-1", "final_answer", "openai answer"))
-	anthropicSess := anthropicSession(t,
-		testprovider.ClaudeTextStream("resp-a1", "anthropic answer"))
+	openai := stackLLM(t, modeldouble.Say("openai answer"))
+	claude := anthropicLLM(t, modeldouble.Say("anthropic answer"))
 	b := newStackBackend(t)
-	openaiEntry := registerProvider(t, b, openaiSess, apitypes.ProviderProtocolOpenAI, "sk-openai")
-	anthropicEntry := registerProvider(t, b, anthropicSess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
+	anthropicEntry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
+			if cfg.ProviderProtocol == apitypes.ProviderProtocolAnthropic {
+				return claude.Model
+			}
+			return openai.Model
+		}),
+	})
 
 	const agentID = "agent-stack-two"
 	c, sc := wsPair(t)
@@ -178,20 +151,14 @@ func TestStackTwoProviderAcceptance(t *testing.T) {
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "openai answer", p.Content)
 
-	// Only the selected session ran the generation, with its saved key
-	// and model id; the listing probes both registrations caused are
-	// the only other traffic.
-	posts := stackRequests(t, openaiSess, http.MethodPost, "/responses")
-	require.Len(t, posts, 1, "the OpenAI session must have served exactly one generation")
-	require.Equal(t, "Bearer sk-openai", posts[0].Header.Get("Authorization"))
-	var body struct {
-		Model string `json:"model"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(posts[0].Body), &body))
-	require.Equal(t, "test-model", body.Model)
-	require.Empty(t, stackRequests(t, anthropicSess, http.MethodPost, "/v1/messages"),
-		"the unselected session must not receive a generation request")
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
+	// Only the selected provider ran the generation, with its resolved
+	// key and model id.
+	calls := openai.Calls()
+	require.Len(t, calls, 1, "the OpenAI provider must have served exactly one generation")
+	require.Equal(t, "sk-openai", calls[0].Model.APIKey)
+	require.Equal(t, "test-model", calls[0].Model.Model)
+	require.Zero(t, claude.CallCount(), "the unselected provider must not receive a generation request")
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
 		"the first prompt binds its thread to the selected provider's protocol")
 
 	// A cross-protocol prompt on the bound thread: rejected with the
@@ -199,19 +166,18 @@ func TestStackTwoProviderAcceptance(t *testing.T) {
 	rowsBefore := storedRows(t, b.sqlDB, agentID)
 	cross, err := admitItem(t, mgr, agentID, "conn-1", sc, "wrong protocol", &anthropicEntry, "")
 	require.NoError(t, err)
-	wantMsg := `this thread's history is bound to openai; model "test-model" uses anthropic — use /new or /compact to switch providers`
+	wantMsg := `this thread's history is bound to openai-responses; model "test-model" uses anthropic — use /new or /compact to switch providers`
 	failure := readRunError(t, c)
 	require.Equal(t, cross, failure.RunID)
 	require.Equal(t, wantMsg, failure.Message)
-	require.Empty(t, stackRequests(t, anthropicSess, http.MethodPost, "/v1/messages"),
-		"no generation request may leave the host on a mismatch")
+	require.Zero(t, claude.CallCount(), "no generation request may reach the selected provider on a mismatch")
 	require.Equal(t, rowsBefore, storedRows(t, b.sqlDB, agentID),
 		"the rejected prompt must not change the thread's history")
-	require.Equal(t, "openai", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
+	require.Equal(t, "openai-responses", protocolOf(t, b.sqlDB, agentID, activeThreadID(t, b.sqlDB, agentID)).String,
 		"the mismatch must keep the binding")
 
 	// /new starts an unbound thread; its first prompt binds the
-	// opposite protocol and runs on the Messages route.
+	// opposite protocol and runs on the Messages protocol.
 	_, err = admitItem(t, mgr, agentID, "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
 	require.NoError(t, err)
 	readUntilCommandCompleted(t, c)
@@ -223,13 +189,11 @@ func TestStackTwoProviderAcceptance(t *testing.T) {
 	_, p = readUntilMessage(t, c)
 	require.Equal(t, "anthropic answer", p.Content)
 	require.Equal(t, "anthropic", protocolOf(t, b.sqlDB, agentID, fresh).String)
-	claudePosts := stackClaudeRequests(t, anthropicSess)
-	require.Len(t, claudePosts, 1)
-	require.Equal(t, "test-model", claudePosts[0].Model)
-	require.Equal(t, "sk-anthropic",
-		stackRequests(t, anthropicSess, http.MethodPost, "/v1/messages")[0].Header.Get("X-Api-Key"))
-	require.Len(t, stackRequests(t, openaiSess, http.MethodPost, "/responses"), 1,
-		"the switched prompt must not reach the old provider")
+	claudeCalls := claude.Calls()
+	require.Len(t, claudeCalls, 1)
+	require.Equal(t, "test-model", claudeCalls[0].Model.Model)
+	require.Equal(t, "sk-anthropic", claudeCalls[0].Model.APIKey)
+	require.Len(t, openai.Calls(), 1, "the switched prompt must not reach the old provider")
 }
 
 // /compact carries a ModelEntry like a
@@ -239,15 +203,21 @@ func TestStackTwoProviderAcceptance(t *testing.T) {
 // and its first prompt binds the new protocol with the summary and the
 // prompt as its whole history.
 func TestStackManualCompactAcrossProtocols(t *testing.T) {
-	openaiSess := testprovidertest.Session(t,
-		testprovider.TextStream("resp-1", "final_answer", "first answer"),
-		testprovider.CompletedResponse("resp-summary", "compaction summary"))
-	anthropicSess := anthropicSession(t,
-		testprovider.ClaudeTextStream("resp-a1", "after the switch"))
+	openai := stackLLM(t,
+		modeldouble.Say("first answer"),
+		modeldouble.Say("compaction summary"))
+	claude := anthropicLLM(t, modeldouble.Say("after the switch"))
 	b := newStackBackend(t)
-	openaiEntry := registerProvider(t, b, openaiSess, apitypes.ProviderProtocolOpenAI, "sk-openai")
-	anthropicEntry := registerProvider(t, b, anthropicSess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	openaiEntry := registerLLM(t, b, openai, apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
+	anthropicEntry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
+		ModelFactory: modeldouble.Route(func(cfg backend.ResolvedModel) *modeldouble.Model {
+			if cfg.ProviderProtocol == apitypes.ProviderProtocolAnthropic {
+				return claude.Model
+			}
+			return openai.Model
+		}),
+	})
 
 	const agentID = "agent-stack-compact"
 	c, sc := wsPair(t)
@@ -263,8 +233,7 @@ func TestStackManualCompactAcrossProtocols(t *testing.T) {
 	require.NoError(t, err)
 	terminal, _ := drainToTerminal(t, c, compactID)
 	require.Equal(t, apitypes.ItemFailed, terminal.Outcome)
-	require.Empty(t, stackRequests(t, anthropicSess, http.MethodPost, "/v1/messages"),
-		"a mismatched compact must send nothing")
+	require.Zero(t, claude.CallCount(), "a mismatched compact must call no model")
 	require.Equal(t, oldThread, activeThreadID(t, b.sqlDB, agentID),
 		"a rejected compact must not rotate the thread")
 	found := false
@@ -276,7 +245,7 @@ func TestStackManualCompactAcrossProtocols(t *testing.T) {
 	require.True(t, found, "the durable failure row must carry the one failure message")
 
 	// /compact with the OpenAI entry: the summary request goes to the
-	// bound protocol's session and carries no tools; the successor is
+	// bound protocol's provider and carries no tools; the successor is
 	// unbound and holds only the plain-text summary seed.
 	compactID, err = admitItem(t, mgr, agentID, "conn-1", sc, "/compact", &openaiEntry, wstypes.QueueItemKindCompact)
 	require.NoError(t, err)
@@ -286,13 +255,10 @@ func TestStackManualCompactAcrossProtocols(t *testing.T) {
 	require.NotEqual(t, oldThread, successor)
 	require.False(t, protocolOf(t, b.sqlDB, agentID, successor).Valid,
 		"a manual compaction successor must start unbound")
-	summaryRequests := stackRequests(t, openaiSess, http.MethodPost, "/responses")
-	require.Len(t, summaryRequests, 2, "the prompt and the summary, nothing else")
-	var summary struct {
-		Tools []json.RawMessage `json:"tools"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(summaryRequests[1].Body), &summary))
-	require.Empty(t, summary.Tools, "the summarization request carries no tools")
+	openaiCalls := openai.Calls()
+	require.Len(t, openaiCalls, 2, "the prompt and the summary, nothing else")
+	require.Equal(t, modeldouble.ModeGenerate, openaiCalls[1].Mode, "the summary is a non-streamed call")
+	require.Empty(t, openaiCalls[1].Tools, "the summarization request carries no tools")
 	var seeds []threadRow
 	for _, row := range storedRows(t, b.sqlDB, agentID) {
 		if row.ThreadID == successor {
@@ -303,34 +269,29 @@ func TestStackManualCompactAcrossProtocols(t *testing.T) {
 	require.True(t, seeds[0].IsSummary)
 	require.Equal(t, "compaction summary", seeds[0].Content)
 
-	// The successor's first prompt binds the new protocol; the Messages
-	// request carries the summary and the prompt, and none of the old
-	// provider's replay data.
+	// The successor's first prompt binds the new protocol; the
+	// continuation call carries the summary and the prompt, and none of
+	// the old provider's replay data.
 	_, err = admitItem(t, mgr, agentID, "conn-1", sc, "after switch", &anthropicEntry, "")
 	require.NoError(t, err)
 	_, p = readUntilMessage(t, c)
 	require.Equal(t, "after the switch", p.Content)
 	require.Equal(t, "anthropic", protocolOf(t, b.sqlDB, agentID, successor).String,
 		"the successor's first prompt binds the newly selected protocol")
-	claudePosts := stackClaudeRequests(t, anthropicSess)
-	require.Len(t, claudePosts, 1)
-	require.Len(t, claudePosts[0].Messages, 2, "the summary and the prompt are the whole history")
-	first, second := claudePosts[0].Messages[0], claudePosts[0].Messages[1]
-	require.Equal(t, "user", first.Role)
-	require.Len(t, first.Content, 1)
-	require.Equal(t, "text", first.Content[0].Type)
-	require.Equal(t, "compaction summary", first.Content[0].Text)
-	require.Equal(t, "user", second.Role)
-	require.Len(t, second.Content, 1)
-	require.Equal(t, "text", second.Content[0].Type)
-	require.Equal(t, "after switch", second.Content[0].Text)
-	for _, msg := range claudePosts[0].Messages {
-		for _, block := range msg.Content {
-			require.NotEqual(t, "tool_use", block.Type,
-				"the old provider's tool data must not cross the switch")
-			require.NotEqual(t, "tool_result", block.Type)
-			require.NotEqual(t, "thinking", block.Type,
-				"the old provider's reasoning must not cross the switch")
+	claudeCalls := claude.Calls()
+	require.Len(t, claudeCalls, 1)
+	msgs := claudeCalls[0].Input
+	require.Len(t, msgs, 2, "the summary and the prompt are the whole history")
+	for i, want := range []string{"compaction summary", "after switch"} {
+		msg := msgs[i]
+		require.Equal(t, schema.AgenticRoleTypeUser, msg.Role)
+		require.Len(t, msg.ContentBlocks, 1)
+		require.NotNil(t, msg.ContentBlocks[0].UserInputText)
+		require.Equal(t, want, msg.ContentBlocks[0].UserInputText.Text)
+		for _, block := range msg.ContentBlocks {
+			require.Nil(t, block.FunctionToolCall, "the old provider's tool data must not cross the switch")
+			require.Nil(t, block.FunctionToolResult, "the old provider's tool data must not cross the switch")
+			require.Nil(t, block.Reasoning, "the old provider's reasoning must not cross the switch")
 		}
 	}
 }
@@ -346,13 +307,11 @@ func TestStackKeylessBehavior(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
 
-	openaiSess := testprovidertest.Session(t,
-		testprovider.TextStream("resp-1", "final_answer", "keyless openai"))
-	anthropicSess := anthropicSession(t,
-		testprovider.ClaudeTextStream("resp-a1", "keyless anthropic"))
+	openaiWire := agent.SSEServer(t, agent.OpenAITextStream("resp-1", "final_answer", "keyless openai"))
+	claudeWire := agent.SSEServer(t, agent.ClaudeTextStream("resp-a1", "keyless anthropic"))
 	b := newStackBackend(t)
-	openaiEntry := registerProvider(t, b, openaiSess, apitypes.ProviderProtocolOpenAI, "")
-	anthropicEntry := registerProvider(t, b, anthropicSess, apitypes.ProviderProtocolAnthropic, "")
+	openaiEntry := registerAt(t, b, openaiWire.URL(), apitypes.ProviderProtocolOpenAIResponses, "")
+	anthropicEntry := registerAt(t, b, claudeWire.URL(), apitypes.ProviderProtocolAnthropic, "")
 	mgr := stackManager(t, b, nil)
 
 	const agentID = "agent-stack-keyless"
@@ -361,7 +320,7 @@ func TestStackKeylessBehavior(t *testing.T) {
 	require.NoError(t, err)
 	_, p := readUntilMessage(t, c)
 	require.Equal(t, "keyless openai", p.Content)
-	for _, r := range openaiSess.Requests() {
+	for _, r := range openaiWire.Requests() {
 		require.Empty(t, r.Header.Get("Authorization"),
 			"a keyless run must carry no bearer credential: "+r.Path)
 		require.Empty(t, r.Header.Get("X-Api-Key"),
@@ -376,8 +335,46 @@ func TestStackKeylessBehavior(t *testing.T) {
 	failure := readRunError(t, c)
 	require.Contains(t, failure.Message, "no Anthropic credentials found",
 		"the SDK's own credential refusal is the documented keyless-Anthropic behavior")
-	require.Empty(t, stackRequests(t, anthropicSess, http.MethodPost, "/v1/messages"),
+	require.Empty(t, claudeWire.Requests(),
 		"no request may leave the host when the SDK refuses the credential")
+}
+
+// Keyed: the saved key reaches each provider on its protocol's own
+// credential header through the production bridge — Authorization:
+// Bearer on Responses, X-Api-Key on Messages — and exactly one
+// generation request leaves per prompt.
+func TestStackKeyedWireHeaders(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+
+	openaiWire := agent.SSEServer(t, agent.OpenAITextStream("resp-k1", "final_answer", "keyed openai"))
+	claudeWire := agent.SSEServer(t, agent.ClaudeTextStream("resp-k2", "keyed anthropic"))
+	b := newStackBackend(t)
+	openaiEntry := registerAt(t, b, openaiWire.URL(), apitypes.ProviderProtocolOpenAIResponses, "sk-openai")
+	anthropicEntry := registerAt(t, b, claudeWire.URL(), apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := stackManager(t, b, nil)
+
+	const agentID = "agent-stack-keyed"
+	c, sc := wsPair(t)
+	_, err := admitItem(t, mgr, agentID, "conn-1", sc, "hello", &openaiEntry, "")
+	require.NoError(t, err)
+	_, p := readUntilMessage(t, c)
+	require.Equal(t, "keyed openai", p.Content)
+	posts := requestsTo(openaiWire, "/responses")
+	require.Len(t, posts, 1, "the OpenAI provider must have served exactly one generation request")
+	require.Equal(t, "Bearer sk-openai", posts[0].Header.Get("Authorization"))
+
+	_, err = admitItem(t, mgr, agentID, "conn-1", sc, "/new", nil, wstypes.QueueItemKindNewThread)
+	require.NoError(t, err)
+	readUntilCommandCompleted(t, c)
+	_, err = admitItem(t, mgr, agentID, "conn-1", sc, "claude hello", &anthropicEntry, "")
+	require.NoError(t, err)
+	_, p = readUntilMessage(t, c)
+	require.Equal(t, "keyed anthropic", p.Content)
+	claudePosts := requestsTo(claudeWire, "/v1/messages")
+	require.Len(t, claudePosts, 1, "the Anthropic provider must have served exactly one generation request")
+	require.Equal(t, "sk-anthropic", claudePosts[0].Header.Get("X-Api-Key"))
 }
 
 // A tool loop that began with signed thinking, redacted thinking and a
@@ -389,15 +386,15 @@ func TestStackKeylessBehavior(t *testing.T) {
 func TestClaudeRedactedThinkingRoundTrip(t *testing.T) {
 	t.Skip("Claude release gate: agenticclaude v0.1.7 drops redacted_thinking — pin the fork fix (go.mod replace, as for agenticopenai) and remove this skip")
 
-	events := []testprovider.Event{testprovider.ClaudeMessageStart("resp-r1")}
-	events = append(events, testprovider.ClaudeThinkingBlock(0, "signed thinking", "sig-1")...)
-	events = append(events, testprovider.ClaudeRedactedThinkingBlock(1, "opaque-data")...)
-	events = append(events, testprovider.ClaudeToolUseBlock(2, "call-1", "echo_tool", `{"key":"value"}`)...)
-	sess := anthropicSession(t,
-		testprovider.ClaudeStream(append(events, testprovider.ClaudeStop("tool_use")...)...),
-		testprovider.ClaudeTextStream("resp-r2", "done"))
+	frames := append([]string{agent.ClaudeMessageStartFrame("resp-r1")}, agent.ClaudeThinkingBlockFrames(0, "signed thinking", "sig-1")...)
+	frames = append(frames, agent.ClaudeRedactedThinkingFrames(1, "opaque-data")...)
+	frames = append(frames, agent.ClaudeToolUseBlockFrames(2, "call-1", "echo_tool", `{"key":"value"}`)...)
+	frames = append(frames, agent.ClaudeStopFrames("tool_use")...)
+	p := agent.SSEServer(t,
+		agent.ClaudeStream(frames...),
+		agent.ClaudeTextStream("resp-r2", "done"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	entry := registerAt(t, b, p.URL(), apitypes.ProviderProtocolAnthropic, "sk-anthropic")
 	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{
 		Tools: fixedTools(&fakeTool{name: "echo_tool", result: "ok"}),
 	})
@@ -406,12 +403,12 @@ func TestClaudeRedactedThinkingRoundTrip(t *testing.T) {
 	c, sc := wsPair(t)
 	_, err := admitItem(t, mgr, agentID, "conn-1", sc, "use the tool", &entry, "")
 	require.NoError(t, err)
-	_, p := readUntilMessage(t, c)
-	require.Equal(t, "done", p.Content)
+	_, p2 := readUntilMessage(t, c)
+	require.Equal(t, "done", p2.Content)
 
 	// The continuation request: the tool result follows the assistant
 	// message carrying both thinking blocks, in order, unchanged.
-	reqs := stackClaudeRequests(t, sess)
+	reqs := stackClaudeRequests(t, p)
 	require.Len(t, reqs, 2, "the tool call and its continuation")
 	assistant := reqs[1].Messages[len(reqs[1].Messages)-2]
 	require.Equal(t, "assistant", assistant.Role)
@@ -437,11 +434,10 @@ func TestClaudeRedactedThinkingRoundTrip(t *testing.T) {
 // failure; no row carries the secret or the answer that rode the call.
 func TestClaudeSignedThinkingSecretFailsWrite(t *testing.T) {
 	const secret = "sk_live_QX9SLYN1SZV7wxyz0"
-	sess := anthropicSession(t,
-		testprovider.ClaudeThinkingStream("resp-a1", "thinking about "+secret, "sig-1", "the answer"))
+	claude := anthropicLLM(t, modeldouble.Reasoning("thinking about "+secret, "sig-1", "the answer"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
-	mgr := stackManager(t, b, nil)
+	entry := registerLLM(t, b, claude, apitypes.ProviderProtocolAnthropic, "sk-anthropic")
+	mgr := llmManager(t, b, claude, nil)
 
 	const agentID = "agent-stack-signed-secret"
 	c, sc := wsPair(t)

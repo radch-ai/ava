@@ -28,7 +28,6 @@ import type {
 	StopExternalView
 } from './lib/control-types'
 import {
-	DUMMY_MODEL_ID,
 	INITIAL_VERSION,
 	OFFICIAL_RELEASE_URL,
 	TARGET_VERSION
@@ -38,6 +37,29 @@ import {
 // runner's private environment; it is typed into the page like any
 // operator secret and never printed, titled, or interpolated.
 const tenantKey = process.env.AVA_MEMORY_ACC_TENANT_KEY ?? ''
+
+const leakedDevEnv = Object.keys(process.env)
+	.filter((name) => name.startsWith('AVA_DEV_'))
+	.sort()
+if (leakedDevEnv.length > 0) {
+	throw new Error(
+		`dev credentials leaked to Playwright: ${leakedDevEnv.join(', ')}`
+	)
+}
+
+function requiredEnv(name: string): string {
+	const value = process.env[name]
+	if (!value) {
+		throw new Error(`${name} is missing — the runner must start the spec`)
+	}
+	return value
+}
+
+// The runner resolves one seeded provider row and model after ava starts;
+// none of the dev URLs or credentials reach the browser process.
+const providerName = requiredEnv('AVA_MEMORY_ACC_PROVIDER')
+const providerId = requiredEnv('AVA_MEMORY_ACC_PROVIDER_ID')
+const modelId = requiredEnv('AVA_MEMORY_ACC_MODEL')
 
 interface SavedConfigView {
 	mode: 'off' | 'external' | 'local'
@@ -83,12 +105,15 @@ async function selectMode(
 	await page.locator(`input[name="memory-mode"][value="${mode}"]`).check()
 }
 
-async function selectDummyModel(page: Page): Promise<void> {
+/** Selects the runner-resolved model under its seeded provider. */
+async function selectSeededModel(page: Page): Promise<void> {
 	await page.locator('#memory-model button').first().click()
-	await page.getByRole('option', { name: DUMMY_MODEL_ID, exact: true }).click()
-	await expect(page.locator('#memory-model button')).toContainText(
-		DUMMY_MODEL_ID
-	)
+	const group = page.getByRole('group', {
+		name: providerName,
+		exact: true
+	})
+	await group.getByRole('option', { name: modelId, exact: true }).click()
+	await expect(page.locator('#memory-model button')).toContainText(modelId)
 }
 
 async function clickAndAwait(
@@ -178,7 +203,7 @@ test('A2: a draft Local Test without install permission fails honestly', async (
 	)
 	await expect(page.locator('input[type="checkbox"]')).not.toBeChecked()
 
-	await selectDummyModel(page)
+	await selectSeededModel(page)
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
 	await expect(failureText(page)).toContainText('hindsight is not installed at')
 
@@ -201,7 +226,7 @@ test('A3: enabling Install if missing installs the real pinned release and reach
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectDummyModel(page)
+	await selectSeededModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	const response = await clickAndAwait(
@@ -226,9 +251,6 @@ test('A3: enabling Install if missing installs the real pinned release and reach
 	expect(snapshot.versions).toEqual([INITIAL_VERSION])
 	expect(snapshot.entrypoint).not.toBeNull()
 	expect(snapshot.markerPresent).toBe(false)
-
-	const log = await control<{ violations: string[] }>('providerLog')
-	expect(log.violations).toEqual([])
 })
 
 test('A4: the draft Test leaves saved mode Off and stops the draft-only child', async ({
@@ -237,7 +259,7 @@ test('A4: the draft Test leaves saved mode Off and stops the draft-only child', 
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectDummyModel(page)
+	await selectSeededModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
@@ -259,7 +281,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 	test.setTimeout(INSTALL_TIMEOUT)
 	await openMemoryPage(page)
 	await selectMode(page, 'local')
-	await selectDummyModel(page)
+	await selectSeededModel(page)
 	await page.locator('input[type="checkbox"]').check()
 
 	const response = await clickAndAwait(page, 'Save', SAVE_URL)
@@ -273,7 +295,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 	expect(config.runtimePath).toBe((await installation()).installRoot)
 	expect(config.installIfMissing).toBe(true)
 	expect(config.avaProvisioned).toBe(true)
-	expect(config.model?.id).toBe(DUMMY_MODEL_ID)
+	expect(config.model).toEqual({ id: modelId, providerId })
 
 	const kids = await children()
 	expect(kids.count).toBeGreaterThan(0)
@@ -282,6 +304,7 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 		expect(child.llmBaseUrlOk).toBe(true)
 		expect(child.llmModelOk).toBe(true)
 		expect(child.llmKeyOk).toBe(true)
+		expect(child.llmProviderOk).toBe(true)
 		expect(child.dbUrlOk).toBe(true)
 		expect(child.secretsAbsent).toBe(true)
 	}
@@ -337,9 +360,7 @@ test('B3: restarting ava reuses the existing installation without reinstalling',
 	await expect(
 		page.locator('input[name="memory-mode"][value="local"]')
 	).toBeChecked()
-	await expect(page.locator('#memory-model button')).toContainText(
-		DUMMY_MODEL_ID
-	)
+	await expect(page.locator('#memory-model button')).toContainText(modelId)
 	await expect(
 		page.getByRole('button', { name: 'Check for updates' })
 	).toBeVisible()
@@ -486,7 +507,9 @@ test('C3: Update installs the genuine 1.3.0 environment and prunes the old one',
 	expect(updated.lockHolders).toBe(1)
 	expect(runtimePids(updated)).not.toEqual(old)
 	expect(
-		updated.entries.every((entry) => entry.llmKeyOk && entry.secretsAbsent)
+		updated.entries.every(
+			(entry) => entry.llmKeyOk && entry.llmProviderOk && entry.secretsAbsent
+		)
 	).toBe(true)
 })
 
@@ -797,7 +820,7 @@ test('D6: removing the stored external key takes effect immediately', async ({
 	await audit('stored')
 })
 
-test('D7: unreachable target fails Save; Save Off needs no connection; no workload ran', async ({
+test('D7: unreachable target fails Save; Save Off needs no connection', async ({
 	page
 }) => {
 	await openMemoryPage(page)
@@ -818,9 +841,4 @@ test('D7: unreachable target fails Save; Save Off needs no connection; no worklo
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('off')
 	expect(config.apiKeySet).toBe(false)
-
-	const log = await control<{ violations: string[]; requests: unknown[] }>(
-		'providerLog'
-	)
-	expect(log.violations).toEqual([])
 })

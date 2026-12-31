@@ -148,6 +148,7 @@ export interface AvaChildObservation {
 	exeVersionDir: string | null
 	llmBaseUrlOk: boolean
 	llmModelOk: boolean
+	llmProviderOk: boolean
 	llmKeyOk: boolean
 	dbUrlOk: boolean
 	/** ava's own secrets (UI token, master key, DB path) not inherited. */
@@ -159,6 +160,7 @@ export interface AvaChildExpectations {
 	stateDir: string
 	llmBaseUrl: string
 	llmModel: string
+	llmProvider: string
 	llmApiKey: string
 }
 
@@ -197,6 +199,8 @@ export async function observeAvaChildren(
 			llmBaseUrlOk:
 				proc.environ.HINDSIGHT_API_LLM_BASE_URL === expect.llmBaseUrl,
 			llmModelOk: proc.environ.HINDSIGHT_API_LLM_MODEL === expect.llmModel,
+			llmProviderOk:
+				proc.environ.HINDSIGHT_API_LLM_PROVIDER === expect.llmProvider,
 			llmKeyOk: proc.environ.HINDSIGHT_API_LLM_API_KEY === expect.llmApiKey,
 			dbUrlOk: proc.environ.HINDSIGHT_API_DATABASE_URL === 'pg0://ava',
 			secretsAbsent: !(

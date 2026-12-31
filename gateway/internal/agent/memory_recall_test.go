@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/schema"
 	"github.com/stretchr/testify/require"
 
 	"github.com/radch-ai/ava/backend"
 	"github.com/radch-ai/ava/backend/apitypes"
 	"github.com/radch-ai/ava/gateway/internal/agent"
+	"github.com/radch-ai/ava/gateway/internal/modeldouble"
 	"github.com/radch-ai/ava/gateway/wstypes"
-	"github.com/radch-ai/ava/utils/testprovider"
-	"github.com/radch-ai/ava/utils/testprovider/testprovidertest"
 )
 
 type fakeMemory struct {
@@ -71,25 +71,25 @@ func (f *fakeMemory) EnqueueRetention(_ context.Context, _ string, trigger, item
 }
 
 // memoryLane boots one real stack — store, API, run service — with one
-// registered OpenAI-protocol fixture session and a lane wired to mem.
-// replies serve the session's model calls in order; with none, a
-// default text answer is scripted.
+// registered OpenAI-protocol double and a lane wired to mem. replies
+// serve the model calls in order; with none, a default text answer is
+// scripted.
 func memoryLane(t *testing.T, mem agent.MemorySeam, opts *agent.UserAgentManagerOptions,
-	replies ...testprovider.Reply,
-) (*agent.UserAgentManager, *mockLLM, apitypes.ModelEntry, *stackBackend) {
+	replies ...modeldouble.Reply,
+) (*agent.UserAgentManager, *double, apitypes.ModelEntry, *stackBackend) {
 	t.Helper()
 	if len(replies) == 0 {
-		replies = []testprovider.Reply{testprovider.TextStream("resp-mem", "final_answer", "hi")}
+		replies = []modeldouble.Reply{modeldouble.Say("hi")}
 	}
-	sess := testprovidertest.Session(t, replies...)
+	llm := stackLLM(t, replies...)
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	if opts == nil {
 		opts = &agent.UserAgentManagerOptions{}
 	}
 	opts.Memory = mem
-	mgr := stackManager(t, b, opts)
-	return mgr, stackSessionMock(t, sess), entry, b
+	mgr := llmManager(t, b, llm, opts)
+	return mgr, llm, entry, b
 }
 
 func runOneMemoryTurn(t *testing.T, mgr *agent.UserAgentManager, entry *apitypes.ModelEntry) string {
@@ -102,37 +102,27 @@ func runOneMemoryTurn(t *testing.T, mgr *agent.UserAgentManager, entry *apitypes
 	return id
 }
 
-// wireItemText is one replayed input item's visible text: message
-// content only — tool calls and outcomes carry their fields elsewhere.
-func wireItemText(t *testing.T, item responsesInput) string {
-	t.Helper()
-	if len(item.Content) == 0 {
-		return ""
-	}
-	return contentText(t, item.Content)
-}
-
-// memoryWireContents lists the visible message text of one request in order.
-func memoryWireContents(t *testing.T, req responsesRequest) []string {
-	t.Helper()
-	out := make([]string, 0, len(req.Input))
-	for _, item := range req.Input {
-		if len(item.Content) == 0 {
-			continue
+// memoryWireContents lists the visible message text of one call's input
+// in order.
+func memoryWireContents(call modeldouble.Call) []string {
+	out := make([]string, 0, len(call.Input))
+	for _, msg := range call.Input {
+		if text := messageText(msg); text != "" {
+			out = append(out, text)
 		}
-		out = append(out, contentText(t, item.Content))
 	}
 	return out
 }
 
 // memoryMidLoopManager wires the mid-loop lane over one real backend:
-// the registered provider's window, the real thread seams and journal,
-// one fake tool, and the caller's memory seam.
-func memoryMidLoopManager(t *testing.T, svc *backend.RunService, echo *fakeTool, mem agent.MemorySeam) *agent.UserAgentManager {
+// d serving the model calls, the real thread seams and journal, one
+// fake tool, and the caller's memory seam.
+func memoryMidLoopManager(t *testing.T, svc *backend.RunService, d *double, echo *fakeTool, mem agent.MemorySeam) *agent.UserAgentManager {
 	t.Helper()
 	hook := &journalHook{}
 	hook.LifecycleJournal = svc
 	return hookedManager(t, &agent.UserAgentManagerOptions{
+		ModelFactory:   d.Factory(),
 		ResolveModel:   svc.ResolveModel,
 		ActiveThreadID: svc.ActiveThreadID,
 		GetAgentThread: svc.GetAgentThread,
@@ -187,9 +177,9 @@ func TestMemoryBlockSitsImmediatelyBeforeThePrompt(t *testing.T) {
 	mgr, llm, entry, _ := memoryLane(t, mem, nil)
 	_ = runOneMemoryTurn(t, mgr, &entry)
 
-	reqs := llm.recorded()
-	require.Len(t, reqs, 1)
-	contents := memoryWireContents(t, reqs[0])
+	calls := llm.Calls()
+	require.Len(t, calls, 1)
+	contents := memoryWireContents(calls[0])
 	require.GreaterOrEqual(t, len(contents), 2)
 	require.Equal(t, block, contents[len(contents)-2], "memory block must sit immediately before the prompt")
 	require.Equal(t, "what do I prefer?", contents[len(contents)-1])
@@ -203,9 +193,9 @@ func TestMemoryOffInjectsNothing(t *testing.T) {
 	mgr, llm, entry, _ := memoryLane(t, nil, nil)
 	_ = runOneMemoryTurn(t, mgr, &entry)
 
-	reqs := llm.recorded()
-	require.Len(t, reqs, 1)
-	contents := memoryWireContents(t, reqs[0])
+	calls := llm.Calls()
+	require.Len(t, calls, 1)
+	contents := memoryWireContents(calls[0])
 	require.NotEmpty(t, contents)
 	require.NotContains(t, contents[len(contents)-1], "<ava_memories>")
 	for _, content := range contents {
@@ -218,7 +208,7 @@ func TestMemoryEmptyBlockInjectsNothing(t *testing.T) {
 	mgr, llm, entry, _ := memoryLane(t, mem, nil)
 	_ = runOneMemoryTurn(t, mgr, &entry)
 
-	for _, content := range memoryWireContents(t, llm.recorded()[0]) {
+	for _, content := range memoryWireContents(llm.Calls()[0]) {
 		require.NotContains(t, content, "<ava_memories>")
 	}
 }
@@ -246,9 +236,9 @@ func TestMemoryRecallAfterQueueWindowExpires(t *testing.T) {
 	recalls := mem.recalls
 	mem.mu.Unlock()
 	require.Equal(t, 1, recalls, "one automatic recall runs even after the window expired")
-	reqs := llm.recorded()
-	require.Len(t, reqs, 1)
-	contents := memoryWireContents(t, reqs[0])
+	calls := llm.Calls()
+	require.Len(t, calls, 1)
+	contents := memoryWireContents(calls[0])
 	require.Contains(t, contents, block)
 	require.Equal(t, "what do I prefer?", contents[len(contents)-1])
 }
@@ -281,16 +271,16 @@ func TestMemoryBlockIsProjectedNotInjected(t *testing.T) {
 	echo := &fakeTool{name: "echo_tool", result: "tool result"}
 	mgr, llm, entry, _ := memoryLane(t, mem,
 		&agent.UserAgentManagerOptions{Tools: fixedTools(echo)},
-		testprovider.ToolStream("resp-1", "fc-1", "call-1", "echo_tool", `{"query":"preferences"}`),
-		testprovider.TextStream("resp-2", "final_answer", "hi"))
+		modeldouble.ToolCall("call-1", "echo_tool", `{"query":"preferences"}`),
+		modeldouble.Say("hi"))
 	_ = runOneMemoryTurn(t, mgr, &entry)
 
-	reqs := llm.recorded()
-	require.Len(t, reqs, 2, "one tool round plus the answer")
-	for i, req := range reqs {
+	calls := llm.Calls()
+	require.Len(t, calls, 2, "one tool round plus the answer")
+	for i, call := range calls {
 		blockAt, promptAt := -1, -1
-		for j, m := range req.Input {
-			text := wireItemText(t, m)
+		for j, m := range call.Input {
+			text := messageText(m)
 			if text == block {
 				require.Equal(t, -1, blockAt, "request %d carries more than one block", i)
 				blockAt = j
@@ -304,11 +294,11 @@ func TestMemoryBlockIsProjectedNotInjected(t *testing.T) {
 			"request %d: the block sits immediately before the prompt", i)
 		if i == 1 {
 			callAt, resultAt := -1, -1
-			for j, m := range req.Input {
-				switch m.Type {
-				case "function_call":
+			for j, m := range call.Input {
+				switch {
+				case inputToolCall(m) != nil:
 					callAt = j
-				case "function_call_output":
+				case inputToolResult(m) != nil:
 					resultAt = j
 				}
 			}
@@ -333,17 +323,16 @@ func TestMidLoopCompactionNeverSeesMemory(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlmemory")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1000), // 50%: no trigger
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700), // 85%: rolling rotation
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedSummaryOnlyThread(t, sqlDB, "agent-mlmemory", "prior summary")
 	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: block}}
-	mgr := memoryMidLoopManager(t, svc, echo, mem)
+	mgr := memoryMidLoopManager(t, svc, llm, echo, mem)
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlmemory", "conn-1", sc, "continue", &entry, "")
@@ -354,17 +343,17 @@ func TestMidLoopCompactionNeverSeesMemory(t *testing.T) {
 
 	// The summarizer's own request never carries recalled text; the
 	// model requests carry tools, the summarizer carries none.
-	bodies := llm.received()
-	reqs := llm.recorded()
-	require.Len(t, reqs, 4, "two tool rounds, one summarizer, and the final answer")
-	var modelReqs []responsesRequest
-	for i, req := range reqs {
-		if len(req.Tools) == 0 {
+	bodies := llm.inputs()
+	calls := llm.Calls()
+	require.Len(t, calls, 4, "two tool rounds, one summarizer, and the final answer")
+	var modelReqs []modeldouble.Call
+	for i, call := range calls {
+		if len(call.Tools) == 0 {
 			require.NotContains(t, bodies[i], "recalled record",
 				"the rolling summary request must never see the memory block")
 			continue
 		}
-		modelReqs = append(modelReqs, req)
+		modelReqs = append(modelReqs, call)
 	}
 	// Neither does any durable row.
 	var n int
@@ -381,9 +370,9 @@ func TestMidLoopCompactionNeverSeesMemory(t *testing.T) {
 	require.Len(t, modelReqs, 3, "two tool rounds plus the final answer")
 	last := modelReqs[2].Input
 	require.GreaterOrEqual(t, len(last), 2)
-	require.Equal(t, "user", last[1].Role, "the rolling checkpoint rides as a user-side frame")
-	require.Equal(t, "rolling summary", contentText(t, last[1].Content))
-	require.Equal(t, block, contentText(t, last[0].Content), "the block precedes the continuation frame")
+	require.Equal(t, schema.AgenticRoleTypeUser, last[1].Role, "the rolling checkpoint rides as a user-side frame")
+	require.Equal(t, "rolling summary", messageText(last[1]))
+	require.Equal(t, block, messageText(last[0]), "the block precedes the continuation frame")
 	mem.mu.Lock()
 	recalls := mem.recalls
 	mem.mu.Unlock()
@@ -399,18 +388,17 @@ func TestMidLoopOrdinaryCompactionNeverSeesMemory(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mlordmemory")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1", "call-2"}, 1560), // 78% + delta crosses
 		mlSummary("mid summary"),
 		mlFinal("the answer", 0))
-	llm := stackSessionMock(t, sess)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	sqlDB, svc := b.sqlDB, b.runs
 	seedConversation(t, sqlDB, "agent-mlordmemory", []seedRun{
 		{runID: "t1", callID: "call-1", rowID: "row-old", name: "fetch", result: "small"},
 	})
 	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: block}}
-	mgr := memoryMidLoopManager(t, svc, echo, mem)
+	mgr := memoryMidLoopManager(t, svc, llm, echo, mem)
 
 	c, sc := wsPair(t)
 	prompt, err := admitItem(t, mgr, "agent-mlordmemory", "conn-1", sc, "continue", &entry, "")
@@ -420,16 +408,16 @@ func TestMidLoopOrdinaryCompactionNeverSeesMemory(t *testing.T) {
 	require.Contains(t, kinds, apitypes.LifecycleConversationRefresh)
 
 	// The summarizer's own request never carries recalled text.
-	bodies := llm.received()
-	reqs := llm.recorded()
-	var modelReqs []responsesRequest
-	for i, req := range reqs {
-		if len(req.Tools) == 0 {
+	bodies := llm.inputs()
+	calls := llm.Calls()
+	var modelReqs []modeldouble.Call
+	for i, call := range calls {
+		if len(call.Tools) == 0 {
 			require.NotContains(t, bodies[i], "recalled record",
 				"the ordinary summary request must never see the memory block")
 			continue
 		}
-		modelReqs = append(modelReqs, req)
+		modelReqs = append(modelReqs, call)
 	}
 	// Neither does any durable row.
 	var n int
@@ -440,10 +428,10 @@ func TestMidLoopOrdinaryCompactionNeverSeesMemory(t *testing.T) {
 	// Every outgoing model request carries the block immediately before
 	// the prompt; the ordinary rotation does not recall again.
 	require.Len(t, modelReqs, 2, "one tool round plus the final answer")
-	for i, req := range modelReqs {
+	for i, call := range modelReqs {
 		blockAt, promptAt := -1, -1
-		for j, m := range req.Input {
-			text := wireItemText(t, m)
+		for j, m := range call.Input {
+			text := messageText(m)
 			if text == block {
 				blockAt = j
 			}
@@ -465,21 +453,21 @@ func TestMidLoopOrdinaryCompactionNeverSeesMemory(t *testing.T) {
 // retention, no memory tools.
 func TestCompactCommandNeverTouchesMemory(t *testing.T) {
 	b := contextStack(t, "agent-compactmemory")
-	sess := windowedSession(t, 128<<10,
-		testprovider.TextStream("resp-compact-run", "final_answer", "first answer"),
-		testprovider.CompletedResponse("resp-compact-summary", "summary"))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	llm := windowedLLM(t, 128<<10,
+		modeldouble.Say("first answer"),
+		modeldouble.Say("summary"))
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	svc := b.runs
 	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: "<ava_memories>\n[]\n</ava_memories>"}}
 	hook := &journalHook{}
 	hook.LifecycleJournal = svc
-	mgr := hookedManager(t, &agent.UserAgentManagerOptions{
+	mgr := hookedManager(t, withLLM(&agent.UserAgentManagerOptions{
 		ResolveModel:   svc.ResolveModel,
 		GetAgentThread: svc.GetAgentThread,
 		ActiveThreadID: svc.ActiveThreadID,
 		Tools:          svc.AgentTools,
 		Memory:         mem,
-	}, hook)
+	}, llm), hook)
 
 	c, sc := wsPair(t)
 	first, err := admitItem(t, mgr, "agent-compactmemory", "conn-1", sc, "run one", &entry, "")
@@ -549,7 +537,7 @@ func TestMemoryEnabledStillAdvertisesWhenRecallFails(t *testing.T) {
 	for _, flag := range flags {
 		require.True(t, flag, "an enabled assembly advertises memory tools regardless of recall")
 	}
-	for _, content := range memoryWireContents(t, llm.recorded()[0]) {
+	for _, content := range memoryWireContents(llm.Calls()[0]) {
 		require.NotContains(t, content, "<ava_memories>", "a failed recall adds no block")
 	}
 	mem.mu.Lock()
@@ -563,16 +551,15 @@ func TestMemoryEnabledStillAdvertisesWhenRecallFails(t *testing.T) {
 func TestSmallWindowOmitsMemoryFromTheWire(t *testing.T) {
 	block := "<ava_memories>\nLong-term memories recalled for this request.\n[user] prefers concise answers\n</ava_memories>"
 	mem := &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: block}}
-	sess := windowedSession(t, 5, testprovider.TextStream("resp-mem", "final_answer", "hi"))
+	llm := windowedLLM(t, 5, modeldouble.Say("hi"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
-	llm := stackSessionMock(t, sess)
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Memory: mem})
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
+	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{Memory: mem})
 	_ = runOneMemoryTurn(t, mgr, &entry)
 
-	reqs := llm.recorded()
-	require.Len(t, reqs, 1)
-	for _, content := range memoryWireContents(t, reqs[0]) {
+	calls := llm.Calls()
+	require.Len(t, calls, 1)
+	for _, content := range memoryWireContents(calls[0]) {
 		require.NotContains(t, content, "<ava_memories>", "a block that cannot fit must be omitted")
 	}
 	mem.mu.Lock()
@@ -586,7 +573,7 @@ func TestSmallWindowOmitsMemoryFromTheWire(t *testing.T) {
 func TestQueueWriteFailureLeavesReplySaved(t *testing.T) {
 	mem := &queueFailingMemory{fakeMemory: &fakeMemory{ready: true}}
 	mgr, _, entry, b := memoryLane(t, mem, nil,
-		testprovider.TextStream("resp-mem", "final_answer", "the saved answer"))
+		modeldouble.Say("the saved answer"))
 	c, sc := wsPair(t)
 	id, err := admitItem(t, mgr, "agent-memory", "conn-1", sc, "prompt", &entry, "")
 	require.NoError(t, err)
@@ -622,15 +609,15 @@ func TestMemoryRetentionFollowsMidRunCompaction(t *testing.T) {
 	big := strings.Repeat("measurement observation record ", 40)
 	echo := &fakeTool{name: "echo_tool", result: big}
 	b := contextStack(t, "agent-mldoc")
-	sess := windowedSession(t, 2000,
+	llm := windowedLLM(t, 2000,
 		mlToolTurn("echo_tool", []string{"call-1"}, 1000),
 		mlToolTurn("echo_tool", []string{"call-2"}, 1700),
 		mlSummary("rolling summary"),
 		mlFinal("the answer", 0))
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	seedSummaryOnlyThread(t, b.sqlDB, "agent-mldoc", "prior summary")
 	mem := &fakeMemory{ready: true}
-	mgr := memoryMidLoopManager(t, b.runs, echo, mem)
+	mgr := memoryMidLoopManager(t, b.runs, llm, echo, mem)
 	source := activeThreadID(t, b.sqlDB, "agent-mldoc")
 
 	c, sc := wsPair(t)
@@ -653,8 +640,8 @@ func TestMemoryRetentionFollowsMidRunCompaction(t *testing.T) {
 func TestMemoryRetentionFollowsNewThread(t *testing.T) {
 	mem := &fakeMemory{ready: true}
 	mgr, _, entry, _ := memoryLane(t, mem, nil,
-		testprovider.TextStream("resp-mem", "final_answer", "one"),
-		testprovider.TextStream("resp-mem", "final_answer", "two"))
+		modeldouble.Say("one"),
+		modeldouble.Say("two"))
 	c, sc := wsPair(t)
 	first, err := admitItem(t, mgr, "agent-memnew", "conn-1", sc, "one", &entry, "")
 	require.NoError(t, err)
@@ -678,16 +665,16 @@ func TestMemoryRetentionFollowsNewThread(t *testing.T) {
 }
 
 func TestMemoryStoppedTurnRetainsNothing(t *testing.T) {
-	sess := testprovidertest.Session(t,
-		testprovider.Gate("first"),
-		testprovider.TextStream("resp-2", "final_answer", "after interrupt"))
+	llm := stackLLM(t,
+		modeldouble.Held("first"),
+		modeldouble.Say("after interrupt"))
 	b := newStackBackend(t)
-	entry := registerProvider(t, b, sess, apitypes.ProviderProtocolOpenAI, "sk-test")
+	entry := registerLLM(t, b, llm, apitypes.ProviderProtocolOpenAIResponses, "sk-test")
 	mem := &fakeMemory{ready: true}
-	mgr := stackManager(t, b, &agent.UserAgentManagerOptions{Memory: mem})
+	mgr := llmManager(t, b, llm, &agent.UserAgentManagerOptions{Memory: mem})
 	c, sc := wsPair(t)
 	submitStackEntry(t, mgr, "agent-memstop", "conn-1", sc, "hi", &entry)
-	waitForStackPosts(t, sess, 1)
+	waitCalls(t, llm, 1)
 	mgr.Interrupt("agent-memstop")
 	_, stopped := readUntilSettled(t, c)
 	require.Equal(t, apitypes.ItemStopped, stopped.Event.Outcome)
@@ -733,7 +720,7 @@ func (f *pointOfUseMemory) EnqueueRetention(ctx context.Context, agentID, trigge
 func TestMidRunSwitchUsesPointOfUseState(t *testing.T) {
 	mem := &pointOfUseMemory{fakeMemory: &fakeMemory{ready: true, block: apitypes.MemoryBlock{Text: "<ava_memories>\n[user] fact\n</ava_memories>"}}}
 	mgr, _, entry, _ := memoryLane(t, mem, nil,
-		testprovider.TextStream("resp-mem", "final_answer", "unchanged answer"))
+		modeldouble.Say("unchanged answer"))
 	c, sc := wsPair(t)
 	id, err := admitItem(t, mgr, "agent-memory", "conn-1", sc, "prompt", &entry, "")
 	require.NoError(t, err)
@@ -778,12 +765,12 @@ func TestHostItemRunSkipsMemory(t *testing.T) {
 		block: apitypes.MemoryBlock{Text: "<ava_memories>\n[user] remembered-fact\n</ava_memories>"},
 	}
 	st := wireSubagentStackConfigured(t, child, everyAgent,
-		openaiSession(t,
-			openaiTool("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
-			openaiAnswer("started it"),
-			openaiAnswer("noted"),
+		stackLLM(t,
+			modeldouble.ToolCall("call-1", "task", `{"subagent":"Researcher","request":"compare providers"}`),
+			modeldouble.Say("started it"),
+			modeldouble.Say("noted"),
 		),
-		openaiSession(t, parked()),
+		stackLLM(t, modeldouble.Held("never")),
 		func(opts *agent.UserAgentManagerOptions) {
 			opts.Memory = mem
 			opts.Tools = rec.resolve
@@ -803,7 +790,7 @@ func TestHostItemRunSkipsMemory(t *testing.T) {
 	require.Len(t, enqueues, 1)
 	flagsBefore := len(rec.decisions())
 
-	st.child.Load(openaiAnswer("Provider A wins"))
+	st.child.Load(modeldouble.Say("Provider A wins"))
 	st.child.OpenGate("never")
 	require.Eventually(t, func() bool {
 		return scalarQuiet(st.sqlDB,
@@ -821,7 +808,7 @@ func TestHostItemRunSkipsMemory(t *testing.T) {
 	for _, flag := range flags[flagsBefore:] {
 		require.False(t, flag, "host run must not advertise memory tools")
 	}
-	requests := st.parent.received()
+	requests := st.parent.inputs()
 	require.NotEmpty(t, requests)
 	require.NotContains(t, requests[len(requests)-1], "remembered-fact",
 		"host run must not project a recalled block")
