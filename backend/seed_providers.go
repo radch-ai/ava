@@ -10,38 +10,65 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	"github.com/rs/zerolog"
 
 	"github.com/radch-ai/ava/backend/apitypes"
-	"github.com/radch-ai/ava/utils"
 )
 
 // keylessAPIKey is the AVA_DEV_*_API_KEY value for a provider with no key.
 const keylessAPIKey = "xxx"
 
-// SeedDevProviders seeds the AVA_DEV_* providers through api in process. All
-// four variables are required, and base URLs are never defaulted; an API key
-// of xxx is converted to an empty key at the read. A row with the seed's
-// name is patched, otherwise one is created; both go through the provider
-// API's own probe and key storage, and a patch always sends apiKey so an
+// SeedDevProviders seeds the AVA_DEV_* providers through api in process. It
+// requires all four variables before calling api; a key of xxx means no key.
+// A row with the seed's name is patched, otherwise created. Both use the
+// provider API's own probe and key storage; a patch always sends apiKey so an
 // empty key removes a stored key. The live model listing must be non-empty,
 // and any non-2xx answer is an error naming the provider.
 func SeedDevProviders(ctx context.Context, api http.Handler, logger zerolog.Logger) error {
+	providers := [...]struct {
+		name, urlVar, keyVar string
+		protocol             apitypes.ProviderProtocol
+		baseURL, key         string
+	}{
+		{
+			name:     "Dev (OpenAI)",
+			urlVar:   "AVA_DEV_OPENAI_BASE_URL",
+			keyVar:   "AVA_DEV_OPENAI_API_KEY",
+			protocol: apitypes.ProviderProtocolOpenAIResponses,
+		},
+		{
+			name:     "Dev (Anthropic)",
+			urlVar:   "AVA_DEV_ANTHROPIC_BASE_URL",
+			keyVar:   "AVA_DEV_ANTHROPIC_API_KEY",
+			protocol: apitypes.ProviderProtocolAnthropic,
+		},
+	}
+	var missing []string
+	for i := range providers {
+		p := &providers[i]
+		p.baseURL = os.Getenv(p.urlVar)
+		p.key = os.Getenv(p.keyVar)
+		if p.baseURL == "" {
+			missing = append(missing, p.urlVar)
+		}
+		if p.key == "" {
+			missing = append(missing, p.keyVar)
+		}
+	}
+	if len(missing) != 0 {
+		return fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", "))
+	}
+
 	var listed apitypes.GetProvidersResponse
 	if err := seedCall(ctx, api, http.MethodGet, "/providers", nil, &listed); err != nil {
 		return fmt.Errorf("list providers: %w", err)
 	}
-	for _, p := range []struct {
-		name, urlVar, keyVar string
-		protocol             apitypes.ProviderProtocol
-	}{
-		{"Dev (OpenAI)", "AVA_DEV_OPENAI_BASE_URL", "AVA_DEV_OPENAI_API_KEY", apitypes.ProviderProtocolOpenAIResponses},
-		{"Dev (Anthropic)", "AVA_DEV_ANTHROPIC_BASE_URL", "AVA_DEV_ANTHROPIC_API_KEY", apitypes.ProviderProtocolAnthropic},
-	} {
-		baseURL := utils.GetEnvRequired(p.urlVar, logger)
-		key := utils.GetEnvRequired(p.keyVar, logger)
+	for i := range providers {
+		p := &providers[i]
+		baseURL, key := p.baseURL, p.key
 		if key == keylessAPIKey {
 			key = ""
 		}

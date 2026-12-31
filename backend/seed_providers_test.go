@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -143,6 +144,59 @@ func setSeedKeys(t *testing.T, openaiKey, anthropicKey string) {
 	t.Helper()
 	t.Setenv("AVA_DEV_OPENAI_API_KEY", openaiKey)
 	t.Setenv("AVA_DEV_ANTHROPIC_API_KEY", anthropicKey)
+}
+
+func TestSeedProvidersMissingEnv(t *testing.T) {
+	const (
+		openaiURL    = "AVA_DEV_OPENAI_BASE_URL"
+		openaiKey    = "AVA_DEV_OPENAI_API_KEY"
+		anthropicURL = "AVA_DEV_ANTHROPIC_BASE_URL"
+		anthropicKey = "AVA_DEV_ANTHROPIC_API_KEY"
+	)
+	for _, tt := range []struct {
+		name    string
+		missing []string
+		unset   bool
+	}{
+		{"openai URL", []string{openaiURL}, false},
+		{"openai key", []string{openaiKey}, false},
+		{"anthropic URL", []string{anthropicURL}, false},
+		{"anthropic key", []string{anthropicKey}, false},
+		{"both URLs unset", []string{openaiURL, anthropicURL}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(openaiURL, "http://openai.invalid")
+			t.Setenv(openaiKey, "openai-test-key")
+			t.Setenv(anthropicURL, "http://anthropic.invalid")
+			t.Setenv(anthropicKey, "anthropic-test-key")
+			for _, name := range tt.missing {
+				t.Setenv(name, "")
+				if tt.unset {
+					if err := os.Unsetenv(name); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			api := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				t.Fatalf("incomplete dev configuration called %s %s", r.Method, r.URL.Path)
+			})
+			err := SeedDevProviders(context.Background(), api, zerolog.Nop())
+			if err == nil {
+				t.Fatal("incomplete dev configuration did not return an error")
+			}
+			for _, name := range tt.missing {
+				if !strings.Contains(err.Error(), name) {
+					t.Errorf("error %q does not name %s", err, name)
+				}
+			}
+			for _, key := range []string{"openai-test-key", "anthropic-test-key"} {
+				if strings.Contains(err.Error(), key) {
+					t.Error("configuration error contains an API key")
+				}
+			}
+		})
+	}
 }
 
 func TestSeedProvidersKeyedAndKeyless(t *testing.T) {
