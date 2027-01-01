@@ -79,7 +79,7 @@ func TestPutEnabledSaveVaultFailureIsASafe500(t *testing.T) {
 	defer first.Close()
 	ctx := context.Background()
 
-	rec := serve(Put(m), http.MethodPut, `{"mode":"external","baseUrl":"`+first.URL+`","apiKey":"old-secret"}`)
+	rec := serve(Put(m), http.MethodPut, `{"mode":"external","external":{"baseUrl":"`+first.URL+`","apiKey":"old-secret"}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("first save status = %d, want 200: %s", rec.Code, rec.Body)
 	}
@@ -97,7 +97,7 @@ BEGIN SELECT RAISE(ABORT, 'injected vault write failure'); END`); err != nil {
 
 	rec = httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPut, "/memory", strings.NewReader(
-		`{"mode":"external","baseUrl":"`+second.URL+`","apiKey":"new-secret"}`))
+		`{"mode":"external","external":{"baseUrl":"`+second.URL+`","apiKey":"new-secret"}}`))
 	err := Put(m)(rec, req)
 
 	if rec.Code != http.StatusInternalServerError {
@@ -117,7 +117,7 @@ BEGIN SELECT RAISE(ABORT, 'injected vault write failure'); END`); err != nil {
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	if snap.Config.Mode != apitypes.MemoryModeExternal || snap.Config.BaseURL != first.URL || !snap.Config.APIKeySet {
+	if snap.Config.Mode != apitypes.MemoryModeExternal || snap.Config.External.BaseURL != first.URL || !snap.Config.External.APIKeySet {
 		t.Errorf("saved configuration = %+v, want the previous setup", snap.Config)
 	}
 	stored, _, err := store.Get(ctx, vault.NameRuntime, memory.APIKeyEntry)
@@ -136,7 +136,7 @@ func TestDeleteAPIKeyWorksWhileTheServerIsUnreachable(t *testing.T) {
 	srv := fakeHindsight(t, "secret")
 	ctx := context.Background()
 
-	rec := serve(Put(m), http.MethodPut, `{"mode":"external","baseUrl":"`+srv.URL+`","apiKey":"secret"}`)
+	rec := serve(Put(m), http.MethodPut, `{"mode":"external","external":{"baseUrl":"`+srv.URL+`","apiKey":"secret"}}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("save status = %d, want 200: %s", rec.Code, rec.Body)
 	}
@@ -175,11 +175,11 @@ func TestDeleteAPIKeyWorksWhileTheServerIsUnreachable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	if after.Config.APIKeySet {
+	if after.Config.External.APIKeySet {
 		t.Error("apiKeySet stayed true")
 	}
 	want := before.Config
-	want.APIKeySet = false
+	want.External.APIKeySet = false
 	if !reflect.DeepEqual(after.Config, want) {
 		t.Errorf("configuration = %+v, want %+v", after.Config, want)
 	}

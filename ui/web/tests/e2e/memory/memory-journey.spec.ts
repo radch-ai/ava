@@ -63,12 +63,13 @@ const modelId = requiredEnv('AVA_MEMORY_ACC_MODEL')
 
 interface SavedConfigView {
 	mode: 'off' | 'external' | 'local'
-	baseUrl?: string
-	apiKeySet: boolean
-	runtimePath?: string
-	installIfMissing: boolean
-	avaProvisioned: boolean
-	model?: { id: string; providerId: string } | null
+	external: { baseUrl?: string; apiKeySet: boolean }
+	local: {
+		runtimePath?: string
+		installIfMissing: boolean
+		avaProvisioned: boolean
+		model?: { id: string; providerId: string } | null
+	}
 }
 
 const MEMORY_PATH = '/plugins/memory'
@@ -292,10 +293,10 @@ test('B1: Save persists the local configuration and owns exactly one managed chi
 	).toBeVisible()
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('local')
-	expect(config.runtimePath).toBe((await installation()).installRoot)
-	expect(config.installIfMissing).toBe(true)
-	expect(config.avaProvisioned).toBe(true)
-	expect(config.model).toEqual({ id: modelId, providerId })
+	expect(config.local.runtimePath).toBe((await installation()).installRoot)
+	expect(config.local.installIfMissing).toBe(true)
+	expect(config.local.avaProvisioned).toBe(true)
+	expect(config.local.model).toEqual({ id: modelId, providerId })
 
 	const kids = await children()
 	expect(kids.count).toBeGreaterThan(0)
@@ -585,8 +586,8 @@ test('D2: genuinely keyless external Test and Save succeed with no stored key', 
 
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('external')
-	expect(config.baseUrl).toBe(keyless.origin)
-	expect(config.apiKeySet).toBe(false)
+	expect(config.external.baseUrl).toBe(keyless.origin)
+	expect(config.external.apiKeySet).toBe(false)
 
 	await audit('none', true)
 	const status = await control<ExternalStatusView>('externalStatus')
@@ -597,7 +598,7 @@ test('D3: blank and wrong keys against the protected server fail without persist
 	page
 }) => {
 	await openMemoryPage(page)
-	const keylessSavedUrl = (await savedConfig(page)).baseUrl
+	const keylessSavedUrl = (await savedConfig(page)).external.baseUrl
 	const stopped = await control<StopExternalView>('stopExternal', {
 		mode: 'keyless'
 	})
@@ -626,8 +627,8 @@ test('D3: blank and wrong keys against the protected server fail without persist
 
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('external')
-	expect(config.baseUrl).toBe(keylessSavedUrl)
-	expect(config.apiKeySet).toBe(false)
+	expect(config.external.baseUrl).toBe(keylessSavedUrl)
+	expect(config.external.apiKeySet).toBe(false)
 
 	await audit('none')
 	const status = await control<ExternalStatusView>('externalStatus')
@@ -661,8 +662,8 @@ test('D4: the correct key saves, is never echoed, and audits as an encrypted vau
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
 	await expect(successText(page)).toContainText('Connected — Hindsight API 1.')
 	const beforeSave = await savedConfig(page)
-	expect(beforeSave.baseUrl).not.toBe(protectedUrl)
-	expect(beforeSave.apiKeySet).toBe(false)
+	expect(beforeSave.external.baseUrl).not.toBe(protectedUrl)
+	expect(beforeSave.external.apiKeySet).toBe(false)
 
 	const saveResponse = await clickAndAwait(page, 'Save', SAVE_URL)
 	expect(saveResponse.status()).toBe(200)
@@ -681,8 +682,8 @@ test('D4: the correct key saves, is never echoed, and audits as an encrypted vau
 
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('external')
-	expect(config.baseUrl).toBe(protectedUrl)
-	expect(config.apiKeySet).toBe(true)
+	expect(config.external.baseUrl).toBe(protectedUrl)
+	expect(config.external.apiKeySet).toBe(true)
 	expect((await children()).count).toBe(0)
 
 	// No memory response ever echoed the key. Check the raw text
@@ -712,13 +713,13 @@ test('D5: blank keeps the stored key across Test, Save, and an ava restart', asy
 	await expect(successText(page)).toContainText('Connected — Hindsight API 1.')
 	const saveResponse = await clickAndAwait(page, 'Save', SAVE_URL)
 	expect(saveResponse.status()).toBe(200)
-	expect((await savedConfig(page)).apiKeySet).toBe(true)
+	expect((await savedConfig(page)).external.apiKeySet).toBe(true)
 
 	// A wrong key in Test fails and does not overwrite the stored one.
 	await page.locator('#memory-api-key').fill('definitely-not-the-test-key')
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
 	await expect(failureText(page)).toBeVisible()
-	expect((await savedConfig(page)).apiKeySet).toBe(true)
+	expect((await savedConfig(page)).external.apiKeySet).toBe(true)
 
 	await page.locator('#memory-api-key').fill('')
 	await clickAndAwait(page, 'Test connection', '**/api/memory/test')
@@ -764,7 +765,7 @@ test('D6: removing the stored external key takes effect immediately', async ({
 	await page.getByRole('button', { name: 'Cancel', exact: true }).click()
 	await expect(page.getByRole('alertdialog')).toBeHidden()
 	expect(deletes).toBe(0)
-	expect((await savedConfig(page)).apiKeySet).toBe(true)
+	expect((await savedConfig(page)).external.apiKeySet).toBe(true)
 
 	// Confirm deletes immediately: 204, indicator gone, no vault entry.
 	const deleteDone = page.waitForResponse((response) =>
@@ -785,7 +786,7 @@ test('D6: removing the stored external key takes effect immediately', async ({
 	const deleteResponse = await deleteDone
 	expect(deleteResponse.status()).toBe(204)
 	expect(deletes).toBe(1)
-	expect((await savedConfig(page)).apiKeySet).toBe(false)
+	expect((await savedConfig(page)).external.apiKeySet).toBe(false)
 	await expect(remove).toBeHidden()
 	await expect(page.locator('#memory-api-key')).toHaveAttribute(
 		'placeholder',
@@ -808,7 +809,7 @@ test('D6: removing the stored external key takes effect immediately', async ({
 	await expect(successText(page)).toContainText('Connected — Hindsight API 1.')
 	const saveResponse = await clickAndAwait(page, 'Save', SAVE_URL)
 	expect(saveResponse.status()).toBe(200)
-	expect((await savedConfig(page)).apiKeySet).toBe(false)
+	expect((await savedConfig(page)).external.apiKeySet).toBe(false)
 	await audit('none')
 
 	// A deliberately supplied replacement stores a key again.
@@ -816,7 +817,7 @@ test('D6: removing the stored external key takes effect immediately', async ({
 	await page.locator('#memory-api-key').fill(tenantKey)
 	const reSave = await clickAndAwait(page, 'Save', SAVE_URL)
 	expect(reSave.status()).toBe(200)
-	expect((await savedConfig(page)).apiKeySet).toBe(true)
+	expect((await savedConfig(page)).external.apiKeySet).toBe(true)
 	await audit('stored')
 })
 
@@ -840,5 +841,5 @@ test('D7: unreachable target fails Save; Save Off needs no connection', async ({
 
 	const config = await savedConfig(page)
 	expect(config.mode).toBe('off')
-	expect(config.apiKeySet).toBe(false)
+	expect(config.external.apiKeySet).toBe(false)
 })

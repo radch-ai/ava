@@ -62,12 +62,12 @@ func TestPutDecodesAndReturnsSnapshot(t *testing.T) {
 	f := &fakeService{snapshot: apitypes.GetMemoryResponse{
 		Config: apitypes.MemoryConfig{Mode: apitypes.MemoryModeOff},
 	}}
-	rec := serve(Put(f), http.MethodPut, `{"mode":"external","baseUrl":"https://h.example","apiKey":"secret"}`)
+	rec := serve(Put(f), http.MethodPut, `{"mode":"external","external":{"baseUrl":"https://h.example","apiKey":"secret"}}`)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body)
 	}
-	if f.saved == nil || f.saved.BaseURL != "https://h.example" || f.saved.APIKey != "secret" {
+	if f.saved == nil || f.saved.External.BaseURL != "https://h.example" || f.saved.External.APIKey != "secret" {
 		t.Fatalf("handler passed %+v", f.saved)
 	}
 	if !strings.Contains(rec.Body.String(), `"mode":"off"`) {
@@ -77,7 +77,7 @@ func TestPutDecodesAndReturnsSnapshot(t *testing.T) {
 
 func TestPutStateRefusalIsA400(t *testing.T) {
 	f := &fakeService{saveErr: memory.StateError("Hindsight rejected the API key")}
-	rec := serve(Put(f), http.MethodPut, `{"mode":"external","baseUrl":"https://h.example"}`)
+	rec := serve(Put(f), http.MethodPut, `{"mode":"external","external":{"baseUrl":"https://h.example"}}`)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
@@ -112,7 +112,7 @@ func TestKeylessRefusalCarriesTheMessage(t *testing.T) {
 
 func TestPutInternalFailureIsAGeneric500(t *testing.T) {
 	f := &fakeService{saveErr: errors.New("write memory configuration: pq: connection refused")}
-	rec := serve(Put(f), http.MethodPut, `{"mode":"external","baseUrl":"https://h.example"}`)
+	rec := serve(Put(f), http.MethodPut, `{"mode":"external","external":{"baseUrl":"https://h.example"}}`)
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", rec.Code)
@@ -154,7 +154,7 @@ func TestDeleteAPIKeyInternalFailureIsAGeneric500(t *testing.T) {
 
 func TestTestConnectionFailureIsAResultNotAnHTTPError(t *testing.T) {
 	f := &fakeService{testResult: apitypes.MemoryTestResult{OK: false, Message: "unreachable"}}
-	rec := serve(Test(f), http.MethodPost, `{"mode":"external","baseUrl":"https://h.example"}`)
+	rec := serve(Test(f), http.MethodPost, `{"mode":"external","external":{"baseUrl":"https://h.example"}}`)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -166,7 +166,7 @@ func TestTestConnectionFailureIsAResultNotAnHTTPError(t *testing.T) {
 
 func TestRejectsOversizedBody(t *testing.T) {
 	f := &fakeService{}
-	big := `{"mode":"off","apiKey":"` + strings.Repeat("x", maxBody) + `"}`
+	big := `{"mode":"off","external":{"apiKey":"` + strings.Repeat("x", maxBody) + `"}}`
 	rec := serve(Put(f), http.MethodPut, big)
 
 	if rec.Code != http.StatusBadRequest {

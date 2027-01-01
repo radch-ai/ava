@@ -13,10 +13,12 @@ const mockGetMemory = vi.mocked(getMemory)
 const snapshot: GetMemoryResponse = {
 	config: {
 		mode: 'local',
-		apiKeySet: false,
-		runtimePath: '/var/lib/ava/hindsight',
-		installIfMissing: true,
-		avaProvisioned: true
+		external: { apiKeySet: false },
+		local: {
+			runtimePath: '/var/lib/ava/hindsight',
+			installIfMissing: true,
+			avaProvisioned: true
+		}
 	},
 	defaultRuntimePath: '/var/lib/ava/hindsight',
 	localSupported: true

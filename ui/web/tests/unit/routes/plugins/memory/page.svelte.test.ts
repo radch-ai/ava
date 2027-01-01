@@ -49,25 +49,24 @@ const TestMemoryPage = MemoryPage as unknown as Component<{
 
 const OFF: MemoryConfig = {
 	mode: 'off',
-	apiKeySet: false,
-	installIfMissing: false,
-	avaProvisioned: false
+	external: { apiKeySet: false },
+	local: { installIfMissing: false, avaProvisioned: false }
 }
 
 const EXTERNAL: MemoryConfig = {
 	mode: 'external',
-	baseUrl: 'https://hindsight.example.com',
-	apiKeySet: true,
-	installIfMissing: false,
-	avaProvisioned: false
+	external: { baseUrl: 'https://hindsight.example.com', apiKeySet: true },
+	local: { installIfMissing: false, avaProvisioned: false }
 }
 
 const LOCAL_PROVISIONED: MemoryConfig = {
 	mode: 'local',
-	apiKeySet: false,
-	runtimePath: '/var/lib/ava/hindsight',
-	installIfMissing: true,
-	avaProvisioned: true
+	external: { apiKeySet: false },
+	local: {
+		runtimePath: '/var/lib/ava/hindsight',
+		installIfMissing: true,
+		avaProvisioned: true
+	}
 }
 
 function createData(overrides: Partial<TestPageData> = {}): TestPageData {
@@ -202,8 +201,10 @@ describe('memory page', () => {
 		expect(testMemoryConnection).not.toHaveBeenCalled()
 		expect(vi.mocked(saveMemory).mock.calls[0][0]).toMatchObject({
 			mode: 'external',
-			baseUrl: 'https://hindsight.example.com'
+			external: { baseUrl: 'https://hindsight.example.com', apiKey: '' },
+			local: { runtimePath: '', installIfMissing: false }
 		})
+		expect(vi.mocked(saveMemory).mock.calls[0][0].local.model).toBeUndefined()
 	})
 
 	it('shows the server save failure and keeps the draft', async () => {
@@ -259,7 +260,10 @@ describe('memory page', () => {
 		cleanup()
 		render(TestMemoryPage, {
 			data: createData({
-				config: { ...LOCAL_PROVISIONED, avaProvisioned: false }
+				config: {
+					...LOCAL_PROVISIONED,
+					local: { ...LOCAL_PROVISIONED.local, avaProvisioned: false }
+				}
 			})
 		})
 		await expect
@@ -416,7 +420,10 @@ describe('memory page', () => {
 		vi.mocked(invalidate).mockImplementation(async () => {
 			await view.rerender({
 				data: createData({
-					config: { ...LOCAL_PROVISIONED, runtimePath: '/srv/other' }
+					config: {
+						...LOCAL_PROVISIONED,
+						local: { ...LOCAL_PROVISIONED.local, runtimePath: '/srv/other' }
+					}
 				})
 			})
 		})
@@ -456,7 +463,12 @@ describe('memory page', () => {
 		})
 		vi.mocked(invalidate).mockImplementation(async () => {
 			await view.rerender({
-				data: createData({ config: { ...EXTERNAL, apiKeySet: false } })
+				data: createData({
+					config: {
+						...EXTERNAL,
+						external: { ...EXTERNAL.external, apiKeySet: false }
+					}
+				})
 			})
 		})
 		await page.getByLabelText('Base URL').fill('https://draft.example.com')
@@ -541,7 +553,13 @@ describe('memory page', () => {
 		vi.mocked(invalidate).mockImplementation(async () => {
 			await view.rerender({
 				data: createData({
-					config: { ...EXTERNAL, baseUrl: 'https://saved.example.com' }
+					config: {
+						...EXTERNAL,
+						external: {
+							...EXTERNAL.external,
+							baseUrl: 'https://saved.example.com'
+						}
+					}
 				})
 			})
 		})
@@ -611,5 +629,20 @@ describe('memory page', () => {
 		await expect
 			.element(page.getByRole('button', { name: 'Save' }))
 			.not.toBeInTheDocument()
+	})
+
+	it('never sends the fields of the mode that is not selected', async () => {
+		render(TestMemoryPage, { data: createData({ config: EXTERNAL }) })
+
+		await page.getByLabelText('API key', { exact: true }).fill('secret')
+		await page.getByText('Off', { exact: true }).click()
+		await page.getByRole('button', { name: 'Save' }).click()
+
+		await vi.waitFor(() => expect(saveMemory).toHaveBeenCalled())
+		expect(vi.mocked(saveMemory).mock.calls[0][0]).toEqual({
+			mode: 'off',
+			external: { baseUrl: '', apiKey: '' },
+			local: { runtimePath: '', installIfMissing: false }
+		})
 	})
 })

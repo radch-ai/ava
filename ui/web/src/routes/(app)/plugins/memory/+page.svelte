@@ -18,8 +18,7 @@
 		MemoryMode,
 		MemoryTestResult,
 		MemoryUpdateCheckResponse,
-		MemoryUpdateResponse,
-		PutMemoryRequest
+		MemoryUpdateResponse
 	} from '#lib/types/memory'
 	import { errorMessage } from '#lib/utils/errors'
 	import { invalidate } from '$app/navigation'
@@ -32,7 +31,10 @@
 	// 'memory:config', never when an ancestor load re-runs.
 	let mode = $state<MemoryMode>(untrack(() => data.config?.mode ?? 'off'))
 	let external = $state<{ baseUrl: string; apiKey: string }>(
-		untrack(() => ({ baseUrl: data.config?.baseUrl ?? '', apiKey: '' }))
+		untrack(() => ({
+			baseUrl: data.config?.external.baseUrl ?? '',
+			apiKey: ''
+		}))
 	)
 	let local = $state<{
 		runtimePath: string
@@ -40,9 +42,9 @@
 		model: ModelSelection
 	}>(
 		untrack(() => ({
-			runtimePath: data.config?.runtimePath || data.defaultRuntimePath,
-			installIfMissing: data.config?.installIfMissing ?? false,
-			model: data.config?.model ?? null
+			runtimePath: data.config?.local.runtimePath || data.defaultRuntimePath,
+			installIfMissing: data.config?.local.installIfMissing ?? false,
+			model: data.config?.local.model ?? null
 		}))
 	)
 	// Survives the refetch that follows a save; cleared by the next edit.
@@ -83,28 +85,15 @@
 		}
 	]
 
-	function draft(): PutMemoryRequest {
-		const externalOn = mode === 'external'
-		const localOn = mode === 'local'
-		return {
-			mode,
-			baseUrl: externalOn ? external.baseUrl.trim() : '',
-			apiKey: externalOn ? external.apiKey : '',
-			runtimePath: localOn ? local.runtimePath.trim() : '',
-			installIfMissing: localOn ? local.installIfMissing : false,
-			model: localOn && local.model ? local.model : undefined
-		}
-	}
-
 	// After a re-fetch the form shows the server's snapshot: the API key
 	// input clears and the saved-state sections read `data` directly.
 	function resetDraft(): void {
 		mode = data.config?.mode ?? 'off'
-		external = { baseUrl: data.config?.baseUrl ?? '', apiKey: '' }
+		external = { baseUrl: data.config?.external.baseUrl ?? '', apiKey: '' }
 		local = {
-			runtimePath: data.config?.runtimePath || data.defaultRuntimePath,
-			installIfMissing: data.config?.installIfMissing ?? false,
-			model: data.config?.model ?? null
+			runtimePath: data.config?.local.runtimePath || data.defaultRuntimePath,
+			installIfMissing: data.config?.local.installIfMissing ?? false,
+			model: data.config?.local.model ?? null
 		}
 	}
 
@@ -113,7 +102,15 @@
 		testResult = null
 		testBusy = true
 		try {
-			const result = await testMemoryConnection(draft())
+			// Only the selected mode's fields travel; the other form stays in the browser.
+			const result = await testMemoryConnection({
+				mode,
+				external: mode === 'external' ? external : { baseUrl: '', apiKey: '' },
+				local:
+					mode === 'local'
+						? { ...local, model: local.model ?? undefined }
+						: { runtimePath: '', installIfMissing: false }
+			})
 			testResult = result
 			return result.ok
 		} catch (e) {
@@ -131,7 +128,15 @@
 			// PUT re-tests enabled modes server-side, so there is no
 			// browser preflight to duplicate. Off saves without one.
 			testResult = null
-			await saveMemory(draft())
+			// Only the selected mode's fields travel; the other form stays in the browser.
+			await saveMemory({
+				mode,
+				external: mode === 'external' ? external : { baseUrl: '', apiKey: '' },
+				local:
+					mode === 'local'
+						? { ...local, model: local.model ?? undefined }
+						: { runtimePath: '', installIfMissing: false }
+			})
 			// The PUT response is not used: the load is the one source of
 			// truth for saved state.
 			await invalidate('memory:config')
@@ -196,7 +201,7 @@
 	const updateOwned = $derived(
 		data.config !== null &&
 			data.config.mode === 'local' &&
-			data.config.avaProvisioned
+			data.config.local.avaProvisioned
 	)
 
 	// One management action at a time. Server-side serialization still
@@ -290,7 +295,7 @@
 					</div>
 					<div class="flex items-center justify-between">
 						<Label for="memory-api-key">API key</Label>
-						{#if data.config?.apiKeySet}
+						{#if data.config?.external.apiKeySet}
 							<Button
 								variant="ghost"
 								size="icon"
@@ -312,7 +317,7 @@
 								testResult = null
 								justSaved = false
 							}}
-							placeholder={data.config?.apiKeySet
+							placeholder={data.config?.external.apiKeySet
 								? 'Stored — leave blank to keep'
 								: 'Paste API key (optional)'}
 						/>
