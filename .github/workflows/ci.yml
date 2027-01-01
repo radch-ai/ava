@@ -1,0 +1,102 @@
+name: CI
+
+# PR gate: runs the repo's own commands, which must leave the tree unchanged.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate (format + lint)
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        uses: actions/checkout@v7.0.1
+      - &setup-go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - &setup-just
+        uses: extractions/setup-just@v4.0.0
+        with:
+          just-version: '1.60.0'
+      - &install-sqlc
+        name: Install sqlc
+        env:
+          GOTOOLCHAIN: auto
+        run: go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
+      - name: Install goimports and golangci-lint
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go install golang.org/x/tools/cmd/goimports@v0.53.0
+          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/v2.16.0/install.sh | sh -s -- -b "$(go env GOPATH)/bin" v2.16.0
+      - run: just validate
+      - name: The tree is unchanged
+        run: git diff --exit-code --stat
+
+  go-test:
+    name: Go tests (race)
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-just
+      - *install-sqlc
+      - run: just test
+
+  ui-static:
+    name: UI static (biome + svelte-check)
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-just
+      - &setup-bun
+        uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: '1.5.0'
+      - &install-tygo
+        name: Install tygo
+        run: go install github.com/gzuidhof/tygo@v0.2.21
+      - &install-ui-deps
+        name: Install UI dependencies
+        working-directory: ui/web
+        run: bun install --frozen-lockfile
+      - name: Biome
+        working-directory: ui/web
+        run: bun run biome-check
+      - name: svelte-check
+        working-directory: ui/web
+        run: bun run check
+
+  ui-unit:
+    name: UI unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-just
+      - *setup-bun
+      - *install-tygo
+      - *install-ui-deps
+      # No retries: a retry would hide the flake this job is meant to expose.
+      - run: just test-ui-unit
+
+  schema:
+    name: Schema snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-just
+      - *install-sqlc
+      - run: just generate
+      - name: docs/schema.sql is up to date
+        run: git diff --exit-code docs/schema.sql
