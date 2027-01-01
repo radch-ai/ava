@@ -253,13 +253,17 @@ func (m *Manager) Snapshot(ctx context.Context) (apitypes.GetMemoryResponse, err
 func (m *Manager) snapshot(st state, keySet bool) apitypes.GetMemoryResponse {
 	return apitypes.GetMemoryResponse{
 		Config: apitypes.MemoryConfig{
-			Mode:             st.mode,
-			BaseURL:          st.baseURL,
-			APIKeySet:        keySet,
-			RuntimePath:      st.runtimePath,
-			InstallIfMissing: st.installIfMissing,
-			AvaProvisioned:   m.owned(st.runtimePath),
-			Model:            st.model,
+			Mode: st.mode,
+			External: apitypes.MemoryExternal{
+				BaseURL:   st.baseURL,
+				APIKeySet: keySet,
+			},
+			Local: apitypes.MemoryLocal{
+				RuntimePath:      st.runtimePath,
+				InstallIfMissing: st.installIfMissing,
+				AvaProvisioned:   m.owned(st.runtimePath),
+				Model:            st.model,
+			},
 		},
 		DefaultRuntimePath: m.DefaultRuntimePath(),
 		LocalSupported:     m.localSupported,
@@ -294,7 +298,7 @@ func (m *Manager) Test(ctx context.Context, req apitypes.PutMemoryRequest) apity
 		if err != nil {
 			return m.failed(err)
 		}
-		key, err := m.effectiveKey(ctx, saved, req.APIKey, draft.baseURL)
+		key, err := m.effectiveKey(ctx, saved, req.External.APIKey, draft.baseURL)
 		if err != nil {
 			return m.failed(err)
 		}
@@ -370,7 +374,7 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 		m.sup.Remove(memoryUnitKey)
 		m.stopLocked(context.Background())
 	case apitypes.MemoryModeExternal:
-		key, err := m.effectiveKey(ctx, saved, req.APIKey, draft.baseURL)
+		key, err := m.effectiveKey(ctx, saved, req.External.APIKey, draft.baseURL)
 		if err != nil {
 			return apitypes.GetMemoryResponse{}, err
 		}
@@ -383,14 +387,14 @@ func (m *Manager) Save(ctx context.Context, req apitypes.PutMemoryRequest) (apit
 		next := state{mode: apitypes.MemoryModeExternal, baseURL: draft.baseURL}
 		op := keyClear
 		switch {
-		case req.APIKey != "":
+		case req.External.APIKey != "":
 			op = keySet
 		case saved.mode == apitypes.MemoryModeExternal && sameServer(saved.baseURL, draft.baseURL):
 			// Same endpoint, omitted key: the stored credential still
 			// belongs to this setup.
 			op = keyKeep
 		}
-		if err := m.persist(ctx, next, op, req.APIKey); err != nil {
+		if err := m.persist(ctx, next, op, req.External.APIKey); err != nil {
 			return apitypes.GetMemoryResponse{}, err
 		}
 		m.sup.Remove(memoryUnitKey)
@@ -627,29 +631,30 @@ func (m *Manager) normalize(req apitypes.PutMemoryRequest) (state, error) {
 	if mode == "" {
 		mode = apitypes.MemoryModeOff
 	}
-	st := state{mode: mode, installIfMissing: req.InstallIfMissing}
+	st := state{mode: mode}
 	switch mode {
 	case apitypes.MemoryModeOff:
 		return st, nil
 	case apitypes.MemoryModeExternal:
-		st.baseURL = strings.TrimSpace(req.BaseURL)
+		st.baseURL = strings.TrimSpace(req.External.BaseURL)
 		if err := validateBaseURL(st.baseURL); err != nil {
 			return state{}, StateError(err.Error())
 		}
 		return st, nil
 	case apitypes.MemoryModeLocal:
-		st.runtimePath = strings.TrimSpace(req.RuntimePath)
+		st.runtimePath = strings.TrimSpace(req.Local.RuntimePath)
 		if st.runtimePath == "" {
 			st.runtimePath = m.DefaultRuntimePath()
 		}
 		if st.runtimePath == "" {
 			return state{}, StateError("runtime path is required")
 		}
-		if req.Model != nil {
-			if req.Model.ID == "" || req.Model.ProviderID == "" {
+		st.installIfMissing = req.Local.InstallIfMissing
+		if req.Local.Model != nil {
+			if req.Local.Model.ID == "" || req.Local.Model.ProviderID == "" {
 				return state{}, StateError("memory model needs both a model id and a provider")
 			}
-			entry := *req.Model
+			entry := *req.Local.Model
 			st.model = &entry
 		}
 		return st, nil

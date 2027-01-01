@@ -55,6 +55,36 @@ func newTestManager(t *testing.T, dataDir string) (*Manager, *vault.Store) {
 	return m, store
 }
 
+// An inactive object must not reach the row or the vault.
+func TestSaveIgnoresTheInactiveModeObject(t *testing.T) {
+	m, store := newTestManager(t, t.TempDir())
+	out, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
+		Mode: apitypes.MemoryModeOff,
+		External: apitypes.PutMemoryExternal{
+			BaseURL: "not a url",
+			APIKey:  "secret",
+		},
+		Local: apitypes.PutMemoryLocal{
+			RuntimePath:      "/nonexistent",
+			InstallIfMissing: true,
+			Model:            &apitypes.ModelEntry{ID: "m", ProviderID: "p"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if out.Config.External.BaseURL != "" || out.Config.External.APIKeySet {
+		t.Errorf("external = %+v, want empty", out.Config.External)
+	}
+	if out.Config.Local.RuntimePath != "" || out.Config.Local.InstallIfMissing ||
+		out.Config.Local.AvaProvisioned || out.Config.Local.Model != nil {
+		t.Errorf("local = %+v, want empty", out.Config.Local)
+	}
+	if has, err := store.Has(context.Background(), vault.NameRuntime, APIKeyEntry); err != nil || has {
+		t.Errorf("vault entry survived an off save (has=%v, err=%v)", has, err)
+	}
+}
+
 func TestSaveExternalPersistsAndSealsKey(t *testing.T) {
 	m, store := newTestManager(t, t.TempDir())
 	m.probe = func(_ context.Context, _, key string) (string, error) {
@@ -65,16 +95,18 @@ func TestSaveExternalPersistsAndSealsKey(t *testing.T) {
 	}
 
 	out, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode:    apitypes.MemoryModeExternal,
-		BaseURL: "https://hindsight.example.com/base",
-		APIKey:  "secret",
+		Mode: apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{
+			BaseURL: "https://hindsight.example.com/base",
+			APIKey:  "secret",
+		},
 	})
 	if err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	if out.Config.Mode != apitypes.MemoryModeExternal ||
-		out.Config.BaseURL != "https://hindsight.example.com/base" ||
-		!out.Config.APIKeySet {
+		out.Config.External.BaseURL != "https://hindsight.example.com/base" ||
+		!out.Config.External.APIKeySet {
 		t.Fatalf("saved config = %+v", out.Config)
 	}
 
@@ -96,19 +128,21 @@ func TestSaveBlankKeyKeepsStored(t *testing.T) {
 	}
 
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://one.example", APIKey: "secret",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://one.example", APIKey: "secret"},
 	}); err != nil {
 		t.Fatalf("first save: %v", err)
 	}
 	// Same server, blank field: the stored key is reused; a trailing
 	// slash alone does not make a different server.
 	out, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://one.example/",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://one.example/"},
 	})
 	if err != nil {
 		t.Fatalf("second save: %v", err)
 	}
-	if out.Config.BaseURL != "https://one.example/" || !out.Config.APIKeySet {
+	if out.Config.External.BaseURL != "https://one.example/" || !out.Config.External.APIKeySet {
 		t.Errorf("config = %+v, want saved URL and retained key", out.Config)
 	}
 	if got := probed[len(probed)-1]; got != "secret" {
@@ -119,7 +153,8 @@ func TestSaveBlankKeyKeepsStored(t *testing.T) {
 	// unauthenticated, and the obsolete credential is dropped with the
 	// old endpoint.
 	out, err = m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://two.example",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://two.example"},
 	})
 	if err != nil {
 		t.Fatalf("changed-URL blank-key save: %v", err)
@@ -127,7 +162,7 @@ func TestSaveBlankKeyKeepsStored(t *testing.T) {
 	if got := probed[len(probed)-1]; got != "" {
 		t.Errorf("probe key = %q, want none for the new server", got)
 	}
-	if out.Config.BaseURL != "https://two.example" || out.Config.APIKeySet {
+	if out.Config.External.BaseURL != "https://two.example" || out.Config.External.APIKeySet {
 		t.Errorf("config = %+v, want the new endpoint without a key", out.Config)
 	}
 	if has, err := store.Has(context.Background(), vault.NameRuntime, APIKeyEntry); err != nil || has {
@@ -140,7 +175,8 @@ func TestSaveFailureLeavesPreviousConfiguration(t *testing.T) {
 	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
 
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://good.example", APIKey: "secret",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://good.example", APIKey: "secret"},
 	}); err != nil {
 		t.Fatalf("first save: %v", err)
 	}
@@ -149,7 +185,8 @@ func TestSaveFailureLeavesPreviousConfiguration(t *testing.T) {
 		return "", errors.New("connection refused")
 	}
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://bad.example", APIKey: "replacement",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://bad.example", APIKey: "replacement"},
 	}); err == nil {
 		t.Fatal("save succeeded with a failing probe")
 	}
@@ -158,8 +195,8 @@ func TestSaveFailureLeavesPreviousConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	if snapshot.Config.BaseURL != "https://good.example" {
-		t.Errorf("base URL = %q, want the previous value", snapshot.Config.BaseURL)
+	if snapshot.Config.External.BaseURL != "https://good.example" {
+		t.Errorf("base URL = %q, want the previous value", snapshot.Config.External.BaseURL)
 	}
 	stored, _, err := store.Get(context.Background(), vault.NameRuntime, APIKeyEntry)
 	if err != nil {
@@ -175,7 +212,8 @@ func TestOffSaveClearsConnectionSetup(t *testing.T) {
 	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
 
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://kept.example", APIKey: "secret",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://kept.example", APIKey: "secret"},
 	}); err != nil {
 		t.Fatalf("external save: %v", err)
 	}
@@ -186,7 +224,7 @@ func TestOffSaveClearsConnectionSetup(t *testing.T) {
 	if out.Config.Mode != apitypes.MemoryModeOff {
 		t.Errorf("mode = %q, want off", out.Config.Mode)
 	}
-	if out.Config.BaseURL != "" || out.Config.APIKeySet {
+	if out.Config.External.BaseURL != "" || out.Config.External.APIKeySet {
 		t.Errorf("connection setup survived the off save: %+v", out.Config)
 	}
 	if has, err := store.Has(context.Background(), vault.NameRuntime, APIKeyEntry); err != nil || has {
@@ -199,7 +237,8 @@ func TestTestDoesNotPersistOrEnable(t *testing.T) {
 	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
 
 	result := m.Test(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://draft.example",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://draft.example"},
 	})
 	if !result.OK {
 		t.Fatalf("test failed: %s", result.Message)
@@ -208,7 +247,7 @@ func TestTestDoesNotPersistOrEnable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	if snapshot.Config.Mode != apitypes.MemoryModeOff || snapshot.Config.BaseURL != "" {
+	if snapshot.Config.Mode != apitypes.MemoryModeOff || snapshot.Config.External.BaseURL != "" {
 		t.Errorf("draft leaked into saved config: %+v", snapshot.Config)
 	}
 }
@@ -223,7 +262,8 @@ func TestExternalBaseURLValidation(t *testing.T) {
 		"https://hindsight.example.com/?token=x",
 	} {
 		if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-			Mode: apitypes.MemoryModeExternal, BaseURL: raw,
+			Mode:     apitypes.MemoryModeExternal,
+			External: apitypes.PutMemoryExternal{BaseURL: raw},
 		}); err == nil {
 			t.Errorf("base URL %q accepted, want rejection", raw)
 		}
@@ -282,7 +322,8 @@ func TestSaveClassifiesUserFacingRefusals(t *testing.T) {
 	}
 
 	_, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://h.example", APIKey: "k",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://h.example", APIKey: "k"},
 	})
 	if err == nil {
 		t.Fatal("failing probe save succeeded")
@@ -292,7 +333,8 @@ func TestSaveClassifiesUserFacingRefusals(t *testing.T) {
 	}
 
 	_, err = m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "not a url",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "not a url"},
 	})
 	if !IsStateError(err) {
 		t.Errorf("invalid draft classified as internal: %v", err)
@@ -308,7 +350,8 @@ func TestSaveCancellationIsNotARefusal(t *testing.T) {
 	}
 
 	_, err := m.Save(ctx, apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://h.example", APIKey: "k",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://h.example", APIKey: "k"},
 	})
 	if err == nil {
 		t.Fatal("cancelled save succeeded")
@@ -340,7 +383,8 @@ func TestDeleteAPIKey(t *testing.T) {
 	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
 
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://h.example", APIKey: "secret",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://h.example", APIKey: "secret"},
 	}); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -366,7 +410,7 @@ func TestDeleteAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	if snap.Config.Mode != apitypes.MemoryModeExternal || snap.Config.BaseURL != "https://h.example" {
+	if snap.Config.Mode != apitypes.MemoryModeExternal || snap.Config.External.BaseURL != "https://h.example" {
 		t.Errorf("delete changed the saved configuration: %+v", snap.Config)
 	}
 
@@ -418,7 +462,8 @@ func TestOperationBudgetExpiresForwardWork(t *testing.T) {
 	launchBefore, _ := os.ReadFile(processRecordFile(stateDir))
 
 	_, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://h.example", APIKey: "k",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://h.example", APIKey: "k"},
 	})
 	if err == nil {
 		t.Fatal("work past the operation budget succeeded")
@@ -448,7 +493,8 @@ func TestCancelledWaiterDoesNotExecute(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		_, err := m.Save(ctx, apitypes.PutMemoryRequest{
-			Mode: apitypes.MemoryModeExternal, BaseURL: "https://h.example", APIKey: "k",
+			Mode:     apitypes.MemoryModeExternal,
+			External: apitypes.PutMemoryExternal{BaseURL: "https://h.example", APIKey: "k"},
 		})
 		done <- err
 	}()
@@ -485,7 +531,8 @@ func TestSaveBudgetExpiryIsNotARefusal(t *testing.T) {
 	t.Cleanup(slow.Close)
 
 	_, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: slow.URL, APIKey: "k",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: slow.URL, APIKey: "k"},
 	})
 	if err == nil {
 		t.Fatal("slow save succeeded")
@@ -513,7 +560,8 @@ func TestOperationBudgetIncludesSerializationWait(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		_, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-			Mode: apitypes.MemoryModeExternal, BaseURL: "https://h.example", APIKey: "k",
+			Mode:     apitypes.MemoryModeExternal,
+			External: apitypes.PutMemoryExternal{BaseURL: "https://h.example", APIKey: "k"},
 		})
 		done <- err
 	}()
@@ -569,7 +617,8 @@ func TestSaveSwitchingModesClearsLeavingSetup(t *testing.T) {
 	ctx := context.Background()
 
 	if _, err := m.Save(ctx, apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://hindsight.example.com", APIKey: "secret",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://hindsight.example.com", APIKey: "secret"},
 	}); err != nil {
 		t.Fatalf("save external: %v", err)
 	}
@@ -577,8 +626,11 @@ func TestSaveSwitchingModesClearsLeavingSetup(t *testing.T) {
 	writeOwnedHelperRuntime(t, m, root, PinnedHindsightVersion)
 	providerRow(t, m)
 	if _, err := m.Save(ctx, apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeLocal, RuntimePath: root,
-		Model: &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "p1"},
+		Mode: apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{
+			RuntimePath: root,
+			Model:       &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "p1"},
+		},
 	}); err != nil {
 		t.Fatalf("save local: %v", err)
 	}
@@ -596,7 +648,8 @@ func TestSaveSwitchingModesClearsLeavingSetup(t *testing.T) {
 	// Local → External: the runtime settings are replaced, and the
 	// installed runtime stays on disk.
 	if _, err := m.Save(ctx, apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeExternal, BaseURL: "https://hindsight.example.com", APIKey: "next",
+		Mode:     apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{BaseURL: "https://hindsight.example.com", APIKey: "next"},
 	}); err != nil {
 		t.Fatalf("save external again: %v", err)
 	}

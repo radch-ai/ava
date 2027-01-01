@@ -200,8 +200,8 @@ func TestLocalDraftTestKeepsRuntimeSupervised(t *testing.T) {
 		return p != nil && p.alive()
 	})
 	res := m.Test(context.Background(), apitypes.PutMemoryRequest{
-		Mode:        apitypes.MemoryModeLocal,
-		RuntimePath: second,
+		Mode:  apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{RuntimePath: second},
 	})
 	if !res.OK {
 		t.Fatalf("Test(draft) = %+v", res)

@@ -18,10 +18,8 @@ import type { GetMemoryResponse, PutMemoryRequest } from '#lib/types/memory'
 const snapshot: GetMemoryResponse = {
 	config: {
 		mode: 'external',
-		baseUrl: 'https://hindsight.example.com',
-		apiKeySet: true,
-		installIfMissing: false,
-		avaProvisioned: false
+		external: { baseUrl: 'https://hindsight.example.com', apiKeySet: true },
+		local: { installIfMissing: false, avaProvisioned: false }
 	},
 	defaultRuntimePath: '/var/lib/ava/hindsight',
 	localSupported: true
@@ -29,8 +27,8 @@ const snapshot: GetMemoryResponse = {
 
 const draft: PutMemoryRequest = {
 	mode: 'local',
-	runtimePath: '/var/lib/ava/hindsight',
-	installIfMissing: true
+	external: {},
+	local: { runtimePath: '/var/lib/ava/hindsight', installIfMissing: true }
 }
 
 describe('memory service', () => {

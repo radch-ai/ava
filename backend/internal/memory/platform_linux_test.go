@@ -19,7 +19,10 @@ func TestLocalRuntimeRefusalsOffLinux(t *testing.T) {
 	m, _ := newTestManager(t, t.TempDir())
 	m.localSupported = false
 	ctx := context.Background()
-	draft := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeLocal, RuntimePath: "/x"}
+	draft := apitypes.PutMemoryRequest{
+		Mode:  apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{RuntimePath: "/x"},
+	}
 
 	if _, err := m.Save(ctx, draft); err == nil || !IsStateError(err) || err.Error() != errLocalUnsupported.Error() {
 		t.Fatalf("Save(local) = %v, want %v", err, errLocalUnsupported)

@@ -234,9 +234,11 @@ func TestLocalDraftTransitions(t *testing.T) {
 	root := t.TempDir()
 	writeOwnedHelperRuntime(t, m, root, "1.3.0")
 	saved := apitypes.PutMemoryRequest{
-		Mode:        apitypes.MemoryModeLocal,
-		RuntimePath: root,
-		Model:       &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "p1"},
+		Mode: apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{
+			RuntimePath: root,
+			Model:       &apitypes.ModelEntry{ID: "glm-4.7", ProviderID: "p1"},
+		},
 	}
 	if _, err := m.Save(context.Background(), saved); err != nil {
 		t.Fatalf("save local: %v", err)
@@ -274,7 +276,7 @@ func TestLocalDraftTransitions(t *testing.T) {
 	// A differing draft is tested, then the saved runtime comes back
 	// and nothing persists.
 	draft := saved
-	draft.Model = &apitypes.ModelEntry{ID: "other-model", ProviderID: "p1"}
+	draft.Local.Model = &apitypes.ModelEntry{ID: "other-model", ProviderID: "p1"}
 	if result := m.Test(context.Background(), draft); !result.OK {
 		m.Close(context.Background())
 		t.Fatalf("draft test: %s", result.Message)
@@ -284,9 +286,9 @@ func TestLocalDraftTransitions(t *testing.T) {
 		m.Close(context.Background())
 		t.Fatalf("snapshot: %v", err)
 	}
-	if snapshot.Config.Model == nil || snapshot.Config.Model.ID != "glm-4.7" {
+	if snapshot.Config.Local.Model == nil || snapshot.Config.Local.Model.ID != "glm-4.7" {
 		m.Close(context.Background())
-		t.Errorf("draft leaked into saved config: %+v", snapshot.Config.Model)
+		t.Errorf("draft leaked into saved config: %+v", snapshot.Config.Local.Model)
 	}
 	m.mu.Lock()
 	restored := m.proc
@@ -318,9 +320,9 @@ func TestLocalDraftTransitions(t *testing.T) {
 		m.Close(context.Background())
 		t.Fatalf("snapshot after failed save: %v", err)
 	}
-	if after.Config.Model == nil || after.Config.Model.ID != "glm-4.7" {
+	if after.Config.Local.Model == nil || after.Config.Local.Model.ID != "glm-4.7" {
 		m.Close(context.Background())
-		t.Errorf("failed save changed the configuration: %+v", after.Config.Model)
+		t.Errorf("failed save changed the configuration: %+v", after.Config.Local.Model)
 	}
 	m.mu.Lock()
 	final := m.proc
@@ -339,7 +341,10 @@ func TestSaveCancellationKeepsMatchingRuntime(t *testing.T) {
 	m, _ := newTestManager(t, t.TempDir())
 	root := t.TempDir()
 	writeOwnedHelperRuntime(t, m, root, "1.3.0")
-	saved := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeLocal, RuntimePath: root}
+	saved := apitypes.PutMemoryRequest{
+		Mode:  apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{RuntimePath: root},
+	}
 	if _, err := m.Save(context.Background(), saved); err != nil {
 		t.Fatalf("save local: %v", err)
 	}
@@ -380,7 +385,7 @@ func TestSaveCancellationKeepsMatchingRuntime(t *testing.T) {
 		return probeHindsight(c, base, key)
 	}
 	draft := saved
-	draft.Model = &apitypes.ModelEntry{ID: "other-model", ProviderID: "p1"}
+	draft.Local.Model = &apitypes.ModelEntry{ID: "other-model", ProviderID: "p1"}
 	_, err = m.Save(ctx2, draft)
 	if err == nil || IsStateError(err) {
 		t.Fatalf("cancelled draft save err = %v", err)
@@ -404,8 +409,13 @@ func TestKeylessModelIsRefusedBeforeTouchingTheRuntime(t *testing.T) {
 	}
 	root := t.TempDir()
 	writeOwnedHelperRuntime(t, m, root, "1.3.0")
-	saved := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeLocal, RuntimePath: root,
-		Model: &apitypes.ModelEntry{ID: "keyed", ProviderID: "p1"}}
+	saved := apitypes.PutMemoryRequest{
+		Mode: apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{
+			RuntimePath: root,
+			Model:       &apitypes.ModelEntry{ID: "keyed", ProviderID: "p1"},
+		},
+	}
 	if _, err := m.Save(context.Background(), saved); err != nil {
 		t.Fatalf("save keyed: %v", err)
 	}
@@ -422,9 +432,9 @@ func TestKeylessModelIsRefusedBeforeTouchingTheRuntime(t *testing.T) {
 		return keyed(context.Background(), e)
 	}
 	draft := saved
-	draft.RuntimePath = filepath.Join(t.TempDir(), "fresh-runtime")
-	draft.InstallIfMissing = true
-	draft.Model = &apitypes.ModelEntry{ID: "keyless", ProviderID: "p1"}
+	draft.Local.RuntimePath = filepath.Join(t.TempDir(), "fresh-runtime")
+	draft.Local.InstallIfMissing = true
+	draft.Local.Model = &apitypes.ModelEntry{ID: "keyless", ProviderID: "p1"}
 
 	const want = "Local Memory requires an API key on the selected model's provider."
 	result := m.Test(context.Background(), draft)
@@ -438,15 +448,15 @@ func TestKeylessModelIsRefusedBeforeTouchingTheRuntime(t *testing.T) {
 	// The provisioning marker's directory is the first thing an install
 	// writes (Manager.writeMarker), before any download: a refused draft
 	// must not have left it behind.
-	if _, err := os.Stat(draft.RuntimePath); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(draft.Local.RuntimePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("refused draft touched its runtime path: stat err = %v, want %v", err, os.ErrNotExist)
 	}
 	snap, err := m.Snapshot(context.Background())
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
-	if snap.Config.Model == nil || snap.Config.Model.ID != "keyed" {
-		t.Fatalf("saved model = %+v, want keyed", snap.Config.Model)
+	if snap.Config.Local.Model == nil || snap.Config.Local.Model.ID != "keyed" {
+		t.Fatalf("saved model = %+v, want keyed", snap.Config.Local.Model)
 	}
 	m.mu.Lock()
 	same := m.proc == first
@@ -464,7 +474,10 @@ func TestKeylessDefaultModelIsRefused(t *testing.T) {
 		return ModelConfig{BaseURL: "https://llm.example/v1", APIKey: "", Model: "d",
 			Protocol: apitypes.ProviderProtocolOpenAIResponses}, nil
 	}
-	draft := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeLocal, RuntimePath: t.TempDir()}
+	draft := apitypes.PutMemoryRequest{
+		Mode:  apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{RuntimePath: t.TempDir()},
+	}
 	const want = "Local Memory requires an API key on the selected model's provider."
 	if result := m.Test(context.Background(), draft); result.OK || result.Message != want {
 		t.Fatalf("test result = %+v, want refusal %q", result, want)
@@ -490,8 +503,11 @@ func TestLocalRuntimeCarriesTheResolvedModelProtocol(t *testing.T) {
 			Protocol: apitypes.ProviderProtocolAnthropic}, nil
 	}
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode: apitypes.MemoryModeLocal, RuntimePath: root,
-		Model: &apitypes.ModelEntry{ID: "claude", ProviderID: "p1"},
+		Mode: apitypes.MemoryModeLocal,
+		Local: apitypes.PutMemoryLocal{
+			RuntimePath: root,
+			Model:       &apitypes.ModelEntry{ID: "claude", ProviderID: "p1"},
+		},
 	}); err != nil {
 		t.Fatalf("save: %v", err)
 	}

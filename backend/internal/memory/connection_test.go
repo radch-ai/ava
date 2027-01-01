@@ -66,9 +66,11 @@ func TestConnectionExternalCarriesDestinationAndKey(t *testing.T) {
 	m, _ := newTestManager(t, "")
 	m.probe = func(context.Context, string, string) (string, error) { return "1.3.0", nil }
 	if _, err := m.Save(context.Background(), apitypes.PutMemoryRequest{
-		Mode:    apitypes.MemoryModeExternal,
-		BaseURL: "https://hindsight.example.com",
-		APIKey:  "secret",
+		Mode: apitypes.MemoryModeExternal,
+		External: apitypes.PutMemoryExternal{
+			BaseURL: "https://hindsight.example.com",
+			APIKey:  "secret",
+		},
 	}); err != nil {
 		t.Fatalf("save: %v", err)
 	}

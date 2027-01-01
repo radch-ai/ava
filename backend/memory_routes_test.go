@@ -50,6 +50,9 @@ func TestMemorySnapshotStartsOff(t *testing.T) {
 	if out.Config.Mode != apitypes.MemoryModeOff {
 		t.Errorf("mode = %q, want off", out.Config.Mode)
 	}
+	if out.Config.External.APIKeySet || out.Config.Local.AvaProvisioned {
+		t.Errorf("config = %+v, want no credential and no owned runtime", out.Config)
+	}
 	if !out.LocalSupported {
 		t.Error("localSupported = false on Linux")
 	}
@@ -70,7 +73,7 @@ func TestMemoryTestDraftFailureIsAResult(t *testing.T) {
 	router := memoryRouter(t)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/memory/test",
-		strings.NewReader(`{"mode":"external","baseUrl":"not-a-url"}`)))
+		strings.NewReader(`{"mode":"external","external":{"baseUrl":"not-a-url"}}`)))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body)

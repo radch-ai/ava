@@ -70,7 +70,7 @@ func TestMemoryHTTPKeylessAndProtectedPersistence(t *testing.T) {
 		}
 		return out.Config
 	}
-	draft := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeExternal, BaseURL: keyless.URL}
+	draft := apitypes.PutMemoryRequest{Mode: apitypes.MemoryModeExternal, External: apitypes.PutMemoryExternal{BaseURL: keyless.URL}}
 	if rec := request(http.MethodPost, "/memory/test", draft); rec.Code != http.StatusOK {
 		t.Fatalf("keyless test status = %d", rec.Code)
 	} else {
@@ -85,12 +85,12 @@ func TestMemoryHTTPKeylessAndProtectedPersistence(t *testing.T) {
 	if request(http.MethodPut, "/memory", draft).Code != http.StatusOK {
 		t.Fatal("keyless save failed")
 	}
-	if got := snapshot(); got.APIKeySet || got.BaseURL != keyless.URL {
+	if got := snapshot(); got.External.APIKeySet || got.External.BaseURL != keyless.URL {
 		t.Fatal("keyless save invented a credential or lost its URL")
 	}
-	draft.BaseURL = protected.URL
+	draft.External.BaseURL = protected.URL
 	for _, supplied := range []string{"", "wrong-key"} {
-		draft.APIKey = supplied
+		draft.External.APIKey = supplied
 		rec := request(http.MethodPost, "/memory/test", draft)
 		var result apitypes.MemoryTestResult
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.OK {
@@ -99,19 +99,19 @@ func TestMemoryHTTPKeylessAndProtectedPersistence(t *testing.T) {
 		if request(http.MethodPut, "/memory", draft).Code != http.StatusBadRequest {
 			t.Fatal("protected save accepted absent/wrong credentials")
 		}
-		if got := snapshot(); got.APIKeySet || got.BaseURL != keyless.URL {
+		if got := snapshot(); got.External.APIKeySet || got.External.BaseURL != keyless.URL {
 			t.Fatal("failed protected save replaced the previous configuration")
 		}
 	}
-	draft.APIKey = key
+	draft.External.APIKey = key
 	if request(http.MethodPut, "/memory", draft).Code != http.StatusOK {
 		t.Fatal("protected save rejected correct credentials")
 	}
-	draft.APIKey = ""
+	draft.External.APIKey = ""
 	if request(http.MethodPut, "/memory", draft).Code != http.StatusOK {
 		t.Fatal("blank-key save did not reuse the stored credential")
 	}
-	if got := snapshot(); !got.APIKeySet || got.BaseURL != protected.URL {
+	if got := snapshot(); !got.External.APIKeySet || got.External.BaseURL != protected.URL {
 		t.Fatal("stored-key configuration did not survive reload")
 	}
 }
