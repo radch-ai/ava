@@ -125,8 +125,25 @@ func probeServer(t *testing.T, o probeServerOpts) (base string, requests *[]stri
 			http.NotFound(w, r)
 		}
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		evictModelCacheForURL(srv.URL)
+		srv.Close()
+	})
 	return srv.URL, &reqs
+}
+
+// evictModelCacheForURL drops every cached listing under one fixture's
+// base URL. The cache is keyed by URL, and a later test's server can land
+// on the same ephemeral port, so a leftover entry would answer for it.
+func evictModelCacheForURL(baseURL string) {
+	modelCacheMu.Lock()
+	defer modelCacheMu.Unlock()
+	for key := range modelCache {
+		parts := strings.SplitN(key, "\x00", 3)
+		if len(parts) == 3 && (parts[1] == baseURL || strings.HasPrefix(parts[1], baseURL+"/")) {
+			delete(modelCache, key)
+		}
+	}
 }
 
 // posts filters recorded requests to the probe's POSTs.
