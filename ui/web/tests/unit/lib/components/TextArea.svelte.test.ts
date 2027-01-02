@@ -527,9 +527,7 @@ describe('TextArea', () => {
 			await textarea.fill('Test message')
 
 			const sendButton = page.getByRole('button').first()
-			await expect(async () => {
-				await sendButton.click()
-			}).not.toThrow()
+			await expect(sendButton.click()).resolves.toBeUndefined()
 		})
 	})
 
