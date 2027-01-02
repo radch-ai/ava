@@ -183,14 +183,10 @@ func (s *Service) createAttempt(ctx context.Context, payload *AttemptPayload, li
 
 // loadAttempt reads an owned attempt: the row must exist and be live.
 func (s *Service) loadAttempt(ctx context.Context, id, sessionID string) (db.McpOauthAttempt, *AttemptPayload, error) {
-	row, err := s.queries.GetMcpOAuthAttempt(ctx, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return db.McpOauthAttempt{}, nil, ErrAttemptNotFound
-	}
-	if err != nil {
-		return db.McpOauthAttempt{}, nil, fmt.Errorf("read attempt: %w", err)
-	}
-	payload, err := s.unseal(ctx, row.ID)
+	row, payload, err := s.readAttempt(ctx, "read attempt",
+		func(queries *db.Queries) (db.McpOauthAttempt, error) {
+			return queries.GetMcpOAuthAttempt(ctx, id)
+		})
 	if err != nil {
 		return db.McpOauthAttempt{}, nil, err
 	}
@@ -205,26 +201,53 @@ func (s *Service) loadAttempt(ctx context.Context, id, sessionID string) (db.Mcp
 // lookupByState resolves the state a provider echoed back to its
 // attempt. A missing or expired attempt is ErrAttemptNotFound.
 func (s *Service) lookupByState(ctx context.Context, state string) (db.McpOauthAttempt, *AttemptPayload, error) {
-	row, err := s.queries.GetMcpOAuthAttemptByState(ctx, digest(state))
-	if errors.Is(err, sql.ErrNoRows) {
-		return db.McpOauthAttempt{}, nil, ErrAttemptNotFound
-	}
+	row, payload, err := s.readAttempt(ctx, "read attempt by state",
+		func(queries *db.Queries) (db.McpOauthAttempt, error) {
+			return queries.GetMcpOAuthAttemptByState(ctx, digest(state))
+		})
 	if err != nil {
-		return db.McpOauthAttempt{}, nil, fmt.Errorf("read attempt by state: %w", err)
+		return db.McpOauthAttempt{}, nil, err
 	}
 	if !live(row, s.nowMicros()) {
 		return db.McpOauthAttempt{}, nil, ErrAttemptNotFound
 	}
-	payload, err := s.unseal(ctx, row.ID)
+	return row, payload, nil
+}
+
+// readAttempt reads one attempt — its row and its sealed payload — in a
+// single transaction, so a concurrent completion, discard or sweep cannot
+// land between the two reads: the caller sees the attempt whole, as of
+// one snapshot, or not at all. what names the row read in the error it
+// wraps.
+func (s *Service) readAttempt(ctx context.Context, what string, load func(*db.Queries) (db.McpOauthAttempt, error)) (db.McpOauthAttempt, *AttemptPayload, error) {
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return db.McpOauthAttempt{}, nil, fmt.Errorf("begin attempt read: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	queries := db.New(tx)
+	row, err := load(queries)
+	if errors.Is(err, sql.ErrNoRows) {
+		return db.McpOauthAttempt{}, nil, ErrAttemptNotFound
+	}
+	if err != nil {
+		return db.McpOauthAttempt{}, nil, fmt.Errorf("%s: %w", what, err)
+	}
+	payload, err := s.unsealThrough(ctx, queries, row.ID)
 	if err != nil {
 		return db.McpOauthAttempt{}, nil, err
 	}
 	return row, payload, nil
 }
 
-// unseal opens the attempt's sealed payload.
-func (s *Service) unseal(ctx context.Context, id string) (*AttemptPayload, error) {
-	blob, _, err := s.vault.Get(ctx, vault.NameRuntime, attemptEntryPrefix+id)
+// unsealThrough opens the attempt's sealed payload through the caller's
+// transaction: the snapshot its row was read in. A row without its
+// payload is an attempt that cannot be used, and reads as absent.
+func (s *Service) unsealThrough(ctx context.Context, queries *db.Queries, id string) (*AttemptPayload, error) {
+	blob, _, err := s.vault.GetThrough(ctx, queries, vault.NameRuntime, attemptEntryPrefix+id)
+	if errors.Is(err, vault.ErrNotFound) {
+		return nil, ErrAttemptNotFound
+	}
 	if err != nil {
 		return nil, fmt.Errorf("unseal attempt: %w", err)
 	}

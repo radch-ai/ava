@@ -671,6 +671,23 @@ func TestAttemptExpiresTenMinutesAfterPreparation(t *testing.T) {
 	}
 }
 
+// A row whose sealed payload is gone reads as absent: the attempt cannot
+// be used, and its answer is the not-found one, never a store fault.
+func TestAttemptWithoutSealedPayloadIsNotFound(t *testing.T) {
+	f := newFixture(t)
+	svc := f.service(nil)
+	prep, err := svc.Prepare(f.ctx, f.session, testCallback, "io.github.x/remote", "", "/plugins/catalog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Delete(f.ctx, vault.NameRuntime, attemptEntryPrefix+prep.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Resolve(f.ctx, prep.State); !errors.Is(err, ErrAttemptNotFound) {
+		t.Fatalf("resolve without a sealed payload = %v, want ErrAttemptNotFound", err)
+	}
+}
+
 // A later sign-in for the same installed server reuses the client that
 // the issuer already registered — the advanced dialog is not repeated
 // while the callback stays the same.
