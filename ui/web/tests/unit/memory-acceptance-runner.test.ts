@@ -190,7 +190,10 @@ describe('sanitizedLogTail', () => {
 })
 
 describe('authedJSON', () => {
+	// Short enough to keep the stall tests quick; only the timeout tests pass it.
 	const TIMEOUT_MS = 100
+	// Generous so normal loopback traffic cannot trip the deadline under load.
+	const SANITY_TIMEOUT_MS = 5_000
 
 	it('forwards the exchange cookie and returns parsed JSON', async () => {
 		let cookieHeader: string | undefined
@@ -217,7 +220,7 @@ describe('authedJSON', () => {
 			origin,
 			'ui-token',
 			'/api/providers',
-			TIMEOUT_MS
+			SANITY_TIMEOUT_MS
 		)
 
 		expect(cookieHeader).toBe('sid=session-1')
@@ -272,7 +275,12 @@ describe('authedJSON', () => {
 			res.end()
 		})
 		await expect(
-			authedJSON(exchangeOrigin, 'ui-token', '/api/providers', TIMEOUT_MS)
+			authedJSON(
+				exchangeOrigin,
+				'ui-token',
+				'/api/providers',
+				SANITY_TIMEOUT_MS
+			)
 		).rejects.toThrow('auth exchange failed: 401')
 
 		const getOrigin = await loopbackServer((req, res) => {
@@ -288,7 +296,7 @@ describe('authedJSON', () => {
 			res.end()
 		})
 		await expect(
-			authedJSON(getOrigin, 'ui-token', '/api/providers', TIMEOUT_MS)
+			authedJSON(getOrigin, 'ui-token', '/api/providers', SANITY_TIMEOUT_MS)
 		).rejects.toThrow('GET /api/providers failed: 500')
 	})
 })
