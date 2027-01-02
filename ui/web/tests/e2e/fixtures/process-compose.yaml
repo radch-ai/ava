@@ -25,31 +25,22 @@ processes:
   ava:
     command: "go run -tags dev ./cmd/ava serve"
     working_dir: "${PWD}"
-    log_location: "/tmp/ava-ui-test-ava.log"
-    log_configuration:
-      flush_each_line: true
+    ready_log_line: '"message":"listening"'
     depends_on:
       registry:
         condition: process_log_ready
-    readiness_probe:
-      exec:
-        command: >-
-          grep -Fq '\"addr\":\"127.0.0.1:18080\"' /tmp/ava-ui-test-ava.log &&
-          grep -Fq '\"message\":\"listening\"' /tmp/ava-ui-test-ava.log &&
-          curl -fsS --max-time 2 http://127.0.0.1:18080/healthz >/dev/null
-      period_seconds: 1
-      timeout_seconds: 2
-      failure_threshold: 120
     shutdown:
       signal: 2
       timeout_seconds: 5
 
   playwright:
-    command: "bun --no-env-file run test:e2e"
+    command: >-
+      bun --no-env-file tests/e2e/fixtures/wait-for-ava.ts &&
+      exec bun --no-env-file run test:e2e
     working_dir: "${PWD}/ui/web"
     depends_on:
       ava:
-        condition: process_healthy
+        condition: process_log_ready
     availability:
       exit_on_end: true
       exit_on_skipped: true
